@@ -1426,6 +1426,10 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
    void *core_ptr = rt_svcore_hier_var(m, b, vlog_ident(v));
    if (core_ptr != NULL) {
       args[0].pointer = core_ptr;
+      sig_shared_t *core_ss = *(sig_shared_t **)core_ptr;
+      if (core_ss != NULL && unlikely(core_ss->flags & SIG_F_ISLAND))
+         rt_island_on_hier_bound(m, container_of(core_ss, rt_signal_t,
+                                                 shared));
       if (expect > 0) {
          sig_shared_t *ss = *(sig_shared_t **)core_ptr;
          rt_signal_t *sig = container_of(ss, rt_signal_t, shared);

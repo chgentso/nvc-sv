@@ -654,6 +654,7 @@ struct _blk_node {
    hash_t           *drv_map;        // decl -> drv_list_t *
    hset_t           *dyn_wr_mems;    // 1D unpacked vars written with dynamic index
    hset_t           *mat_decls;      // Hierarchically read from outside region
+   hset_t           *nd_decls;       // Those of mat_decls read by more than a dump
    hset_t           *wr_decls;       // Writable cut-point decls (force/uvm_hdl/access/VHDL)
    hset_t           *ext_wr_decls;   // Hierarchically written from outside
    hset_t           *forced_decls;   // Local decls targeted by force/release
@@ -684,11 +685,20 @@ typedef struct {
    shash_t         *path_map;      // norm_path -> blk_node_t *
    A(href_rec_t)    hrefs;
    A(obs_ref_t)     ext_rd_refs;
+   A(obs_ref_t)     dump_refs;     // Read only by a waveform dump
    A(drv_list_t *)  drv_pool;
    A(int64_t *)     const_pool;
    unsigned         n_vlog_blocks;
    bool             has_uvm_hdl;
 } build_index_t;
+
+// A materialised net which something other than a waveform dump reads
+static void mat_decl_not_dump_only(blk_node_t *bn, vlog_node_t d)
+{
+   if (bn->nd_decls == NULL)
+      bn->nd_decls = hset_new(8);
+   hset_insert(bn->nd_decls, d);
+}
 
 static void blk_disqualify(blk_node_t *bn, const char *reason)
 {
@@ -1703,7 +1713,12 @@ static void scan_plan_observability(build_index_t *idx, bool include_wave)
          }
          else if (lvl == ACCESS_READ || rt_hdl_read) {
             obs_ref_t ref = { .owner = bn, .decl = d };
-            APUSH(idx->ext_rd_refs, ref);
+            if (include_wave && !rt_hdl_read
+                && svsim_plan_ext_level(plan, bn->block, d, false)
+                == ACCESS_NONE)
+               APUSH(idx->dump_refs, ref);   // Only the dump reads it
+            else
+               APUSH(idx->ext_rd_refs, ref);
          }
       }
    }
@@ -10526,6 +10541,8 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
             .nelems        = im ? md : 1u,
             .is_mem        = im,
             .is_scalarised = false,
+            .dump_only     = bn->nd_decls == NULL
+                             || !hset_contains(bn->nd_decls, d),
             .block         = bn->block,
             .decl          = d,
          };
@@ -13026,6 +13043,7 @@ core_design_t *svcore_build_regions(tree_t top)
          if (hr->target_bn->mat_decls == NULL)
             hr->target_bn->mat_decls = hset_new(8);
          hset_insert(hr->target_bn->mat_decls, hr->target_decl);
+         mat_decl_not_dump_only(hr->target_bn, hr->target_decl);
       }
    }
 
@@ -13041,6 +13059,7 @@ core_design_t *svcore_build_regions(tree_t top)
             if (ref.owner->mat_decls == NULL)
                ref.owner->mat_decls = hset_new(8);
             hset_insert(ref.owner->mat_decls, ref.decl);
+            mat_decl_not_dump_only(ref.owner, ref.decl);
          }
       }
    }
@@ -13048,6 +13067,17 @@ core_design_t *svcore_build_regions(tree_t top)
    // Mark externally observed (VHDL external names, --access, uvm_hdl_*) as MATERIALISED
    for (unsigned i = 0; i < idx.ext_rd_refs.count; i++) {
       const obs_ref_t ref = idx.ext_rd_refs.items[i];
+      if (ref.owner != NULL && ref.owner->region_id >= 0 && ref.decl != NULL) {
+         if (ref.owner->mat_decls == NULL)
+            ref.owner->mat_decls = hset_new(8);
+         hset_insert(ref.owner->mat_decls, ref.decl);
+         mat_decl_not_dump_only(ref.owner, ref.decl);
+      }
+   }
+
+   // Nets which only a waveform dump reads
+   for (unsigned i = 0; i < idx.dump_refs.count; i++) {
+      const obs_ref_t ref = idx.dump_refs.items[i];
       if (ref.owner != NULL && ref.owner->region_id >= 0 && ref.decl != NULL) {
          if (ref.owner->mat_decls == NULL)
             ref.owner->mat_decls = hset_new(8);
@@ -13067,6 +13097,7 @@ core_design_t *svcore_build_regions(tree_t top)
             if (bn->mat_decls == NULL)
                bn->mat_decls = hset_new(8);
             hset_insert(bn->mat_decls, d);
+            mat_decl_not_dump_only(bn, d);
          }
       }
    }
@@ -13136,6 +13167,7 @@ core_design_t *svcore_build_regions(tree_t top)
       if (bn->drv_map != NULL) hash_free(bn->drv_map);
       if (bn->dyn_wr_mems != NULL) hset_free(bn->dyn_wr_mems);
       if (bn->mat_decls != NULL) hset_free(bn->mat_decls);
+      if (bn->nd_decls != NULL) hset_free(bn->nd_decls);
       if (bn->wr_decls != NULL) hset_free(bn->wr_decls);
       if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
       if (bn->forced_decls != NULL) hset_free(bn->forced_decls);
@@ -13151,6 +13183,7 @@ core_design_t *svcore_build_regions(tree_t top)
    ACLEAR(idx.roots);
    ACLEAR(idx.hrefs);
    ACLEAR(idx.ext_rd_refs);
+   ACLEAR(idx.dump_refs);
    hash_free(idx.block_map);
    shash_free(idx.path_map);
 

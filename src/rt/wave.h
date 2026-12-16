@@ -31,6 +31,18 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
 void wave_dumper_free(wave_dumper_t *wd);
 void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit);
 
+// A net of an engine which is fed to the dump from the engine's own words
+// (A and B, B is NULL for a two-state net) instead of through its kernel
+// signal.  NULL when the dump or the signal does not allow it.  INIT_A and
+// INIT_B are the words the dump holds for the net now
+typedef struct _wave_direct wave_direct_t;
+
+wave_direct_t *wave_direct_new(wave_dumper_t *wd, rt_signal_t *sig,
+                               int32_t off, uint32_t width, const uint64_t *a,
+                               const uint64_t *b, const uint64_t *init_a,
+                               const uint64_t *init_b);
+void wave_direct_queue(wave_direct_t *d);
+
 // Write a complete copy of an FST dump at most this often (wall clock
 // seconds, checked at the end of each time step) so that it can be read
 // while the simulation runs; a negative value turns this off

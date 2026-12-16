@@ -26,6 +26,7 @@
 #include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "rt/wave.h"
 #include "svcore/core-ir.h"
 #include "svcore/core-rt.h"
 #include "svsim/svsim-rt.h"
@@ -72,6 +73,7 @@ typedef enum {
    CORE_MAT_SCALARISED = (1u << 2),
    CORE_MAT_WRITABLE   = (1u << 3),
    CORE_MAT_MEM_DOWN   = (1u << 4),
+   CORE_MAT_DUMP_ONLY  = (1u << 5),   // Only a waveform dump reads the net
 } core_desc_mat_flags_t;
 
 typedef enum {
@@ -718,6 +720,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          fl |= CORE_MAT_WRITABLE;
       uint32_t slot = CORE_NO_SLOT;
       uint32_t pool_off = 0;
+
+      if (m->dump_only && !(fl & CORE_MAT_WRITABLE))
+         fl |= CORE_MAT_DUMP_ONLY;
 
       if (m->is_mem) {
          fl |= CORE_MAT_IS_MEM;
@@ -1716,6 +1721,7 @@ struct _core_rt_region {
    core_sig_bind_t  *out_sigs;
    core_sig_bind_t  *mat_sigs;
    uint8_t          *mat_is_alias;
+   wave_direct_t   **mat_direct;      // Fed straight to the dump, or NULL
    core_sig_ref_t   *in_refs;
    core_sig_ref_t   *out_refs;
    core_sig_ref_t   *mat_refs;
@@ -1899,6 +1905,7 @@ struct _rt_svcore_mgr {
    A(void *)             shell_dummies;
    shash_t              *region_map;   // "<root_hier>" -> core_rt_region_t *
    shash_t              *mat_map;      // "<block_hier>.<decl>" -> core_sig_ref_t *
+   hash_t               *direct_map;   // Signal fed to the dump -> core_direct_t
    bool                  any_dirty;
    bool                  any_trigs;
    bool                  any_commits;
@@ -1907,6 +1914,11 @@ struct _rt_svcore_mgr {
    bool                  stats_printed;
    bool                  force_4s;
    bool                  trace;
+   uint32_t              st_dump_only;   // Mats only a dump reads
+   uint32_t              st_direct;      // Of those fed straight to the dump
+   uint32_t              st_mats;        // Materialised nets in all
+   uint32_t              st_outs;        // Region outputs in all
+   uint32_t              st_skip[6];     // Dump-only nets left to the kernel, by cause
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -4066,6 +4078,11 @@ static inline bool publish_one_mat(rt_model_t *m, core_rt_region_t *reg,
           && pub_shadow_same(reg, d->hdr->n_outputs + i, dm->slot,
                              dm->width, ts))
          return false;
+      if (unlikely(reg->mat_direct != NULL) && reg->mat_direct[i] != NULL) {
+         // Only the dump reads the net: it takes the value from the state
+         wave_direct_queue(reg->mat_direct[i]);
+         return false;
+      }
       if (publish_ab_to_signal(m, sig, base_off,
                                reg->state_a + dm->slot,
                                reg->state_b + dm->slot,
@@ -4503,6 +4520,250 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
 
    clear_change_trackers(reg);
    return any;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Nets fed straight to the waveform
+
+typedef struct {
+   core_rt_region_t *reg;
+   uint32_t          mat;
+} core_direct_t;
+
+// Write the value of a net into its kernel signal without an event: the
+// signal is about to be read by something which cannot see the engine
+static void sync_ab_silent(rt_signal_t *sig, int32_t sig_off,
+                           const uint64_t *a, const uint64_t *b,
+                           uint32_t width, uint32_t nwords, bool two_state)
+{
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const bool is4 = (sig->shared.flags & SIG_F_PACKED4) != 0;
+      uint64_t *eff_a = (uint64_t *)sig->shared.data;
+      uint64_t *eff_b = is4 ? eff_a + sig_nw : NULL;
+      uint64_t *last_a = (uint64_t *)(sig->shared.data + sig->shared.size);
+      uint64_t *last_b = is4 ? last_a + sig_nw : NULL;
+
+      for (uint32_t k = 0; k < width; k++) {
+         const uint32_t src_bit = width - 1u - k;
+         const uint32_t sig_bit = sig_w - 1u - ((uint32_t)sig_off + k);
+         const uint64_t av = (a[src_bit / 64u] >> (src_bit & 63u)) & 1u;
+         const uint64_t bv = two_state ? 0
+            : ((b[src_bit / 64u] >> (src_bit & 63u)) & 1u);
+         const uint64_t bit = UINT64_C(1) << (sig_bit & 63u);
+         const uint32_t widx = sig_bit / 64u;
+         eff_a[widx] = (eff_a[widx] & ~bit) | (av ? bit : 0);
+         last_a[widx] = (last_a[widx] & ~bit) | (av ? bit : 0);
+         if (eff_b != NULL) {
+            eff_b[widx] = (eff_b[widx] & ~bit) | (bv ? bit : 0);
+            last_b[widx] = (last_b[widx] & ~bit) | (bv ? bit : 0);
+         }
+      }
+      return;
+   }
+
+   const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
+   uint8_t sbuf[256];
+   uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
+   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, bytes);
+   memcpy(sig->shared.data + sig_off, bytes, width);
+   memcpy(sig->shared.data + sig->shared.size + sig_off, bytes, width);
+   if (bytes != sbuf)
+      free(bytes);
+}
+
+void rt_svcore_wdirect_leave(rt_model_t *m, rt_signal_t *sig)
+{
+   // Something other than the dump uses the signal.  The net goes back to
+   // the kernel for good, with the value of the engine written to the
+   // signal before the user looks at it
+   sig->shared.flags &= ~(SIG_F_ISLAND | SIG_F_WDIRECT);
+
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   if (mgr == NULL || mgr->direct_map == NULL)
+      return;
+
+   core_direct_t *ent = hash_get(mgr->direct_map, sig);
+   if (ent == NULL)
+      return;
+
+   hash_delete(mgr->direct_map, sig);
+
+   core_rt_region_t *reg = ent->reg;
+   const uint32_t i = ent->mat;
+   const core_desc_mat_t *dm = &(reg->d.mats[i]);
+   const bool ts = reg->two_state_mode
+      || (dm->flags & CORE_MAT_TWO_STATE) != 0;
+
+   reg->mat_direct[i] = NULL;
+
+   sync_ab_silent(sig, reg->mat_sigs[i].offset, reg->state_a + dm->slot,
+                  reg->state_b + dm->slot, dm->width, dm->nwords, ts);
+
+   // The kernel signal now equals the engine and the shadow says so: only
+   // a real change of the engine publishes again, so a value a client puts
+   // into the signal next stays until then, as when the net was never direct
+   const uint32_t e = reg->d.hdr->n_outputs + i;
+   if (reg->pub_sh_ok != NULL) {
+      const uint64_t bit = UINT64_C(1) << (e & 63u);
+      if (dm->nwords == 1) {
+         const uint64_t wm = word_mask(dm->width, 0);
+         reg->pub_sh[e].a = reg->state_a[dm->slot] & wm;
+         reg->pub_sh[e].b = ts ? 0 : (reg->state_b[dm->slot] & wm);
+         reg->pub_sh_ok[e >> 6] |= bit;
+      }
+      else
+         reg->pub_sh_ok[e >> 6] &= ~bit;
+   }
+   free(ent);
+}
+
+void rt_svcore_wave_detach(rt_model_t *m)
+{
+   // The dump is closed: every net which is still direct goes back to the
+   // kernel with its current value
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   if (mgr == NULL || mgr->direct_map == NULL)
+      return;
+
+   A(rt_signal_t *) sigs = AINIT;
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN; hash_iter(mgr->direct_map, &it, &key, &value); )
+      APUSH(sigs, (rt_signal_t *)key);
+
+   for (unsigned i = 0; i < sigs.count; i++)
+      rt_svcore_wdirect_leave(m, sigs.items[i]);
+
+   ACLEAR(sigs);
+}
+
+void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd)
+{
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   if (mgr == NULL || opt_get_int(OPT_SIM_THREADS) > 1)
+      return;   // The users of a signal may run on any thread
+
+   // A kernel signal is shared by every net connected to it.  It only goes
+   // direct when nothing but the dump reads each of them
+   hset_t *shared = hset_new(1024);
+   for (unsigned r = 0; r < mgr->regions.count; r++) {
+      core_rt_region_t *reg = mgr->regions.items[r];
+      const core_desc_view_t *d = &(reg->d);
+
+      for (uint32_t i = 0; i < d->hdr->n_inputs; i++) {
+         if (reg->in_sigs[i].sig != NULL)
+            hset_insert(shared, reg->in_sigs[i].sig);
+      }
+      for (uint32_t i = 0; i < d->hdr->n_outputs; i++) {
+         if (reg->out_sigs[i].sig != NULL)
+            hset_insert(shared, reg->out_sigs[i].sig);
+      }
+      for (uint32_t i = 0; i < d->hdr->n_passthroughs; i++) {
+         if (reg->pt_refs[i].shared != NULL)
+            hset_insert(shared, container_of(reg->pt_refs[i].shared,
+                                             rt_signal_t, shared));
+      }
+      for (uint32_t i = 0; i < d->hdr->n_mats; i++) {
+         const core_desc_mat_t *dm = &(d->mats[i]);
+         if (reg->mat_sigs[i].sig != NULL
+             && (!(dm->flags & CORE_MAT_DUMP_ONLY)
+                 || (dm->flags & CORE_MAT_WRITABLE)))
+            hset_insert(shared, reg->mat_sigs[i].sig);
+      }
+   }
+
+   for (unsigned r = 0; r < mgr->regions.count; r++) {
+      core_rt_region_t *reg = mgr->regions.items[r];
+      const core_desc_view_t *d = &(reg->d);
+
+      for (uint32_t i = 0; i < d->hdr->n_mats; i++) {
+         const core_desc_mat_t *dm = &(d->mats[i]);
+         mgr->st_mats++;
+         mgr->st_outs += (i == 0) ? d->hdr->n_outputs : 0;
+         mgr->st_dump_only += (dm->flags & CORE_MAT_DUMP_ONLY) != 0;
+         if (!(dm->flags & CORE_MAT_DUMP_ONLY))
+            continue;
+         else if (dm->flags & (CORE_MAT_WRITABLE | CORE_MAT_IS_MEM
+                               | CORE_MAT_SCALARISED)) {
+            mgr->st_skip[0]++;
+            continue;
+         }
+         else if (reg->mat_is_alias[i] || dm->slot == CORE_NO_SLOT) {
+            mgr->st_skip[1]++;
+            continue;
+         }
+
+         rt_signal_t *sig = reg->mat_sigs[i].sig;
+         if (sig == NULL || (sig->shared.flags & SIG_F_ISLAND)
+             || hset_contains(shared, sig)) {
+            mgr->st_skip[3]++;
+            continue;
+         }
+
+         if (dm->prod_kind == CORE_PROD_INPUT
+             && dm->prod_idx < d->hdr->n_inputs
+             && sig == reg->in_sigs[dm->prod_idx].sig) {
+            mgr->st_skip[3]++;
+            continue;
+         }
+
+         const bool ts = reg->two_state_mode
+            || (dm->flags & CORE_MAT_TWO_STATE) != 0;
+
+         uint64_t sinit[8], *init_a = sinit, *init_b = sinit + 4;
+         if (dm->nwords > 4)
+            init_a = xmalloc_array(2 * dm->nwords, sizeof(uint64_t)),
+               init_b = init_a + dm->nwords;
+         read_signal_to_ab(sig, reg->mat_sigs[i].offset, dm->width,
+                           dm->nwords, ts, init_a, init_b);
+
+         wave_direct_t *w = wave_direct_new(wd, sig, reg->mat_sigs[i].offset,
+                                            dm->width, reg->state_a + dm->slot,
+                                            ts ? NULL : reg->state_b + dm->slot,
+                                            init_a, init_b);
+         if (init_a != sinit)
+            free(init_a);
+         if (w == NULL) {
+            mgr->st_skip[4]++;
+            continue;
+         }
+
+         if (reg->mat_direct == NULL)
+            reg->mat_direct = xcalloc_array(MAX(1u, d->hdr->n_mats),
+                                            sizeof(wave_direct_t *));
+         if (mgr->direct_map == NULL)
+            mgr->direct_map = hash_new(1024);
+
+         core_direct_t *ent = xmalloc(sizeof(core_direct_t));
+         ent->reg = reg;
+         ent->mat = i;
+
+         reg->mat_direct[i] = w;
+         hash_put(mgr->direct_map, sig, ent);
+         sig->shared.flags |= SIG_F_ISLAND | SIG_F_WDIRECT;
+         mgr->st_direct++;
+      }
+   }
+
+   // An alias or constant is fed to the dump with the net it shares.  Count
+   // the ones whose net stays on the kernel path
+   for (unsigned r = 0; r < mgr->regions.count; r++) {
+      core_rt_region_t *reg = mgr->regions.items[r];
+      for (uint32_t i = 0; i < reg->d.hdr->n_mats; i++) {
+         const core_desc_mat_t *dm = &(reg->d.mats[i]);
+         if ((dm->flags & CORE_MAT_DUMP_ONLY)
+             && !(dm->flags & (CORE_MAT_WRITABLE | CORE_MAT_IS_MEM
+                               | CORE_MAT_SCALARISED))
+             && reg->mat_is_alias[i] && dm->slot != CORE_NO_SLOT
+             && (mgr->direct_map == NULL
+                 || hash_get(mgr->direct_map, reg->mat_sigs[i].sig) == NULL))
+            mgr->st_skip[2]++;
+      }
+   }
+
+   hset_free(shared);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -7082,6 +7343,13 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
           mgr->regions.count, pct_2s,
           c2, c4, cb, cskip, l2, l4, lb, f2, f4, fb, funchg, fskip,
           m2, m4, mb, mwc, mskip, arst, act, nba, pub);
+   if (mgr->st_dump_only > 0)
+      printf("SVCORE-RT: wave direct nets=%u of %u dump-only of %u mats, %u outputs (kernel path: "
+             "mem/writable=%u alias/const=%u (of those on the kernel path %u) input/shared=%u "
+             "refused=%u)\n", mgr->st_direct, mgr->st_dump_only, mgr->st_mats,
+             mgr->st_outs,
+             mgr->st_skip[0], mgr->st_skip[1], mgr->st_skip[2],
+             mgr->st_skip[3], mgr->st_skip[4]);
 
    if (lvl >= 2) {
       for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
@@ -7213,6 +7481,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->out_refs);
       free(reg->mat_sigs);
       free(reg->mat_is_alias);
+      free(reg->mat_direct);
       free(reg->mat_refs);
       free(reg->pt_refs);
       free(reg->comb_2s);
@@ -7322,5 +7591,13 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
    ACLEAR(mgr->shell_dummies);
    if (mgr->region_map != NULL) shash_free(mgr->region_map);
    if (mgr->mat_map != NULL) shash_free(mgr->mat_map);
+   if (mgr->direct_map != NULL) {
+      const void *key;
+      void *value;
+      for (hash_iter_t it = HASH_BEGIN;
+           hash_iter(mgr->direct_map, &it, &key, &value); )
+         free(value);
+      hash_free(mgr->direct_map);
+   }
    free(mgr);
 }

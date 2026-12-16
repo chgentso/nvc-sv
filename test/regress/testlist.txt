@@ -4085,3 +4085,13 @@ wavevlogport5 shell
 svcore_pubscan1 shell
 record40        normal,2008
 issue1792       normal,2008
+vpi_wdirect1    shell
+vpi_wdirect2    shell
+vpi_wdirect3    shell
+vpi_wdirect4    shell
+vpi_wdirect5    shell
+wave_direct1    shell
+wave_direct2    shell
+wave_direct3    shell
+wave_direct4    shell
+wave_direct6    shell

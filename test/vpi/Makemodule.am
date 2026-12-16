@@ -42,6 +42,8 @@ lib_vpi_test_so_SOURCES = \
 	test/vpi/vpi_packed1.c \
 	test/vpi/vpi_fast_direct1.c \
 	test/vpi/vpi_island1.c \
+	test/vpi/vpi_wdirect1.c \
+	test/vpi/vpi_wdirect2.c \
 	test/vpi/vpi_island2.c \
 	test/vpi/vpi_island3.c \
 	test/vpi/vpi_island4.c \
