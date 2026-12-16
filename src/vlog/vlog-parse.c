@@ -20434,8 +20434,9 @@ static void add_pfmt_methods(vlog_node_t class)
    char *copy = xmalloc(len + 1);
    memcpy(copy, tb_get(tb), len + 1);
 
-   tokenq_t *toks = NULL;
-   int ntoks = 0;
+   // The text grows with the number of properties: the array of tokens
+   // grows by doubling so that a class with very many is not quadratic
+   A(tokenq_t) toks = AINIT;
 
    scan_text_begin(copy, len);
 
@@ -20450,17 +20451,17 @@ static void add_pfmt_methods(vlog_node_t class)
 
       yylloc = *loc;
       tokenq_t t = { tok, yylval, *loc };
-      COV_PUSH(toks, ntoks, t);
+      APUSH(toks, t);
    }
 
    scan_text_end();
    free(copy);
 
-   if (ntoks > 0) {
-      tokenq_t eof = toks[ntoks - 1];
+   if (toks.count > 0) {
+      tokenq_t eof = toks.items[toks.count - 1];
       eof.token = tEOF;
-      COV_PUSH(toks, ntoks, eof);
-      ntoks--;
+      APUSH(toks, eof);
+      toks.count--;
    }
 
    vlog_node_t self_td = vlog_new(V_TYPE_DECL);
@@ -20469,10 +20470,10 @@ static void add_pfmt_methods(vlog_node_t class)
    vlog_set_loc(self_td, loc);
    vlog_symtab_put(symtab, self_td);
 
-   cov_replay(class, toks, ntoks);
+   cov_replay(class, toks.items, toks.count);
 
-   free_token_texts(toks, ntoks);
-   free(toks);
+   free_token_texts(toks.items, toks.count);
+   ACLEAR(toks);
 }
 
 static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
