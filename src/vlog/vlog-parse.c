@@ -17751,7 +17751,8 @@ static void p_list_of_param_assignments(vlog_node_t parent,
       vlog_node_t v = p_param_assignment(datatype, kind);
       vlog_symtab_put(symtab, v);
       vlog_add_decl(parent, v);
-   } while (peek_nth(2) == tID && optional(tCOMMA));
+   } while (peek_nth(2) == tID && peek_nth(3) != tID && peek_nth(3) != tSCOPE
+            && peek_nth(3) != tHASH && optional(tCOMMA));
 }
 
 static void p_type_assignments(vlog_node_t parent, bool is_param)
