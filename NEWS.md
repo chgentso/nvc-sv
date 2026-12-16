@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: the variables bound by a pattern match (`matches`) in a constant expression such as a generate condition are no longer in scope after it; declarations in the generate block that followed crashed.
 - SystemVerilog: an assertion control task such as `$assertcontrol` cut off at the end of the file gives a syntax error instead of crashing.
 - SystemVerilog: a `let` formal argument without a name (`let f(int) = 1;`) gives an error; a use of the `let` crashed.
 - SystemVerilog: a struct which holds the type that it completes through a forward typedef (`typedef t; typedef struct { t x; } t;`) gives the error "recursive typedef"; elaboration crashed on it.

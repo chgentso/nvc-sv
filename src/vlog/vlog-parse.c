@@ -143,6 +143,7 @@ static vlog_node_t p_nonbinary_expression(void);
 static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec);
 static vlog_node_t p_case_matches(vlog_case_kind_t kind, vlog_node_t expr);
 static int match_depth = 0;
+static void match_unwind(int depth);
 
 static void scope_leave(void)
 {
@@ -1899,8 +1900,13 @@ static vlog_node_t p_constant_expression(void)
 
    BEGIN("constant expression");
 
-   // Checked for constant-ness later
-   return p_expression();
+   // Checked for constant-ness later.  The variables bound by a pattern
+   // in it are not visible after it: a generate block which follows a
+   // condition must not be declared in their scope
+   const int depth = match_depth;
+   vlog_node_t v = p_expression();
+   match_unwind(depth);
+   return v;
 }
 
 static void p_constant_range(vlog_node_t *left, vlog_node_t *right)

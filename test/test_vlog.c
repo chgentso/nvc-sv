@@ -6058,6 +6058,24 @@ START_TEST(test_crash35)
 }
 END_TEST
 
+START_TEST(test_crash36)
+{
+   // The variables bound by a pattern in a generate condition
+
+   const error_t expect[] = {
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash36.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6775,6 +6793,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_crash33);
    tcase_add_test(tc, test_crash34);
    tcase_add_test(tc, test_crash35);
+   tcase_add_test(tc, test_crash36);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);
