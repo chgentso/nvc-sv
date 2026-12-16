@@ -10413,6 +10413,7 @@ static vlog_node_t p_sva_unary(void)
 
          head = sva_unary(V_SVA_CLOCKED, p_sva_expr(1), &loc);
          vlog_set_value(head, ctrl);
+         vlog_set_loc(head, CURRENT_LOC);
          return head;
       }
    case tCYCLEDLY:
