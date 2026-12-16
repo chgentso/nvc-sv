@@ -1481,7 +1481,10 @@ static bool jit_try_warm_cached(jit_func_t *f, bool allow_threshold1)
       return false;
 
    const bool was_hot = f->was_hot;
+   f->cold_tier = cold_probe;
    const bool hit = (*tier->plugin.cached)(f->jit, f->handle, tier->context);
+   if (!hit)
+      f->cold_tier = 0;
    if (hit) {
       f->hotness = 0;
       f->was_hot = 0;
@@ -2104,7 +2107,7 @@ static void *jit_pool_worker(void *arg)
          job = (jit_job_t){
             .func = f,
             .tier = atomic_xchg(&f->next_tier, NULL),
-            .prep = 1,
+            .prep = 3,
          };
          if (job.tier == NULL) {
             jit_mutex_unlock(&pool->mtx);
@@ -2146,6 +2149,11 @@ static void *jit_pool_worker(void *arg)
             store_release(&f->next_tier, job.tier);
             goto done;
          }
+         // A function that was interpreted without reaching the threshold
+         // is compiled without optimisation, which is many times cheaper,
+         // and compiled again the usual way if it ever turns hot
+         if (job.prep == 3)
+            f->cold_tier = 1;
          const bool hit = job.tier->plugin.cached != NULL
             && (*job.tier->plugin.cached)(f->jit, f->handle,
                                           job.tier->context);
@@ -2155,7 +2163,10 @@ static void *jit_pool_worker(void *arg)
          }
          else {
             jit_fill_irbuf(f);
-            f->hotness = 0;
+            // Cold code counts the calls that were left before the
+            // function would have been hot
+            if (job.prep != 3)
+               f->hotness = 0;
             (*job.tier->plugin.cgen)(f->jit, f->handle, job.tier->context);
          }
       }

@@ -367,6 +367,7 @@ typedef struct _jit_func {
    jit_entry_fn_t  reopt_stub;    // Stub installed in entry while awaiting O2
    unsigned        reopt_left;    // Calls before recompiling optimised
    uint8_t         reopt;         // Recompiling or recompiled optimised
+   uint8_t         cold_tier;     // Cold: compiled unoptimised until hot
    ffi_spec_t      spec;
    object_t       *object;
    frame_layout_t *frame;    // Variables passed to the statement probe

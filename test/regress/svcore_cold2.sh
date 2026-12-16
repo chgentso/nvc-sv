@@ -20,13 +20,13 @@ nvc-sv -a $TESTDIR/regress/svcore_cold1.sv -e --sv-engine=core svcore_cold1
 NVC_JIT_WORKERS=2 NVC_JIT_CACHE_DRAIN=60 \
     nvc-sv -r svcore_cold1 > cold.out 2> cold.log
 grep -q "q=fd y=7e" cold.out
-grep -q 'svsim_core_comb_0_4s.*\[cache miss\]' cold.log
+grep -q 'svsim_core_comb_0_4s.*O0 cold.*\[cache miss\]' cold.log
 test ! -f "$CDIR/hints"
 
 nvc-sv -r svcore_cold1 > warm.out 2> warm.log
 diff -u cold.out warm.out
-grep -q 'svsim_core_comb_0_4s.*\[cache hit\] \[mir\]' warm.log
-grep -q 'svsim_core_ffs_0_2s.*\[cache hit\] \[mir\]' warm.log
+grep -q 'svsim_core_comb_0_4s.*\[cache hit\] \[cold\] \[mir\]' warm.log
+grep -q 'svsim_core_ffs_0_2s.*\[cache hit\] \[cold\] \[mir\]' warm.log
 if grep -q 'svsim_core.*\[cache miss\]' warm.log; then
   echo "unexpected cache miss on the warm run"
   exit 1
