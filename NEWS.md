@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a clocking signal whose expression names an undeclared signal (`output q = nosuch;`) is reported once instead of crashing the parser.
 - SystemVerilog: a clocking block in a package or in the compilation unit is reported as not allowed there instead of crashing the parser.
 - SystemVerilog: a parenthesis after `assign` or a gate keyword that does not start a drive strength is a syntax error instead of an internal error, and a single gate instance whose output terminal is a concatenation (`not ({y}, a);`) gets a "sorry, not supported".
 - SystemVerilog: a DPI import declaration inside a procedural block or a subroutine is reported as not allowed there instead of crashing the parser.

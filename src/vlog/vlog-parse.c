@@ -24838,7 +24838,9 @@ static bool clocking_expr_cb(vlog_node_t v, void *ctx)
 static vlog_node_t clocking_sigref(const clock_var_t *cv, vlog_node_t sig,
                                    const loc_t *loc)
 {
-   if (cv->expr != NULL && vlog_kind(cv->expr) == V_REF)
+   // A name that was not found has no declaration and its error is out
+   if (cv->expr != NULL && vlog_kind(cv->expr) == V_REF
+       && vlog_has_ref(cv->expr))
       return clocking_ref(vlog_ref(cv->expr), loc);
    else if (cv->expr != NULL)
       return vlog_copy(cv->expr, clocking_expr_cb, cv->expr);
