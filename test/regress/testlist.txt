@@ -4158,3 +4158,4 @@ vlog_chandle_init1 shell,verilog
 vlog_port_default2 shell,verilog
 vlog_nested_genvar1 shell,verilog
 vlog_top_default1 verilog,gold
+vlog_evtport2 shell,verilog

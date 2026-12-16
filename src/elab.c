@@ -4425,6 +4425,22 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
          continue;
       }
 
+      if (elab_is_event_formal(port) && vlog_kind(value) != V_EVENT
+          && !(vlog_flags(ei->body) & VLOG_F_CHECKER)) {
+         // An event port of a module names the event of its actual (15.5)
+         // which must have type event: only a checker takes an expression
+         vlog_node_t vt = vlog_get_type(value);
+         if (vt != NULL && (vlog_kind(vt) != V_DATA_TYPE
+                            || vlog_subkind(vt) != DT_EVENT)) {
+            diag_t *d = diag_new(DIAG_ERROR, where);
+            diag_printf(d, "event port %pQ must be connected to an event",
+                        port_name);
+            diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
+            diag_emit(d);
+            continue;
+         }
+      }
+
       // System Verilog allows an output port to drive any variable
       const bool sv_conn = (conn ?: wildcard) != NULL
          && (vlog_flags(conn ?: wildcard) & VLOG_F_SYSTEMVERILOG)
