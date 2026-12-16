@@ -4473,7 +4473,7 @@ static vlog_node_t p_select(ident_t id)
 
          if (ptype != NULL && vlog_kind(ptype) == V_DATA_TYPE
              && vlog_subkind(ptype) == DT_VIRTUAL && vlog_has_ref(ptype)
-             && peek() == tID && peek_nth(2) == tDOT) {
+             && peek() == tID) {
             // A modport only restricts the names of the interface
             vlog_node_t iface = vlog_ref(ptype);
             ident_t name = peek_ident_nth(1);

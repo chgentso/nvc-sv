@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a modport can be selected on a virtual interface handle (`drv = cntxt.vif.active_mp;`, IEEE 1800-2017 25.9); it was reported as an unknown interface member.
 - SystemVerilog: an array of interface ports connected with `.*` to an instance array of the same name (`dut DUT (.*);` with `my_ifc.slave sif[2]`) finds the elements; it reported that the port must be connected.
 - SystemVerilog: the index of an element of an instance array may be a call of a constant function (`foos[identity(N-1)].a`, `.intf_inst(ifs[f()])`); it was reported as a nonconstant index.
 - SystemVerilog: a function of an interface called through a virtual interface handle without parentheses (`return vif.get_status;`, IEEE 1800-2017 13.4) is a call; it was reported as an unknown interface member.
