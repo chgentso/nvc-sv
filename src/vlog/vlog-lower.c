@@ -1661,6 +1661,12 @@ static mir_value_t vlog_lower_test(vlog_gen_t *g, mir_value_t value)
       return mir_build_not(g->mu,
                            mir_build_cmp(g->mu, MIR_CMP_EQ, value, null));
    }
+   else if (class == MIR_TYPE_UARRAY) {
+      // A string is true when it is not empty
+      mir_value_t len = mir_build_uarray_len(g->mu, value, 0);
+      mir_value_t zero = mir_const(g->mu, mir_offset_type(g->mu), 0);
+      return mir_build_cmp(g->mu, MIR_CMP_NEQ, len, zero);
+   }
    else {
       mir_value_t zero = vlog_lower_zero(g, type);
       mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, value, zero);

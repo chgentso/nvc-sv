@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a `string` used as a condition (`if (s)`, `s ? a : b`, `while (s)`) is true only when it is not empty; an empty string was true.
 - SystemVerilog: `@(edge v)` on a multi-bit variable or net detects the edge on its least significant bit (IEEE 1800-2017 9.4.2); it looked at the most significant bit and so missed most edges.
 - SystemVerilog: `--sv-engine=core` with `--wave` publishes the nets of a step that ran with a tight compare against the values published last instead of walking each net through the generic publish path, which was the largest cost of a waveform on a core region: main-thread cycles of the run fall 1.51x on the ice40 PicoRV32 netlist, 1.36x on the ice40 NEORV32 netlist, 1.25x on C906 CoreMark, 1.15x on CV32E40P and 1.03x on VeeR-EH1 compared with 0.27.0.  The run without `--wave` is unchanged.
 - SystemVerilog: the fast engine dumps a port connected to a bit or part select of an element of an unpacked array (`a[i][j]`, `a[i][3:0]`), of an element of a multi-dimensional array (`m[i][j]`), of a slice of a packed multi-dimensional array (`p[i][3:0]`), or of an enumeration or packed structure port, as the core engine does; it printed a note and left the port out of the waveform.
