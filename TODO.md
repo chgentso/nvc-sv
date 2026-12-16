@@ -174,6 +174,7 @@ See GATE-LEVEL.md.
   found by full name.
 
 ## VHDL
+- A signal parameter of array type given by individual association of several elements is not supported (reported at analysis).
 
 - VHDL-1987 (`--std=1987`) is not supported.
 - PSL support is partial: a property without a clock is a sorry (declare a `default clock`), and the built-in

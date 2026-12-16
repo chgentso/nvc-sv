@@ -10,6 +10,7 @@ upstream releases up to 1.23.1.
 - Documentation: with `--wave` on very large designs `--sv-engine=fast` can be faster than the default; the manual says so.
 - VHDL: a conversion function between record types whose fields are signals of array type (`put_signal` of a homogeneous array field) read the wrong data and corrupted the converted values (upstream nvc, issue #1792).
 - VHDL: names made visible by a `use` clause in the declarative part of an architecture or generate statement are visible in the block configuration that configures it.
+- VHDL: a signal parameter given by individual association of several elements (`f (o(1) => a, o(0) => b)`) is rejected at analysis with a clear "sorry" instead of a fatal error at elaboration.
 - VHDL: the error message of the matching ordering operators (`?<`, `?>`, ...) on `std_ulogic` with a `-` operand was cut to its first 7 characters.
 - VHDL: TEXTIO `write` of a `boolean` gives upper case `TRUE`/`FALSE` before VHDL-2008, as the literals of the standard `boolean` type are upper case there.
 - VHDL: a configuration specification without a generic map no longer needs every entity generic to have a default value at analysis: the missing generics may be given by a configuration declaration (incremental binding, LRM 7.3.2.1); a generic left without a value is reported at elaboration.
