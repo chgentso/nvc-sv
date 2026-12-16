@@ -112,6 +112,7 @@ struct _fst_tap {
 };
 
 typedef A(fst_tap_t *) tap_array_t;
+typedef A(wave_direct_t *) direct_array_t;
 
 typedef struct {
    int64_t      length;
@@ -214,6 +215,10 @@ typedef struct _wave_dumper {
    skip_list_t      skipped;      // Memories left out without --dump-arrays
    skip_list_t      oversize;     // Arrays over the limits of --dump-arrays
    uint64_t         array_bits;   // Dumped by --dump-arrays so far
+   direct_array_t   direct_q;     // Direct nets changed in this time step
+   direct_array_t   direct_all;   // Every direct net
+   fst_data_t     **direct_sorted;  // Dumped variables ordered by signal
+   unsigned         direct_nsorted;
 } wave_dumper_t;
 
 static glob_array_t incl;
@@ -361,6 +366,8 @@ static bool should_dump_array(wave_dumper_t *wd, rt_scope_t *scope,
 static void fst_close(rt_model_t *m, void *arg)
 {
    wave_dumper_t *wd = arg;
+
+   rt_svcore_wave_detach(m);
 
    if (wd->sampler != NULL) {
       fst_sample_mem_roots(wd, model_now(m, NULL), false);
@@ -750,6 +757,284 @@ static void fst_tap_cb(void *user, unsigned value)
          model_defer_postponed(wd->model, fst_tap_flush, wd);
       APUSH(wd->taps, t);
    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Direct sink: nets of an engine written to the dump from the engine's state
+
+// A net which is only dumped is not published to its kernel signal.  The
+// engine queues it when its value may have changed and one postponed
+// callback per time step writes every queued net to every variable of the
+// dump that shows it.  The kernel signal is stale while a net is direct:
+// anything else which uses the signal makes the net leave (wave_direct_leave)
+
+struct _wave_direct {
+   wave_dumper_t  *dumper;
+   const uint64_t *a;        // Engine words, B is NULL for a two-state net
+   const uint64_t *b;
+   uint64_t       *last;     // A then B words as last written
+   uint32_t        width;
+   uint32_t        nwords;
+   uint64_t        wm;       // Valid bits of the last word
+   bool            queued;
+   bool            dead;     // Left the direct path
+   unsigned        n;
+   fst_data_t     *data[];
+};
+
+static int direct_cmp(const void *x, const void *y)
+{
+   const fst_data_t *p = *(fst_data_t *const *)x, *q = *(fst_data_t *const *)y;
+   return p->signal < q->signal ? -1 : p->signal > q->signal ? 1 : 0;
+}
+
+// The characters of the bits A and B of one word, most significant first
+static void direct_chars(char *buf, uint32_t width, uint64_t a, uint64_t b,
+                         const char *map)
+{
+   uint32_t rem = width;
+   char *p = buf;
+
+   if (b == 0 && map[0] == '0' && map[1] == '1') {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      while (rem >= 8) {
+         // Eight bits at a time, one byte for each
+         rem -= 8;
+         const uint64_t rep = (uint64_t)((a >> rem) & 0xff)
+            * UINT64_C(0x0101010101010101);
+         const uint64_t m = rep & UINT64_C(0x0102040810204080);
+         const uint64_t out = (((m + UINT64_C(0x7f7f7f7f7f7f7f7f)) >> 7)
+                               & UINT64_C(0x0101010101010101))
+            + UINT64_C(0x3030303030303030);
+         memcpy(p, &out, 8);
+         p += 8;
+      }
+#endif
+      while (rem-- > 0)
+         *p++ = '0' + ((a >> rem) & 1);
+      return;
+   }
+
+   while (rem-- > 0)
+      *p++ = map[((a >> rem) & 1) | (((b >> rem) & 1) << 1)];
+}
+
+static void direct_emit(wave_dumper_t *wd, wave_direct_t *d, const uint64_t *a,
+                        const uint64_t *b)
+{
+   const char *prev_map = NULL;
+   bool prev_two = false;
+   char *buf = NULL;
+   for (unsigned k = 0; k < d->n; k++) {
+      const fst_data_t *data = d->data[k];
+      const char *map = data->type->u.map;
+      const bool two = data->type->fn == fst_fmt_verilog_packed2;
+      if (map != prev_map || two != prev_two) {
+         buf = wave_scratch(wd, d->width + 1);
+         if (d->nwords == 1)
+            direct_chars(buf, d->width, a[0], (b == NULL || two) ? 0 : b[0],
+                         map);
+         else {
+            for (uint32_t j = 0; j < d->width; j++) {
+               const uint32_t bit = d->width - 1 - j;
+               const uint64_t av = (a[bit / 64] >> (bit % 64)) & 1;
+               const uint64_t bv = (b == NULL || two)
+                  ? 0 : ((b[bit / 64] >> (bit % 64)) & 1);
+               buf[j] = map[(bv << 1) | av];
+            }
+         }
+         prev_map = map;
+         prev_two = two;
+      }
+      fstWriterEmitValueChange(wd->fst_ctx, data->handle[0], buf);
+   }
+}
+
+static inline void direct_time(wave_dumper_t *wd, uint64_t now)
+{
+   if (now != wd->last_time) {
+      fstWriterEmitTimeChange(wd->fst_ctx, now);
+      wd->last_time = now;
+   }
+}
+
+static void direct_flush(rt_model_t *m, void *arg)
+{
+   wave_dumper_t *wd = arg;
+   const uint64_t now = model_now(m, NULL);
+
+   for (unsigned i = 0; i < wd->direct_q.count; i++) {
+      wave_direct_t *d = wd->direct_q.items[i];
+      d->queued = false;
+
+      if (likely(d->nwords == 1)) {
+         const uint64_t a = d->a[0] & d->wm;
+         const uint64_t b = d->b != NULL ? (d->b[0] & d->wm) : 0;
+         if (a == d->last[0] && b == d->last[1])
+            continue;
+
+         d->last[0] = a;
+         d->last[1] = b;
+         direct_time(wd, now);
+         direct_emit(wd, d, &a, d->b != NULL ? &b : NULL);
+         continue;
+      }
+
+      uint64_t a[4], b[4];
+      uint64_t *ha = NULL, *pa = a, *pb = b;
+      if (d->nwords > ARRAY_LEN(a)) {
+         ha = xmalloc_array(2 * d->nwords, sizeof(uint64_t));
+         pa = ha;
+         pb = ha + d->nwords;
+      }
+
+      bool changed = false;
+      for (uint32_t w = 0; w < d->nwords; w++) {
+         const uint64_t wm = w + 1 < d->nwords ? UINT64_MAX : d->wm;
+         pa[w] = d->a[w] & wm;
+         pb[w] = d->b != NULL ? (d->b[w] & wm) : 0;
+         changed |= pa[w] != d->last[w] || pb[w] != d->last[d->nwords + w];
+      }
+
+      if (changed) {
+         for (uint32_t w = 0; w < d->nwords; w++) {
+            d->last[w] = pa[w];
+            d->last[d->nwords + w] = pb[w];
+         }
+         direct_time(wd, now);
+         direct_emit(wd, d, pa, d->b != NULL ? pb : NULL);
+      }
+
+      free(ha);
+   }
+
+   wd->direct_q.count = 0;
+}
+
+static bool direct_watch_is_dump(rt_wakeable_t *w)
+{
+   return w->kind == W_WATCH
+      && container_of(w, rt_watch_t, wakeable)->fn == fst_event_cb;
+}
+
+static bool direct_nexus_free(rt_signal_t *sig)
+{
+   // Nothing but the dump may watch or drive the signal
+   const rt_nexus_t *nx = &(sig->nexus);
+   for (uint32_t ni = 0; ni < sig->n_nexus; ni++, nx = nx->chain) {
+      if (nx->outputs != NULL || (nx->flags & NET_F_FORCED))
+         return false;
+      else if (nx->pending == NULL)
+         continue;
+      else if (pointer_tag(nx->pending) == 1) {
+         if (!direct_watch_is_dump(untag_pointer(nx->pending, rt_wakeable_t)))
+            return false;
+      }
+      else {
+         const rt_pending_t *p = untag_pointer(nx->pending, rt_pending_t);
+         for (unsigned i = 0; i < p->count; i++) {
+            if (p->wake[i] != NULL && !direct_watch_is_dump(p->wake[i]))
+               return false;
+         }
+      }
+   }
+
+   return true;
+}
+
+wave_direct_t *wave_direct_new(wave_dumper_t *wd, rt_signal_t *sig,
+                               int32_t off, uint32_t width, const uint64_t *a,
+                               const uint64_t *b, const uint64_t *init_a,
+                               const uint64_t *init_b)
+{
+   if (!wd->steady || (sig->shared.flags & SIG_F_STD_LOGIC))
+      return NULL;
+
+   if (wd->direct_sorted == NULL) {
+      wd->direct_nsorted = wd->dumped.count;
+      wd->direct_sorted = xmalloc_array(MAX(1u, wd->direct_nsorted),
+                                        sizeof(fst_data_t *));
+      memcpy(wd->direct_sorted, wd->dumped.items,
+             wd->direct_nsorted * sizeof(fst_data_t *));
+      qsort(wd->direct_sorted, wd->direct_nsorted, sizeof(fst_data_t *),
+            direct_cmp);
+   }
+
+   unsigned lo = 0, hi = wd->direct_nsorted;
+   while (lo < hi) {
+      const unsigned mid = (lo + hi) / 2;
+      if (wd->direct_sorted[mid]->signal < sig)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+
+   // Every variable which shows the signal must show exactly this net
+   unsigned n = 0;
+   for (unsigned i = lo; i < wd->direct_nsorted
+           && wd->direct_sorted[i]->signal == sig; i++) {
+      const fst_data_t *d = wd->direct_sorted[i];
+      if (d->offset != off || d->size != width || d->count != 1)
+         return NULL;
+      else if (d->type->fn != fst_fmt_verilog
+               && d->type->fn != fst_fmt_verilog_packed4
+               && d->type->fn != fst_fmt_verilog_packed2)
+         return NULL;
+      n++;
+   }
+
+   if (n == 0 || !direct_nexus_free(sig))
+      return NULL;
+
+   const uint32_t nwords = (width + 63) / 64;
+   wave_direct_t *d = xcalloc(sizeof(wave_direct_t) + n * sizeof(fst_data_t *));
+   d->dumper = wd;
+   d->a      = a;
+   d->b      = b;
+   d->width  = width;
+   d->nwords = nwords;
+   d->wm     = (width % 64) == 0 ? UINT64_MAX : (UINT64_C(1) << (width % 64)) - 1;
+   d->n      = n;
+   d->last   = xcalloc_array(2 * nwords, sizeof(uint64_t));
+   for (uint32_t w = 0; w < nwords; w++) {
+      d->last[w] = init_a[w];
+      d->last[nwords + w] = init_b != NULL ? init_b[w] : 0;
+   }
+   for (unsigned i = 0; i < n; i++)
+      d->data[i] = wd->direct_sorted[lo + i];
+
+   APUSH(wd->direct_all, d);
+   return d;
+}
+
+void wave_direct_queue(wave_direct_t *d)
+{
+   if (d->queued)
+      return;
+
+   wave_dumper_t *wd = d->dumper;
+   d->queued = true;
+   if (wd->direct_q.count == 0)
+      model_defer_postponed(wd->model, direct_flush, wd);
+   APUSH(wd->direct_q, d);
+}
+
+void wave_direct_leave(wave_direct_t *d)
+{
+   // A queued net is still written at the end of the time step
+   d->dead = true;
+}
+
+static void direct_free(wave_dumper_t *wd)
+{
+   for (unsigned i = 0; i < wd->direct_all.count; i++) {
+      free(wd->direct_all.items[i]->last);
+      free(wd->direct_all.items[i]);
+   }
+   ACLEAR(wd->direct_all);
+   ACLEAR(wd->direct_q);
+   free(wd->direct_sorted);
+   wd->direct_sorted = NULL;
 }
 
 static fst_tap_t *fst_new_tap(wave_dumper_t *wd, fstHandle handle)
@@ -3507,6 +3792,12 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
    }
    wd->steady = true;
 
+   // The nets which are only dumped are fed to the dump by their engine
+   const char *direct = getenv("NVC_WAVE_DIRECT");
+   if (direct == NULL || strcmp(direct, "0") != 0)
+      rt_svcore_wave_attach(m, wd);
+
+   mtp_tag_fn(direct_flush, MTP_WAVE);
    mtp_tag_fn(fst_event_cb, MTP_WAVE);
    mtp_tag_fn(fst_flush, MTP_WAVE);
    mtp_tag_fn(fst_close, MTP_WAVE);
@@ -3620,6 +3911,7 @@ void wave_dumper_free(wave_dumper_t *wd)
       free(wd->dumped.items[i]);
    }
    ACLEAR(wd->dumped);
+   direct_free(wd);
 
    {
       const void *key;

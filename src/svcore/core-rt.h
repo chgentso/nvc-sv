@@ -59,6 +59,13 @@ bool rt_svcore_publish_writable_signal(rt_model_t *m, rt_signal_t *sig,
                                        bool two_state, bool is_proc_var,
                                        bool *blocked_by_force_out);
 
+// Nets which only the waveform dump reads are fed to it from the engine
+// state.  Attached when the dump starts; a net leaves for good when any
+// other user of its kernel signal appears (island.c entry points)
+void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd);
+void rt_svcore_wave_detach(rt_model_t *m);
+void rt_svcore_wdirect_leave(rt_model_t *m, rt_signal_t *sig);
+
 // Lifecycle
 void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr);
 void rt_svcore_print_stats(rt_svcore_mgr_t *mgr);

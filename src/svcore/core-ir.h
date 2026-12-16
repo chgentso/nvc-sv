@@ -257,6 +257,7 @@ typedef struct {
    uint32_t    nelems;        // 1 for scalar/packed, depth for unpacked/mem
    bool        is_mem;
    bool        is_scalarised;
+   bool        dump_only;     // Only a waveform dump reads it
    tree_t      block;
    vlog_node_t decl;
 } core_mat_t;
