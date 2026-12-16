@@ -1786,6 +1786,32 @@ static void imply_wave_glob_cb(const char *glob, bool include, void *ctx)
    access_imply_wave_glob(glob, include, "--wave");
 }
 
+static bool block_has_verilog(tree_t b)
+{
+   const int ndecls = tree_decls(b);
+   for (int i = 0; i < ndecls; i++) {
+      if (tree_kind(tree_decl(b, i)) == T_VERILOG)
+         return true;
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      switch (tree_kind(s)) {
+      case T_VERILOG:
+         return true;
+      case T_BLOCK:
+         if (block_has_verilog(s))
+            return true;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static int run_cmd(int argc, char **argv, cmd_state_t *state)
 {
    // Reports from the simulation keep their text form
@@ -2190,7 +2216,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       vpi_context_initialise(state->vpi, top, state->model, state->jit,
                              nplusargs, plusargs);
    }
-   else if (nplusargs > 0)
+   else if (nplusargs > 0 && !block_has_verilog(top))
       warnf("found plusargs on command line but no VHPI plugin was loaded");
 
    if (pli_plugins != NULL)

@@ -5,6 +5,8 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- A `` `include `` of a file that is not found in the include directories is also searched in `<prefix>/share/nvc-sv/uvm-src` of a binary package, so `nvc-sv -a tb.sv -e top -r +UVM_TESTNAME=test` finds `uvm_macros.svh` without `-I`.
+- The warning "found plusargs on command line but no VHPI plugin was loaded" is no longer printed for a design that contains SystemVerilog, which reads plusargs itself (every UVM run printed it).
 - `nvc-sv --install osvvm` from a binary package puts the Tcllib shipped in `share/nvc-sv/tcllib` on `TCLLIBPATH` (it stopped with "OSVVM requires the Tcllib fileutil package" on a machine without Tcllib), and says clearly when `git` or `tclsh` is missing.  `--install` of OSVVM needs `git` and `tclsh`.
 - SystemVerilog: an assertion with a second clocking event (`@(posedge c1) a |=> @(posedge c2) b`) is reported once, with its source line, at analysis, and the run no longer starts and exits with status 0; the message was printed three times without a location during the run and the assertion was not checked.
 - VHDL: a warning from an IEEE package (for example `NUMERIC_STD.TO_INTEGER: metavalue detected`) called repeatedly from one place in the design is printed 10 times, then one note says that further ones are suppressed and the run ends with the count; a design that fed an unknown value to a counter every clock wrote a gigabyte of log in 40 seconds.  The new `--ieee-warn-limit=N` option (global or `-r`) sets the limit, 0 prints everything.  `report` and `assert` statements of the design are not limited.
