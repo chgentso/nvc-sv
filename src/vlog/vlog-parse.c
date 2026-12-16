@@ -12017,7 +12017,8 @@ static int foreach_dimensions(vlog_node_t decl, foreach_dim_t *dims)
       };
    }
 
-   vlog_node_t t = vlog_get_type(vlog_type(decl));
+   // A void function has no return value variable to iterate over
+   vlog_node_t t = vlog_has_type(decl) ? vlog_get_type(vlog_type(decl)) : NULL;
    while (t != NULL && vlog_kind(t) == V_DATA_TYPE && n < MAX_FOREACH_DIMS
           && (vlog_subkind(t) == DT_DYNARRAY || vlog_subkind(t) == DT_QUEUE
               || vlog_subkind(t) == DT_ASSOC)) {

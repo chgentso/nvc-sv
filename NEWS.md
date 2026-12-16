@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `foreach` over the name of a void function is reported instead of crashing the parser.
 - SystemVerilog: an assignment pattern compared with a class member that is a task is an error instead of an internal error.
 - SystemVerilog: a bare forward typedef completed through a type declared with it (`typedef t; typedef t u; typedef u t;`) is reported as a recursive typedef instead of crashing at elaboration.
 - SystemVerilog: a covergroup with a clocking event declared in the compilation unit is reported as not supported instead of crashing the parser.
