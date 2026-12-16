@@ -6616,6 +6616,15 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
    const bool propagate_context =
       op == V_UNARY_BITNEG || op == V_UNARY_NEG || op == V_UNARY_IDENTITY;
 
+   // The type of the target such as a string is not the type of an
+   // operand which is not a vector or a real
+   if (!mir_is_null(context)) {
+      const mir_class_t cclass = mir_get_class(g->mu, context);
+      if (cclass != MIR_TYPE_VEC2 && cclass != MIR_TYPE_VEC4
+          && cclass != MIR_TYPE_REAL && op != V_UNARY_IDENTITY)
+         context = MIR_NULL_TYPE;
+   }
+
    mir_value_t input;
    if (propagate_context)
       input = vlog_lower_with_context(g, vlog_value(v), context);

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a negated or inverted value assigned to a string (`string s = -1;`) no longer crashes.
 - SystemVerilog: an unsized dimension in the base type of an enumeration (`enum logic [] {A, B}`) is an error (crashed).
 - SystemVerilog: a number as the key of an assignment pattern for a structure is an error also in the value of a parameter and in the pattern for a member which is a structure (`'{in: '{a: 1, 5: 2}}`); these crashed.
 - SystemVerilog: an empty assignment pattern `'{}` for a vector, structure or fixed-size unpacked array (`bit b = '{};`) is an error; it is still the empty value of a dynamic array, queue or associative array.  This crashed.
