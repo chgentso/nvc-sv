@@ -4101,3 +4101,4 @@ cmpb_instslice1    verilog,gold
 cmpb_modportnest1    verilog,gold
 cmpb_typename1    verilog,gold
 cmpb_typename2    verilog,gold
+cmpb_typename3    verilog,gold

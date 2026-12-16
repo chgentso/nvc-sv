@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a net or ANSI port can be named like a type and have unpacked dimensions (`wire T [1:0];`, `input T [1:0]`) while `T [1:0] x` is still a type with packed dimensions.
 - SystemVerilog: a function with an implicit return type can have the name of a type (`function U;`).
 - SystemVerilog: a statement label (`CHECK: assert (1);`) may have the name of a type declared in an outer scope.
 - SystemVerilog: a modport expression can name a member of a nested interface instance (`modport mp (output .w(inner.val))`); it was rejected as not a net or variable and then crashed with a write to a frozen arena.

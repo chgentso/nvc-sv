@@ -3187,6 +3187,32 @@ static bool is_type_name(vlog_node_t d)
    return d != NULL && is_data_type(d);
 }
 
+static bool dims_precede_name(void)
+{
+   // After a name which is also a type: is "[" the start of the packed
+   // dimensions of the type, followed by a declared name, or the unpacked
+   // dimensions of the declared name?
+
+   int n = 2;
+   while (peek_nth(n) == tLSQUARE) {
+      int depth = 1;
+      for (n++; depth > 0 && n < TOKENQ_SIZE - 2; n++) {
+         const token_t tok = peek_nth(n);
+         if (tok == tLSQUARE)
+            depth++;
+         else if (tok == tRSQUARE)
+            depth--;
+         else if (tok == tEOF || tok == tSEMI)
+            return true;
+      }
+
+      if (depth > 0)
+         return true;   // Too long to tell
+   }
+
+   return peek_nth(n) == tID;
+}
+
 static vlog_node_t p_data_type_or_implicit(void)
 {
    // data_type | implicit_data_type
@@ -3201,7 +3227,8 @@ static vlog_node_t p_data_type_or_implicit(void)
    case tID:
       if (peek_nth(2) == tID || peek_nth(2) == tHASH || is_scoped_type_start()
           || (is_process_name() && peek_nth(2) == tSCOPE)
-          || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())))
+          || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())
+              && dims_precede_name()))
          return p_data_type();
       else
          return p_implicit_data_type();
@@ -16819,7 +16846,8 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
    }
    else if (peek() != tID || peek_nth(2) == tID || peek_nth(2) == tHASH
             || is_scoped_type_start()
-            || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())))
+            || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())
+              && dims_precede_name()))
       *dt = p_data_type_or_implicit();
    else if (*dt == NULL)
       *dt = p_implicit_data_type();
@@ -29490,7 +29518,9 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
 
    // A data type name or package scope can follow the direction of the
    // previous port without a direction of its own
-   if (peek() != tID || peek_nth(2) == tID || peek_nth(2) == tSCOPE)
+   if (peek() != tID || peek_nth(2) == tID || peek_nth(2) == tSCOPE
+       || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())
+           && dims_precede_name()))
       p_net_port_header(kind, dt);
    else if (*dt == NULL)
       *dt = implicit_type();
