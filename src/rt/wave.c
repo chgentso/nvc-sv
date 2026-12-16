@@ -714,6 +714,12 @@ static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
 {
    fst_data_t *data = user;
 
+   // The engine writes a direct net itself from its own state: an event on
+   // the kernel signal (the time zero init event of a net published before
+   // the dump started) would write the stale kernel value over it
+   if (unlikely(s != NULL && (s->shared.flags & SIG_F_WDIRECT)))
+      return;
+
    if (now != data->dumper->last_time) {
       fstWriterEmitTimeChange(data->dumper->fst_ctx, now);
       data->dumper->last_time = now;
