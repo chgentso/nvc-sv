@@ -5760,6 +5760,20 @@ START_TEST(test_crash21)
 }
 END_TEST
 
+START_TEST(test_crash22)
+{
+   // Nested parentheses deeper than the parser can look ahead are an
+   // expression
+
+   input_from_file(TESTDIR "/vlog/crash22.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   fail_if_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6462,6 +6476,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_crash19);
    tcase_add_test(tc, test_crash20);
    tcase_add_test(tc, test_crash21);
+   tcase_add_test(tc, test_crash22);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);

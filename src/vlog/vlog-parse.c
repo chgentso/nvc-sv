@@ -9340,8 +9340,10 @@ static bool is_paren_event_expr(void)
    if (peek() != tLPAREN)
       return false;
 
+   // Looking further ahead than the token queue holds is not possible:
+   // something that long is parsed as an expression
    int depth = 0;
-   for (int n = 1; ; n++) {
+   for (int n = 1; n < TOKENQ_SIZE - 8; n++) {
       const token_t tok = peek_nth(n);
       if (tok == tEOF)
          return false;
@@ -9356,6 +9358,8 @@ static bool is_paren_event_expr(void)
                || (depth == 1 && tok == tCOMMA))
          return true;
    }
+
+   return false;
 }
 
 static void p_event_expression(vlog_node_t ctrl)
@@ -28432,6 +28436,9 @@ static bool scan_type_cast(void)
    while (peek_nth(n) == tLSQUARE) {
       int depth = 0;
       do {
+         if (n >= TOKENQ_SIZE - 8)
+            return false;   // Further than the token queue can look ahead
+
          const token_t tok = peek_nth(n++);
          if (tok == tEOF)
             return false;

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: an event control or a cast with nested brackets longer than the parser can look ahead (about 2000 tokens) is parsed as an expression instead of stopping with an internal error.
 - SystemVerilog: the end of the file inside a class method body or a parameterised class is reported once; the parser no longer crashes on the cut-short body.
 - SystemVerilog: an enum name whose range is missing its number (`enum { s[t] }`) is a syntax error; the parser freed memory it did not own and could crash.
 - SystemVerilog: `--sv-engine=core` with `--wave` writes the nets which only the waveform reads (no hierarchical name, observer, force, VPI access or port connection uses them) straight from the state of the engine to the FST or VCD dump instead of publishing them to kernel signals first: the main thread runs 1.2-1.5x faster with `--wave` (RISC-V cores, a netlist and an FPGA netlist; instructions 1.36-1.49x fewer), and the dump is identical.  A net which gets a reader at run time (a VPI callback or read, a late hierarchical name) goes back to the kernel path with its current value.  Memories dumped with `--dump-arrays`, ports and designs run with `--threads` above one keep the kernel path.  `NVC_WAVE_DIRECT=0` turns the direct feed off when debugging.
