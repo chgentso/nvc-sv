@@ -9098,6 +9098,18 @@ static tree_t p_conditional_or_unaffected_expression(vhdl_standard_t minstd)
       tree_set_loc(value, CURRENT_LOC);
       return value;
    }
+   else if (expr0 == NULL) {
+      // A plain unaffected is a conditional expression with a single
+      // unconditional choice and no result
+      tree_t value = tree_new(T_COND_VALUE);
+
+      tree_t c0 = tree_new(T_COND_EXPR);
+      tree_set_loc(c0, CURRENT_LOC);
+      tree_add_cond(value, c0);
+
+      tree_set_loc(value, CURRENT_LOC);
+      return value;
+   }
    else
       return expr0;
 }

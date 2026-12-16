@@ -1727,15 +1727,29 @@ static tree_t simp_signal_assign(tree_t t)
    return t;
 }
 
+static int count_affected_conds(tree_t value)
+{
+   // Choices after the last one with a result are redundant "unaffected"
+   // choices but an earlier "unaffected" hides the choices after it
+   int n = tree_conds(value);
+   while (n > 0 && !tree_has_result(tree_cond(value, n - 1)))
+      n--;
+
+   return n;
+}
+
 static tree_t simp_var_assign(tree_t t)
 {
    tree_t value = tree_value(t);
    if (tree_kind(value) == T_COND_VALUE) {
+      const int nconds = count_affected_conds(value);
+      if (nconds == 0)
+         return NULL;   // Every choice is unaffected: delete it
+
       // Replace with an if statement
       tree_t new = tree_new(T_IF);
       tree_set_loc(new, tree_loc(t));
 
-      const int nconds = tree_conds(value);
       for (int i = 0; i < nconds; i++) {
          tree_t e = tree_cond(value, i);
 
@@ -1747,12 +1761,15 @@ static tree_t simp_var_assign(tree_t t)
          else
             assert(i == nconds - 1);
 
-         tree_t s = tree_new(T_VAR_ASSIGN);
-         tree_set_loc(s, tree_loc(t));
-         tree_set_target(s, tree_target(t));
-         tree_set_value(s, tree_result(e));
+         if (tree_has_result(e)) {
+            tree_t s = tree_new(T_VAR_ASSIGN);
+            tree_set_loc(s, tree_loc(t));
+            tree_set_target(s, tree_target(t));
+            tree_set_value(s, tree_result(e));
 
-         tree_add_stmt(c, s);
+            tree_add_stmt(c, s);
+         }
+
          tree_add_cond(new, c);
       }
 
@@ -1767,11 +1784,14 @@ static tree_t simp_return(tree_t t)
    if (tree_has_value(t)) {
       tree_t value = tree_value(t);
       if (tree_kind(value) == T_COND_VALUE) {
+         const int nconds = count_affected_conds(value);
+         if (nconds == 0)
+            return NULL;   // Every choice is unaffected: delete it
+
          // Replace with an if statement
          tree_t new = tree_new(T_IF);
          tree_set_loc(new, tree_loc(t));
 
-         const int nconds = tree_conds(value);
          for (int i = 0; i < nconds; i++) {
             tree_t e = tree_cond(value, i);
 
@@ -1783,12 +1803,15 @@ static tree_t simp_return(tree_t t)
             else
                assert(i == nconds - 1);
 
-            tree_t s = tree_new(T_RETURN);
-            tree_set_loc(s, tree_loc(tree_result(e)));
-            tree_set_value(s, tree_result(e));
-            tree_set_type(s, tree_type(t));
+            if (tree_has_result(e)) {
+               tree_t s = tree_new(T_RETURN);
+               tree_set_loc(s, tree_loc(tree_result(e)));
+               tree_set_value(s, tree_result(e));
+               tree_set_type(s, tree_type(t));
 
-            tree_add_stmt(c, s);
+               tree_add_stmt(c, s);
+            }
+
             tree_add_cond(new, c);
          }
 
@@ -1940,9 +1963,8 @@ static tree_t simp_sequence(tree_t t)
 
 static tree_t simp_cond_expr(tree_t t)
 {
-   if (!tree_has_result(t))
-      return NULL;   // "unaffected" expression is redundant
-   else if (tree_has_value(t)) {
+   // An "unaffected" choice is kept as it hides the choices after it
+   if (tree_has_value(t)) {
       bool value_b;
       if (folded_bool(tree_value(t), &value_b)) {
          if (value_b) {
@@ -1962,8 +1984,11 @@ static tree_t simp_cond_expr(tree_t t)
 
 static tree_t simp_cond_value(tree_t t)
 {
+   if (tree_conds(t) == 0)
+      return t;   // Every choice was always false
+
    tree_t c0 = tree_cond(t, 0);
-   if (!tree_has_value(c0)) {
+   if (!tree_has_value(c0) && tree_has_result(c0)) {
       // Always evaluates to "else" condition
       return tree_result(c0);
    }
