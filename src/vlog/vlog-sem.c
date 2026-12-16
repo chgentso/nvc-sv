@@ -1948,6 +1948,15 @@ static bool vlog_has_name_ref(vlog_node_t v)
    return found;
 }
 
+static void vlog_inconsistent_dims(vlog_node_t a, vlog_node_t b,
+                                   const loc_t *loc)
+{
+   diag_t *d = diag_new(DIAG_ERROR, loc);
+   diag_printf(d, "inconsistent dimensions for '%s'", istr(vlog_ident(a)));
+   diag_hint(d, vlog_loc(a), "earlier declaration here");
+   diag_emit(d);
+}
+
 static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
 {
    vlog_node_t at = vlog_type(a);
@@ -1956,12 +1965,34 @@ static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
    if (at == bt)
       return;
 
+   // A port with a named type is completely declared and cannot be
+   // declared again, which the caller reports
+   if (vlog_kind(at) != V_DATA_TYPE)
+      return;
+
+   // The range of a port declared again as a vector must be identical
+   // (1800-2017 section 23.2.2.1): the second declaration may be of
+   // any type, including a type name
+   bt = vlog_get_type(bt);
+   if (bt == NULL)
+      return;   // Earlier error
+
    const int aranges = vlog_ranges(at);
-   assert(aranges == vlog_ranges(bt));
+   const int branges = vlog_kind(bt) == V_DATA_TYPE ? vlog_ranges(bt) : 0;
+   if (aranges != branges) {
+      vlog_inconsistent_dims(a, b, vlog_loc(b));
+      return;
+   }
 
    for (int i = 0; i < aranges; i++) {
       vlog_node_t ar = vlog_range(at, i);
       vlog_node_t br = vlog_range(bt, i);
+
+      if (vlog_subkind(ar) == V_DIM_UNSIZED
+          || vlog_subkind(br) == V_DIM_UNSIZED) {
+         vlog_inconsistent_dims(a, b, vlog_loc(b));
+         return;
+      }
 
       vlog_node_t aleft = vlog_left(ar);
       vlog_node_t bleft = vlog_left(br);
@@ -1982,10 +2013,7 @@ static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
           || vlog_has_name_ref(bleft) || vlog_has_name_ref(bright))
          continue;
 
-      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(br));
-      diag_printf(d, "inconsistent dimensions for '%s'", istr(vlog_ident(b)));
-      diag_hint(d, vlog_loc(a), "earlier declaration here");
-      diag_emit(d);
+      vlog_inconsistent_dims(a, b, vlog_loc(br));
    }
 }
 
@@ -2004,9 +2032,9 @@ static void vlog_check_port_decl(vlog_node_t v)
       if (is_implicit_data_type(type) && vlog_ranges(type) == 0)
          vlog_set_type(v, vlog_type(ref));
 
-      vlog_check_consistent(v, ref);
-
-      if (!is_implicit_data_type(type)) {
+      if (is_implicit_data_type(type))
+         vlog_check_consistent(v, ref);
+      else {
          diag_t *d = diag_new(DIAG_ERROR, vlog_loc(ref));
          diag_printf(d, "completely declared port '%s' cannot be declared "
                      "again in a data type declaration", istr(vlog_ident(v)));

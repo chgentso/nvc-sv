@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a task, function or module port declared again with a different type or number of dimensions (`input [65:0] x; real x;`, a typedef or a class) is an error (crashed).
 - SystemVerilog: a call in a program of a subroutine which the program does not declare is looked up in the enclosing scopes as in a module, and reported at elaboration if it is declared nowhere (crashed).
 - SystemVerilog: a method call on the result of a function declared later in the module (`pick().name()`) works, and one on an undeclared function is an error (crashed).
 - SystemVerilog: calling a parameter, enumeration name, net, port or variable as a task or function is an error in every place, including the expression of a `return` and the body of a `let` (these crashed).
