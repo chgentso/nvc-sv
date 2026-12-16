@@ -4098,3 +4098,4 @@ cmpb_unititem1    verilog,gold
 cmpb_bigunsized1    verilog,gold
 cmpb_bindlater1    verilog,gold
 cmpb_instslice1    verilog,gold
+cmpb_modportnest1    verilog,gold

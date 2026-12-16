@@ -3476,12 +3476,36 @@ typedef struct {
 
 static bool modport_expr_pred(vlog_node_t v, void *ctx)
 {
-   return vlog_kind(v) == V_REF;
+   return vlog_kind(v) == V_REF || vlog_kind(v) == V_HIER_REF
+      || vlog_kind(v) == V_MOD_REF;
 }
 
 static vlog_node_t modport_expr_cb(vlog_node_t v, void *ctx)
 {
    const modport_expr_t *me = ctx;
+
+   if (vlog_kind(v) == V_MOD_REF && !vlog_has_value(v)) {
+      // A nested instance of the interface is named through the instance
+      // the modport belongs to
+      const int nstmts = vlog_stmts(me->iface);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t list = vlog_stmt(me->iface, i);
+         if (vlog_kind(list) != V_INST_LIST)
+            continue;
+
+         const int ninst = vlog_stmts(list);
+         for (int j = 0; j < ninst; j++) {
+            vlog_node_t d = vlog_stmt(list, j);
+            if (vlog_kind(d) == V_MOD_INST && vlog_has_ident(d)
+                && vlog_ident(d) == vlog_ident(v)) {
+               vlog_set_value(v, me->prefix);
+               return v;
+            }
+         }
+      }
+
+      return v;
+   }
 
    if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
       return v;
@@ -29760,6 +29784,7 @@ static bool is_modport_lvalue(vlog_node_t v)
    switch (vlog_kind(v)) {
    case V_REF:
    case V_MEMBER_REF:
+   case V_HIER_REF:   // A member of a nested interface instance
       return true;
    case V_BIT_SELECT:
    case V_PART_SELECT:
