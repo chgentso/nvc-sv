@@ -2,7 +2,7 @@ hello, world
 one two
 hello     |     world
 0   0110101
-true
+TRUE
 10 ns
              0.05 us
 1.234000e+00

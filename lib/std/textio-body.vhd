@@ -1065,7 +1065,16 @@ package body textio is
                      justified : in side := right;
                      field     : in width := 0 ) is
     begin
-        write(l, boolean'image(value), justified, field);
+        `if VHDL_VERSION < "2008" then
+            -- Enumeration literals are upper case before VHDL-2008
+            if value then
+                write(l, string'("TRUE"), justified, field);
+            else
+                write(l, string'("FALSE"), justified, field);
+            end if;
+        `else
+            write(l, boolean'image(value), justified, field);
+        `end if
     end procedure;
 
     function unit_string (unit : time) return string is
