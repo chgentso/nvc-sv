@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a forked process ended by `process::kill()` or a disable releases a `join_any` of its fork, instead of the parent waiting for another child to finish.
 - SystemVerilog: `$urandom(seed)` reinitialises the generator so the following `$urandom` calls repeat for the same seed.
 - SystemVerilog: `$sscanf` and `$fscanf` with a number conversion fail on an underscore-only field instead of assigning 0 (`$sscanf("_", "%d", x)` returns -1).
 - SystemVerilog: `$fclose` stops the `$fmonitor` that writes to the file, so a later `$fopen` that reuses the descriptor no longer receives its output.

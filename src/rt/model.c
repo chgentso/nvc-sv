@@ -15996,11 +15996,12 @@ void x_sv_event_trigger(void *event)
    hash_put(sv_events, event, keep);
 }
 
-static void sv_group_child_gone(rt_model_t *m, sv_group_t *g, bool completed)
+static void sv_group_child_gone(rt_model_t *m, sv_group_t *g)
 {
+   // A child which was killed or disabled has ended like one that ran to
+   // completion, so it releases a join_any (IEEE 1800 9.3.2)
    g->live--;
-   if (completed)
-      g->finished++;
+   g->finished++;
 
    if (g->waiter != NULL) {
       rt_proc_t *waiter = g->waiter;
@@ -16038,7 +16039,7 @@ static void sv_task_finish(rt_model_t *m, sv_task_t *t, bool completed)
    t->nawaiters = 0;
 
    if (t->group != NULL)
-      sv_group_child_gone(m, t->group, completed);
+      sv_group_child_gone(m, t->group);
 
    sv_task_t *p = t->parent;
    if (p != NULL) {

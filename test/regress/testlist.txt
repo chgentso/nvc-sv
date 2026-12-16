@@ -4090,3 +4090,4 @@ svstrvec1 verilog
 svfmonclose1 verilog
 svurandseed1 verilog
 svscanseed1 verilog
+svkilljoin1 verilog
