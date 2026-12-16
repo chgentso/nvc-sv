@@ -57,6 +57,7 @@ typedef uint32_t type_mask_t;
 static void vlog_check_decls(vlog_node_t v);
 static void vlog_check_stmts(vlog_node_t v);
 static void vlog_check_ranges(vlog_node_t v);
+static bool vlog_check_callee(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
 static void vlog_check_ref_ports(vlog_node_t v);
 static type_mask_t vlog_check_cast_call(vlog_node_t v);
@@ -2521,7 +2522,9 @@ static void vlog_const_call_cb(vlog_node_t v, void *context)
 {
    const_call_ctx_t *ctx = context;
 
-   if (!vlog_has_ref(v) || !(vlog_flags(vlog_ref(v)) & VLOG_F_CONST)) {
+   // A call of a name which is not a function was reported
+   if (!vlog_has_ref(v) || vlog_kind(vlog_ref(v)) != V_FUNC_DECL
+       || !(vlog_flags(vlog_ref(v)) & VLOG_F_CONST)) {
       if (vlog_flags(ctx->func) & VLOG_F_CONST) {
          vlog_clear_flags(ctx->func, VLOG_F_CONST);
          ctx->changed = true;
@@ -2548,10 +2551,20 @@ static void vlog_resolve_const_funcs(void)
    ACLEAR(const_funcs);
 }
 
+static void vlog_let_call_cb(vlog_node_t v, void *context)
+{
+   if (vlog_has_ref(v))
+      (void)vlog_check_callee(v);
+}
+
 static void vlog_check_func_decl(vlog_node_t v)
 {
-   if (vlog_flags(v) & VLOG_F_LET)
-      return;   // The body is checked where it is expanded
+   if (vlog_flags(v) & VLOG_F_LET) {
+      // The body is checked where it is expanded but a name in it which
+      // is called must be a function wherever that is
+      vlog_visit_only(v, vlog_let_call_cb, NULL, V_USER_FCALL);
+      return;
+   }
 
    vlog_set_flags(v, VLOG_F_CONST);
 
@@ -3314,10 +3327,12 @@ static void vlog_check_discarded(vlog_node_t v, vlog_node_t func)
 static void vlog_check_user_tcall(vlog_node_t v)
 {
    vlog_node_t func = vlog_ref(v);
-   if ((vlog_kind(func) != V_TASK_DECL && vlog_kind(func) != V_FUNC_DECL)
-       || (vlog_flags(func) & VLOG_F_LET)) {
+   const vlog_kind_t fkind = vlog_kind(func);
+   const bool is_let =
+      fkind == V_FUNC_DECL && (vlog_flags(func) & VLOG_F_LET);
+   if ((fkind != V_TASK_DECL && fkind != V_FUNC_DECL) || is_let) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
-      if (vlog_flags(func) & VLOG_F_LET)
+      if (is_let)
          diag_printf(d, "let '%s' cannot be called as a statement",
                      istr(vlog_ident(func)));
       else
@@ -3383,6 +3398,9 @@ static void vlog_check_deassign(vlog_node_t v)
 
 static void vlog_check_return(vlog_node_t v)
 {
+   if (vlog_has_value(v))
+      vlog_check_expr(vlog_value(v));
+
    if (!vlog_has_ref(v))
       return;   // Was earlier error
 
@@ -4666,7 +4684,7 @@ static type_mask_t vlog_check_part_select(vlog_node_t v)
    return mask;
 }
 
-static type_mask_t vlog_check_user_fcall(vlog_node_t v)
+static bool vlog_check_callee(vlog_node_t v)
 {
    vlog_node_t func = vlog_ref(v);
    if (vlog_kind(func) != V_FUNC_DECL) {
@@ -4675,8 +4693,18 @@ static type_mask_t vlog_check_user_fcall(vlog_node_t v)
       diag_hint(d, vlog_loc(func), "'%s' declared here",
                 istr(vlog_ident(func)));
       diag_emit(d);
-      return TM_ERROR;
+      return false;
    }
+
+   return true;
+}
+
+static type_mask_t vlog_check_user_fcall(vlog_node_t v)
+{
+   if (!vlog_check_callee(v))
+      return TM_ERROR;
+
+   vlog_node_t func = vlog_ref(v);
 
    if (in_sva_expr) {
       const int nports = vlog_ports(func);

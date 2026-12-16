@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: calling a parameter, enumeration name, net, port or variable as a task or function is an error in every place, including the expression of a `return` and the body of a `let` (these crashed).
 - SystemVerilog: a loop generate construct whose genvar takes the same value twice is an error (IEEE 1800-2017 27.4) instead of running until memory is exhausted.
 - SystemVerilog: a constant wider than 64 bits such as `65536'h0` can be a range bound, size or attribute value; one whose value does not fit in 64 bits gives the range size error.  Both crashed.
 - SystemVerilog: a range bound with x or z bits (`[(1/0):0]`, `arr['z]`) is an error, and a range, packed array, part-select or array of instances with more than 2^31-1 elements is a "sorry" error; both crashed or ran out of memory.
