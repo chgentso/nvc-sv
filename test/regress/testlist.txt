@@ -4087,3 +4087,4 @@ record40        normal,2008
 issue1792       normal,2008
 ieeewarn1       normal,gold,2008
 svamulticlk1    shell
+install1        shell
