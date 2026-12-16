@@ -4083,3 +4083,5 @@ svcore_casesign1 shell
 svcore_memsens1 shell
 wavevlogport5 shell
 svcore_pubscan1 shell
+record40        normal,2008
+issue1792       normal,2008
