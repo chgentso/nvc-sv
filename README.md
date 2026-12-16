@@ -105,9 +105,10 @@ a Linux AppImage and tarball, a Windows zip, and VS Code extension
 packages (`.vsix`) for Linux and Windows.  Simulator-only archives are
 on the [releases page of this repository](https://github.com/chgentso/nvc-sv/releases).
 
-A container image is published as `ghcr.io/chgentso/nvc-sv`:
+A container image is published as `ghcr.io/chgentso/nvc-sv` (tags
+`latest` and the version); podman and nerdctl take the same arguments:
 
-    docker run --rm -v "$PWD":/work ghcr.io/chgentso/nvc-sv nvc-sv -a tb.vhd -e tb -r
+    docker run --rm -v "$PWD":/work ghcr.io/chgentso/nvc-sv:0.27.0 nvc-sv -a tb.vhd -e tb -r
 
 ### Building from source
 
@@ -193,9 +194,14 @@ options.
 
 `nvc-sv --install NAME` compiles verification frameworks and the
 simulation libraries of FPGA vendors into `~/.nvc-sv/lib`: `osvvm`,
-`uvvm`, `vunit`, `fmf` ([Free Model Foundry](https://freemodelfoundry.com/)),
+`uvvm`, `vunit`, `fmf` ([Free Model Foundry](https://github.com/nickg/fmf-packages)),
 `vivado` and `xpm_vhdl` (Xilinx Vivado), `ise` (Xilinx ISE), `quartus`,
-`icecube2` and `libero`.
+`icecube2` and `libero`.  The frameworks are fetched with `git`, and
+`osvvm` also needs `tclsh` with Tcllib's `fileutil` package.  The release
+packages carry those Tcl modules in `share/nvc-sv/tcllib`; in 0.27.0,
+without a Tcllib installed, point Tcl at them:
+
+    TCLLIBPATH=$P/share/nvc-sv/tcllib nvc-sv --install osvvm
 
 ### cocotb
 
