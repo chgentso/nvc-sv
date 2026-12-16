@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL before 2008: an operand of a PSL implication in parentheses (`assert (i -> b);`) whose type is not BOOLEAN, BIT or STD_ULOGIC is reported as not a PSL Boolean; analysis stopped with a fatal error.
 - VHDL: several errors no longer crash or stop analysis with a fatal error after they are reported: a disconnection specification naming a design unit or block label, a group template, attribute specification or type conversion used as a type mark or expression, an expanded name of an overloaded enumeration literal without a signature (`std.standard.'1'`, now reported as ambiguous), `postponed` before a name that is not a procedure, an external name without a path name, and a component port declared as `type`.
 - VHDL-2019: a parenthesised conditional expression used as a delay or an operand (`s <= '1' after (5 ns when c else 7 ns);`) no longer fails an assertion in builds with debug checks.
 - VHDL: the aggregate for a subtype with index ranges and an unconstrained element type (`type t is array (1 downto 0, 7 downto 0) of bit_vector; constant c : t := (others => (others => "01"));`) takes its index ranges from the subtype; analysis stopped with a fatal error.

@@ -7912,6 +7912,24 @@ START_TEST(test_badsyn)
 }
 END_TEST
 
+START_TEST(test_pslbool)
+{
+   set_standard(STD_02);
+
+   input_from_file(TESTDIR "/parse/pslbool.vhd");
+
+   const error_t expect[] = {
+      {  9, "expression must be a PSL Boolean but have type INTEGER" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_parse_tests(void)
 {
    Suite *s = suite_create("parse");
@@ -8131,6 +8149,7 @@ Suite *get_parse_tests(void)
    tcase_add_test(tc_core, test_names10);
    tcase_add_test(tc_core, test_universal);
    tcase_add_test(tc_core, test_badsyn);
+   tcase_add_test(tc_core, test_pslbool);
    suite_add_tcase(s, tc_core);
 
    return s;

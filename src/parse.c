@@ -6267,9 +6267,19 @@ static tree_t make_boolean_operand(tree_t expr)
    if (type_is_none(type) || type_eq(type, std_type(NULL, STD_BOOLEAN)))
       return expr;
 
-   const int pos = type_eq(type, std_type(NULL, STD_BIT)) ? 1 : 3;
+   int pos;
+   if (type_eq(type, std_type(NULL, STD_BIT)))
+      pos = 1;
+   else if (type_eq(type, ieee_type(IEEE_STD_ULOGIC)))
+      pos = 3;
+   else {
+      error_at(tree_loc(expr), "expression must be a PSL Boolean but have "
+               "type %pT", type);
+      tree_set_type(expr, type_new(T_NONE));
+      return expr;
+   }
 
-   tree_t one = make_ref(type_enum_literal(type, pos));
+   tree_t one = make_ref(type_enum_literal(type_base_recur(type), pos));
    tree_set_loc(one, tree_loc(expr));
 
    tree_t eq = tree_new(T_FCALL);
