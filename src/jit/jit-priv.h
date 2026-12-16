@@ -383,6 +383,7 @@ typedef struct _jit_func {
    unsigned        is_svcore : 1;
    unsigned        mir_eval_state : 2;
    unsigned        in_cold_ring : 1;
+   unsigned        cache_probed : 1;   // Looked up in the code cache when cold
    uint8_t         mir_hash_state;   // 0 = uncomputed, 1 = eligible, 2 = ineligible
    uint8_t         mir_digest[32];
    mir_locus_map_t *loci_map;

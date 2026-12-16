@@ -565,6 +565,37 @@ static mir_unit_t *jit_resolve_mir_unit_locked(jit_t *j, ident_t name)
    return mu;
 }
 
+static bool jit_func_stored_mir_hash(jit_func_t *f)
+{
+   // The digest kept with the persisted MIR of the function, if any: unlike
+   // jit_func_mir_hash this never reads the unit back to hash it
+
+   if (f->mir_hash_state != 0)
+      return f->mir_hash_state == 1;
+   if (f->name == NULL || f->jit->mir == NULL || !opt_get_int(OPT_JIT_CACHE))
+      return false;
+
+   jit_mutex_lock(&f->jit->mir_lock);
+
+   if (f->mir_hash_state == 0) {
+      uint8_t digest[32];
+      object_t *pre_obj = NULL;
+      bool has_loci = false;
+      if (mir_get_precomputed_hash(f->jit->mir, f->name, digest, &pre_obj,
+                                   &has_loci)) {
+         memcpy(f->mir_digest, digest, sizeof(f->mir_digest));
+         if (f->object == NULL)
+            f->object = pre_obj;
+         f->mir_has_loci = has_loci ? 1 : 0;
+         f->mir_hash_state = 1;
+      }
+   }
+
+   const bool ok = (f->mir_hash_state == 1);
+   jit_mutex_unlock(&f->jit->mir_lock);
+   return ok;
+}
+
 bool jit_func_mir_hash(jit_func_t *f)
 {
    if (f->mir_hash_state == 1)
@@ -1418,7 +1449,19 @@ static bool jit_try_warm_cached(jit_func_t *f, bool allow_threshold1)
    if (unlikely(f->hint_pending))
       jit_check_hint(f);
 
-   if (!f->was_hot && (!allow_threshold1 || f->hotness > 1))
+   // A unit of the core engine that never reaches the threshold (it runs
+   // only while the design settles after time zero, say) would have its
+   // MIR read back and interpreted in every run: its code is looked up
+   // once by the digest stored with the persisted MIR, which costs nothing
+   // to compute, and is there when the elaboration compiled every unit
+   // (NVC_SV_CORE_PRECOMPILE=all)
+   bool cold_probe = false;
+   if (!f->was_hot && f->is_svcore && !f->cache_probed) {
+      f->cache_probed = 1;
+      cold_probe = jit_func_stored_mir_hash(f);
+   }
+
+   if (!f->was_hot && !cold_probe && (!allow_threshold1 || f->hotness > 1))
       return false;
 
    tier = atomic_xchg(&f->next_tier, NULL);
@@ -1430,7 +1473,9 @@ static bool jit_try_warm_cached(jit_func_t *f, bool allow_threshold1)
    if (hit) {
       f->hotness = 0;
       f->was_hot = 0;
-      if (!was_hot && tier->plugin.mark_hot != NULL)
+      // Only what reached the threshold is hinted as hot: the elaboration
+      // compiles the hinted units ahead of the run
+      if (!was_hot && !cold_probe && tier->plugin.mark_hot != NULL)
          (*tier->plugin.mark_hot)(f->jit, f->handle, tier->context);
       return true;
    }
