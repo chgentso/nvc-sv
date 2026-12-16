@@ -4393,8 +4393,28 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
 
 
       // A checker argument can have a default value
-      if (value == NULL && vlog_has_value(port) && vlog_subkind(port) == V_PORT_INPUT)
+      if (value == NULL && vlog_has_value(port)
+          && vlog_subkind(port) == V_PORT_INPUT) {
          value = vlog_value(port);
+
+         if (ctx->parent != NULL && ctx->parent->parent == NULL) {
+            // A top-level instance has no parent scope to evaluate the
+            // default value in: drive the port from inside (23.2.2.4)
+            vlog_node_t target = vlog_new(V_REF);
+            vlog_set_ident(target, port_name);
+            vlog_set_ref(target, port);
+            vlog_set_loc(target, vlog_loc(port));
+
+            vlog_node_t a = vlog_new(V_ASSIGN);
+            vlog_set_ident(a, ident_sprintf("$default:%s", istr(port_name)));
+            vlog_set_target(a, target);
+            vlog_set_value(a, value);
+            vlog_set_loc(a, vlog_loc(value));
+
+            vlog_add_stmt(ei->body, a);
+            continue;
+         }
+      }
 
       if (value == NULL) {
          diag_t *d = diag_new(DIAG_WARN, vlog_loc(inst));
