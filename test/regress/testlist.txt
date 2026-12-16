@@ -4088,3 +4088,4 @@ issue1792       normal,2008
 svtimefmt3 verilog
 svstrvec1 verilog
 svfmonclose1 verilog
+svurandseed1 verilog

@@ -5,6 +5,8 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `$urandom(seed)` reinitialises the generator so the following `$urandom` calls repeat for the same seed.
+- SystemVerilog: `$sscanf` and `$fscanf` with a number conversion fail on an underscore-only field instead of assigning 0 (`$sscanf("_", "%d", x)` returns -1).
 - SystemVerilog: `$fclose` stops the `$fmonitor` that writes to the file, so a later `$fopen` that reuses the descriptor no longer receives its output.
 - SystemVerilog: `%v` of a vector prints the strength of every bit, most significant first and joined by `_` (`We0_Pu1`), and `vpi_get_value` with `vpiStrengthVal` returns one `s_vpi_strengthval` per bit.
 - SystemVerilog: `$timeformat` with a negative minimum field width treats it as 0 instead of padding the time to a huge width.

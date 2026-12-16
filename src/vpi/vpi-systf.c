@@ -2575,6 +2575,7 @@ static PLI_INT32 urandom_tf(PLI_BYTE8 *userdata)
    const bool own = seedp == &i_seed && model_rng_draw(&draw);
 
    s_vpi_value result = {
+   const bool reseed = seedp == &a_seed;
       .format = vpiIntVal,
       .value = { .integer = own ? (int32_t)draw
                  : rtl_dist_uniform(seedp, INT32_MIN, INT32_MAX) },
@@ -2583,6 +2584,10 @@ static PLI_INT32 urandom_tf(PLI_BYTE8 *userdata)
 
    vpi_release_handle(call);
    return 0;
+   // A seed argument reinitialises the generator (IEEE 1800 18.13.1)
+   if (reseed)
+      i_seed = a_seed;
+
 }
 
 static PLI_INT32 urandom_range_tf(PLI_BYTE8 *userdata)
