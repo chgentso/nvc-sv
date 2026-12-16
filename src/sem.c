@@ -7427,21 +7427,10 @@ static bool sem_check_spec(tree_t t, nametab_t *tab)
          tree_add_genmap(bind, map);
       }
 
-      for (int i = 0; i < e_ngenerics; i++) {
-         tree_t eg = tree_generic(entity, i);
-         if (!mask_test(&have, i) && !tree_has_value(eg)) {
-            diag_t *d = diag_new(DIAG_ERROR, tree_loc(t));
-            diag_printf(d, "generic %pI in entity %pI without a default value "
-                        "has no corresponding generic in component %pI",
-                        tree_ident(eg), tree_ident(entity), tree_ident(comp));
-            diag_hint(d, tree_loc(eg), "generic %pI declared here",
-                      tree_ident(eg));
-            diag_emit(d);
-
-            ok = false;
-            continue;
-         }
-      }
+      // A generic of the entity without a default value that is not
+      // matched here may be given by an incremental binding indication
+      // in a configuration declaration (LRM 7.3.2.1): this is checked
+      // when the design is elaborated
 
       mask_free(&have);
    }

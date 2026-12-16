@@ -4089,3 +4089,4 @@ config23        normal,2008
 attr_base1      normal
 bind1           normal
 bind2           shell
+config24        normal,2008
