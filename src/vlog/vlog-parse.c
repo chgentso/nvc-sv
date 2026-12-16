@@ -25476,6 +25476,14 @@ static void p_clocking_declaration(vlog_node_t parent, bool is_default)
 
    BEGIN("clocking declaration");
 
+   // A clocking block is a module, interface, program or checker item: in
+   // a package or the compilation unit there is nothing it could sample in
+   const vlog_kind_t pkind = vlog_kind(parent);
+   if (pkind == V_PACKAGE || pkind == V_NAMESPACE)
+      error_at(&state.tokenq[state.tokenq_tail].loc, "a clocking block "
+               "cannot be declared in a %s", pkind == V_PACKAGE ? "package"
+               : "compilation unit");
+
    consume(tCLOCKING);
 
    ident_t name = NULL;
@@ -25530,7 +25538,9 @@ static void p_clocking_declaration(vlog_node_t parent, bool is_default)
    if (optional(tCOLON))
       (void)p_identifier();
 
-   if (name != NULL) {
+   if (pkind == V_PACKAGE || pkind == V_NAMESPACE)
+      return;
+   else if (name != NULL) {
       if (clocking_blocks == NULL)
          clocking_blocks = hash_new(16);
       hash_put(clocking_blocks, name, ctrl);
