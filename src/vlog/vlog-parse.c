@@ -2084,14 +2084,23 @@ static void p_enum_name_declaration(vlog_node_t parent)
    if (optional(tLSQUARE)) {
       sequence = true;
 
-      consume(tUNSNUM);
-      first = last = atoi(state.last_lval.str);
-      free(state.last_lval.str);
+      // The token value is only ours when the number was there: after a
+      // syntax error last_lval belongs to whatever token was dropped and
+      // the declaration names just the one enum constant
+      if (consume(tUNSNUM)) {
+         first = last = atoi(state.last_lval.str);
+         free(state.last_lval.str);
+      }
+      else
+         sequence = false;
 
       if (optional(tCOLON)) {
-         consume(tUNSNUM);
-         last = atoi(state.last_lval.str);
-         free(state.last_lval.str);
+         if (consume(tUNSNUM)) {
+            last = atoi(state.last_lval.str);
+            free(state.last_lval.str);
+         }
+         else
+            sequence = false;
       }
       else {
          last = first - 1;

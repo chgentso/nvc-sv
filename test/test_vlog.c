@@ -5695,6 +5695,29 @@ static void rec_probe_cb(const void *key, void *value)
    }
 }
 
+START_TEST(test_crash19)
+{
+   // A missing number in the range of an enum name must not free the
+   // value of the token that was dropped instead
+
+   const error_t expect[] = {
+      {  2, "unexpected identifier while parsing enum name declaration, "
+         "expecting unsigned number" },
+      {  3, "unexpected identifier while parsing enum name declaration, "
+         "expecting unsigned number" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash19.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6394,6 +6417,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_fwdref1);
    tcase_add_test(tc, test_parallel_lower_parity);
    tcase_add_test(tc, test_time0);
+   tcase_add_test(tc, test_crash19);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);
