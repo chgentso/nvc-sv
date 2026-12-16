@@ -28681,6 +28681,9 @@ static bool scan_module_instantiation(vlog_node_t ref)
       if (vlog_kind(ref) == V_TYPE_DECL && generic_classes != NULL
           && hash_get(generic_classes, ref))
          return false;
+      if (vlog_kind(ref) == V_CLASS_DECL && peek_nth(3) == tLPAREN
+          && peek_nth(4) == tRPAREN)
+         return false;   // Empty parameter value assignment of a class
       return true;
    }
 
