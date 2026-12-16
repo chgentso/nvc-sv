@@ -1921,6 +1921,29 @@ static ident_t scope_name(vlog_node_t v)
    }
 }
 
+static ident_t scope_path(ident_t hier, const char *name)
+{
+   // The module instance argument is a hierarchical name (1800-2017
+   // 23.8): its first component is found in the calling scope or in
+   // one of the scopes enclosing it, such as the top level module
+   const char *h = istr(hier);
+   const char *dot = strchr(name, '.');
+   const size_t n = dot ? (size_t)(dot - name) : strlen(name);
+
+   const char *best = NULL;
+   for (const char *p = strchr(h, '.'); p != NULL; p = strchr(p + 1, '.')) {
+      const char *comp = p + 1;
+      if (strncmp(comp, name, n) == 0 && (comp[n] == '.' || comp[n] == '\0'))
+         best = comp + n;
+   }
+
+   if (best == NULL)
+      return ident_prefix(hier, ident_new(name), '.');
+
+   ident_t base = ident_new_n(h, best - h);
+   return dot ? ident_prefix(base, ident_new(dot + 1), '.') : base;
+}
+
 static void collect_cb(vlog_node_t v, void *ctx)
 {
    collect_t *c = ctx;
@@ -1946,11 +1969,11 @@ static void collect_cb(vlog_node_t v, void *ctx)
 
    ident_t where = c->hier;
    if (string_arg(v, 1, scope, sizeof(scope)) && scope[0] != '\0')
-      where = ident_prefix(c->hier, ident_new(scope), '.');
+      where = scope_path(c->hier, scope);
    else if (vlog_params(v) > 1 && vlog_kind(vlog_param(v, 1)) != V_EMPTY) {
       ident_t name = scope_name(vlog_param(v, 1));
       if (name != NULL)
-         where = ident_prefix(c->hier, name, '.');
+         where = scope_path(c->hier, istr(name));
    }
 
    struct {

@@ -140,8 +140,8 @@ See GATE-LEVEL.md.
   - `$sdf_annotate` is collected at elaboration only: a call outside an `initial` block or with a file name
     that is not a constant string is ignored with a warning (use `--sdf`).  Its `config_file` argument is not
     supported (a warning), one log is written for the whole run (`--sdf-log`, else the first `log_file`), and
-    the instance is relative to the calling module: a hierarchical name that starts with the calling module's
-    own name is not taken from the top level.
+    the instance is a hierarchical name looked up from the calling module outwards (a name starting with the
+    calling module or an enclosing instance denotes it); a name that starts at another top level is not found.
   - SDF needs the paths and checks to exist in the cell library: it cannot create them, and it annotates
     SystemVerilog and Verilog instances only.
 
