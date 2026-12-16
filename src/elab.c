@@ -2262,9 +2262,10 @@ static int elab_array_indices(vlog_node_t decl, int pos, int count,
 
 #define MAX_INST_DIMS 8
 
-static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t port,
-                                    vlog_node_t wildcard, bit_mask_t *used,
-                                    bool nocase, const elab_ctx_t *ctx)
+static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t body,
+                                    vlog_node_t port, vlog_node_t wildcard,
+                                    bit_mask_t *used, bool nocase,
+                                    const elab_ctx_t *ctx)
 {
    ident_t name = vlog_ident(port);
 
@@ -2287,8 +2288,24 @@ static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t port,
       }
    }
 
-   if ((conn == NULL && wildcard == NULL)
-       || (conn != NULL && !vlog_has_value(conn))) {
+   if (conn == NULL && wildcard == NULL && ctx->parent != NULL
+       && ctx->parent->parent == NULL) {
+      // A top-level module is instantiated implicitly with no port
+      // connections (23.3.1) but an interface port cannot be left
+      // unconnected (23.3.3.4)
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(port));
+      diag_printf(d, "top-level module %pQ has interface port %pQ which "
+                  "cannot be left unconnected", vlog_ident2(body),
+                  name);
+      diag_hint(d, NULL, "an interface port must be connected to an "
+                "instance of an interface (IEEE 1800-2017 section "
+                "23.3.3.4): elaborate the module which instantiates %pQ "
+                "and its interfaces instead", vlog_ident2(body));
+      diag_emit(d);
+      return;
+   }
+   else if ((conn == NULL && wildcard == NULL)
+            || (conn != NULL && !vlog_has_value(conn))) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst));
       diag_printf(d, "interface port %pQ must be connected", name);
       diag_hint(d, vlog_loc(port), "%pQ declared here", name);
@@ -4220,7 +4237,8 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       if (vlog_kind(port) != V_IFACE_PORT)
          continue;
 
-      elab_verilog_iface_port(inst, port, wildcard, &used, nocase, ctx);
+      elab_verilog_iface_port(inst, ei->body, port, wildcard, &used, nocase,
+                              ctx);
    }
 
    // Index in the list of ports including those of interface type
