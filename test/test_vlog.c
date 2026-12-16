@@ -5718,6 +5718,48 @@ START_TEST(test_crash19)
 }
 END_TEST
 
+START_TEST(test_crash20)
+{
+   // The end of the file in a method body that is kept for later is
+   // reported once and the body is not parsed
+
+   const error_t expect[] = {
+      {  4, "unexpected end of file while parsing function body declaration, "
+         "expecting endfunction" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash20.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash21)
+{
+   // A parameterised class cut short by the end of the file is not
+   // specialised
+
+   const error_t expect[] = {
+      {  3, "unexpected end of file while parsing parameterised class, "
+         "expecting endclass" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash21.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6418,6 +6460,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_parallel_lower_parity);
    tcase_add_test(tc, test_time0);
    tcase_add_test(tc, test_crash19);
+   tcase_add_test(tc, test_crash20);
+   tcase_add_test(tc, test_crash21);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);

@@ -20889,10 +20889,12 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
    // Record everything up to the end of the class
 
    int depth = 0;
+   bool complete = true;
    for (;;) {
       const token_t tok = peek();
       if (tok == tEOF) {
          expect(tENDCLASS);
+         complete = false;   // Not a body that can be specialised
          break;
       }
 
@@ -20985,7 +20987,7 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
    const bool bare_ref = fwd != NULL && bare_forward_refs != NULL
       && hset_contains(bare_forward_refs, fwd);
 
-   if (bare_ref && all_default) {
+   if (bare_ref && all_default && complete) {
       // Bare references to a forward-declared generic class refer to its
       // default specialisation
       spec_into = fwd;
@@ -20996,7 +20998,7 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
       if (fwd != NULL)
          vlog_clear_flags(fwd, VLOG_F_FORWARD);
 
-      if ((flags & VLOG_F_INTERFACE) && all_default) {
+      if ((flags & VLOG_F_INTERFACE) && all_default && complete) {
          // Specialise with the default values so that errors in the
          // declaration are found even if it is never used
          (void)specialise_class(v);
@@ -21816,7 +21818,7 @@ static void spec_key_for(text_buf_t *tb, vlog_node_t type)
 static void set_decl_scopes(vlog_node_t container, ident_t prefix);
 static void add_scope_init(vlog_node_t mod, ident_t name);
 static generic_class_t *load_generic_class(vlog_node_t generic);
-static void capture_tokens_until(generic_class_t *c, token_t end_token);
+static bool capture_tokens_until(generic_class_t *c, token_t end_token);
 static void replay_generic_extern(generic_class_t *ext, vlog_node_t spec,
                                   vlog_scope_t *scope);
 
@@ -22328,7 +22330,12 @@ static bool capture_generic_extern(token_t end_token)
       return false;
 
    generic_class_t *ext = xcalloc(sizeof(generic_class_t));
-   capture_tokens_until(ext, end_token);
+   if (!capture_tokens_until(ext, end_token)) {
+      free_token_texts(ext->tokens, ext->ntokens);
+      free(ext->tokens);
+      free(ext);
+      return true;
+   }
 
    g->externs = xrealloc_array(g->externs, g->nexterns + 1,
                                sizeof(generic_class_t *));
@@ -22340,15 +22347,17 @@ static bool capture_generic_extern(token_t end_token)
    return true;
 }
 
-static void capture_tokens_until(generic_class_t *c, token_t end_token)
+static bool capture_tokens_until(generic_class_t *c, token_t end_token)
 {
-   // Keep the tokens up to the end token and its optional label
+   // Keep the tokens up to the end token and its optional label: false if
+   // the file ended first, which is reported here, as the tokens kept are
+   // not a whole body that can be parsed later
 
    for (;;) {
       const token_t tok = peek();
       if (tok == tEOF) {
          expect(end_token);
-         return;
+         return false;
       }
 
       tokenq_t saved = state.tokenq[state.tokenq_tail];
@@ -22374,6 +22383,8 @@ static void capture_tokens_until(generic_class_t *c, token_t end_token)
             (void)peek();
       }
    }
+
+   return true;
 }
 
 static bool defer_property_init(vlog_node_t decl)
@@ -22448,9 +22459,13 @@ static bool defer_subr_body(vlog_node_t subr, token_t end_token)
       .container      = spec_container,
    };
 
-   capture_tokens_until(&d.body, end_token);
+   if (capture_tokens_until(&d.body, end_token))
+      APUSH(deferred_bodies, d);
+   else {
+      free_token_texts(d.body.tokens, d.body.ntokens);
+      free(d.body.tokens);
+   }
 
-   APUSH(deferred_bodies, d);
    return true;
 }
 
