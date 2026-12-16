@@ -2430,6 +2430,154 @@ static vlog_node_t elab_number(int64_t value, const loc_t *loc)
    return n;
 }
 
+static vlog_node_t elab_number_slice(vlog_node_t value, unsigned from,
+                                     unsigned n)
+{
+   // N bits of a number starting FROM bits below its most significant bit
+
+   const unsigned vw = vlog_width(value);
+   jit_scalar_t abits = { .integer = 0 }, bbits = { .integer = 0 };
+   number_t num = vlog_number(value);
+   for (unsigned i = 0; i < n; i++) {
+      const vlog_logic_t bit = number_bit(num, vw - from - n + i);
+      abits.integer |= (uint64_t)(bit & 1) << i;
+      bbits.integer |= (uint64_t)(bit >> 1) << i;
+   }
+
+   vlog_node_t part = vlog_new(V_NUMBER);
+   vlog_set_number(part, number_from_jit(n, false, abits, bbits));
+   vlog_set_loc(part, vlog_loc(value));
+   return part;
+}
+
+static vlog_node_t elab_bit_slice(vlog_node_t value, unsigned from,
+                                  unsigned n)
+{
+   // N bits of VALUE starting FROM bits below its most significant bit or
+   // null if that cannot be selected
+
+   const unsigned vw = vlog_width(value);
+   if (from == 0 && n == vw)
+      return value;
+   else if (vlog_kind(value) == V_NUMBER && n <= 64)
+      return elab_number_slice(value, from, n);
+
+   vlog_node_t base = value;
+   int64_t msb = vw - 1, lsb = 0;
+   switch (vlog_kind(value)) {
+   case V_REF:
+      {
+         vlog_node_t dim = vlog_get_dim(value, 0);
+         if (!vlog_get_const(vlog_left(dim), &msb)
+             || !vlog_get_const(vlog_right(dim), &lsb))
+            return NULL;
+      }
+      break;
+   case V_PART_SELECT:
+      {
+         // Select from the same bits of the prefix
+         base = vlog_value(value);
+
+         int64_t l, r;
+         if (!vlog_get_const(vlog_left(value), &l)
+             || !vlog_get_const(vlog_right(value), &r))
+            return NULL;
+
+         switch (vlog_subkind(value)) {
+         case V_RANGE_CONST:
+            msb = l;
+            lsb = r;
+            break;
+         case V_RANGE_POS:   // Base and width
+            msb = l + r - 1;
+            lsb = l;
+            break;
+         case V_RANGE_NEG:
+            msb = l;
+            lsb = l - r + 1;
+            break;
+         }
+      }
+      break;
+   default:
+      break;
+   }
+
+   int64_t left, right;
+   if (msb >= lsb) {
+      left = msb - (int64_t)from;
+      right = left - n + 1;
+   }
+   else {
+      left = msb + (int64_t)from;
+      right = left + n - 1;
+   }
+
+   vlog_node_t ps = vlog_new(V_PART_SELECT);
+   vlog_set_subkind(ps, V_RANGE_CONST);
+   vlog_set_value(ps, base);
+   vlog_set_left(ps, elab_number(left, vlog_loc(value)));
+   vlog_set_right(ps, elab_number(right, vlog_loc(value)));
+   vlog_set_loc(ps, vlog_loc(value));
+   return ps;
+}
+
+static vlog_node_t elab_unpacked_element(vlog_node_t value, int pos,
+                                         int count)
+{
+   // An unpacked array with one element for each instance is connected
+   // element by element from the left (IEEE 1800-2017 23.3.3.5) or null if
+   // the connection is not such an array
+
+   vlog_node_t ref = value;
+   int64_t left, right;
+   bool selected = false;
+
+   if (vlog_kind(value) == V_PART_SELECT
+       && vlog_subkind(value) == V_RANGE_CONST
+       && vlog_kind(vlog_value(value)) == V_REF) {
+      ref = vlog_value(value);
+      if (!vlog_get_const(vlog_left(value), &left)
+          || !vlog_get_const(vlog_right(value), &right))
+         return NULL;
+      selected = true;
+   }
+
+   if (vlog_kind(ref) != V_REF || !vlog_has_ref(ref))
+      return NULL;
+
+   vlog_node_t decl = vlog_ref(ref);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+      break;
+   default:
+      return NULL;
+   }
+
+   if (vlog_ranges(decl) != 1)
+      return NULL;
+
+   vlog_node_t dim = vlog_range(decl, 0);
+   if (vlog_subkind(dim) != V_DIM_UNPACKED || !vlog_has_left(dim))
+      return NULL;
+
+   if (!selected && (!vlog_get_const(vlog_left(dim), &left)
+                     || !vlog_get_const(vlog_right(dim), &right)))
+      return NULL;
+
+   if (llabs(left - right) + 1 != count)
+      return NULL;
+
+   vlog_node_t bs = vlog_new(V_BIT_SELECT);
+   vlog_set_loc(bs, vlog_loc(value));
+   vlog_set_value(bs, ref);
+   vlog_add_param(bs, elab_number(left >= right ? left - pos : left + pos,
+                                  vlog_loc(value)));
+   return bs;
+}
+
 static vlog_node_t elab_array_port_value(vlog_node_t inst, vlog_node_t port,
                                          vlog_node_t value)
 {
@@ -2440,6 +2588,12 @@ static vlog_node_t elab_array_port_value(vlog_node_t inst, vlog_node_t port,
 
    if (vlog_kind(value) == V_HIER_REF && !vlog_has_ref(value))
       return value;   // Bound later and takes the width of the port
+
+   if (count >= 2) {
+      vlog_node_t elem = elab_unpacked_element(value, pos, count);
+      if (elem != NULL)
+         return elem;
+   }
 
    const unsigned pw = vlog_width(port), vw = vlog_width(value);
 
@@ -2456,85 +2610,65 @@ static vlog_node_t elab_array_port_value(vlog_node_t inst, vlog_node_t port,
       return value;
 
    if (vlog_kind(value) == V_CONCAT) {
+      // The element takes the bits at its position from whichever parts of
+      // the concatenation cover them, which need not line up with the ports
       int64_t repeat = 1;
       if (vlog_has_value(value) && !vlog_get_const(vlog_value(value), &repeat))
          repeat = 0;
 
+      vlog_node_t result = NULL;
+      const unsigned first = pw * pos, last = first + pw;
       unsigned offset = 0;
       const int nparts = vlog_params(value);
-      for (int64_t r = 0; r < repeat; r++) {
-         for (int i = 0; i < nparts; i++) {
+      for (int64_t r = 0; r < repeat && offset < last; r++) {
+         for (int i = 0; i < nparts && offset < last; i++) {
             vlog_node_t part = vlog_param(value, i);
-            if (offset == pw * pos && vlog_width(part) == pw)
-               return part;
-            offset += vlog_width(part);
+            const unsigned w = vlog_width(part), start = offset;
+            offset += w;
+
+            const unsigned lo = MAX(start, first), hi = MIN(offset, last);
+            if (lo >= hi)
+               continue;
+
+            vlog_node_t sel = elab_bit_slice(part, lo - start, hi - lo);
+            if (sel == NULL) {
+               error_at(vlog_loc(part), "sorry, this part of a concatenation "
+                        "cannot be divided between the elements of an "
+                        "instance array");
+               return value;
+            }
+
+            if (result == NULL && hi - lo == pw)
+               return sel;
+            else if (result == NULL) {
+               result = vlog_new(V_CONCAT);
+               vlog_set_loc(result, vlog_loc(value));
+            }
+
+            vlog_add_param(result, sel);
          }
       }
 
-      error_at(vlog_loc(value), "sorry, the parts of this concatenation do "
-               "not match the ports of the instance array");
+      if (result == NULL) {
+         error_at(vlog_loc(value), "sorry, the parts of this concatenation do "
+                  "not match the ports of the instance array");
+         return value;
+      }
+
+      return result;
+   }
+
+   vlog_node_t sel = elab_bit_slice(value, pw * pos, pw);
+   if (sel == NULL) {
+      if (vlog_kind(value) == V_REF)
+         return value;
+
+      error_at(vlog_loc(value), "sorry, this connection cannot be divided "
+               "between the elements of an instance array");
       return value;
    }
 
-   if (vlog_kind(value) == V_NUMBER && pw <= 64) {
-      jit_scalar_t abits = { .integer = 0 }, bbits = { .integer = 0 };
-      number_t n = vlog_number(value);
-      for (unsigned i = 0; i < pw; i++) {
-         const vlog_logic_t bit = number_bit(n, vw - pw * (pos + 1) + i);
-         abits.integer |= (uint64_t)(bit & 1) << i;
-         bbits.integer |= (uint64_t)(bit >> 1) << i;
-      }
-
-      vlog_node_t part = vlog_new(V_NUMBER);
-      vlog_set_number(part, number_from_jit(pw, false, abits, bbits));
-      vlog_set_loc(part, vlog_loc(value));
-      return part;
-   }
-
-   vlog_node_t base = value;
-   int64_t msb = vw - 1, lsb = 0;
-   switch (vlog_kind(value)) {
-   case V_REF:
-      {
-         vlog_node_t dim = vlog_get_dim(value, 0);
-         if (!vlog_get_const(vlog_left(dim), &msb)
-             || !vlog_get_const(vlog_right(dim), &lsb))
-            return value;
-      }
-      break;
-   case V_PART_SELECT:
-      // Select from the same bits of the prefix
-      base = vlog_value(value);
-      if (vlog_subkind(value) != V_RANGE_CONST
-          || !vlog_get_const(vlog_left(value), &msb)
-          || !vlog_get_const(vlog_right(value), &lsb)) {
-         error_at(vlog_loc(value), "sorry, a part select with a variable "
-                  "index cannot be divided between the elements of an "
-                  "instance array");
-         return value;
-      }
-      break;
-   default:
-      break;
-   }
-
-   int64_t left, right;
-   if (msb >= lsb) {
-      left = msb - (int64_t)pw * pos;
-      right = left - pw + 1;
-   }
-   else {
-      left = msb + (int64_t)pw * pos;
-      right = left + pw - 1;
-   }
-
-   vlog_node_t ps = vlog_new(V_PART_SELECT);
-   vlog_set_subkind(ps, V_RANGE_CONST);
-   vlog_set_value(ps, base);
-   vlog_set_left(ps, elab_number(left, vlog_loc(value)));
-   vlog_set_right(ps, elab_number(right, vlog_loc(value)));
-   vlog_set_loc(ps, vlog_loc(value));
-   return ps;
+   return sel;
 }
 
 static vlog_node_t elab_iface_element(vlog_node_t value, int pos, int count)
@@ -4658,9 +4792,15 @@ static void elab_collect_defparams(vlog_node_t body, elab_defparam_t *out,
       }
 
       vlog_node_t value = vlog_value(s);
-      while (vlog_kind(value) == V_REF && vlog_has_ref(value)
-             && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
-         value = vlog_value(vlog_ref(value));
+      for (;;) {
+         if (vlog_kind(value) == V_MIN_TYP_MAX)
+            value = vlog_mtm_select(value);   // Chosen by --delay
+         else if (vlog_kind(value) == V_REF && vlog_has_ref(value)
+                  && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
+            value = vlog_value(vlog_ref(value));
+         else
+            break;
+      }
 
       if (vlog_kind(value) != V_NUMBER && vlog_kind(value) != V_REAL
           && vlog_kind(value) != V_STRING) {
@@ -13935,7 +14075,9 @@ static tree_t elab_iface_conn_target(const elab_iface_conn_t *c,
    ident_t name = vlog_ident(c->port);
 
    if (c->value == NULL) {
-      // Implicit connection to an instance or port with the same name
+      // Implicit connection to an instance or port with the same name, for
+      // an element of an array the name includes the index
+      name = tree_ident(c->wrap);
       const int nstmts = tree_stmts(c->parent);
       for (int i = 0; i < nstmts; i++) {
          tree_t s = tree_stmt(c->parent, i);

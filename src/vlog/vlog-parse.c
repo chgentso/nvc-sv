@@ -572,6 +572,30 @@ static bool is_std_builtin_type(void)
       || is_std_prefix("semaphore");
 }
 
+static bool is_virtual_subroutine(vlog_node_t ptype)
+{
+   // A function of the interface of a virtual interface called without
+   // parentheses (IEEE 1800-2017 13.4)
+
+   if (ptype == NULL || vlog_kind(ptype) != V_DATA_TYPE
+       || vlog_subkind(ptype) != DT_VIRTUAL || peek() != tID)
+      return false;
+
+   vlog_node_t iface = vlog_virtual_iface(ptype);
+   if (iface == NULL)
+      return false;
+
+   ident_t id = peek_ident_nth(1);
+   const int ndecls = vlog_decls(iface);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(iface, i);
+      if (vlog_kind(d) == V_FUNC_DECL && vlog_ident(d) == id)
+         return true;
+   }
+
+   return false;
+}
+
 static bool is_mode_query(vlog_node_t prefix)
 {
    // constraint_mode and rand_mode can be written without parentheses to
@@ -3870,6 +3894,29 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
       mr = next;
    };
 
+   if (!vlog_has_value(mr) && vlog_params(mr) == 0 && vlog_has_ref(mr)
+       && (vlog_kind(vlog_ref(mr)) == V_SEQ_BLOCK
+           || vlog_kind(vlog_ref(mr)) == V_FORK)) {
+      // A name qualified with the block it is declared in
+      vlog_node_t block = vlog_ref(mr);
+      const int ndecls = vlog_decls(block);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(block, i);
+         const bool match = (vlog_kind(d) == V_LOCAL_DECL
+                             && vlog_ident(d) == suffix)
+            || (vlog_kind(d) == V_VAR_DECL
+                && ident_starts_with(vlog_ident(d),
+                                     ident_sprintf("%s$static", istr(suffix))));
+         if (match) {
+            vlog_node_t ref = vlog_new(V_REF);
+            vlog_set_ident(ref, suffix);
+            vlog_set_ref(ref, d);
+            vlog_set_loc(ref, CURRENT_LOC);
+            return ref;
+         }
+      }
+   }
+
    vlog_node_t v = vlog_new(V_HIER_REF);
    vlog_set_value(v, mr);
    vlog_set_ident(v, suffix);
@@ -4535,7 +4582,7 @@ static vlog_node_t p_select(ident_t id)
          }
 
          if (peek_nth(2) == tLPAREN || is_array_method_call(prefix)
-             || is_mode_query(prefix)
+             || is_mode_query(prefix) || is_virtual_subroutine(ptype)
              || (ptype != NULL && vlog_kind(ptype) == V_ENUM_DECL)
              || (ptype != NULL && vlog_kind(ptype) == V_DATA_TYPE
                  && vlog_subkind(ptype) == DT_STRING)
@@ -4556,7 +4603,7 @@ static vlog_node_t p_select(ident_t id)
 
          if (ptype != NULL && vlog_kind(ptype) == V_DATA_TYPE
              && vlog_subkind(ptype) == DT_VIRTUAL && vlog_has_ref(ptype)
-             && peek() == tID && peek_nth(2) == tDOT) {
+             && peek() == tID) {
             // A modport only restricts the names of the interface
             vlog_node_t iface = vlog_ref(ptype);
             ident_t name = peek_ident_nth(1);
@@ -5155,9 +5202,20 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
          return n;
       }
 
-      if (subk == V_SYSTF_BITS && peek() == tID && peek_nth(2) == tLSQUARE) {
-         vlog_node_t td = vlog_symtab_query(symtab, peek_ident_nth(1));
-         if (td != NULL && is_data_type(td)) {
+      vlog_node_t bits_td = NULL;
+      if (subk == V_SYSTF_BITS && peek() == tID && peek_nth(2) == tLSQUARE)
+         bits_td = vlog_symtab_query(symtab, peek_ident_nth(1));
+      else if (subk == V_SYSTF_BITS && peek() == tID && peek_nth(2) == tSCOPE
+               && peek_nth(3) == tID && peek_nth(4) == tLSQUARE) {
+         // A type in a package with packed dimensions
+         vlog_node_t pack = package_by_name(peek_ident_nth(1));
+         if (pack != NULL)
+            bits_td = vlog_scope_member(pack, peek_ident_nth(3));
+      }
+
+      if (bits_td != NULL) {
+         vlog_node_t td = bits_td;
+         if (is_data_type(td)) {
             vlog_node_t dt = p_data_type();
             if (peek() == tLSQUARE) {
                parse_error(&state.last_loc, "packed dimensions cannot be added "
@@ -10622,6 +10680,19 @@ static vlog_node_t p_sva_unary(void)
    case tID:
       {
          vlog_node_t d = peek_reference();
+         if (peek_nth(2) == tSCOPE && peek_nth(3) == tID) {
+            // A property or sequence declared in a package
+            vlog_node_t pack = package_by_name(peek_ident_nth(1));
+            vlog_node_t pd = pack ? vlog_scope_member(pack, peek_ident_nth(3))
+               : NULL;
+            if (sva_is_decl(pd)) {
+               consume(tID);
+               consume(tSCOPE);
+               head = p_sva_instance(pd);
+               return p_boolean_abbrev(head);
+            }
+         }
+
          if (sva_is_decl(d) && peek_nth(2) == tDOT)
             parse_error(&state.last_loc, "sorry, sequence methods are not "
                         "supported");
@@ -20231,8 +20302,9 @@ static vlog_node_t replay_param_type(const generic_param_t *p)
    state.start_loc = LOC_INVALID;
 
    vlog_node_t result;
-   if (peek() == tID && is_type_name(peek_reference()))
-      result = p_data_type();
+   if (peek() == tID && (is_type_name(peek_reference())
+                         || peek_nth(2) == tSCOPE))
+      result = p_data_type();   // Possibly a type in a package
    else
       result = p_data_type_or_implicit();
 

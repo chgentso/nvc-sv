@@ -119,6 +119,7 @@ static type_mask_t get_type_mask(vlog_node_t v)
    case V_TASK_DECL:
       return TM_VOID;
    case V_MODULE:
+   case V_MOD_INST:
       return TM_INTEGRAL;   // Scope given to a system task
    default:
       CANNOT_HANDLE(v);
@@ -2485,6 +2486,7 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
          case V_LOCAL_DECL:
          case V_FUNC_DECL:
          case V_TF_PORT_DECL:
+         case V_TYPE_DECL:   // $bits(type) of a type that is not constant sized
             break;
          case V_VAR_DECL:
             // Variable local to this function: see vlog_lower_locals
@@ -4269,6 +4271,14 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
        && (vlog_flags(vlog_ref(v)) & VLOG_F_FORWARD))
       return TM_INTEGRAL | TM(DT_STRING);
 
+   if (vlog_kind(vlog_ref(v)) == V_SVA_DECL) {
+      // The parser instantiates properties and sequences where they are
+      // used; a reference that is left over has a form it did not expect
+      error_at(vlog_loc(v), "sorry, a property or sequence named through "
+               "a package scope is not supported");
+      return TM_ERROR;
+   }
+
    return get_type_mask(vlog_ref(v));
 }
 
@@ -5085,6 +5095,11 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
       return TM_UNION;
    else if ((common & TM(DT_STRING)) && !(common & TM_CONST))
       return TM(DT_STRING);
+   else if (common & TM(DT_STRING)) {
+      // Constant strings such as literals can be used as integral too
+      return (common & (TM_INTEGRAL | TM(DT_STRING)))
+         | (vmask & lmask & rmask & TM_CONST);
+   }
 
    return TM_INTEGRAL | (vmask & lmask & rmask & TM_CONST);
 }
