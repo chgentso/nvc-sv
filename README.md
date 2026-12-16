@@ -169,9 +169,16 @@ The default VHDL standard is VHDL-2008; `--std=2019` (or `1993`, `2000`,
 
 A UVM test bench imports `uvm_pkg` from the precompiled library and only
 needs the include path of the UVM macros, which is
-`share/nvc-sv/uvm-src` in the release packages:
+`share/nvc-sv/uvm-src` in the release packages (`$P` is the unpacked
+package, as in the quick start):
 
-    nvc-sv -a -I<package>/share/nvc-sv/uvm-src my_uvm_tb.sv -e top -r +UVM_TESTNAME=my_test
+    nvc-sv -a -I$P/share/nvc-sv/uvm-src tb.sv -e top -r +UVM_TESTNAME=my_test
+
+No other option or define is needed.  UVM prints its errors as text, so
+the exit status of a plain run is 0 even after a `UVM_ERROR` or
+`UVM_FATAL`; in CI check the UVM report summary, or use
+`nvc-sv-project test` (below), which gives every test a verdict and
+exits with a non-zero status when one fails.
 
 `--wave` writes the waveforms of a run to an FST file (`--format=vcd`
 for VCD):
