@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a value parameter of a parameterised class whose type is a package-scoped type (`class c #(parameter pf::cfg_t Cfg)`) keeps that type, so its members can be used (`Cfg.CcNumTl`); it was typed as a plain logic and rejected as not a struct.
 - SystemVerilog: a modport can be selected on a virtual interface handle (`drv = cntxt.vif.active_mp;`, IEEE 1800-2017 25.9); it was reported as an unknown interface member.
 - SystemVerilog: an array of interface ports connected with `.*` to an instance array of the same name (`dut DUT (.*);` with `my_ifc.slave sif[2]`) finds the elements; it reported that the port must be connected.
 - SystemVerilog: the index of an element of an instance array may be a call of a constant function (`foos[identity(N-1)].a`, `.intf_inst(ifs[f()])`); it was reported as a nonconstant index.

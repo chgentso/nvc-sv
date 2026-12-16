@@ -20097,8 +20097,9 @@ static vlog_node_t replay_param_type(const generic_param_t *p)
    state.start_loc = LOC_INVALID;
 
    vlog_node_t result;
-   if (peek() == tID && is_type_name(peek_reference()))
-      result = p_data_type();
+   if (peek() == tID && (is_type_name(peek_reference())
+                         || peek_nth(2) == tSCOPE))
+      result = p_data_type();   // Possibly a type in a package
    else
       result = p_data_type_or_implicit();
 
