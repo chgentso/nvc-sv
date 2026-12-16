@@ -23258,8 +23258,19 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tEVENT:
    case tVIRTUAL:
    case tVAR:
-   case tIMPORT:
       p_data_declaration(parent, V_LOCAL_DECL);
+      break;
+   case tIMPORT:
+      if (peek_nth(2) == tSTRING) {
+         // A DPI import declaration is a module or package item: the
+         // subroutine it declares cannot be in the scope of a block
+         const loc_t loc = state.tokenq[state.tokenq_tail].loc;
+         error_at(&loc, "a DPI import declaration is not allowed in a "
+                  "procedural block or subroutine");
+         drop_tokens_until(&state, tSEMI);
+      }
+      else
+         p_data_declaration(parent, V_LOCAL_DECL);
       break;
    case tLOCALPARAM:
       p_local_parameter_declaration(parent);

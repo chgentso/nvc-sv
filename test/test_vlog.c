@@ -5813,6 +5813,26 @@ START_TEST(test_crash27)
 }
 END_TEST
 
+START_TEST(test_crash24)
+{
+   // A DPI import declaration is not a block item
+
+   const error_t expect[] = {
+      {  3, "a DPI import declaration is not allowed in a procedural block or "
+         "subroutine" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash24.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6518,6 +6538,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_crash22);
    tcase_add_test(tc, test_crash23);
    tcase_add_test(tc, test_crash27);
+   tcase_add_test(tc, test_crash24);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);
