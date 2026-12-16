@@ -17488,6 +17488,9 @@ static vlog_node_t p_function_data_type_or_implicit(void)
          if (dt != NULL && vlog_kind(dt) == V_CLASS_DECL
              && (vlog_flags(dt) & VLOG_F_GENERIC))
             return p_data_type();
+         else if (dt != NULL && is_data_type(dt)
+                  && (peek_nth(2) == tSEMI || peek_nth(2) == tLPAREN))
+            return p_implicit_data_type();   // Name of the function
          else if (dt != NULL && is_data_type(dt)) {
             if (peek_nth(2) == tLSQUARE)
                return p_data_type();
