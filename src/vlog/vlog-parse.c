@@ -17152,6 +17152,13 @@ static vlog_node_t find_extern_proto(vlog_node_t class, ident_t cname,
                "defined outside of the class");
       return NULL;
    }
+   else if (vlog_frozen(class)) {
+      // The class was in an earlier description which is already stored
+      error_at(mloc, "sorry, a method of class %pQ defined outside of the "
+               "class after the end of the description which declares the "
+               "class is not supported", cname);
+      return NULL;
+   }
 
    *classp = class;
 
@@ -19946,6 +19953,12 @@ static void p_extern_constraint(void)
    else if (vlog_flags(class) & VLOG_F_GENERIC) {
       error_at(&cloc, "sorry, a constraint of a parameterised class cannot "
                "be defined outside of the class");
+      class = NULL;
+   }
+   else if (vlog_frozen(class)) {
+      error_at(&mloc, "sorry, a constraint of class %pQ defined outside of "
+               "the class after the end of the description which declares "
+               "the class is not supported", cname);
       class = NULL;
    }
    else {

@@ -1039,6 +1039,11 @@ bool vlog_kind_has_type(vlog_kind_t kind)
    return !!(has_map[kind] & I_TYPE);
 }
 
+bool vlog_frozen(vlog_node_t v)
+{
+   return arena_frozen(object_arena(&(v->object)));
+}
+
 vlog_node_t vlog_rewrite(vlog_node_t v, vlog_rewrite_pre_fn_t pre_fn,
                          vlog_rewrite_post_fn_t post_fn, void *context)
 {

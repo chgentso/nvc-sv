@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a method or constraint defined outside of its class after a module, package or program that follows the class declaration gives a "sorry" message; it crashed with a write to a stored design unit.
 - SystemVerilog: a primitive whose output port is declared only with `reg` (no `output` declaration) gives an error instead of crashing.
 - SystemVerilog: the variables bound by a pattern match (`matches`) in a constant expression such as a generate condition are no longer in scope after it; declarations in the generate block that followed crashed.
 - SystemVerilog: an assertion control task such as `$assertcontrol` cut off at the end of the file gives a syntax error instead of crashing.

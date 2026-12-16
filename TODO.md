@@ -6,6 +6,9 @@ with a small example.
 
 ## SystemVerilog
 
+- A method or constraint of a class defined outside of the class must come before the next module, interface, program or
+  package that follows the class at compilation-unit scope: the class is stored when that description begins, so a later
+  definition is rejected with a sorry.
 - A covergroup with a clocking event declared at compilation-unit scope (outside any module, interface or
   package) is rejected with a sorry, as in a package: its sampling process has no scope to go in.
 - A concatenation as the output terminal of a single gate instance (`not ({y}, a);`) is rejected with a sorry:
