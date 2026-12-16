@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: an array of interface ports connected with `.*` to an instance array of the same name (`dut DUT (.*);` with `my_ifc.slave sif[2]`) finds the elements; it reported that the port must be connected.
 - SystemVerilog: the index of an element of an instance array may be a call of a constant function (`foos[identity(N-1)].a`, `.intf_inst(ifs[f()])`); it was reported as a nonconstant index.
 - SystemVerilog: a function of an interface called through a virtual interface handle without parentheses (`return vif.get_status;`, IEEE 1800-2017 13.4) is a call; it was reported as an unknown interface member.
 - SystemVerilog: the check that the two declarations of a non-ANSI port have the same dimensions is skipped when a bound depends on a parameter, whose value is only known per instance; it compared the default values and rejected `input [N:0] i; wire [2:0] i;` instantiated with `N=2`.
