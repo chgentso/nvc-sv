@@ -3239,6 +3239,8 @@ static void p_net_port_type(vlog_net_kind_t *kind, vlog_node_t *dt)
       // var_data_type: a variable port
       *kind = V_NET_WIRE;
       *dt = p_data_type_or_implicit();
+      if (vlog_kind(*dt) == V_DATA_TYPE && vlog_subkind(*dt) == DT_IMPLICIT)
+         vlog_set_subkind(*dt, DT_LOGIC);   // Implicit type of a var is logic
       return;
    }
 
@@ -29429,10 +29431,16 @@ static void p_list_of_port_declarations(vlog_node_t mod)
       v_port_kind_t kind = V_PORT_INPUT;
       vlog_node_t dt = NULL;
       ident_t iface = NULL;
+      bool first_port = true;
       pending_attrs.count = 0;
       do {
          const int first = vlog_decls(mod);
          optional_attributes();
+         if (first_port && scan(tSUPPLY0, tSUPPLY1, tTRI, tTRIAND, tTRIOR,
+                                tTRIREG, tTRI0, tTRI1, tUWIRE, tWIRE, tWAND,
+                                tWOR))
+            kind = V_PORT_INOUT;   // Direction omitted on the first port
+         first_port = false;
          p_ansi_port_declaration(mod, &kind, &dt, &iface);
 
          if (pending_attrs.count > 0) {

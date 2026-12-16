@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: the first ANSI port declared with a net type but no direction (`module m (wire [7:0] a, b)`) is an inout (IEEE 1800 23.2.2.3), and `output var b, c` with no data type is a `logic` variable instead of a net.
 - SystemVerilog: a package or `$unit` scoped name is accepted without parentheses in an event control (`@p::e`, `@$unit::e`), a delay (`#p::D`) and an event trigger (`-> $unit::e`), as the scoped form with parentheses was already.
 - SystemVerilog: `--sv-engine=core` with `--wave` publishes the nets of a step that ran with a tight compare against the values published last instead of walking each net through the generic publish path, which was the largest cost of a waveform on a core region: main-thread cycles of the run fall 1.51x on the ice40 PicoRV32 netlist, 1.36x on the ice40 NEORV32 netlist, 1.25x on C906 CoreMark, 1.15x on CV32E40P and 1.03x on VeeR-EH1 compared with 0.27.0.  The run without `--wave` is unchanged.
 - SystemVerilog: the fast engine dumps a port connected to a bit or part select of an element of an unpacked array (`a[i][j]`, `a[i][3:0]`), of an element of a multi-dimensional array (`m[i][j]`), of a slice of a packed multi-dimensional array (`p[i][3:0]`), or of an enumeration or packed structure port, as the core engine does; it printed a note and left the port out of the waveform.
