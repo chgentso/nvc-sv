@@ -10356,7 +10356,9 @@ static vlog_node_t p_sva_case(void)
 
    consume(tENDCASE);
 
-   if (head == NULL) {
+   if (head == NULL && deflt != NULL)
+      return deflt;   // Only a default item: the selector does not matter
+   else if (head == NULL) {
       error_at(&state.last_loc, "property case must have at least one item");
       return sva_number(1, &state.last_loc);
    }
