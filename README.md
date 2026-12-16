@@ -6,6 +6,67 @@ uses [LLVM](https://llvm.org/) to compile designs to native code. It is
 not a synthesis tool: it implements the simulation behaviour of IEEE
 1076 (VHDL) and IEEE 1800 (SystemVerilog).
 
+The simulator alone is on the
+[releases page of this repository](https://github.com/chgentso/nvc-sv/releases).
+The full toolchain (simulator, Surfer waveform viewer, project runner
+`nvc-sv-project`, language server and debugger) and the VS Code
+extension are on the
+[nvc-sv-packaging releases page](https://gitlab.com/cgentsos/nvc-sv-packaging/-/releases).
+
+![The nvc-sv IDE in VS Code after a run of a UVM test: benches and tests, coverage and waves](https://gitlab.com/cgentsos/nvc-sv-ide/-/raw/main/vscode/media/readme/waves.png)
+
+*The [nvc-sv IDE](https://gitlab.com/cgentsos/nvc-sv-ide) for VS Code
+after a run of a UVM test: its benches and tests, coverage and waves.*
+
+## Quick start
+
+The simulator archive for Linux x64 needs glibc 2.34 or newer and
+nothing else.  It carries small examples in `share/nvc-sv/examples`.
+Run them in an empty folder (nvc-sv writes its library `work` there):
+
+    V=0.27.0
+    curl -LO https://github.com/chgentso/nvc-sv/releases/download/$V/nvc-sv-sim-$V-linux-x64.tar.gz
+    tar xzf nvc-sv-sim-$V-linux-x64.tar.gz
+    P=$PWD/nvc-sv-sim-$V-linux-x64        # the unpacked package
+    export PATH=$P/bin:$PATH
+    E=$P/share/nvc-sv/examples
+
+    # VHDL: a counter that stops itself after 1 us
+    nvc-sv -a $E/cnt.vhd -e cnt -r
+
+    # VHDL, Verilog and SystemVerilog in one hierarchy
+    nvc-sv -a $E/mixed/logic9.vhd $E/mixed/counter.v $E/mixed/fsm.v $E/mixed/top.sv -e top -r
+
+    # UVM: a UVM test bench on a VHDL ALU, with the precompiled UVM library
+    nvc-sv -a -I$P/share/nvc-sv/uvm-src $E/uvm/alu_fifo.vhd $E/uvm/alu_tb.sv -e tb_top -r +UVM_TESTNAME=demo_test
+
+    # the same test again, writing its waveforms to tb_top.fst
+    nvc-sv -r --wave tb_top +UVM_TESTNAME=demo_test
+
+Each of these runs takes well under a second.  `$E/uvm/README.md`
+describes the UVM bench; `+UVM_TESTNAME=demo_err_test` runs the same
+test with one injected error.  The Windows zip has the same layout
+(`bin\nvc-sv.exe`).  With the full toolchain, `surfer tb_top.fst` shows
+the waves and `nvc-sv -r --surfer tb_top` runs the bench live in Surfer.
+
+## Why nvc-sv
+
+- One simulator for VHDL, SystemVerilog and UVM test benches, mixed in
+  either direction, with the four-state, event-driven semantics of IEEE
+  1076 and IEEE 1800.
+- No C or C++ build step: designs are compiled to native code
+  in-process; change a file and run again.
+- A waveform viewer that controls the running simulation, a debugger, a
+  VS Code IDE and a command-line runner for CI, all free software.
+
+How fast: on the XuanTie C906 RISC-V core running CoreMark (RTL,
+four-state, one thread), nvc-sv 0.27.0 analyses, elaborates and runs the
+design in about 16 s, of which the run is 12 s.  Verilator, which
+translates the design to two-state C++, needs about a minute to build
+the same model (with 15 parallel compiler jobs) and then runs it in
+4 s.  nvc-sv is the shorter way from an edit to a result; Verilator is
+faster for many long runs of one build.
+
 ## Main features
 
 - Mixed VHDL and SystemVerilog in one hierarchy, instantiated in either
@@ -37,7 +98,7 @@ The full list is in [FORK.md](FORK.md), the changes of each release in
 ## Installing
 
 Binary releases of the full toolchain (simulator, precompiled UVM,
-Surfer, language server and debugger) are on the
+Surfer, `nvc-sv-project`, language server and debugger) are on the
 [nvc-sv-packaging releases page](https://gitlab.com/cgentsos/nvc-sv-packaging/-/releases):
 a Linux AppImage and tarball, a Windows zip, and VS Code extension
 packages (`.vsix`) for Linux and Windows.  Simulator-only archives are
