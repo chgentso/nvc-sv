@@ -4658,9 +4658,15 @@ static void elab_collect_defparams(vlog_node_t body, elab_defparam_t *out,
       }
 
       vlog_node_t value = vlog_value(s);
-      while (vlog_kind(value) == V_REF && vlog_has_ref(value)
-             && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
-         value = vlog_value(vlog_ref(value));
+      for (;;) {
+         if (vlog_kind(value) == V_MIN_TYP_MAX)
+            value = vlog_mtm_select(value);   // Chosen by --delay
+         else if (vlog_kind(value) == V_REF && vlog_has_ref(value)
+                  && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
+            value = vlog_value(vlog_ref(value));
+         else
+            break;
+      }
 
       if (vlog_kind(value) != V_NUMBER && vlog_kind(value) != V_REAL
           && vlog_kind(value) != V_STRING) {
