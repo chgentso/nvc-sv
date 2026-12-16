@@ -1303,10 +1303,75 @@ static vlog_node_t vlog_target_outer_dim(vlog_node_t target)
    }
 }
 
+static void vlog_check_empty_pattern(vlog_node_t target, vlog_node_t pat)
+{
+   // An assignment pattern has at least one item (1800-2017 section
+   // 10.9 and A.6.7.1): '{} is accepted as the empty value of a dynamic
+   // array, queue or associative array only
+
+   if (vlog_kind(pat) != V_PATTERN_EXPR || vlog_params(pat) > 0)
+      return;
+
+   vlog_node_t decl = target;
+   if (vlog_kind(target) == V_REF || vlog_kind(target) == V_MEMBER_REF) {
+      if (!vlog_has_ref(target))
+         return;
+      decl = vlog_ref(target);
+   }
+
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      break;
+   default:
+      return;
+   }
+
+   if (vlog_ranges(decl) == 0) {
+      if (!vlog_has_type(decl) || vlog_uses_typeparam(vlog_type(decl)))
+         return;
+
+      vlog_node_t bt = vlog_get_type(vlog_type(decl));
+      if (bt == NULL)
+         return;
+
+      switch (vlog_kind(bt)) {
+      case V_DATA_TYPE:
+         switch (vlog_subkind(bt)) {
+         case DT_QUEUE:
+         case DT_DYNARRAY:
+         case DT_ASSOC:
+            return;
+         default:
+            break;
+         }
+         break;
+      case V_STRUCT_DECL:
+      case V_UNION_DECL:
+      case V_ENUM_DECL:
+         break;
+      default:
+         return;
+      }
+   }
+
+   diag_t *d = diag_new(DIAG_ERROR, vlog_loc(pat));
+   diag_printf(d, "empty assignment pattern cannot be assigned to %pQ",
+               vlog_ident(decl));
+   diag_hint(d, NULL, "an assignment pattern has at least one item and "
+             "'{} is only accepted as the empty value of a dynamic array, "
+             "queue or associative array");
+   diag_emit(d);
+}
+
 static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
 {
    if (vlog_kind(pat) != V_PATTERN_EXPR)
       return;
+
+   vlog_check_empty_pattern(target, pat);
    if (!vlog_has_type(pat) || vlog_uses_typeparam(vlog_type(pat)))
       return;
 
@@ -2226,6 +2291,7 @@ static void vlog_check_param_decl(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
+      vlog_check_empty_pattern(v, vlog_value(v));
       vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
    }
 }
@@ -2750,6 +2816,7 @@ static void vlog_check_localparam(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
+      vlog_check_empty_pattern(v, vlog_value(v));
       if (!(vlog_flags(v) & VLOG_F_SPECPARAM))
          vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
    }
