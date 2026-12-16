@@ -84,8 +84,9 @@ faster for many long runs of one build.
   back-annotation.
 - VHDL-1993 to VHDL-2019, including VHDL-2019 interfaces, nested
   packages and generic protected types.
-- DPI-C, VPI and VHPI for C models and frameworks such as cocotb; VUnit,
-  OSVVM and UVVM work, too.
+- DPI-C, VPI and VHPI for C models and frameworks such as cocotb (VHDL
+  top levels with released cocotb, Verilog top levels with a branch, see
+  [cocotb](#cocotb)); VUnit, OSVVM and UVVM work, too.
 - Live waveforms and debugging with a
   [Surfer fork](https://gitlab.com/cgentsos/surfer) and a
   [nvc-sv IDE for VS Code](https://gitlab.com/cgentsos/nvc-sv-ide).
@@ -195,6 +196,26 @@ simulation libraries of FPGA vendors into `~/.nvc-sv/lib`: `osvvm`,
 `uvvm`, `vunit`, `fmf` ([Free Model Foundry](https://freemodelfoundry.com/)),
 `vivado` and `xpm_vhdl` (Xilinx Vivado), `ise` (Xilinx ISE), `quartus`,
 `icecube2` and `libero`.
+
+### cocotb
+
+[cocotb](https://www.cocotb.org/) uses nvc-sv as `SIM=nvc` when the
+`compat/` folder of a package (a program named `nvc`) is on the `PATH`:
+
+    export PATH=$P/compat:$P/bin:$PATH
+
+- VHDL top levels work with released cocotb (`pip install cocotb`):
+  `make SIM=nvc TOPLEVEL_LANG=vhdl`.
+- Verilog and SystemVerilog top levels need cocotb from the
+  `nvc-sv-support` branch of
+  [chgentso/cocotb](https://github.com/chgentso/cocotb/tree/nvc-sv-support)
+  until upstream cocotb accepts that change; released cocotb skips them
+  with `Verilog is not supported on simulator=nvc` and exit status 0.
+  Installing that branch builds cocotb's libraries, so it needs a C++
+  compiler and the Python headers:
+
+      pip install "cocotb @ git+https://github.com/chgentso/cocotb@nvc-sv-support"
+      make SIM=nvc TOPLEVEL_LANG=verilog
 
 ## Projects, tests and CI: nvc-sv-project
 
