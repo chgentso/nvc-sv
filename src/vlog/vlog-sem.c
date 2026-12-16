@@ -1366,6 +1366,69 @@ static void vlog_check_empty_pattern(vlog_node_t target, vlog_node_t pat)
    diag_emit(d);
 }
 
+static void vlog_check_struct_pattern_keys(vlog_node_t bt, vlog_node_t pat,
+                                           bool nested_only)
+{
+   // A key in an assignment pattern for a structure is the name of a
+   // member, a type or default (1800-2017 section 10.9.2), also in the
+   // pattern for a member which is a structure
+
+   const int nparams = vlog_params(pat), ndecls = vlog_decls(bt);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(pat, i);
+      if (vlog_kind(item) != V_PATTERN_ITEM || vlog_subkind(item) != 0)
+         continue;
+
+      vlog_node_t member = NULL;
+      if (vlog_has_left(item)) {
+         vlog_node_t key = vlog_left(item);
+         if (vlog_kind(key) == V_REF && !vlog_has_ref(key))
+            continue;   // Unknown member already reported by parser
+
+         for (int j = 0; vlog_kind(key) == V_REF && j < ndecls; j++) {
+            if (vlog_decl(bt, j) == vlog_ref(key)) {
+               member = vlog_decl(bt, j);
+               break;
+            }
+         }
+
+         if (member == NULL) {
+            if (!nested_only)
+               error_at(vlog_loc(key), "struct assignment pattern key must "
+                        "be a member name");
+            continue;
+         }
+      }
+      else if (i < ndecls)
+         member = vlog_decl(bt, i);
+
+      if (member == NULL || !vlog_has_right(item)
+          || vlog_kind(vlog_right(item)) != V_PATTERN_EXPR
+          || vlog_ranges(member) > 0 || !vlog_has_type(member))
+         continue;
+
+      vlog_node_t mt = vlog_get_type(vlog_type(member));
+      if (mt != NULL && (vlog_kind(mt) == V_STRUCT_DECL
+                         || vlog_kind(mt) == V_UNION_DECL))
+         vlog_check_struct_pattern_keys(mt, vlog_right(item), false);
+   }
+}
+
+static void vlog_check_param_pattern(vlog_node_t v)
+{
+   // The value of a parameter of a structure type
+
+   vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) != V_PATTERN_EXPR || vlog_ranges(v) > 0
+       || !vlog_has_type(v) || vlog_uses_typeparam(vlog_type(v)))
+      return;
+
+   vlog_node_t bt = vlog_get_type(vlog_type(v));
+   if (bt != NULL && (vlog_kind(bt) == V_STRUCT_DECL
+                      || vlog_kind(bt) == V_UNION_DECL))
+      vlog_check_struct_pattern_keys(bt, value, false);
+}
+
 static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
 {
    if (vlog_kind(pat) != V_PATTERN_EXPR)
@@ -1536,6 +1599,10 @@ static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
          error_at(vlog_loc(pat), "keyed struct assignment pattern does not "
                   "specify all members and has no default");
    }
+
+   if (ttype != NULL && (vlog_kind(ttype) == V_STRUCT_DECL
+                         || vlog_kind(ttype) == V_UNION_DECL))
+      vlog_check_struct_pattern_keys(ttype, pat, true);
 }
 
 static bool vlog_is_packed_target(vlog_node_t target)
@@ -2292,6 +2359,7 @@ static void vlog_check_param_decl(vlog_node_t v)
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
       vlog_check_empty_pattern(v, vlog_value(v));
+      vlog_check_param_pattern(v);
       vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
    }
 }
@@ -2817,6 +2885,7 @@ static void vlog_check_localparam(vlog_node_t v)
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
       vlog_check_empty_pattern(v, vlog_value(v));
+      vlog_check_param_pattern(v);
       if (!(vlog_flags(v) & VLOG_F_SPECPARAM))
          vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
    }
@@ -3275,6 +3344,10 @@ static void vlog_resolve_deferred_pattern(vlog_node_t expr, vlog_node_t dt,
       else if (is_struct && !vlog_has_left(item) && vlog_subkind(item) == 0
                && i < vlog_decls(bt))
          member = vlog_decl(bt, i);
+      else if (is_struct && vlog_has_left(item) && vlog_subkind(item) == 0
+               && vlog_kind(vlog_left(item)) != V_REF)
+         error_at(vlog_loc(vlog_left(item)), "struct assignment pattern key "
+                  "must be a member name");
 
       if (vlog_has_right(item)) {
          vlog_node_t right = vlog_right(item);
