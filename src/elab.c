@@ -7806,6 +7806,20 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
                qual);
       return;
    }
+   else if (vlog_kind(mod) != V_MODULE && vlog_kind(mod) != V_PROGRAM
+            && vlog_kind(mod) != V_PRIMITIVE) {
+      // Modules and packages have separate name spaces (1800-2017 section
+      // 3.13) but one library unit name here
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "cannot instantiate %pQ as library unit %pI is not a "
+                  "module, interface, program or primitive", modname, qual);
+      diag_hint(d, vlog_loc(mod), "%pI declared here", qual);
+      if (vlog_kind(mod) == V_PACKAGE)
+         diag_hint(d, NULL, "a module and a package with the same name "
+                   "cannot be in the same library");
+      diag_emit(d);
+      return;
+   }
    else if (vlog_ident2(mod) != modname) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
       diag_printf(d, "name of Verilog module %pQ in library unit %pI "
@@ -12110,6 +12124,14 @@ static vlog_node_t elab_vlog_generic_value(vlog_node_t decl, const char *str)
 
 static void elab_verilog_root(vlog_node_t v, const elab_ctx_t *ctx)
 {
+   if (vlog_kind(v) != V_MODULE && vlog_kind(v) != V_PROGRAM
+       && vlog_kind(v) != V_PRIMITIVE) {
+      error_at(vlog_loc(v), "%s %pQ cannot be elaborated as a top-level "
+               "unit", vlog_kind(v) == V_PACKAGE ? "package" : "this unit",
+               vlog_ident2(v));
+      return;
+   }
+
    ident_t label = vlog_ident2(v);
 
    vlog_node_t stmt = vlog_new(V_MOD_INST);

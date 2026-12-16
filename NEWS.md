@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: an instance of a module whose library unit was replaced by a package of the same name, or `-e` of a package, is an error that says so (crashed).
 - SystemVerilog: an event port of a module connected to a net or variable which is not an event is an error (crashed).
 - SystemVerilog: an input port of the top-level module with a default value (`module top(input logic a = 1)`) takes that value; elaboration crashed.
 - SystemVerilog: two nested loop generate constructs with the same genvar are an error (IEEE 1800-2017 27.4; crashed at elaboration).
