@@ -4150,3 +4150,4 @@ vlog_genrepeat1 shell,verilog
 vlog_callnonsub1 shell,verilog
 vlog_methlater1 verilog,gold
 vlog_methlater2 shell,verilog
+vlog_prog_upward1 shell,verilog

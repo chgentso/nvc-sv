@@ -32468,6 +32468,12 @@ static vlog_node_t p_program_declaration(void)
 
    scope_leave();
 
+   // As for a module: a call of a subroutine not declared in the program
+   if (vlog_symtab_has_upward(symtab)) {
+      (void)vlog_rewrite(v, NULL, rewrite_upward_call_cb, NULL);
+      vlog_symtab_clear_upward(symtab);
+   }
+
    subr_automatic = saved_subr;
 
    vlog_set_ival(v, time_ival());
