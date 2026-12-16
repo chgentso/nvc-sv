@@ -3791,6 +3791,29 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
       mr = next;
    };
 
+   if (!vlog_has_value(mr) && vlog_params(mr) == 0 && vlog_has_ref(mr)
+       && (vlog_kind(vlog_ref(mr)) == V_SEQ_BLOCK
+           || vlog_kind(vlog_ref(mr)) == V_FORK)) {
+      // A name qualified with the block it is declared in
+      vlog_node_t block = vlog_ref(mr);
+      const int ndecls = vlog_decls(block);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(block, i);
+         const bool match = (vlog_kind(d) == V_LOCAL_DECL
+                             && vlog_ident(d) == suffix)
+            || (vlog_kind(d) == V_VAR_DECL
+                && ident_starts_with(vlog_ident(d),
+                                     ident_sprintf("%s$static", istr(suffix))));
+         if (match) {
+            vlog_node_t ref = vlog_new(V_REF);
+            vlog_set_ident(ref, suffix);
+            vlog_set_ref(ref, d);
+            vlog_set_loc(ref, CURRENT_LOC);
+            return ref;
+         }
+      }
+   }
+
    vlog_node_t v = vlog_new(V_HIER_REF);
    vlog_set_value(v, mr);
    vlog_set_ident(v, suffix);
