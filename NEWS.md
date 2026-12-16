@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: the index of an element of an instance array may be a call of a constant function (`foos[identity(N-1)].a`, `.intf_inst(ifs[f()])`); it was reported as a nonconstant index.
 - SystemVerilog: a function of an interface called through a virtual interface handle without parentheses (`return vif.get_status;`, IEEE 1800-2017 13.4) is a call; it was reported as an unknown interface member.
 - SystemVerilog: the check that the two declarations of a non-ANSI port have the same dimensions is skipped when a bound depends on a parameter, whose value is only known per instance; it compared the default values and rejected `input [N:0] i; wire [2:0] i;` instantiated with `N=2`.
 - SystemVerilog: a constant function may use `$bits` of a typedef declared in a class that depends on a class parameter (`for (int i = 0; i < $bits(word_t); i++)`); it was rejected as a non-constant user function.

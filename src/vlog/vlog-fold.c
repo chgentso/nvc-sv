@@ -1637,6 +1637,22 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_user_fcall(v, context);
    case V_REF:
       return fold_ref(v, context);
+   case V_MOD_REF:
+      {
+         // The index of an element of an instance array may call a
+         // constant function
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t item = vlog_param(v, i);
+            if (vlog_kind(item) != V_NUMBER
+                && get_fold_state(item, context) == FOLD_POSSIBLE) {
+               vlog_node_t folded = fold_const_expr(item, context);
+               if (folded != NULL)
+                  vlog_set_param(v, i, folded);
+            }
+         }
+         return v;
+      }
    default:
       return v;
    }

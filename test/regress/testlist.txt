@@ -4093,3 +4093,4 @@ vlog_cond_const_string verilog
 vlog_const_func_bits_ctype verilog
 vlog_nansi_port_param verilog
 vlog_vif_func_noparen verilog
+vlog_inst_array_func_idx verilog
