@@ -209,6 +209,7 @@ static vlog_node_t p_scope_prefix(void);
 static void p_class_constructor_arg_list(vlog_node_t parent);
 static vlog_node_t p_attribute_instance(void);
 static vlog_node_t  p_drive_strength(void);
+static bool         scan_drive_strength(void);
 static vlog_strength_t p_strength0(void);
 static vlog_strength_t p_strength1(void);
 static void p_action_block(vlog_node_t parent);
@@ -15224,7 +15225,7 @@ static void p_continuous_assign(vlog_node_t mod)
 
    vlog_node_t delay = NULL;
    vlog_node_t strength = NULL;
-   if (peek() == tLPAREN) {
+   if (scan_drive_strength()) {
       strength = p_drive_strength();
       if (peek() == tHASH)
          delay = p_delay3();
@@ -15354,6 +15355,31 @@ static void p_list_of_net_decl_assignments(vlog_node_t mod,
    } while (optional(tCOMMA));
 }
 
+static bool scan_drive_strength(void)
+{
+   // A parenthesis that starts a drive strength rather than an expression
+   // or a list of terminals
+
+   if (peek() != tLPAREN)
+      return false;
+
+   switch (peek_nth(2)) {
+   case tHIGHZ0:
+   case tHIGHZ1:
+   case tSUPPLY0:
+   case tSUPPLY1:
+   case tSTRONG0:
+   case tSTRONG1:
+   case tPULL0:
+   case tPULL1:
+   case tWEAK0:
+   case tWEAK1:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static vlog_node_t p_drive_strength(void)
 {
    //( strength0 , strength1 ) | ( strength1 , strength0 )
@@ -15409,7 +15435,10 @@ static vlog_node_t p_drive_strength(void)
       }
       break;
    default:
-      should_not_reach_here();
+      one_of(tSUPPLY0, tSTRONG0, tPULL0, tWEAK0, tHIGHZ0,
+             tSUPPLY1, tSTRONG1, tPULL1, tWEAK1, tHIGHZ1);
+      s0 = s1 = V_STRENGTH_STRONG;
+      break;
    }
 
    consume(tRPAREN);
@@ -25938,6 +25967,24 @@ static vlog_node_t p_pull_gate_instance(vlog_gate_kind_t kind, vlog_node_t st)
    return v;
 }
 
+static vlog_node_t p_gate_output_terminal(vlog_node_t gate)
+{
+   // output_terminal ::= net_lvalue
+   //
+   // An array of instances splits a concatenation among its elements but
+   // a single instance cannot drive one yet
+
+   const int nparams = vlog_params(gate);
+   const bool array = nparams > 0
+      && vlog_kind(vlog_param(gate, nparams - 1)) == V_DIMENSION;
+
+   vlog_node_t v = p_net_lvalue();
+   if (vlog_kind(v) == V_CONCAT && !array)
+      error_at(vlog_loc(v), "sorry, a concatenation as the output terminal "
+               "of a single gate instance is not supported");
+   return v;
+}
+
 static vlog_node_t p_n_terminal_gate_instance(vlog_gate_kind_t kind,
                                               vlog_node_t st)
 {
@@ -25959,7 +26006,7 @@ static vlog_node_t p_n_terminal_gate_instance(vlog_gate_kind_t kind,
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   vlog_set_target(v, p_net_lvalue());
+   vlog_set_target(v, p_gate_output_terminal(v));
 
    consume(tCOMMA);
 
@@ -25993,7 +26040,7 @@ static vlog_node_t p_enable_gate_instance(vlog_gate_kind_t kind,
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   vlog_set_target(v, p_net_lvalue());
+   vlog_set_target(v, p_gate_output_terminal(v));
 
    consume(tCOMMA);
 
@@ -26229,7 +26276,7 @@ static void p_gate_instantiation(vlog_node_t mod)
    case tBUF:
       {
          vlog_node_t st;
-         if (peek() == tLPAREN && peek_nth(2) != tID)
+         if (scan_drive_strength())
             st = p_drive_strength();
          else {
             st = vlog_new(V_STRENGTH);
@@ -26257,7 +26304,7 @@ static void p_gate_instantiation(vlog_node_t mod)
    case tNOTIF1:
       {
          vlog_node_t st;
-         if (peek() == tLPAREN && peek_nth(2) != tID)
+         if (scan_drive_strength())
             st = p_drive_strength();
          else {
             st = vlog_new(V_STRENGTH);

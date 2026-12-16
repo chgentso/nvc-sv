@@ -5833,6 +5833,29 @@ START_TEST(test_crash24)
 }
 END_TEST
 
+START_TEST(test_crash25)
+{
+   // A parenthesis after assign that does not start a drive strength and
+   // a gate output that cannot be a drive strength either
+
+   const error_t expect[] = {
+      {  3, "unexpected ( while parsing net lvalue, expecting one of { or "
+         "identifier" },
+      {  8, "sorry, a concatenation as the output terminal of a single gate "
+         "instance is not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash25.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6539,6 +6562,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_crash23);
    tcase_add_test(tc, test_crash27);
    tcase_add_test(tc, test_crash24);
+   tcase_add_test(tc, test_crash25);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);
