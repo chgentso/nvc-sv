@@ -151,6 +151,7 @@ void vpi_packed1_startup(void);
 void vpi_fast_direct1_startup(void);
 void vpi_island1_startup(void);
 void vpi_wdirect1_startup(void);
+void vpi_wdirect2_startup(void);
 void vpi_island2_startup(void);
 void vpi_island3_startup(void);
 void vpi_island4_startup(void);

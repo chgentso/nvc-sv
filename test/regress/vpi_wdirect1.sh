@@ -1,8 +1,9 @@
 set -e
 
 # Nets which only the waveform dump reads are fed to it from the state of
-# the core engine.  A VPI client which reads, watches, puts and forces such
-# nets (vpi_wdirect1.sv, test/vpi/vpi_wdirect1.c) takes them off that path:
+# the core engine.  A VPI client which reads and watches such
+# nets (vpi_wdirect1.sv, test/vpi/vpi_wdirect1.c; puts and forces are in
+# vpi_wdirect2) takes them off that path:
 # it must see the same values as without the direct path
 # (NVC_WAVE_DIRECT=0) and the dump must be the same.
 

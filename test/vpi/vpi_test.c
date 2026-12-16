@@ -51,6 +51,7 @@ static const vpi_test_t tests[] = {
    { "vpi_fast_direct1", vpi_fast_direct1_startup },
    { "vpi_island1", vpi_island1_startup },
    { "vpi_wdirect1", vpi_wdirect1_startup },
+   { "vpi_wdirect2", vpi_wdirect2_startup },
    { "vpi_island2", vpi_island2_startup },
    { "vpi_island3", vpi_island3_startup },
    { "vpi_island4", vpi_island4_startup },

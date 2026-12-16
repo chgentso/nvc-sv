@@ -4596,15 +4596,26 @@ void rt_svcore_wdirect_leave(rt_model_t *m, rt_signal_t *sig)
    const bool ts = reg->two_state_mode
       || (dm->flags & CORE_MAT_TWO_STATE) != 0;
 
-   wave_direct_leave(reg->mat_direct[i]);
    reg->mat_direct[i] = NULL;
-
-   const uint32_t e = reg->d.hdr->n_outputs + i;
-   if (reg->pub_sh_ok != NULL)
-      reg->pub_sh_ok[e >> 6] &= ~(UINT64_C(1) << (e & 63u));
 
    sync_ab_silent(sig, reg->mat_sigs[i].offset, reg->state_a + dm->slot,
                   reg->state_b + dm->slot, dm->width, dm->nwords, ts);
+
+   // The kernel signal now equals the engine and the shadow says so: only
+   // a real change of the engine publishes again, so a value a client puts
+   // into the signal next stays until then, as when the net was never direct
+   const uint32_t e = reg->d.hdr->n_outputs + i;
+   if (reg->pub_sh_ok != NULL) {
+      const uint64_t bit = UINT64_C(1) << (e & 63u);
+      if (dm->nwords == 1) {
+         const uint64_t wm = word_mask(dm->width, 0);
+         reg->pub_sh[e].a = reg->state_a[dm->slot] & wm;
+         reg->pub_sh[e].b = ts ? 0 : (reg->state_b[dm->slot] & wm);
+         reg->pub_sh_ok[e >> 6] |= bit;
+      }
+      else
+         reg->pub_sh_ok[e >> 6] &= ~bit;
+   }
    free(ent);
 }
 
