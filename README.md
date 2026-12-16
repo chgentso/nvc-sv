@@ -196,6 +196,27 @@ simulation libraries of FPGA vendors into `~/.nvc-sv/lib`: `osvvm`,
 `vivado` and `xpm_vhdl` (Xilinx Vivado), `ise` (Xilinx ISE), `quartus`,
 `icecube2` and `libero`.
 
+## Projects, tests and CI: nvc-sv-project
+
+The full toolchain and the VS Code extension contain `nvc-sv-project`,
+the runner the IDE uses, for the command line and CI.  It finds the
+sources, libraries, benches and UVM tests of a folder by itself (or
+reads its FuseSoC, Bender, hdlmake, Hog or VUnit files, or an
+`nvc-sv.toml`), rebuilds only what changed, and gives every test a
+verdict.  It writes nothing into the folder: build products and runs go
+to a state folder under your home (`nvc-sv-project state` prints it).
+
+    cp -r $P/share/nvc-sv/examples/uvm alu
+    nvc-sv-project -C alu targets                    # the benches and design units it found
+    nvc-sv-project -C alu test                       # every UVM test; demo_err_test fails on purpose
+    nvc-sv-project -C alu test --junit results.xml   # the same, with JUnit XML for CI
+    nvc-sv-project doctor                            # check the installation
+
+The exit status is non-zero when a test fails.  Lint, clock domain
+crossing checks, coverage and debugging are commands of the same
+program; see its
+[README](https://gitlab.com/cgentsos/nvc-sv-ide/-/blob/main/project/README.md).
+
 ## Waveforms and the IDE
 
 The [Surfer fork](https://gitlab.com/cgentsos/surfer) (branch `nvc-sv`)
