@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: a verification unit bound to an architecture that contains a configuration specification is analysed; it stopped with a fatal error.
 - VHDL: an expanded name such as `e.t` inside an entity with a generic subprogram (`entity e is generic (type t; function f return t); port (p : e.t)`) is accepted; analysis stopped with a fatal error.
 - VHDL: a generic package whose uninstantiated package does not exist, and a named generic map formal that is not a generic type of the instantiated package, are reported as errors; analysis crashed.
 - VHDL: a design unit named `std` is analysed; it stopped with "cannot continue without STD.STANDARD" and a stack trace.

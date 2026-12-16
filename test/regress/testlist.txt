@@ -1807,6 +1807,7 @@ vunit4          gold,2008
 vunit5          gold,2008
 vunit6          gold,2008
 vunit10         gold,2008
+vunit11         gold,2008
 vlogrealport1   verilog
 vlogcasegen3    verilog
 svinoutparam1    verilog

@@ -2406,6 +2406,7 @@ type_t get_type_or_null(tree_t t)
    case T_IF_GENERATE:
    case T_CASE_GENERATE:
    case T_USE:
+   case T_SPEC:
    case T_CONTEXT:
    case T_PSL_DECL:
    case T_PSL_DIRECT:
