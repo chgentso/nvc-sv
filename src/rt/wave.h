@@ -42,7 +42,6 @@ wave_direct_t *wave_direct_new(wave_dumper_t *wd, rt_signal_t *sig,
                                const uint64_t *b, const uint64_t *init_a,
                                const uint64_t *init_b);
 void wave_direct_queue(wave_direct_t *d);
-void wave_direct_leave(wave_direct_t *d);
 
 // Write a complete copy of an FST dump at most this often (wall clock
 // seconds, checked at the end of each time step) so that it can be read

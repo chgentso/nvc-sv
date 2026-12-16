@@ -772,7 +772,7 @@ static void fst_tap_cb(void *user, unsigned value)
 // engine queues it when its value may have changed and one postponed
 // callback per time step writes every queued net to every variable of the
 // dump that shows it.  The kernel signal is stale while a net is direct:
-// anything else which uses the signal makes the net leave (wave_direct_leave)
+// anything else which uses the signal makes the net leave
 
 struct _wave_direct {
    wave_dumper_t  *dumper;
@@ -783,7 +783,6 @@ struct _wave_direct {
    uint32_t        nwords;
    uint64_t        wm;       // Valid bits of the last word
    bool            queued;
-   bool            dead;     // Left the direct path
    unsigned        n;
    struct {
       fstHandle    handle;
@@ -1042,12 +1041,6 @@ void wave_direct_queue(wave_direct_t *d)
    if (wd->direct_q.count == 0)
       model_defer_postponed(wd->model, direct_flush, wd);
    APUSH(wd->direct_q, d);
-}
-
-void wave_direct_leave(wave_direct_t *d)
-{
-   // A queued net is still written at the end of the time step
-   d->dead = true;
 }
 
 static void direct_free(wave_dumper_t *wd)

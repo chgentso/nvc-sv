@@ -4092,3 +4092,4 @@ wave_direct1    shell
 wave_direct2    shell
 wave_direct3    shell
 wave_direct4    shell
+wave_direct6    shell
