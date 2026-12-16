@@ -66,6 +66,7 @@ typedef struct _vlog_scope {
    vlog_symbol_t *symbols;
    node_list_t    deferred;
    node_list_t    net_deferred;   // May be declared implicitly later
+   node_list_t    deferred_methods;   // Prefix is a call declared later
    bool           suppress;
 } vlog_scope_t;
 
@@ -343,6 +344,66 @@ static bool is_non_agg_data_type(vlog_node_t d)
    return k != V_STRUCT_DECL && k != V_UNION_DECL && k != V_CLASS_DECL;
 }
 
+static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v);
+
+static bool node_list_contains(const node_list_t *list, vlog_node_t v)
+{
+   for (int i = 0; i < list->count; i++) {
+      if (list->items[i] == v)
+         return true;
+   }
+
+   return false;
+}
+
+static bool is_deferred_prefix(vlog_scope_t *s, vlog_node_t prefix)
+{
+   // The prefix is a call of a function not yet declared or a method
+   // call on the result of one, as in f().next().name()
+
+   if (vlog_has_ref(prefix))
+      return false;
+   else if (vlog_kind(prefix) == V_USER_FCALL)
+      return true;
+   else if (vlog_kind(prefix) == V_METHOD_CALL)
+      return node_list_contains(&(s->deferred_methods), prefix);
+   else
+      return false;
+}
+
+static void resolve_deferred_methods(vlog_symtab_t *st)
+{
+   // A method call whose prefix is a call of a function which was not
+   // yet declared where the method call was parsed, or a method call on
+   // the result of such a method call.  The list is in parse order so
+   // the prefix of a chain is resolved first.
+
+   vlog_scope_t *parent = st->top->parent;
+   node_list_t *list = &(st->top->deferred_methods);
+   for (int i = 0; i < list->count; i++) {
+      vlog_node_t v = list->items[i];
+      vlog_node_t prefix = vlog_value(v);
+      if (vlog_kind(prefix) == V_USER_FCALL && !vlog_has_ref(prefix)) {
+         if (vlog_symtab_is_upward(st, prefix))
+            error_at(vlog_loc(prefix), "%pQ is not declared in this module "
+                     "and a method of the result of a call to a subroutine "
+                     "of an enclosing module is not supported",
+                     vlog_ident(prefix));
+         else if (parent != NULL
+                  && node_list_contains(&(parent->deferred), prefix))
+            APUSH(parent->deferred_methods, v);   // Still deferred
+         // Otherwise the call is reported as not declared
+      }
+      else if (vlog_kind(prefix) == V_METHOD_CALL && parent != NULL
+               && node_list_contains(&(parent->deferred_methods), prefix))
+         APUSH(parent->deferred_methods, v);
+      else
+         lookup_method_call(NULL, v);   // Not deferred again
+   }
+
+   ACLEAR(*list);
+}
+
 void vlog_symtab_resolve_deferred(vlog_symtab_t *st)
 {
    // Names used in subroutines of the compilation unit scope may be
@@ -364,6 +425,8 @@ void vlog_symtab_resolve_deferred(vlog_symtab_t *st)
    }
 
    ACLEAR(st->top->deferred);
+
+   resolve_deferred_methods(st);
 }
 
 bool vlog_symtab_top_is(vlog_symtab_t *st, vlog_kind_t kind)
@@ -487,6 +550,8 @@ void vlog_symtab_pop(vlog_symtab_t *st)
       }
    }
    ACLEAR(st->top->deferred);
+
+   resolve_deferred_methods(st);
 
    st->top = st->top->parent;
 }
@@ -993,6 +1058,12 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
 
    if (lookup_rand_method(v, prefix))
       return;
+   else if (type == NULL && st != NULL
+            && is_deferred_prefix(st->top, prefix)) {
+      // The function may be declared later in the enclosing scopes
+      APUSH(st->top->deferred_methods, v);
+      return;
+   }
    else if (type == NULL) {  // Was earlier error
       assert(error_count() > 0);
       return;

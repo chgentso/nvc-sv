@@ -4148,3 +4148,5 @@ vlog_rangechk1  shell,verilog
 vlog_wideconst1 shell,verilog
 vlog_genrepeat1 shell,verilog
 vlog_callnonsub1 shell,verilog
+vlog_methlater1 verilog,gold
+vlog_methlater2 shell,verilog

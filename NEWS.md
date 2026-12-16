@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a method call on the result of a function declared later in the module (`pick().name()`) works, and one on an undeclared function is an error (crashed).
 - SystemVerilog: calling a parameter, enumeration name, net, port or variable as a task or function is an error in every place, including the expression of a `return` and the body of a `let` (these crashed).
 - SystemVerilog: a loop generate construct whose genvar takes the same value twice is an error (IEEE 1800-2017 27.4) instead of running until memory is exhausted.
 - SystemVerilog: a constant wider than 64 bits such as `65536'h0` can be a range bound, size or attribute value; one whose value does not fit in 64 bits gives the range size error.  Both crashed.
