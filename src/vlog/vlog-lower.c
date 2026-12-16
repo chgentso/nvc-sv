@@ -6683,7 +6683,11 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
       case V_UNARY_NEG:
          return mir_build_neg(g->mu, type, input);
       case V_UNARY_NOT:
-         return mir_build_not(g->mu, vlog_lower_test(g, input));
+         // The result is a one bit value like the logical negation of a
+         // vector so that a reduction or comparison of it is valid
+         return vlog_lower_cast(
+            g, mir_vec4_type(g->mu, 1, false),
+            mir_build_not(g->mu, vlog_lower_test(g, input)));
       default:
          CANNOT_HANDLE(v);
       }
