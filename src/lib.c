@@ -1451,8 +1451,10 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
 
    if (unit->kind == T_ELAB) {
       LOCAL_TEXT_BUF mir = tb_new();
-      if (lib_mir_path(lib, unit->name, mir))
+      if (lib_mir_path(lib, unit->name, mir)) {
          remove(tb_get(mir));
+         lib_remove_mir_variants(tb_get(mir), 0);
+      }
    }
 
    fbuf_t *f = lib_fbuf_open(lib, tb_get(tb), FBUF_OUT, FBUF_CS_ADLER32);
@@ -1611,6 +1613,72 @@ void lib_realpath(lib_t lib, const char *name, char *buf, size_t buflen)
       checked_sprintf(buf, buflen, "%s" DIR_SEP "%s", lib->path, name);
    else
       checked_sprintf(buf, buflen, "%s", lib->path);
+}
+
+typedef struct {
+   char        *path;
+   timestamp_t  mtime;
+} mir_variant_t;
+
+static int mir_variant_cmp(const void *a, const void *b)
+{
+   const mir_variant_t *va = a, *vb = b;
+   if (va->mtime != vb->mtime)
+      return va->mtime < vb->mtime ? -1 : 1;
+   return strcmp(va->path, vb->path);
+}
+
+void lib_remove_mir_variants(const char *mir_path, unsigned keep)
+{
+   const char *sep = strrchr(mir_path, DIR_SEP[0]);
+   if (sep == NULL)
+      return;
+
+   char *dir LOCAL = xstrndup(mir_path, sep - mir_path);
+   char *prefix LOCAL = xasprintf("%s" MIR_VARIANT_SUFFIX, sep + 1);
+   const size_t plen = strlen(prefix);
+
+   DIR *d = opendir(dir);
+   if (d == NULL)
+      return;
+
+   A(mir_variant_t) list = AINIT;
+
+   struct dirent *e;
+   while ((e = readdir(d))) {
+      if (strncmp(e->d_name, prefix, plen) != 0)
+         continue;
+
+      mir_variant_t v = {
+         .path = xasprintf("%s" DIR_SEP "%s", dir, e->d_name),
+      };
+
+      file_info_t info;
+      if (get_file_info(v.path, &info))
+         v.mtime = info.mtime;
+
+      // A file left behind by a run that was killed while writing
+      if (strstr(e->d_name + plen, ".tmp.") != NULL) {
+         if (keep == 0)
+            remove(v.path);
+         free(v.path);
+         continue;
+      }
+
+      APUSH(list, v);
+   }
+
+   closedir(d);
+
+   qsort(list.items, list.count, sizeof(mir_variant_t), mir_variant_cmp);
+
+   for (unsigned i = 0; i < list.count; i++) {
+      if (list.count - i > keep)
+         remove(list.items[i].path);
+      free(list.items[i].path);
+   }
+
+   ACLEAR(list);
 }
 
 bool lib_mir_path(lib_t lib, ident_t elab_ident, text_buf_t *tb)

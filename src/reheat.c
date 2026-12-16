@@ -900,8 +900,9 @@ bool reheat_sv_auto(tree_t top, bool keep)
    return any;
 }
 
-void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
-                          cover_data_t *cover, rt_model_t *m)
+static void reheat_lower_eager(tree_t top, unit_registry_t *ur,
+                               mir_context_t *mc, cover_data_t *cover,
+                               rt_model_t *m, bool run_variant)
 {
    relaxed_add(&reheat_cell_gen, 1);
 
@@ -910,8 +911,10 @@ void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    vlog_set_design_precision(tree_ival(top));
 
    // Always lower canonical MIR at elaboration using default --access=auto
-   // visibility, ignoring NVC_ACCESS environment overrides.
-   access_defer_env(true);
+   // visibility, ignoring NVC_ACCESS environment overrides.  The variant
+   // of a run is lowered with the visibility of that run.
+   if (!run_variant)
+      access_defer_env(true);
    svsim_plan_t *saved_plan = svsim_plan_current();
    svsim_plan_t *elab_plan = NULL;
    if (!access_is_full(NULL)) {
@@ -945,7 +948,8 @@ void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    vlog_island_lower_reset_thread_kept_arena();
    vhdl_island_lower_eager_variants(true);
 
-   svcore_prepare_design(top, mc, cover, true);
+   // A run does not wait for the compile of what was hot before
+   svcore_prepare_design(top, mc, cover, !run_variant);
 
    reheat_lower_verilog_all(top, ntops, &ctx, opt_get_int(OPT_LOWER_THREADS));
 
@@ -975,15 +979,33 @@ void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
 
    mir_persist_fp_t fp;
    uint8_t fp_digest[32];
-   mir_persist_fp_collect(&fp, fp_digest, top, cover, true);
+   mir_persist_fp_collect(&fp, fp_digest, top, cover, !run_variant);
    mir_persist_attach_elab_meta(mc, recs, nrecs, &fp, fp_digest);
 
    svsim_plan_set_current(saved_plan);
    svsim_plan_free(elab_plan);
-   access_defer_env(false);
+   if (!run_variant)
+      access_defer_env(false);
 
    hset_free(ctx.instances);
    hset_free(ctx.lowered_blocks);
+}
+
+void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
+                          cover_data_t *cover, rt_model_t *m)
+{
+   reheat_lower_eager(top, ur, mc, cover, m, false);
+}
+
+void reheat_lower_run_variant(tree_t top, unit_registry_t *ur,
+                              mir_context_t *mc, cover_data_t *cover,
+                              rt_model_t *m)
+{
+   // The whole design is lowered as the elaboration does, but for the
+   // options of this run, so that it can be kept for the next such run
+   // (mir_persist_write_variant)
+   reheat_sv_auto(top, false);
+   reheat_lower_eager(top, ur, mc, cover, m, true);
 }
 
 typedef struct {

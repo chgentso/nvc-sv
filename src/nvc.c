@@ -247,6 +247,70 @@ static void ensure_model_for_run(cmd_state_t *state, tree_t top,
    reheat(top, state->registry, state->mir, cover, state->model);
 }
 
+static void prepare_run_variant(cmd_state_t *state, tree_t top,
+                                cover_data_t *cover)
+{
+   // The elaboration keeps the lowered design for a run with its options.
+   // Run options the lowering depends on (--wave with the static engine,
+   // NVC_2STATE, --load, --access, ...) used to mean that every such run
+   // lowered the whole design again: the first one now lowers it the way
+   // the elaboration does and keeps the result, which this run and the
+   // later ones with the same options load.
+
+   if (state->model != NULL)
+      return;   // Elaborated by this command
+
+   LOCAL_TEXT_BUF why = tb_new();
+   const mir_probe_t probe = mir_persist_probe(lib_work(), top, cover, why);
+   if (probe != MIR_PROBE_MISMATCH && probe != MIR_PROBE_DISABLED)
+      return;
+
+   const bool report = opt_get_int(OPT_RT_STATS) || opt_get_int(OPT_VERBOSE);
+   if (probe == MIR_PROBE_DISABLED) {
+      if (report)
+         notef("the lowered design kept by the elaboration is not used: "
+               "%s; the design is lowered again in this run", tb_get(why));
+      return;
+   }
+
+   const uint64_t start = get_timestamp_us();
+
+   rt_model_t *m = model_new(state->jit, cover);
+   vlog_set_fold_context(state->mir, state->jit);
+
+   reheat_lower_run_variant(top, state->registry, state->mir, cover, m);
+
+   const bool kept = mir_persist_write_variant(lib_work(), top, state->mir);
+
+   // As after an elaboration: the run starts from what was written.  The
+   // statistics of this model are not those of the run.
+   const int stats = opt_get_int(OPT_RT_STATS);
+   opt_set_int(OPT_RT_STATS, 0);
+   model_free(m);
+   opt_set_int(OPT_RT_STATS, stats);
+   jit_free(state->jit);
+   unit_registry_free(state->registry);
+   mir_context_free(state->mir);
+
+   vlog_lower_forget_context();
+   vhdl_island_lower_forget();
+   svcore_reset();
+   if (state->vpi != NULL)
+      vpi_context_forget_design(state->vpi);
+   dpi_forget_design();
+
+   state->mir      = mir_context_new();
+   state->registry = unit_registry_new(state->mir);
+   state->jit      = get_jit(state);
+
+   if (report)
+      notef("the lowered design kept by the elaboration is not used: %s; "
+            "the design was lowered for the options of this run in %u ms%s",
+            tb_get(why), (unsigned)((get_timestamp_us() - start) / 1000),
+            kept ? " and is kept for later runs"
+            : " (it could not be written to the library)");
+}
+
 static bool run_args_override_elab(int start, int argc, char **argv,
                                    cmd_state_t *state)
 {
@@ -2166,6 +2230,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    // they observe svsim nets through their kernel signals, which svsim
    // keeps current from the time the observer attaches.
    vlog_svsim_set_run_fallback(!opt_get_int(OPT_ISLAND_FAST));
+
+   prepare_run_variant(state, top, state->cover);
 
    svsim_plan_t *access_plan = access_plan_new(top);
 

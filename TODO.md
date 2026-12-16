@@ -146,6 +146,7 @@ See GATE-LEVEL.md.
     SystemVerilog and Verilog instances only.
 
 - A port connected to a select of a member of a packed structure or union (`.din(s.f[7:0])`) is not dumped to the waveform by the fast engine (a note is printed once); the core engine dumps it, and the nets are dumped where they are declared.
+- Run variants of the lowered design (`--wave` with the static engine, `NVC_2STATE`, `--load`, `--access` given to `-r`): the first run with new options lowers the whole design the way the elaboration does and writes it, which costs about as much as the lowering it replaces and once more the load; `-e ... -r` in one command with such run options keeps nothing (the elaboration defers the lowering to the run).  The interactive commands (`-i`, `--do`) do not make variants.
 - `--sv-engine=core` with `--wave` still visits about eight nets for every one that changes: the compiled comb units are shared between regions and address the state through a slot map, so they cannot mark the nets they write, and the change groups of a step do not separate the dump-only nets.  The scan is a compare loop over one-word entries; a publish with no scan at all (measured with a recorded list of the nets that change) would be another 1.2-1.4x.  On very large designs `--sv-engine=fast` is faster with `--wave`.
 
 ## Mixed VHDL and SystemVerilog

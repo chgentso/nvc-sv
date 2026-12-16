@@ -4087,3 +4087,4 @@ record40        normal,2008
 issue1792       normal,2008
 svcore_cold1    shell
 svcore_cold2    shell
+elabvar1        shell

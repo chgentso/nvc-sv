@@ -3275,6 +3275,23 @@ Number of worker threads used for parallel lowering during elaboration
 Set to
 .Cm 0
 to disable persisting and loading lowered MIR with the elaborated design.
+.It Ev NVC_ELAB_MIR_VARIANTS
+The first run whose options need another lowering than the one kept by the
+elaboration (a waveform dump with the static SystemVerilog engine,
+.Ev NVC_2STATE ,
+.Fl \-load ,
+.Fl \-access )
+keeps its lowering in the work library as well, and later runs with the same
+options load it; up to four are kept for a design until it is elaborated
+again.
+Set to
+.Cm 0
+to lower the design again in every such run instead.
+With
+.Fl \-stats
+or
+.Fl \-verbose
+the run says when the lowering of the elaboration is not used and why.
 .It Ev NVC_DEBUG_STMTS
 Set to
 .Cm 1

@@ -63,6 +63,13 @@ fbuf_t *lib_fbuf_open(lib_t lib, const char *name,
 const char *lib_path(lib_t lib);
 void lib_realpath(lib_t lib, const char *name, char *buf, size_t buflen);
 bool lib_mir_path(lib_t lib, ident_t elab_ident, text_buf_t *tb);
+
+// The lowerings kept for runs with other options than the elaboration are
+// files named after the persisted MIR file with this suffix and a hash
+#define MIR_VARIANT_SUFFIX ".v"
+
+// Remove the oldest of them until at most KEEP are left
+void lib_remove_mir_variants(const char *mir_path, unsigned keep);
 void lib_destroy(lib_t lib);
 ident_t lib_name(lib_t lib);
 void lib_save(lib_t lib);
