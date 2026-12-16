@@ -1916,6 +1916,8 @@ struct _rt_svcore_mgr {
    bool                  trace;
    uint32_t              st_dump_only;   // Mats only a dump reads
    uint32_t              st_direct;      // Of those fed straight to the dump
+   uint32_t              st_mats;        // Materialised nets in all
+   uint32_t              st_outs;        // Region outputs in all
    uint32_t              st_skip[6];     // Dump-only nets left to the kernel, by cause
 };
 
@@ -4667,6 +4669,8 @@ void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd)
 
       for (uint32_t i = 0; i < d->hdr->n_mats; i++) {
          const core_desc_mat_t *dm = &(d->mats[i]);
+         mgr->st_mats++;
+         mgr->st_outs += (i == 0) ? d->hdr->n_outputs : 0;
          mgr->st_dump_only += (dm->flags & CORE_MAT_DUMP_ONLY) != 0;
          if (!(dm->flags & CORE_MAT_DUMP_ONLY))
             continue;
@@ -4677,10 +4681,6 @@ void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd)
          }
          else if (reg->mat_is_alias[i] || dm->slot == CORE_NO_SLOT) {
             mgr->st_skip[1]++;
-            continue;
-         }
-         else if (dm->nwords != 1) {
-            mgr->st_skip[2]++;
             continue;
          }
 
@@ -4701,7 +4701,10 @@ void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd)
          const bool ts = reg->two_state_mode
             || (dm->flags & CORE_MAT_TWO_STATE) != 0;
 
-         uint64_t init_a[1], init_b[1];
+         uint64_t sinit[8], *init_a = sinit, *init_b = sinit + 4;
+         if (dm->nwords > 4)
+            init_a = xmalloc_array(2 * dm->nwords, sizeof(uint64_t)),
+               init_b = init_a + dm->nwords;
          read_signal_to_ab(sig, reg->mat_sigs[i].offset, dm->width,
                            dm->nwords, ts, init_a, init_b);
 
@@ -4709,6 +4712,8 @@ void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd)
                                             dm->width, reg->state_a + dm->slot,
                                             ts ? NULL : reg->state_b + dm->slot,
                                             init_a, init_b);
+         if (init_a != sinit)
+            free(init_a);
          if (w == NULL) {
             mgr->st_skip[4]++;
             continue;
@@ -4728,6 +4733,22 @@ void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd)
          hash_put(mgr->direct_map, sig, ent);
          sig->shared.flags |= SIG_F_ISLAND | SIG_F_WDIRECT;
          mgr->st_direct++;
+      }
+   }
+
+   // An alias or constant is fed to the dump with the net it shares.  Count
+   // the ones whose net stays on the kernel path
+   for (unsigned r = 0; r < mgr->regions.count; r++) {
+      core_rt_region_t *reg = mgr->regions.items[r];
+      for (uint32_t i = 0; i < reg->d.hdr->n_mats; i++) {
+         const core_desc_mat_t *dm = &(reg->d.mats[i]);
+         if ((dm->flags & CORE_MAT_DUMP_ONLY)
+             && !(dm->flags & (CORE_MAT_WRITABLE | CORE_MAT_IS_MEM
+                               | CORE_MAT_SCALARISED))
+             && reg->mat_is_alias[i] && dm->slot != CORE_NO_SLOT
+             && (mgr->direct_map == NULL
+                 || hash_get(mgr->direct_map, reg->mat_sigs[i].sig) == NULL))
+            mgr->st_skip[2]++;
       }
    }
 
@@ -7312,9 +7333,10 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
           c2, c4, cb, cskip, l2, l4, lb, f2, f4, fb, funchg, fskip,
           m2, m4, mb, mwc, mskip, arst, act, nba, pub);
    if (mgr->st_dump_only > 0)
-      printf("SVCORE-RT: wave direct nets=%u of %u dump-only (kernel path: "
-             "mem/writable=%u alias/const=%u wide=%u input/shared=%u "
-             "refused=%u)\n", mgr->st_direct, mgr->st_dump_only,
+      printf("SVCORE-RT: wave direct nets=%u of %u dump-only of %u mats, %u outputs (kernel path: "
+             "mem/writable=%u alias/const=%u (of those on the kernel path %u) input/shared=%u "
+             "refused=%u)\n", mgr->st_direct, mgr->st_dump_only, mgr->st_mats,
+             mgr->st_outs,
              mgr->st_skip[0], mgr->st_skip[1], mgr->st_skip[2],
              mgr->st_skip[3], mgr->st_skip[4]);
 

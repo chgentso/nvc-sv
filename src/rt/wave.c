@@ -779,7 +779,11 @@ struct _wave_direct {
    bool            queued;
    bool            dead;     // Left the direct path
    unsigned        n;
-   fst_data_t     *data[];
+   struct {
+      fstHandle    handle;
+      bool         two;      // Two-state: B is ignored
+      const char  *map;      // Characters for the value bits
+   }               var[];    // The dump variables which show the net
 };
 
 static int direct_cmp(const void *x, const void *y)
@@ -822,13 +826,22 @@ static void direct_chars(char *buf, uint32_t width, uint64_t a, uint64_t b,
 static void direct_emit(wave_dumper_t *wd, wave_direct_t *d, const uint64_t *a,
                         const uint64_t *b)
 {
+   if (d->width == 1) {
+      // The common case: one character for every variable
+      const unsigned bit = (a[0] & 1) | (b != NULL ? (b[0] & 1) << 1 : 0);
+      for (unsigned k = 0; k < d->n; k++) {
+         const char c = d->var[k].map[d->var[k].two ? (bit & 1) : bit];
+         fstWriterEmitValueChange(wd->fst_ctx, d->var[k].handle, &c);
+      }
+      return;
+   }
+
    const char *prev_map = NULL;
    bool prev_two = false;
    char *buf = NULL;
    for (unsigned k = 0; k < d->n; k++) {
-      const fst_data_t *data = d->data[k];
-      const char *map = data->type->u.map;
-      const bool two = data->type->fn == fst_fmt_verilog_packed2;
+      const char *map = d->var[k].map;
+      const bool two = d->var[k].two;
       if (map != prev_map || two != prev_two) {
          buf = wave_scratch(wd, d->width + 1);
          if (d->nwords == 1)
@@ -846,7 +859,7 @@ static void direct_emit(wave_dumper_t *wd, wave_direct_t *d, const uint64_t *a,
          prev_map = map;
          prev_two = two;
       }
-      fstWriterEmitValueChange(wd->fst_ctx, data->handle[0], buf);
+      fstWriterEmitValueChange(wd->fst_ctx, d->var[k].handle, buf);
    }
 }
 
@@ -983,11 +996,13 @@ wave_direct_t *wave_direct_new(wave_dumper_t *wd, rt_signal_t *sig,
       n++;
    }
 
-   if (n == 0 || !direct_nexus_free(sig))
+   // No variable at all means the dump shows the net through another
+   // signal, nothing reads this one and the net is not written anywhere
+   if (!direct_nexus_free(sig))
       return NULL;
 
    const uint32_t nwords = (width + 63) / 64;
-   wave_direct_t *d = xcalloc(sizeof(wave_direct_t) + n * sizeof(fst_data_t *));
+   wave_direct_t *d = xcalloc(sizeof(wave_direct_t) + n * sizeof(d->var[0]));
    d->dumper = wd;
    d->a      = a;
    d->b      = b;
@@ -1000,8 +1015,12 @@ wave_direct_t *wave_direct_new(wave_dumper_t *wd, rt_signal_t *sig,
       d->last[w] = init_a[w];
       d->last[nwords + w] = init_b != NULL ? init_b[w] : 0;
    }
-   for (unsigned i = 0; i < n; i++)
-      d->data[i] = wd->direct_sorted[lo + i];
+   for (unsigned i = 0; i < n; i++) {
+      const fst_data_t *data = wd->direct_sorted[lo + i];
+      d->var[i].handle = data->handle[0];
+      d->var[i].two = data->type->fn == fst_fmt_verilog_packed2;
+      d->var[i].map = data->type->u.map;
+   }
 
    APUSH(wd->direct_all, d);
    return d;
@@ -1009,7 +1028,7 @@ wave_direct_t *wave_direct_new(wave_dumper_t *wd, rt_signal_t *sig,
 
 void wave_direct_queue(wave_direct_t *d)
 {
-   if (d->queued)
+   if (d->queued || d->n == 0)
       return;
 
    wave_dumper_t *wd = d->dumper;
