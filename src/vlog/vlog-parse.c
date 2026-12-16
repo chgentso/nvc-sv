@@ -3602,12 +3602,44 @@ static vlog_node_t p_instance_index(vlog_node_t mr)
       consume(tLSQUARE);
 
       vlog_node_t index = p_expression();
-      if (optional(tCOLON)) {
+      if (scan(tCOLON, tINDEXPOS, tINDEXNEG)) {
          // A slice of an array of instances
          vlog_node_t slice = vlog_new(V_DIMENSION);
          vlog_set_subkind(slice, V_DIM_UNPACKED);
-         vlog_set_left(slice, index);
-         vlog_set_right(slice, p_expression());
+
+         const token_t kind = peek();
+         consume(kind);
+
+         vlog_node_t other = p_expression();
+         if (kind == tCOLON) {
+            vlog_set_left(slice, index);
+            vlog_set_right(slice, other);
+         }
+         else {
+            // base +: width is [base + width - 1 : base] and base -: width
+            // is [base : base - width + 1], numbered like the usual
+            // descending array of instances
+            vlog_node_t one = vlog_new(V_NUMBER);
+            vlog_set_number(one, number_from_int(1));
+            vlog_set_loc(one, CURRENT_LOC);
+
+            vlog_node_t wm1 = vlog_new(V_BINARY);
+            vlog_set_subkind(wm1, V_BINARY_MINUS);
+            vlog_set_left(wm1, other);
+            vlog_set_right(wm1, one);
+            vlog_set_loc(wm1, CURRENT_LOC);
+
+            vlog_node_t end = vlog_new(V_BINARY);
+            vlog_set_subkind(end, kind == tINDEXPOS ? V_BINARY_PLUS
+                             : V_BINARY_MINUS);
+            vlog_set_left(end, index);
+            vlog_set_right(end, wm1);
+            vlog_set_loc(end, CURRENT_LOC);
+
+            vlog_set_left(slice, kind == tINDEXPOS ? end : index);
+            vlog_set_right(slice, kind == tINDEXPOS ? index : end);
+         }
+
          vlog_set_loc(slice, CURRENT_LOC);
          index = slice;
       }

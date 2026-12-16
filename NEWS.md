@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a slice of an array of instances can be an indexed part select (`arr[i*N +: N]`, `arr[k -: N]`) as well as a constant range.
 - SystemVerilog: a `bind` directive whose target module or interface is declared later in the file (`bind target_m checker_m chk (.v(val));` before `module target_m`) binds once the file has been read instead of reporting that the target cannot be found.
 - SystemVerilog: an unsized based literal with more digits than fit in 32 bits (`'h9000_0000_0000_0000_0000`, `'d123456789123456789123456789`) gets the width its digits need instead of being truncated to 32 bits with an "excess digits" warning (IEEE 1800 5.7.1).
 - SystemVerilog: `export "DPI-C"` and a declaration of type `process` are accepted at compilation-unit scope.
