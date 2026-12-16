@@ -32105,8 +32105,15 @@ static vlog_node_t p_udp_declaration(void)
       } while (not_at_token(tTABLE, tINITIAL));
 
       const int nports = vlog_ports(udp);
-      for (int i = 0; i < nports; i++)
-         vlog_symtab_lookup(symtab, vlog_port(udp, i));
+      for (int i = 0; i < nports; i++) {
+         vlog_node_t p = vlog_port(udp, i);
+         vlog_symtab_lookup(symtab, p);
+
+         // A reg declaration alone does not declare the output port
+         if (vlog_has_ref(p) && vlog_kind(vlog_ref(p)) != V_PORT_DECL)
+            error_at(vlog_loc(p), "port %pQ of a primitive is not declared "
+                     "as an %s", vlog_ident(p), i == 0 ? "output" : "input");
+      }
    }
    else
       udp = p_udp_ansi_declaration(&has_reg);
