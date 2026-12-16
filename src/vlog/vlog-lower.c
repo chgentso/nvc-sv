@@ -24767,7 +24767,8 @@ static mir_value_t vlog_lower_array_arg(vlog_gen_t *g, vlog_node_t port,
    mir_value_t ncount = mir_const(g->mu, t_offset, count);
 
    const mir_class_t eclass = mir_get_class(g->mu, eti->type);
-   if (eclass != MIR_TYPE_VEC2 && eclass != MIR_TYPE_VEC4)
+   if (eclass != MIR_TYPE_VEC2 && eclass != MIR_TYPE_VEC4
+       && eclass != MIR_TYPE_REAL)
       fatal_at(vlog_loc(port), "sorry, unpacked array arguments with this "
                "element type are not supported");
 
@@ -24802,6 +24803,15 @@ static mir_value_t vlog_lower_array_arg(vlog_gen_t *g, vlog_node_t port,
 
    if (dir == V_PORT_OUTPUT) {
       mir_build_set(g->mu, tmp, vlog_lower_default_value(g, eti), ncount);
+      return base;
+   }
+
+   if (vlog_kind(actual) == V_PATTERN_EXPR && eclass == MIR_TYPE_REAL) {
+      mir_value_t src = vlog_real_array_pattern(g, actual, dims, ndims, eti);
+      mir_build_copy(g->mu, base,
+                     mir_build_array_ref(g->mu, src,
+                                         mir_const(g->mu, t_offset, 0)),
+                     ncount);
       return base;
    }
 
@@ -24859,6 +24869,15 @@ static mir_value_t vlog_lower_array_arg(vlog_gen_t *g, vlog_node_t port,
       vlog_select_t sel = vlog_lower_select(g, actual);
       if (mir_points_to_vector(g->mu, sel.obj))
          vlog_copy_array_elements(g, base, sel.obj, eti->type, count);
+      else if (eclass == MIR_TYPE_REAL) {
+         // The elements of a real array are held one per element
+         mir_value_t src = mir_is_signal(g->mu, sel.obj)
+            ? mir_build_resolved(g->mu, sel.obj) : sel.obj;
+         if (!mir_is(g->mu, src, MIR_TYPE_POINTER))
+            fatal_at(vlog_loc(actual), "sorry, this value cannot be passed "
+                     "to an unpacked array argument");
+         vlog_copy_array_elements(g, base, src, eti->type, count);
+      }
       else {
          mir_type_t t_flat = vlog_vec_type_for(
             g->mu, eti->type, count * eti->size, false);
@@ -24910,6 +24929,18 @@ static void vlog_store_array_arg(vlog_gen_t *g, vlog_node_t target,
    if (mir_points_to_vector(g->mu, sel.obj)) {
       mir_type_t dst_elem = mir_get_pointer(g->mu, mir_get_type(g->mu, sel.obj));
       vlog_copy_array_elements(g, sel.obj, tmp, dst_elem, count);
+      return;
+   }
+
+   if (mir_get_class(g->mu, eti->type) == MIR_TYPE_REAL) {
+      // Each real is held as one element
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_value_t dst = mir_build_array_ref(g->mu, sel.obj, sel.dst_offset);
+      mir_value_t n = mir_const(g->mu, t_offset, count);
+      if (mir_is_signal(g->mu, sel.obj))
+         mir_build_deposit_signal(g->mu, dst, n, tmp);
+      else
+         mir_build_copy(g->mu, dst, tmp, n);
       return;
    }
 
