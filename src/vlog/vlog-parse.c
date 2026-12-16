@@ -288,6 +288,10 @@ static A(vlog_node_t) pending_disables = AINIT;
 static A(cov_toks_t) pending_binds = AINIT;
 static A(ident_t) pending_bind_scopes = AINIT;
 static ident_t bind_scope = NULL;   // Module a replayed bind directive is in
+static A(cov_toks_t) late_binds = AINIT;   // Target not declared yet
+static A(ident_t) late_bind_scopes = AINIT;
+static bool bind_final = false;   // Late binds are being replayed
+static bool bind_deferred = false;   // Replayed bind found no target yet
 static A(cov_toks_t) pending_units = AINIT;
 static A(bool)       pending_unit_owned = AINIT;   // Tokens not kept by a checker
 static vlog_node_t p_description(void);
@@ -1312,7 +1316,9 @@ static bool scan_type_declaration(void)
                return true;
          }
 
-         return (dt != NULL && is_data_type(dt) && peek_nth(2) != tDOT)
+         // A label can have the name of a type declared in an outer scope
+         return (dt != NULL && is_data_type(dt) && peek_nth(2) != tDOT
+                 && peek_nth(2) != tCOLON)
             || peek_nth(2) == tHASH;
       }
    default:
@@ -3101,6 +3107,18 @@ static vlog_node_t p_data_type(void)
                   && (vlog_flags(d) & VLOG_F_FORWARD))
             return specialise_scoped(d, true);
 
+         if (d != NULL && peek() == tHASH && peek_nth(2) == tLPAREN
+             && peek_nth(3) == tRPAREN
+             && ((vlog_kind(d) == V_CLASS_DECL
+                  && !(vlog_flags(d) & VLOG_F_GENERIC))
+                 || (vlog_kind(d) == V_TYPE_DECL
+                     && vlog_kind(vlog_type(d)) == V_CLASS_DECL))) {
+            // Empty parameter value assignment of a class without parameters
+            consume(tHASH);
+            consume(tLPAREN);
+            consume(tRPAREN);
+         }
+
          if (d != NULL && vlog_kind(d) == V_TYPE_DECL
              && (vlog_flags(d) & VLOG_F_NETTYPE))
             parse_error(&state.last_loc, "sorry, nets of a user-defined net "
@@ -3169,6 +3187,32 @@ static bool is_type_name(vlog_node_t d)
    return d != NULL && is_data_type(d);
 }
 
+static bool dims_precede_name(void)
+{
+   // After a name which is also a type: is "[" the start of the packed
+   // dimensions of the type, followed by a declared name, or the unpacked
+   // dimensions of the declared name?
+
+   int n = 2;
+   while (peek_nth(n) == tLSQUARE) {
+      int depth = 1;
+      for (n++; depth > 0 && n < TOKENQ_SIZE - 2; n++) {
+         const token_t tok = peek_nth(n);
+         if (tok == tLSQUARE)
+            depth++;
+         else if (tok == tRSQUARE)
+            depth--;
+         else if (tok == tEOF || tok == tSEMI)
+            return true;
+      }
+
+      if (depth > 0)
+         return true;   // Too long to tell
+   }
+
+   return peek_nth(n) == tID;
+}
+
 static vlog_node_t p_data_type_or_implicit(void)
 {
    // data_type | implicit_data_type
@@ -3183,7 +3227,8 @@ static vlog_node_t p_data_type_or_implicit(void)
    case tID:
       if (peek_nth(2) == tID || peek_nth(2) == tHASH || is_scoped_type_start()
           || (is_process_name() && peek_nth(2) == tSCOPE)
-          || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())))
+          || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())
+              && dims_precede_name()))
          return p_data_type();
       else
          return p_implicit_data_type();
@@ -3239,6 +3284,8 @@ static void p_net_port_type(vlog_net_kind_t *kind, vlog_node_t *dt)
       // var_data_type: a variable port
       *kind = V_NET_WIRE;
       *dt = p_data_type_or_implicit();
+      if (vlog_kind(*dt) == V_DATA_TYPE && vlog_subkind(*dt) == DT_IMPLICIT)
+         vlog_set_subkind(*dt, DT_LOGIC);   // Implicit type of a var is logic
       return;
    }
 
@@ -3458,12 +3505,36 @@ typedef struct {
 
 static bool modport_expr_pred(vlog_node_t v, void *ctx)
 {
-   return vlog_kind(v) == V_REF;
+   return vlog_kind(v) == V_REF || vlog_kind(v) == V_HIER_REF
+      || vlog_kind(v) == V_MOD_REF;
 }
 
 static vlog_node_t modport_expr_cb(vlog_node_t v, void *ctx)
 {
    const modport_expr_t *me = ctx;
+
+   if (vlog_kind(v) == V_MOD_REF && !vlog_has_value(v)) {
+      // A nested instance of the interface is named through the instance
+      // the modport belongs to
+      const int nstmts = vlog_stmts(me->iface);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t list = vlog_stmt(me->iface, i);
+         if (vlog_kind(list) != V_INST_LIST)
+            continue;
+
+         const int ninst = vlog_stmts(list);
+         for (int j = 0; j < ninst; j++) {
+            vlog_node_t d = vlog_stmt(list, j);
+            if (vlog_kind(d) == V_MOD_INST && vlog_has_ident(d)
+                && vlog_ident(d) == vlog_ident(v)) {
+               vlog_set_value(v, me->prefix);
+               return v;
+            }
+         }
+      }
+
+      return v;
+   }
 
    if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
       return v;
@@ -3584,12 +3655,44 @@ static vlog_node_t p_instance_index(vlog_node_t mr)
       consume(tLSQUARE);
 
       vlog_node_t index = p_expression();
-      if (optional(tCOLON)) {
+      if (scan(tCOLON, tINDEXPOS, tINDEXNEG)) {
          // A slice of an array of instances
          vlog_node_t slice = vlog_new(V_DIMENSION);
          vlog_set_subkind(slice, V_DIM_UNPACKED);
-         vlog_set_left(slice, index);
-         vlog_set_right(slice, p_expression());
+
+         const token_t kind = peek();
+         consume(kind);
+
+         vlog_node_t other = p_expression();
+         if (kind == tCOLON) {
+            vlog_set_left(slice, index);
+            vlog_set_right(slice, other);
+         }
+         else {
+            // base +: width is [base + width - 1 : base] and base -: width
+            // is [base : base - width + 1], numbered like the usual
+            // descending array of instances
+            vlog_node_t one = vlog_new(V_NUMBER);
+            vlog_set_number(one, number_from_int(1));
+            vlog_set_loc(one, CURRENT_LOC);
+
+            vlog_node_t wm1 = vlog_new(V_BINARY);
+            vlog_set_subkind(wm1, V_BINARY_MINUS);
+            vlog_set_left(wm1, other);
+            vlog_set_right(wm1, one);
+            vlog_set_loc(wm1, CURRENT_LOC);
+
+            vlog_node_t end = vlog_new(V_BINARY);
+            vlog_set_subkind(end, kind == tINDEXPOS ? V_BINARY_PLUS
+                             : V_BINARY_MINUS);
+            vlog_set_left(end, index);
+            vlog_set_right(end, wm1);
+            vlog_set_loc(end, CURRENT_LOC);
+
+            vlog_set_left(slice, kind == tINDEXPOS ? end : index);
+            vlog_set_right(slice, kind == tINDEXPOS ? index : end);
+         }
+
          vlog_set_loc(slice, CURRENT_LOC);
          index = slice;
       }
@@ -4305,7 +4408,11 @@ static vlog_node_t p_select(ident_t id)
    select_scope = NULL;
 
    vlog_node_t prefix;
-   if (id == NULL && peek() == tSUPER) {
+   if (id == NULL && (peek() == tSUPER || (peek() == tTHIS
+                                            && peek_nth(2) == tDOT
+                                            && peek_nth(3) == tSUPER))) {
+      if (optional(tTHIS))
+         consume(tDOT);   // this.super is the same as super
       consume(tSUPER);
       prefix = vlog_new(V_THIS);
       vlog_set_flags(prefix, VLOG_F_STATIC);   // Non-virtual calls
@@ -6649,6 +6756,16 @@ static vlog_node_t p_scope_prefix(void)
          const bool was_unit = qualify_unit;
          qualify_unit = false;
          vlog_node_t d = declared;
+         if (d != NULL && (vlog_kind(d) == V_FUNC_DECL
+                           || vlog_kind(d) == V_TASK_DECL)) {
+            // A method of the enclosing class does not hide the name of a
+            // class or package used as a scope prefix
+            vlog_node_t u = vlog_symtab_query_unit(symtab, id);
+            if (u != NULL)
+               d = declared = u;
+            else
+               d = NULL;
+         }
          if (d != NULL && vlog_kind(d) == V_TYPE_DECL)
             d = vlog_get_type(d);
 
@@ -10328,7 +10445,9 @@ static vlog_node_t p_sva_case(void)
 
    consume(tENDCASE);
 
-   if (head == NULL) {
+   if (head == NULL && deflt != NULL)
+      return deflt;   // Only a default item: the selector does not matter
+   else if (head == NULL) {
       error_at(&state.last_loc, "property case must have at least one item");
       return sva_number(1, &state.last_loc);
    }
@@ -10577,6 +10696,26 @@ static vlog_node_t p_cond_predicate(void)
    return v;
 }
 
+static bool p_opt_scope_qualifier(void)
+{
+   // [ $unit :: | { package_identifier :: | class_identifier :: } ]
+   //
+   // Sets up qualify_unit or qualify_scope for the select which follows
+
+   if (is_unit_scope()) {
+      consume(tSYSTASK);
+      consume(tSCOPE);
+      qualify_unit = true;
+      return true;
+   }
+   else if (peek() == tID && (peek_nth(2) == tSCOPE || is_specialised_scope())) {
+      qualify_scope = p_scope_prefix();
+      return true;
+   }
+   else
+      return false;
+}
+
 static vlog_node_t p_event_control(void)
 {
    // @ hierarchical_event_identifier | @ ( event_expression )
@@ -10588,11 +10727,15 @@ static vlog_node_t p_event_control(void)
 
    vlog_node_t v = vlog_new(V_EVENT_CONTROL);
 
-   switch (one_of(tLPAREN, tTIMES, tPARENSTAR, tID)) {
+   const bool scoped = p_opt_scope_qualifier();
+
+   switch (scoped ? tID : one_of(tLPAREN, tTIMES, tPARENSTAR, tATTRBEGIN,
+                                 tID)) {
    case tID:
       {
          vlog_node_t event = vlog_new(V_EVENT);
-         vlog_node_t decl = vlog_symtab_query(symtab, state.last_lval.ident);
+         const ident_t id = scoped ? p_identifier() : state.last_lval.ident;
+         vlog_node_t decl = scoped ? NULL : vlog_symtab_query(symtab, id);
          if (sva_is_decl(decl) && vlog_subkind(decl) == V_SVA_SEQUENCE
              && peek() != tDOT) {
             vlog_set_subkind(event, V_EVENT_POSEDGE);
@@ -10600,7 +10743,7 @@ static vlog_node_t p_event_control(void)
          }
          else {
             vlog_set_subkind(event, V_EVENT_LEVEL);
-            vlog_set_value(event, p_select(state.last_lval.ident));
+            vlog_set_value(event, p_select(id));
          }
          vlog_set_loc(event, CURRENT_LOC);
          vlog_add_param(v, event);
@@ -10613,6 +10756,9 @@ static vlog_node_t p_event_control(void)
          p_event_expression(v);
          consume(tRPAREN);
       }
+      break;
+   case tATTRBEGIN:
+      consume(tRPAREN);   // "(*" and ")" separated by a newline
       break;
    case tTIMES:
    case tPARENSTAR:
@@ -10632,8 +10778,19 @@ static vlog_node_t p_delay_value(void)
    switch (peek()) {
    case tREAL:
       return p_real_number();
+   case tSYSTASK:
+      if (is_unit_scope()) {
+         p_opt_scope_qualifier();
+         return p_select(p_identifier());
+      }
+      return p_unsigned_number();
    case tID:
       {
+         if (peek_nth(2) == tSCOPE || is_specialised_scope()) {
+            p_opt_scope_qualifier();
+            return p_select(p_identifier());   // Name in a package or class
+         }
+
          if (peek_nth(2) == tDOT)
             return p_select(p_identifier());   // Member of a class or struct
 
@@ -12876,8 +13033,7 @@ static vlog_node_t p_event_trigger(void)
    }
 
    vlog_node_t v = vlog_new(V_EVENT_TRIGGER);
-   if (peek() == tID && (peek_nth(2) == tSCOPE || is_specialised_scope()))
-      qualify_scope = p_scope_prefix();
+   p_opt_scope_qualifier();
    vlog_node_t target = (peek() == tTHIS || peek() == tSUPER)
       ? p_select(NULL) : p_select(p_identifier());
    if (vlog_kind(target) == V_REF)
@@ -15770,15 +15926,34 @@ static void p_list_of_variable_decl_assignments(vlog_node_t parent,
    } while (optional(tCOMMA));
 }
 
+typedef struct {
+   vlog_node_t found;
+   vlog_node_t inner[8];   // Iterators declared inside the initial value
+   int         ninner;
+} static_init_locals_t;
+
 static void static_init_local_cb(vlog_node_t v, void *ctx)
 {
+   static_init_locals_t *sl = ctx;
+
+   if (vlog_kind(v) == V_LOCAL_DECL) {
+      if (sl->ninner < ARRAY_LEN(sl->inner))
+         sl->inner[sl->ninner++] = v;
+      return;
+   }
+
    if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
       return;
 
    switch (vlog_kind(vlog_ref(v))) {
-   case V_TF_PORT_DECL:
    case V_LOCAL_DECL:
-      *(vlog_node_t *)ctx = v;
+      for (int i = 0; i < sl->ninner; i++) {
+         if (sl->inner[i] == vlog_ref(v))
+            return;   // Declared by a with clause within the initial value
+      }
+      // Fall-through
+   case V_TF_PORT_DECL:
+      sl->found = v;
       break;
    default:
       break;
@@ -15849,9 +16024,10 @@ static void p_static_local_decls(vlog_node_t parent, vlog_node_t home,
          diag_emit(dg);
       }
 
-      vlog_node_t local = NULL;
+      static_init_locals_t sl = { .found = NULL, .ninner = 0 };
       if (vlog_has_value(d))
-         vlog_visit(vlog_value(d), static_init_local_cb, &local);
+         vlog_visit(vlog_value(d), static_init_local_cb, &sl);
+      vlog_node_t local = sl.found;
 
       if (local != NULL && vlog_kind(vlog_ref(local)) == V_TF_PORT_DECL
           && !proc_automatic) {
@@ -16671,7 +16847,8 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
    }
    else if (peek() != tID || peek_nth(2) == tID || peek_nth(2) == tHASH
             || is_scoped_type_start()
-            || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())))
+            || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())
+              && dims_precede_name()))
       *dt = p_data_type_or_implicit();
    else if (*dt == NULL)
       *dt = p_implicit_data_type();
@@ -17340,6 +17517,9 @@ static vlog_node_t p_function_data_type_or_implicit(void)
          if (dt != NULL && vlog_kind(dt) == V_CLASS_DECL
              && (vlog_flags(dt) & VLOG_F_GENERIC))
             return p_data_type();
+         else if (dt != NULL && is_data_type(dt)
+                  && (peek_nth(2) == tSEMI || peek_nth(2) == tLPAREN))
+            return p_implicit_data_type();   // Name of the function
          else if (dt != NULL && is_data_type(dt)) {
             if (peek_nth(2) == tLSQUARE)
                return p_data_type();
@@ -17572,7 +17752,8 @@ static void p_list_of_param_assignments(vlog_node_t parent,
       vlog_node_t v = p_param_assignment(datatype, kind);
       vlog_symtab_put(symtab, v);
       vlog_add_decl(parent, v);
-   } while (peek_nth(2) == tID && optional(tCOMMA));
+   } while (peek_nth(2) == tID && peek_nth(3) != tID && peek_nth(3) != tSCOPE
+            && peek_nth(3) != tHASH && optional(tCOMMA));
 }
 
 static void p_type_assignments(vlog_node_t parent, bool is_param)
@@ -28501,6 +28682,9 @@ static bool scan_module_instantiation(vlog_node_t ref)
       if (vlog_kind(ref) == V_TYPE_DECL && generic_classes != NULL
           && hash_get(generic_classes, ref))
          return false;
+      if (vlog_kind(ref) == V_CLASS_DECL && peek_nth(3) == tLPAREN
+          && peek_nth(4) == tRPAREN)
+         return false;   // Empty parameter value assignment of a class
       return true;
    }
 
@@ -29339,7 +29523,9 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
 
    // A data type name or package scope can follow the direction of the
    // previous port without a direction of its own
-   if (peek() != tID || peek_nth(2) == tID || peek_nth(2) == tSCOPE)
+   if (peek() != tID || peek_nth(2) == tID || peek_nth(2) == tSCOPE
+       || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())
+           && dims_precede_name()))
       p_net_port_header(kind, dt);
    else if (*dt == NULL)
       *dt = implicit_type();
@@ -29397,10 +29583,16 @@ static void p_list_of_port_declarations(vlog_node_t mod)
       v_port_kind_t kind = V_PORT_INPUT;
       vlog_node_t dt = NULL;
       ident_t iface = NULL;
+      bool first_port = true;
       pending_attrs.count = 0;
       do {
          const int first = vlog_decls(mod);
          optional_attributes();
+         if (first_port && scan(tSUPPLY0, tSUPPLY1, tTRI, tTRIAND, tTRIOR,
+                                tTRIREG, tTRI0, tTRI1, tUWIRE, tWIRE, tWAND,
+                                tWOR))
+            kind = V_PORT_INOUT;   // Direction omitted on the first port
+         first_port = false;
          p_ansi_port_declaration(mod, &kind, &dt, &iface);
 
          if (pending_attrs.count > 0) {
@@ -29632,6 +29824,7 @@ static bool is_modport_lvalue(vlog_node_t v)
    switch (vlog_kind(v)) {
    case V_REF:
    case V_MEMBER_REF:
+   case V_HIER_REF:   // A member of a nested interface instance
       return true;
    case V_BIT_SELECT:
    case V_PART_SELECT:
@@ -30929,7 +31122,8 @@ static void expand_port_exprs(vlog_node_t mod, unsigned first)
       vlog_add_decl(mod, decl);
       vlog_set_ref(port, decl);
 
-      vlog_node_t other = vlog_symtab_query(symtab, name);
+      // Only a declaration in the module clashes, not one outside it
+      vlog_node_t other = vlog_symtab_query_local(symtab, name);
       if (other != NULL && vlog_kind(other) != V_MODULE) {
          diag_t *d = diag_new(DIAG_ERROR, loc);
          diag_printf(d, "sorry, port %pQ with the name of a declaration "
@@ -31245,6 +31439,9 @@ static void p_list_of_udp_port_identifiers(vlog_node_t udp, v_port_kind_t kind)
    } while (peek_nth(2) == tID && optional(tCOMMA));
 }
 
+// Initial value given with the output declaration of a sequential UDP
+static vlog_node_t udp_port_init = NULL;
+
 static void p_udp_output_declaration(vlog_node_t udp, bool *has_reg)
 {
    // { attribute_instance } output port_identifier
@@ -31275,6 +31472,18 @@ static void p_udp_output_declaration(vlog_node_t udp, bool *has_reg)
 
    vlog_add_decl(udp, v);
    vlog_symtab_put(symtab, v);
+
+   if (isreg && optional(tEQ)) {
+      vlog_node_t ref = vlog_new(V_REF);
+      vlog_set_ident(ref, id);
+      vlog_set_loc(ref, &state.last_loc);
+      vlog_set_ref(ref, v);
+
+      udp_port_init = vlog_new(V_BASSIGN);
+      vlog_set_target(udp_port_init, ref);
+      vlog_set_value(udp_port_init, p_integral_number());
+      vlog_set_loc(udp_port_init, CURRENT_LOC);
+   }
 }
 
 static void p_udp_input_declaration(vlog_node_t udp)
@@ -31640,6 +31849,10 @@ static vlog_node_t p_sequential_body(void)
 
    if (peek() == tINITIAL)
       vlog_add_stmt(v, p_udp_initial_statement());
+   else if (udp_port_init != NULL)
+      vlog_add_stmt(v, udp_port_init);
+
+   udp_port_init = NULL;
 
    consume(tTABLE);
 
@@ -32211,6 +32424,8 @@ static bool at_namespace_item(void)
       return peek_nth(2) == tCLASS;
    case tCONSTRAINT:
       return true;
+   case tEXPORT:
+      return peek_nth(2) == tSTRING;   // DPI export
    case tCLASS:    case tVIRTUAL:  case tTYPEDEF:   case tNETTYPE:   case tIMPORT:
    case tPARAMETER: case tLOCALPARAM: case tFUNCTION: case tTASK:
    case tSTATIC:   case tAUTOMATIC: case tCONST:    case tVAR:
@@ -32228,7 +32443,8 @@ static bool at_namespace_item(void)
          vlog_node_t d = peek_reference();
          if (d == NULL && (peek_nth(2) == tID || peek_nth(2) == tHASH)) {
             const ident_t id = peek_ident_nth(1);
-            return id == ident_new("semaphore") || id == ident_new("mailbox");
+            return id == ident_new("semaphore") || id == ident_new("mailbox")
+               || id == ident_new("process");
          }
 
          return d != NULL && is_data_type(d);
@@ -32659,6 +32875,14 @@ static vlog_node_t p_bind_directive(void)
          vlog_set_loc(sel, &loc);
          vlog_add_param(v, sel);
       } while (optional(tCOMMA));
+   }
+
+   if (entity == NULL && (mod == NULL || vlog_kind(mod) != V_MODULE)
+       && !bind_final && replay_class != NULL) {
+      // The target may be declared later in the file
+      bind_deferred = true;
+      drop_tokens_until(&state, tSEMI);
+      return NULL;
    }
 
    if (entity == NULL && (mod == NULL || vlog_kind(mod) != V_MODULE)) {
@@ -33131,6 +33355,13 @@ static vlog_node_t end_of_file(void)
       free_token_texts(pending_binds.items[i].t, pending_binds.items[i].n);
       free((tokenq_t *)pending_binds.items[i].t);
    }
+   for (int i = 0; i < late_binds.count; i++) {
+      free_token_texts(late_binds.items[i].t, late_binds.items[i].n);
+      free((tokenq_t *)late_binds.items[i].t);
+   }
+   ACLEAR(late_binds);
+   ACLEAR(late_bind_scopes);
+   bind_final = false;
    ACLEAR(pending_units);
    ACLEAR(pending_unit_owned);
    ACLEAR(pending_binds);
@@ -33145,6 +33376,24 @@ static vlog_node_t end_of_file(void)
    return NULL;
 }
 
+static bool release_late_binds(void)
+{
+   // The targets of these are declared by now if at all
+
+   if (late_binds.count == 0)
+      return false;
+
+   for (int i = 0; i < late_binds.count; i++) {
+      APUSH(pending_binds, late_binds.items[i]);
+      APUSH(pending_bind_scopes, late_bind_scopes.items[i]);
+   }
+
+   ACLEAR(late_binds);
+   ACLEAR(late_bind_scopes);
+   bind_final = true;
+   return true;
+}
+
 static vlog_node_t p_source_text(void)
 {
    // [ timeunits_declaration ] { description }
@@ -33154,7 +33403,26 @@ static vlog_node_t p_source_text(void)
    for (;;) {
       if (peek() == tEOF) {
          discard_global_arena();
+
+         if (release_late_binds())
+            return vlog_parse();
+
          return end_of_file();
+      }
+
+      if (replay_class == NULL && bind_scope == NULL && peek() == tID
+          && peek_ident_nth(1) == ident_new("bind") && peek_nth(2) == tID
+          && peek_nth(3) != tDOT && peek_nth(3) != tCOLON
+          && lookup_interface(peek_ident_nth(2)) == NULL
+          && lookup_vhdl_entity(peek_ident_nth(2)) == NULL) {
+         // The target may be declared later in the file
+         static const token_t stops[] = { tSEMI, tEOF };
+         cov_toks_t toks = cov_capture(stops, false);
+         consume(tSEMI);
+         APUSH(late_binds, toks);
+         APUSH(late_bind_scopes, NULL);
+         p_directive_list();
+         continue;
       }
 
       if (p_repeated_design_unit()) {
@@ -33259,9 +33527,18 @@ vlog_node_t vlog_parse(void)
       pending_bind_scopes.count--;
 
       make_new_arena();
+      bind_deferred = false;
       vlog_node_t b = bind_replay(toks, true);
-      free_token_texts(toks.t, toks.n);
-      free((tokenq_t *)toks.t);
+      if (bind_deferred) {
+         // Keep the tokens until the whole file has been read
+         APUSH(late_binds, toks);
+         APUSH(late_bind_scopes, bind_scope);
+         bind_deferred = false;
+      }
+      else {
+         free_token_texts(toks.t, toks.n);
+         free((tokenq_t *)toks.t);
+      }
       bind_scope = NULL;
       if (b != NULL)
          return b;
@@ -33288,8 +33565,11 @@ vlog_node_t vlog_parse(void)
 
    p_directive_list();
 
-   if (peek() == tEOF)
+   if (peek() == tEOF) {
+      if (release_late_binds())
+         return vlog_parse();
       return end_of_file();
+   }
 
    make_new_arena();
 

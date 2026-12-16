@@ -15,6 +15,26 @@ upstream releases up to 1.23.1.
 - SDF: an `INTERCONNECT`, `PORT` or `NETDELAY` delay is rounded to the time precision of the module of its load, as the delays of a module are.
 - SDF: a `$sdf_annotate` call after a delay or event control is still annotated at elaboration; a warning now says so instead of silently using the wrong delays.
 - SDF: the module instance argument of `$sdf_annotate` is looked up as a hierarchical name, so `$sdf_annotate("f.sdf", top)` inside module `top` (or naming an enclosing instance) annotates that instance instead of a nonexistent child of it.
+- SystemVerilog: `base#() v = new;` in a module is a variable declaration of the class, not an instance of a module (empty parameter value assignment).
+- SystemVerilog: an external port name (`module m (.T(x))`) may equal a name declared outside the module such as a typedef.
+- SystemVerilog: a parameter port list can continue with a typed parameter whose type is a typedef name (`parameter int P = 5, T typed_value = 1`).
+- SystemVerilog: a net or ANSI port can be named like a type and have unpacked dimensions (`wire T [1:0];`, `input T [1:0]`) while `T [1:0] x` is still a type with packed dimensions.
+- SystemVerilog: a function with an implicit return type can have the name of a type (`function U;`).
+- SystemVerilog: a statement label (`CHECK: assert (1);`) may have the name of a type declared in an outer scope.
+- SystemVerilog: a modport expression can name a member of a nested interface instance (`modport mp (output .w(inner.val))`); it was rejected as not a net or variable and then crashed with a write to a frozen arena.
+- SystemVerilog: a slice of an array of instances can be an indexed part select (`arr[i*N +: N]`, `arr[k -: N]`) as well as a constant range.
+- SystemVerilog: a `bind` directive whose target module or interface is declared later in the file (`bind target_m checker_m chk (.v(val));` before `module target_m`) binds once the file has been read instead of reporting that the target cannot be found.
+- SystemVerilog: an unsized based literal with more digits than fit in 32 bits (`'h9000_0000_0000_0000_0000`, `'d123456789123456789123456789`) gets the width its digits need instead of being truncated to 32 bits with an "excess digits" warning (IEEE 1800 5.7.1).
+- SystemVerilog: `export "DPI-C"` and a declaration of type `process` are accepted at compilation-unit scope.
+- SystemVerilog: the initial value of a static variable in a subroutine may use an array method with a `with` clause, the iterator is not an automatic variable of the subroutine.
+- SystemVerilog: `@ (*` and `)` separated by a newline is the implicit event control `@(*)`.
+- SystemVerilog: a property case statement with only a default item is accepted.
+- SystemVerilog: `name::f()` in a class with a method called `name` finds the class or package `name`, the method no longer hides it.
+- SystemVerilog: an empty parameter value assignment `#()` after the name of a class without parameters is accepted (`class d extends base#();`).
+- SystemVerilog: `this.super.m` is accepted as `super.m` (IEEE 1800 8.15).
+- SystemVerilog: an ANSI UDP header accepts the initial value of a sequential output, `primitive p (output reg o = 1'b0, input i)` (IEEE 1800 29.3).
+- SystemVerilog: the first ANSI port declared with a net type but no direction (`module m (wire [7:0] a, b)`) is an inout (IEEE 1800 23.2.2.3), and `output var b, c` with no data type is a `logic` variable instead of a net.
+- SystemVerilog: a package or `$unit` scoped name is accepted without parentheses in an event control (`@p::e`, `@$unit::e`), a delay (`#p::D`) and an event trigger (`-> $unit::e`), as the scoped form with parentheses was already.
 - SystemVerilog: `--sv-engine=core` with `--wave` publishes the nets of a step that ran with a tight compare against the values published last instead of walking each net through the generic publish path, which was the largest cost of a waveform on a core region: main-thread cycles of the run fall 1.51x on the ice40 PicoRV32 netlist, 1.36x on the ice40 NEORV32 netlist, 1.25x on C906 CoreMark, 1.15x on CV32E40P and 1.03x on VeeR-EH1 compared with 0.27.0.  The run without `--wave` is unchanged.
 - SystemVerilog: the fast engine dumps a port connected to a bit or part select of an element of an unpacked array (`a[i][j]`, `a[i][3:0]`), of an element of a multi-dimensional array (`m[i][j]`), of a slice of a packed multi-dimensional array (`p[i][3:0]`), or of an enumeration or packed structure port, as the core engine does; it printed a note and left the port out of the waveform.
 - Documentation: with `--wave` on very large designs `--sv-engine=fast` can be faster than the default; the manual says so.
