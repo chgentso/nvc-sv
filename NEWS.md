@@ -9,6 +9,7 @@ upstream releases up to 1.23.1.
 - SystemVerilog: the fast engine dumps a port connected to a bit or part select of an element of an unpacked array (`a[i][j]`, `a[i][3:0]`), of an element of a multi-dimensional array (`m[i][j]`), of a slice of a packed multi-dimensional array (`p[i][3:0]`), or of an enumeration or packed structure port, as the core engine does; it printed a note and left the port out of the waveform.
 - Documentation: with `--wave` on very large designs `--sv-engine=fast` can be faster than the default; the manual says so.
 - VHDL: a conversion function between record types whose fields are signals of array type (`put_signal` of a homogeneous array field) read the wrong data and corrupted the converted values (upstream nvc, issue #1792).
+- VHDL: names made visible by a `use` clause in the declarative part of an architecture or generate statement are visible in the block configuration that configures it.
 
 ## nvc-sv 0.27.0 - 2026-12-15
 - SystemVerilog: `--sv-engine=core` evaluates a case selector and its items at their own width and sign and extends them to the common width afterwards (IEEE 1800 12.5); a signed selector expression such as `s - 4'sb0001` with a one bit signed `s` was zero-extended in the operands and a match was missed.

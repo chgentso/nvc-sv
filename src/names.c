@@ -3607,7 +3607,9 @@ void insert_names_for_config(nametab_t *tab, tree_t unit)
    for (int i = 0; i < ndecls; i++) {
       tree_t d = tree_decl(unit, i);
       const tree_kind_t kind = tree_kind(d);
-      if (kind == T_COMPONENT || kind == T_CONST_DECL
+      if (kind == T_USE)
+         insert_names_from_use(tab, d);
+      else if (kind == T_COMPONENT || kind == T_CONST_DECL
           || kind == T_SIGNAL_DECL || kind == T_ALIAS
           || kind == T_TYPE_DECL || kind == T_SUBTYPE_DECL
           || kind == T_FUNC_DECL || kind == T_FUNC_BODY)
