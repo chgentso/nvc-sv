@@ -4146,3 +4146,4 @@ vlog_inst_array_unpacked verilog
 vlog_block_name_qual verilog
 vlog_rangechk1  shell,verilog
 vlog_wideconst1 shell,verilog
+vlog_genrepeat1 shell,verilog

@@ -9860,16 +9860,36 @@ static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
    else
       ctx->stats->for_copy++;
 
+   // It is an error if the genvar takes a value twice (1800-2017 section
+   // 27.4) which would otherwise be an endless loop
+   hset_t *seen = hset_new(64);
+
    while (jit_call_thunk2(ctx->jit, test, context,
                           elab_verilog_for_generate_test_cb, NULL)) {
       int32_t index;
       jit_call_thunk2(ctx->jit, get_var, context,
                       elab_verilog_for_generate_index_cb, &index);
 
+      const void *key = (void *)((uintptr_t)(uint32_t)index + 1);
+      if (hset_contains(seen, key)) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(vlog_value(v)));
+         diag_printf(d, "genvar %pQ takes the value %d more than once in "
+                     "this loop generate construct", vlog_ident(genvar),
+                     index);
+         diag_hint(d, NULL, "the loop would not terminate (IEEE 1800-2017 "
+                   "section 27.4)");
+         diag_emit(d);
+         break;
+      }
+
+      hset_insert(seen, key);
+
       elab_verilog_gen_block(s0, genvar, index, shared, ctx);
 
       jit_call_thunk2(ctx->jit, step, context, NULL, NULL);
    }
+
+   hset_free(seen);
 
    mir_unit_free(get_var);
    mir_unit_free(init);
