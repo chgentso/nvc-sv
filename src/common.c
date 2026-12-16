@@ -931,12 +931,26 @@ tree_t add_param(tree_t call, tree_t value, param_kind_t kind, tree_t name)
    return p;
 }
 
+static bool has_index_constraint(type_t type)
+{
+   for (; type_kind(type) == T_SUBTYPE; type = type_base(type)) {
+      if (type_has_constraint(type))
+         return tree_subkind(type_constraint(type)) == C_INDEX;
+   }
+
+   return false;
+}
+
 type_t array_aggregate_type(type_t array, int from_dim)
 {
    if (type_is_none(array))
       return type_new(T_NONE);
 
-   if (type_is_unconstrained(array)) {
+   // A subtype with an index constraint is still unconstrained if its
+   // element subtype is (LRM 08 section 5.3.2.2) but has index ranges
+   if (type_is_unconstrained(array) && !has_index_constraint(array)) {
+      array = type_base_recur(array);
+
       const int nindex = type_indexes(array);
       assert(from_dim < nindex);
 
