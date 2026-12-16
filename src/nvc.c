@@ -95,6 +95,17 @@ typedef struct {
    unsigned         scan_errors;
 } cmd_state_t;
 
+static void fatal_not_elaborated(cmd_state_t *state)
+{
+   diag_t *d = diag_new(DIAG_FATAL, NULL);
+   diag_printf(d, "%s not elaborated", istr(state->top_level));
+   diag_hint(d, NULL, "elaborate it first with $bold$%s -e <top>$$, or "
+             "analyse, elaborate and run in one command with "
+             "$bold$%s -a <file> -e <top> -r$$", PACKAGE, PACKAGE);
+   diag_emit(d);
+   fatal_exit(EXIT_FAILURE);
+}
+
 const char copy_string[] =
    "Copyright (C) 2011-2026  Nick Gasson\n"
    "This program comes with ABSOLUTELY NO WARRANTY. This is free software, "
@@ -2082,7 +2093,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    const unit_meta_t *meta = NULL;
    object_t *obj = lib_get_generic(state->work, ename, &meta);
    if (obj == NULL)
-      fatal("%s not elaborated", istr(state->top_level));
+      fatal_not_elaborated(state);
 
    tree_t top = tree_from_object(obj);
    assert(top != NULL);
@@ -2752,7 +2763,7 @@ static int netlist_cmd(int argc, char **argv, cmd_state_t *state)
    ident_t ename = ident_prefix(state->top_level, well_known(W_ELAB), '.');
    object_t *obj = lib_get_generic(state->work, ename, NULL);
    if (obj == NULL)
-      fatal("%s not elaborated", istr(state->top_level));
+      fatal_not_elaborated(state);
 
    tree_t top = tree_from_object(obj);
    assert(top != NULL);
@@ -2830,7 +2841,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
       ident_t ename = ident_prefix(state->top_level, well_known(W_ELAB), '.');
       top = lib_get(state->work, ename);
       if (top == NULL)
-         fatal("%s not elaborated", istr(state->top_level));
+         fatal_not_elaborated(state);
    }
 
    access_imply_full("--do");
@@ -2928,7 +2939,7 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
       ident_t ename = ident_prefix(state->top_level, well_known(W_ELAB), '.');
       top = lib_get(state->work, ename);
       if (top == NULL)
-         fatal("%s not elaborated", istr(state->top_level));
+         fatal_not_elaborated(state);
    }
 
    access_imply_full("-i");
@@ -3963,8 +3974,20 @@ static int process_command(int argc, char **argv, cmd_state_t *state)
    case 'Z':
       return scan_files_cmd(argc, argv, state);
    default:
-      fatal("missing command, try $bold$%s --help$$ for usage", PACKAGE);
-      return EXIT_FAILURE;
+      {
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_printf(d, "missing command, try $bold$%s --help$$ for usage",
+                     PACKAGE);
+
+         file_info_t info;
+         if (argc > 0 && get_file_info(argv[0], &info)
+             && info.type == FILE_REGULAR)
+            diag_hint(d, NULL, "to analyse, elaborate and run a file use "
+                      "$bold$%s -a %s -e <top> -r$$", PACKAGE, argv[0]);
+
+         diag_emit(d);
+         fatal_exit(EXIT_FAILURE);
+      }
    }
 }
 

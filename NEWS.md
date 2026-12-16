@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- `nvc-sv hello.vhd` (a file without a command) and `-r` of a unit that is not elaborated now say what to type instead of only "missing command" and "not elaborated".
 - A `` `include `` of a file that is not found in the include directories is also searched in `<prefix>/share/nvc-sv/uvm-src` of a binary package, so `nvc-sv -a tb.sv -e top -r +UVM_TESTNAME=test` finds `uvm_macros.svh` without `-I`.
 - The warning "found plusargs on command line but no VHPI plugin was loaded" is no longer printed for a design that contains SystemVerilog, which reads plusargs itself (every UVM run printed it).
 - `nvc-sv --install osvvm` from a binary package puts the Tcllib shipped in `share/nvc-sv/tcllib` on `TCLLIBPATH` (it stopped with "OSVVM requires the Tcllib fileutil package" on a machine without Tcllib), and says clearly when `git` or `tclsh` is missing.  `--install` of OSVVM needs `git` and `tclsh`.

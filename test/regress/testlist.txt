@@ -4090,3 +4090,4 @@ svamulticlk1    shell
 install1        shell
 uvmsrc1         shell
 plusargs9       shell
+cmdhint1        shell
