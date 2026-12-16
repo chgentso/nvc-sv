@@ -146,6 +146,11 @@ static const char *type_mask_str(type_mask_t tm)
    case TM_REAL: return "real";
    case TM_CLASS: return "class";
    case TM(DT_PROCESS) | TM_CLASS: return "process";
+   case TM(DT_CHANDLE) | TM_CLASS: return "chandle";
+   case TM(DT_EVENT) | TM_CLASS: return "event";
+   case TM(DT_VIRTUAL) | TM_CLASS: return "virtual interface";
+   case TM(DT_MAILBOX) | TM_CLASS: return "mailbox";
+   case TM(DT_SEMAPHORE) | TM_CLASS: return "semaphore";
    case TM_STRUCT: return "struct";
    case TM_UNION: return "union";
    case TM_ENUM: return "enum";
@@ -2178,6 +2183,10 @@ static void vlog_check_var_decl(vlog_node_t v)
 
    if (vlog_has_value(v)) {
       const type_mask_t rmask = vlog_check_expr(vlog_value(v));
+      // The initial value is assigned as by an assignment (10.5)
+      if (vlog_kind(v) == V_VAR_DECL && vlog_ranges(v) == 0
+          && vlog_kind(vlog_type(v)) == V_DATA_TYPE)
+         vlog_check_same_type(v, get_type_mask(v), vlog_value(v), rmask);
       vlog_check_enum_value(v, vlog_value(v));
       vlog_check_unpacked_scalar_assign(v, vlog_value(v), rmask);
       vlog_check_pattern_target(v, vlog_value(v));

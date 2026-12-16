@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: the initial value of a variable of a built-in type is checked as an assignment, so `chandle h = 0;` is an error (crashed at elaboration).
 - SystemVerilog: a select of a port declared with an empty range (`module m([] d)`) after the error for the range no longer crashes.
 - SystemVerilog: `$bits` or an array query function such as `$size` with the name of a module or instance as its argument is an error (crashed).
 - SystemVerilog: a task, function or module port declared again with a different type or number of dimensions (`input [65:0] x; real x;`, a typedef or a class) is an error (crashed).

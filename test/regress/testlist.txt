@@ -4154,3 +4154,4 @@ vlog_prog_upward1 shell,verilog
 vlog_portredecl1 shell,verilog
 vlog_bitsscope1 shell,verilog
 vlog_unsized_port1 shell,verilog
+vlog_chandle_init1 shell,verilog
