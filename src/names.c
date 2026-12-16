@@ -1429,8 +1429,13 @@ static scope_t *private_scope_for(nametab_t *tab, tree_t unit)
             for (int i = 0; i < ngenerics; i++) {
                tree_t g = tree_generic(unit, i), decl = g;
 
+               // An entity has no generic map: its generic subprograms
+               // are visible as the generic declarations (an entity
+               // name can be the prefix of an attribute name in its
+               // own header)
                const class_t class = tree_class(g);
-               if (class == C_FUNCTION || class == C_PROCEDURE) {
+               if (kind != T_ENTITY
+                   && (class == C_FUNCTION || class == C_PROCEDURE)) {
                   // A single subprogram could be visible both directly
                   // and as a actual generic subprogram
                   tree_t value = find_generic_map(unit, i, g);

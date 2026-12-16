@@ -1297,6 +1297,7 @@ vlog37          verilog
 range4          normal,2019
 range5          normal,2019
 gensub7         normal,2008
+gensub8         normal,2008
 issue1476       wave,mixed
 issue1472       normal,2008
 issue1474       normal,2008

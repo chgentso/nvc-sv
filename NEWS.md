@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: an expanded name such as `e.t` inside an entity with a generic subprogram (`entity e is generic (type t; function f return t); port (p : e.t)`) is accepted; analysis stopped with a fatal error.
 - VHDL: a design unit named `std` is analysed; it stopped with "cannot continue without STD.STANDARD" and a stack trace.
 - VHDL-2019: a plain `unaffected` as the value of a variable assignment (`v := unaffected;`) is accepted and leaves the variable unchanged; analysis crashed.  An `unaffected` choice of a conditional variable assignment or return statement that is followed by other choices (`v := unaffected when c else x;`) now leaves the variable unchanged when its condition is true; it was dropped, so `x` was assigned.
 - VHDL: an assignment, force or release whose target names something that is not an object (a design unit or a label, as in `arch <= x;` or `lbl := 1;`), and a selected assignment whose selector is such a name, are reported as an invalid use of that name; analysis crashed.
