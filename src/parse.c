@@ -889,6 +889,15 @@ static tree_t find_binding(tree_t inst)
       name = tree_ident2(inst);
       if (tree_has_ref(inst))
          unit = tree_ref(inst);
+      else if (tree_class(inst) == C_ENTITY && ident_runtil(name, '-') != name) {
+         // LRM 1076-2008 7.3.2.2: only the entity is needed at analysis,
+         // the architecture is looked up at elaboration: it may be
+         // analysed later or be a stale version of the unit being analysed
+         tree_t ent = NULL;
+         query_name(nametab, ident_runtil(name, '-'), &ent);
+         if (ent != NULL && tree_kind(ent) == T_ENTITY)
+            unit = ent;
+      }
    }
 
    if (unit == NULL)

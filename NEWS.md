@@ -11,6 +11,7 @@ upstream releases up to 1.23.1.
 - VHDL: a conversion function between record types whose fields are signals of array type (`put_signal` of a homogeneous array field) read the wrong data and corrupted the converted values (upstream nvc, issue #1792).
 - VHDL: names made visible by a `use` clause in the declarative part of an architecture or generate statement are visible in the block configuration that configures it.
 - VHDL: `T'BASE'LEFT` and the other bounds of `T'BASE` were folded to the bounds of the subtype T instead of those of its base type (also an upstream nvc bug).
+- VHDL: the architecture of a direct entity instantiation (`entity work.e(arch)`) is no longer looked up at analysis, only at elaboration (LRM 7.3.2.2): it may be analysed later in the file, and re-analysing a design with a recursive instance no longer fails with a checksum error.
 
 ## nvc-sv 0.27.0 - 2026-12-15
 - SystemVerilog: `--sv-engine=core` evaluates a case selector and its items at their own width and sign and extends them to the common width afterwards (IEEE 1800 12.5); a signed selector expression such as `s - 4'sb0001` with a one bit signed `s` was zero-extended in the operands and a match was missed.

@@ -966,7 +966,6 @@ START_TEST(test_entity)
    input_from_file(TESTDIR "/sem/entity.vhd");
 
    const error_t expect[] = {
-      { 23, "design unit E-INVALID not found in library WORK" },
       { 26, "design unit WORK.PACK is not an entity" },
       { 30, "design unit PACK is not an entity" },
       { 61, "signal assignment statement not allowed inside passive process" },
