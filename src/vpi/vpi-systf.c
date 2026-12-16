@@ -298,10 +298,15 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
          if (vpi_chk_error(NULL))
             break;
 
-         const s_vpi_strengthval *st = argval.value.strength;
+         // One strength per bit, most significant first, joined by _
+         const int nbits = MAX(vpi_get(vpiSize, arg), 1);
+         for (int bit = nbits - 1; bit >= 0; bit--) {
+         const s_vpi_strengthval *st = &argval.value.strength[bit];
+         if (bit != nbits - 1)
+            ostream_putc(out, '_');
          if (st->logic == vpiZ) {
             ostream_puts(out, "HiZ");
-            break;
+            continue;
          }
 
          const PLI_INT32 level = st->logic == vpi0 ? st->s0
@@ -321,6 +326,7 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
          ostream_puts(out, name);
          ostream_putc(out, st->logic == vpi0 ? '0'
                       : st->logic == vpi1 ? '1' : 'X');
+         }
       }
       break;
    case 'd':

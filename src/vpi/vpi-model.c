@@ -4767,19 +4767,27 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
                   vpiHiZ, vpiSmallCharge, vpiMediumCharge, vpiWeakDrive,
                   vpiLargeCharge, vpiPullDrive, vpiStrongDrive, vpiSupplyDrive
                };
-               static s_vpi_strengthval st;
-               const uint8_t v =
-                  ((const uint8_t *)signal_value(s) + off)[d->size - 1];
-               st.logic = lmap[v & 3];
-               if (st.logic == vpiZ)
-                  st.s0 = st.s1 = vpiHiZ;
-               else if ((v >> 2) == 0)
-                  st.s0 = st.s1 = vpiStrongDrive;
-               else {
-                  st.s0 = smap[STRENGTH0(v)];
-                  st.s1 = smap[STRENGTH1(v)];
+               // A vector gives one value per bit, bit 0 first
+               static s_vpi_strengthval *st = NULL;
+               static int st_size = 0;
+               if (d->size > st_size) {
+                  st = xrealloc_array(st, d->size, sizeof(s_vpi_strengthval));
+                  st_size = d->size;
                }
-               value_p->value.strength = &st;
+               for (int i = 0; i < d->size; i++) {
+                  const uint8_t v =
+                     ((const uint8_t *)signal_value(s) + off)[d->size - 1 - i];
+                  st[i].logic = lmap[v & 3];
+                  if (st[i].logic == vpiZ)
+                     st[i].s0 = st[i].s1 = vpiHiZ;
+                  else if ((v >> 2) == 0)
+                     st[i].s0 = st[i].s1 = vpiStrongDrive;
+                  else {
+                     st[i].s0 = smap[STRENGTH0(v)];
+                     st[i].s1 = smap[STRENGTH1(v)];
+                  }
+               }
+               value_p->value.strength = st;
                return true;
             }
          }

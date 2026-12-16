@@ -156,13 +156,21 @@ void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
       {
          // Objects which do not keep a drive strength have the default
          // strong drive for a known value
-         static s_vpi_strengthval st;
+         static s_vpi_strengthval *st = NULL;
+         static int st_size = 0;
          static const PLI_INT32 map[] = { vpi0, vpi1, vpiZ, vpiX };
-         const int bit = (abits[0] & 1) | ((bbits[0] & 1) << 1);
-         st.logic = map[bit];
-         st.s0 = bit == 2 ? vpiHiZ : vpiStrongDrive;
-         st.s1 = bit == 2 ? vpiHiZ : vpiStrongDrive;
-         val->value.strength = &st;
+         if (size > st_size) {
+            st = xrealloc_array(st, size, sizeof(s_vpi_strengthval));
+            st_size = size;
+         }
+         for (int i = 0; i < size; i++) {
+            const int bit = ((abits[i / 64] >> (i % 64)) & 1)
+               | (((bbits[i / 64] >> (i % 64)) & 1) << 1);
+            st[i].logic = map[bit];
+            st[i].s0 = bit == 2 ? vpiHiZ : vpiStrongDrive;
+            st[i].s1 = bit == 2 ? vpiHiZ : vpiStrongDrive;
+         }
+         val->value.strength = st;
       }
       break;
 

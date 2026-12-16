@@ -4086,3 +4086,4 @@ svcore_pubscan1 shell
 record40        normal,2008
 issue1792       normal,2008
 svtimefmt3 verilog
+svstrvec1 verilog
