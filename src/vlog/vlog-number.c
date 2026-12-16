@@ -734,14 +734,36 @@ bool number_is_defined(number_t val)
 
 int64_t number_integer(number_t val)
 {
-   assert(number_width(val) <= 64);
    assert(number_is_defined(val));
 
+   const unsigned width = val.big->width;
    const uint64_t w0 = bignum_abits(val.big)[0];
-   if (val.big->issigned)
-      return (int64_t)(w0 << (64 - val.big->width)) >> (64 - val.big->width);
-   else
+   if (width <= 64) {
+      if (val.big->issigned)
+         return (int64_t)(w0 << (64 - width)) >> (64 - width);
+      else
+         return w0;
+   }
+
+   // A wider number such as 65536'h0 has its value if that fits in 64
+   // bits and otherwise saturates, so that a caller which checks a range
+   // or a count against a limit rejects it
+   const bool neg = val.big->issigned && bignum_abit(val.big, width - 1);
+   const uint64_t ext = neg ? ~UINT64_C(0) : 0;
+   bool fits = ((int64_t)w0 < 0) == neg;
+
+   const int nwords = bignum_words(val.big);
+   for (int i = 1; fits && i < nwords; i++) {
+      const unsigned bits = i == nwords - 1 ? width - i * 64 : 64;
+      const uint64_t mask =
+         bits == 64 ? ~UINT64_C(0) : (UINT64_C(1) << bits) - 1;
+      fits = (bignum_abits(val.big)[i] & mask) == (ext & mask);
+   }
+
+   if (fits)
       return w0;
+   else
+      return neg ? INT64_MIN : INT64_MAX;
 }
 
 unsigned number_width(number_t val)

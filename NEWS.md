@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a constant wider than 64 bits such as `65536'h0` can be a range bound, size or attribute value; one whose value does not fit in 64 bits gives the range size error.  Both crashed.
 - SystemVerilog: a range bound with x or z bits (`[(1/0):0]`, `arr['z]`) is an error, and a range, packed array, part-select or array of instances with more than 2^31-1 elements is a "sorry" error; both crashed or ran out of memory.
 - SystemVerilog: `--sv-engine=core` with `--wave` writes the nets which only the waveform reads (no hierarchical name, observer, force, VPI access or port connection uses them) straight from the state of the engine to the FST or VCD dump instead of publishing them to kernel signals first: the main thread runs 1.2-1.5x faster with `--wave` (RISC-V cores, a netlist and an FPGA netlist; instructions 1.36-1.49x fewer), and the dump is identical.  A net which gets a reader at run time (a VPI callback or read, a late hierarchical name) goes back to the kernel path with its current value.  Memories dumped with `--dump-arrays`, ports and designs run with `--threads` above one keep the kernel path.  `NVC_WAVE_DIRECT=0` turns the direct feed off when debugging.
 - `nvc-sv hello.vhd` (a file without a command) and `-r` of a unit that is not elaborated now say what to type instead of only "missing command" and "not elaborated".
