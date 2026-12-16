@@ -11468,6 +11468,47 @@ static mir_value_t vlog_array_slice_ptr(vlog_gen_t *g, vlog_node_t v,
 
 static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
 {
+   if ((vlog_kind(v) == V_BIT_SELECT || vlog_kind(v) == V_PART_SELECT)
+       && vlog_kind(vlog_value(v)) == V_NUMBER) {
+      // A select of a concatenation holding a single constant, which is
+      // folded to the number; it is declared [size-1:0]
+      mir_value_t num = vlog_lower_rvalue(g, vlog_value(v));
+      if (!mir_is_vector(g->mu, num))
+         CANNOT_HANDLE(v);
+
+      mir_type_t ntype = mir_get_type(g->mu, num);
+      const int size = mir_get_size(g->mu, ntype);
+
+      int64_t left, right;
+      if (vlog_kind(v) == V_BIT_SELECT) {
+         if (vlog_params(v) != 1 || !vlog_get_const(vlog_param(v, 0), &left))
+            fatal_at(vlog_loc(v), "sorry, only a constant select can be "
+                     "taken from a constant concatenation");
+         right = left;
+      }
+      else if (vlog_subkind(v) != V_RANGE_CONST
+               || !vlog_get_const(vlog_left(v), &left)
+               || !vlog_get_const(vlog_right(v), &right))
+         fatal_at(vlog_loc(v), "sorry, only a constant select can be taken "
+                  "from a constant concatenation");
+
+      const int width = labs(left - right) + 1;
+      const int64_t hi = MAX(left, right);
+      mir_type_t t_res = mir_get_class(g->mu, ntype) == MIR_TYPE_VEC4
+         ? mir_vec4_type(g->mu, width, false)
+         : mir_vec2_type(g->mu, width, false);
+      if (hi >= size || MIN(left, right) < 0) {
+         // Bits outside the value are x (z for none) in a 4-state result
+         if (mir_get_class(g->mu, t_res) == MIR_TYPE_VEC4)
+            return vlog_lower_x(g, t_res);
+         return vlog_lower_zero(g, t_res);
+      }
+
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      return mir_build_extract(g->mu, t_res, num,
+                               mir_const(g->mu, t_offset, size - 1 - hi));
+   }
+
    if (vlog_kind(v) == V_PART_SELECT) {
       // A slice of an array held in memory, such as a property of a class
       vlog_node_t base = vlog_value(v);

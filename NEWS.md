@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a bit or part select of a concatenation of a single constant (`{16'h1234}[0]`) stopped with an internal error "cannot handle V_NUMBER in vlog_lower_select"; a non-constant select of it is a clean "sorry".
 - SystemVerilog: `wait (!r)` of a `real` no longer stops with an internal error "cannot handle V_UNARY in vlog_lower_unary".
 - SystemVerilog: a `string` used as a condition (`if (s)`, `s ? a : b`, `while (s)`) is true only when it is not empty; an empty string was true.
 - SystemVerilog: `@(edge v)` on a multi-bit variable or net detects the edge on its least significant bit (IEEE 1800-2017 9.4.2); it looked at the most significant bit and so missed most edges.

@@ -4088,3 +4088,4 @@ issue1792       normal,2008
 sv_edge_vec1    verilog
 sv_string_cond1 verilog
 sv_wait_real1   verilog
+sv_concat_sel1  verilog
