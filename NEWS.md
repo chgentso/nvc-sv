@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL-2019: a parenthesised conditional expression used as a delay or an operand (`s <= '1' after (5 ns when c else 7 ns);`) no longer fails an assertion in builds with debug checks.
 - VHDL: the aggregate for a subtype with index ranges and an unconstrained element type (`type t is array (1 downto 0, 7 downto 0) of bit_vector; constant c : t := (others => (others => "01"));`) takes its index ranges from the subtype; analysis stopped with a fatal error.
 - VHDL: a verification unit bound to an architecture that contains a configuration specification is analysed; it stopped with a fatal error.
 - VHDL: an expanded name such as `e.t` inside an entity with a generic subprogram (`entity e is generic (type t; function f return t); port (p : e.t)`) is accepted; analysis stopped with a fatal error.
