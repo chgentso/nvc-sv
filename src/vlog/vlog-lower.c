@@ -1661,6 +1661,12 @@ static mir_value_t vlog_lower_test(vlog_gen_t *g, mir_value_t value)
       return mir_build_not(g->mu,
                            mir_build_cmp(g->mu, MIR_CMP_EQ, value, null));
    }
+   else if (class == MIR_TYPE_UARRAY) {
+      // A string is true when it is not empty
+      mir_value_t len = mir_build_uarray_len(g->mu, value, 0);
+      mir_value_t zero = mir_const(g->mu, mir_offset_type(g->mu), 0);
+      return mir_build_cmp(g->mu, MIR_CMP_NEQ, len, zero);
+   }
    else {
       mir_value_t zero = vlog_lower_zero(g, type);
       mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, value, zero);
@@ -6677,7 +6683,11 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
       case V_UNARY_NEG:
          return mir_build_neg(g->mu, type, input);
       case V_UNARY_NOT:
-         return mir_build_not(g->mu, vlog_lower_test(g, input));
+         // The result is a one bit value like the logical negation of a
+         // vector so that a reduction or comparison of it is valid
+         return vlog_lower_cast(
+            g, mir_vec4_type(g->mu, 1, false),
+            mir_build_not(g->mu, vlog_lower_test(g, input)));
       default:
          CANNOT_HANDLE(v);
       }
@@ -11458,6 +11468,47 @@ static mir_value_t vlog_array_slice_ptr(vlog_gen_t *g, vlog_node_t v,
 
 static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
 {
+   if ((vlog_kind(v) == V_BIT_SELECT || vlog_kind(v) == V_PART_SELECT)
+       && vlog_kind(vlog_value(v)) == V_NUMBER) {
+      // A select of a concatenation holding a single constant, which is
+      // folded to the number; it is declared [size-1:0]
+      mir_value_t num = vlog_lower_rvalue(g, vlog_value(v));
+      if (!mir_is_vector(g->mu, num))
+         CANNOT_HANDLE(v);
+
+      mir_type_t ntype = mir_get_type(g->mu, num);
+      const int size = mir_get_size(g->mu, ntype);
+
+      int64_t left, right;
+      if (vlog_kind(v) == V_BIT_SELECT) {
+         if (vlog_params(v) != 1 || !vlog_get_const(vlog_param(v, 0), &left))
+            fatal_at(vlog_loc(v), "sorry, only a constant select can be "
+                     "taken from a constant concatenation");
+         right = left;
+      }
+      else if (vlog_subkind(v) != V_RANGE_CONST
+               || !vlog_get_const(vlog_left(v), &left)
+               || !vlog_get_const(vlog_right(v), &right))
+         fatal_at(vlog_loc(v), "sorry, only a constant select can be taken "
+                  "from a constant concatenation");
+
+      const int width = labs(left - right) + 1;
+      const int64_t hi = MAX(left, right);
+      mir_type_t t_res = mir_get_class(g->mu, ntype) == MIR_TYPE_VEC4
+         ? mir_vec4_type(g->mu, width, false)
+         : mir_vec2_type(g->mu, width, false);
+      if (hi >= size || MIN(left, right) < 0) {
+         // Bits outside the value are x (z for none) in a 4-state result
+         if (mir_get_class(g->mu, t_res) == MIR_TYPE_VEC4)
+            return vlog_lower_x(g, t_res);
+         return vlog_lower_zero(g, t_res);
+      }
+
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      return mir_build_extract(g->mu, t_res, num,
+                               mir_const(g->mu, t_offset, size - 1 - hi));
+   }
+
    if (vlog_kind(v) == V_PART_SELECT) {
       // A slice of an array held in memory, such as a property of a class
       vlog_node_t base = vlog_value(v);
@@ -14171,6 +14222,16 @@ static void vlog_wait_resume(vlog_gen_t *g)
       vlog_lower_disabled_check(g, g->wait_gs);
 }
 
+static mir_value_t vlog_lower_event_ref(vlog_gen_t *g, vlog_node_t v)
+{
+   // Naming an element of an associative array of events creates it
+   const bool saved = g->for_write;
+   g->for_write = true;
+   mir_value_t result = vlog_lower_rvalue(g, v);
+   g->for_write = saved;
+   return result;
+}
+
 static void vlog_lower_event_wait(vlog_gen_t *g, mir_value_t event)
 {
    mir_value_t args[] = { event };
@@ -14400,9 +14461,11 @@ static mir_value_t vlog_lower_poll_value(vlog_gen_t *g, vlog_node_t event)
       return cast;
 
    // An edge is detected on the least significant bit
+   // (bit 0 is the last element of the vector representation)
    mir_type_t t_offset = mir_offset_type(g->mu);
+   const int size = mir_get_size(g->mu, mir_get_type(g->mu, cast));
    return mir_build_extract(g->mu, mir_vec4_type(g->mu, 1, false), cast,
-                            mir_const(g->mu, t_offset, 0));
+                            mir_const(g->mu, t_offset, size - 1));
 }
 
 static mir_value_t vlog_poll_is_bit(vlog_gen_t *g, mir_value_t value, int bit)
@@ -15415,7 +15478,7 @@ static void vlog_lower_poll_control_inner(vlog_gen_t *g, vlog_node_t ctrl)
       if (vlog_is_event_item(e)) {
          // Remember whether it has already been triggered in this time step
          mir_type_t t_offset = mir_offset_type(g->mu);
-         mir_value_t args[] = { vlog_lower_rvalue(g, vlog_value(e)) };
+         mir_value_t args[] = { vlog_lower_event_ref(g, vlog_value(e)) };
          mir_value_t now = mir_build_fcall(g->mu,
                                            ident_new("__sv_event_triggered"),
                                            t_offset, MIR_NULL_STAMP, args, 1);
@@ -15480,7 +15543,7 @@ static void vlog_lower_poll_control_inner(vlog_gen_t *g, vlog_node_t ctrl)
       if (vlog_is_event_item(e)) {
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t zero = mir_const(g->mu, t_offset, 0);
-         mir_value_t args[] = { vlog_lower_rvalue(g, vlog_value(e)) };
+         mir_value_t args[] = { vlog_lower_event_ref(g, vlog_value(e)) };
          mir_value_t now = mir_build_fcall(g->mu,
                                            ident_new("__sv_event_triggered"),
                                            t_offset, MIR_NULL_STAMP, args, 1);
@@ -15915,7 +15978,7 @@ static void vlog_lower_event_or_delay(vlog_gen_t *g, vlog_node_t ctrl)
    case V_EVENT_CONTROL:
       if (vlog_is_event_wait(ctrl)) {
          mir_value_t event =
-            vlog_lower_rvalue(g, vlog_value(vlog_param(ctrl, 0)));
+            vlog_lower_event_ref(g, vlog_value(vlog_param(ctrl, 0)));
          vlog_lower_event_wait(g, event);
          break;
       }
@@ -21630,7 +21693,12 @@ static mir_value_t vlog_lower_dyn_element(vlog_gen_t *g, vlog_node_t v,
    mir_type_t t_offset = mir_offset_type(g->mu);
 
    vlog_node_t value = vlog_value(v);
+
+   // Writing an element of a member creates the entry of an associative
+   // array which holds the structure
+   g->for_write = for_write && vlog_kind(value) == V_MEMBER_REF;
    mir_value_t slot = vlog_lower_select(g, value).obj;
+   g->for_write = false;
 
    vlog_node_t type = vlog_get_type(value);
 
@@ -24699,7 +24767,8 @@ static mir_value_t vlog_lower_array_arg(vlog_gen_t *g, vlog_node_t port,
    mir_value_t ncount = mir_const(g->mu, t_offset, count);
 
    const mir_class_t eclass = mir_get_class(g->mu, eti->type);
-   if (eclass != MIR_TYPE_VEC2 && eclass != MIR_TYPE_VEC4)
+   if (eclass != MIR_TYPE_VEC2 && eclass != MIR_TYPE_VEC4
+       && eclass != MIR_TYPE_REAL)
       fatal_at(vlog_loc(port), "sorry, unpacked array arguments with this "
                "element type are not supported");
 
@@ -24734,6 +24803,15 @@ static mir_value_t vlog_lower_array_arg(vlog_gen_t *g, vlog_node_t port,
 
    if (dir == V_PORT_OUTPUT) {
       mir_build_set(g->mu, tmp, vlog_lower_default_value(g, eti), ncount);
+      return base;
+   }
+
+   if (vlog_kind(actual) == V_PATTERN_EXPR && eclass == MIR_TYPE_REAL) {
+      mir_value_t src = vlog_real_array_pattern(g, actual, dims, ndims, eti);
+      mir_build_copy(g->mu, base,
+                     mir_build_array_ref(g->mu, src,
+                                         mir_const(g->mu, t_offset, 0)),
+                     ncount);
       return base;
    }
 
@@ -24791,6 +24869,15 @@ static mir_value_t vlog_lower_array_arg(vlog_gen_t *g, vlog_node_t port,
       vlog_select_t sel = vlog_lower_select(g, actual);
       if (mir_points_to_vector(g->mu, sel.obj))
          vlog_copy_array_elements(g, base, sel.obj, eti->type, count);
+      else if (eclass == MIR_TYPE_REAL) {
+         // The elements of a real array are held one per element
+         mir_value_t src = mir_is_signal(g->mu, sel.obj)
+            ? mir_build_resolved(g->mu, sel.obj) : sel.obj;
+         if (!mir_is(g->mu, src, MIR_TYPE_POINTER))
+            fatal_at(vlog_loc(actual), "sorry, this value cannot be passed "
+                     "to an unpacked array argument");
+         vlog_copy_array_elements(g, base, src, eti->type, count);
+      }
       else {
          mir_type_t t_flat = vlog_vec_type_for(
             g->mu, eti->type, count * eti->size, false);
@@ -24842,6 +24929,18 @@ static void vlog_store_array_arg(vlog_gen_t *g, vlog_node_t target,
    if (mir_points_to_vector(g->mu, sel.obj)) {
       mir_type_t dst_elem = mir_get_pointer(g->mu, mir_get_type(g->mu, sel.obj));
       vlog_copy_array_elements(g, sel.obj, tmp, dst_elem, count);
+      return;
+   }
+
+   if (mir_get_class(g->mu, eti->type) == MIR_TYPE_REAL) {
+      // Each real is held as one element
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_value_t dst = mir_build_array_ref(g->mu, sel.obj, sel.dst_offset);
+      mir_value_t n = mir_const(g->mu, t_offset, count);
+      if (mir_is_signal(g->mu, sel.obj))
+         mir_build_deposit_signal(g->mu, dst, n, tmp);
+      else
+         mir_build_copy(g->mu, dst, tmp, n);
       return;
    }
 
@@ -40556,9 +40655,9 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       break;
    case V_EVENT_TRIGGER:
       if (vlog_subkind(s) == 0)
-         vlog_lower_event_trigger(g, vlog_lower_rvalue(g, vlog_value(s)));
+         vlog_lower_event_trigger(g, vlog_lower_event_ref(g, vlog_value(s)));
       else {
-         mir_value_t event = vlog_lower_rvalue(g, vlog_value(s));
+         mir_value_t event = vlog_lower_event_ref(g, vlog_value(s));
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t after = mir_const(g->mu, t_offset, 0);
          if (vlog_has_delay(s))

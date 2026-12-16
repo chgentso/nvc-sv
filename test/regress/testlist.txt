@@ -4144,3 +4144,10 @@ vlog_class_param_pkg_struct verilog
 vlog_inst_array_concat verilog
 vlog_inst_array_unpacked verilog
 vlog_block_name_qual verilog
+sv_edge_vec1    verilog
+sv_string_cond1 verilog
+sv_wait_real1   verilog
+sv_concat_sel1  verilog
+sv_assoc_nested1 verilog
+sv_event_assoc1 verilog
+sv_real_array_arg1 verilog
