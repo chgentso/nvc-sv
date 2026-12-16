@@ -3966,9 +3966,9 @@ static bool delayed_assign_ok(analyze_ctx_t *ctx, vlog_node_t s)
 }
 
 // A gate primitive svsim runs as a continuous assignment of the value
-// the kernel process computes (vlog_lower_gate_value): a logic gate or
-// three-state buffer with no delay or strength and one output, which is
-// a wire with no delay
+// the kernel process computes (vlog_lower_gate_value): a logic gate,
+// three-state buffer or MOS switch with no delay or strength and one
+// output, which is a wire with no delay
 static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s)
 {
    // Enable gates carry their drive strength as the first parameter: the
@@ -4003,6 +4003,8 @@ static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s)
    case V_GATE_BUFIF1:
    case V_GATE_NOTIF0:
    case V_GATE_NOTIF1:
+   case V_GATE_NMOS:
+   case V_GATE_PMOS:
       if (nparams != 2)
          return false;
       break;
