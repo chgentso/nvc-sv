@@ -3101,6 +3101,18 @@ static vlog_node_t p_data_type(void)
                   && (vlog_flags(d) & VLOG_F_FORWARD))
             return specialise_scoped(d, true);
 
+         if (d != NULL && peek() == tHASH && peek_nth(2) == tLPAREN
+             && peek_nth(3) == tRPAREN
+             && ((vlog_kind(d) == V_CLASS_DECL
+                  && !(vlog_flags(d) & VLOG_F_GENERIC))
+                 || (vlog_kind(d) == V_TYPE_DECL
+                     && vlog_kind(vlog_type(d)) == V_CLASS_DECL))) {
+            // Empty parameter value assignment of a class without parameters
+            consume(tHASH);
+            consume(tLPAREN);
+            consume(tRPAREN);
+         }
+
          if (d != NULL && vlog_kind(d) == V_TYPE_DECL
              && (vlog_flags(d) & VLOG_F_NETTYPE))
             parse_error(&state.last_loc, "sorry, nets of a user-defined net "
