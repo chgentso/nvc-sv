@@ -2486,6 +2486,7 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
          case V_LOCAL_DECL:
          case V_FUNC_DECL:
          case V_TF_PORT_DECL:
+         case V_TYPE_DECL:   // $bits(type) of a type that is not constant sized
             break;
          case V_VAR_DECL:
             // Variable local to this function: see vlog_lower_locals

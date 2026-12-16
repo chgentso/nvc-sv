@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a constant function may use `$bits` of a typedef declared in a class that depends on a class parameter (`for (int i = 0; i < $bits(word_t); i++)`); it was rejected as a non-constant user function.
 - SystemVerilog: a conditional expression of two constant strings (`s != (c ? "a" : "b")`, or of two string localparams) is a string in a comparison with a string variable; it was typed integral (IEEE 1800-2017 11.4.11).
 - SystemVerilog: a `defparam` value written as `min:typ:max` (`defparam i.P = 1:2:3;`) is accepted and the component is chosen by `--delay`; it was rejected as not constant.
 - SystemVerilog: a property or sequence declared in a package can be used with a package scope (`assert property (@(posedge clk) pkg::p)`); it ended elaboration with an internal error.
