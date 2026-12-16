@@ -6020,6 +6020,25 @@ START_TEST(test_crash33)
 }
 END_TEST
 
+START_TEST(test_crash34)
+{
+   // Every formal of a let has a name
+
+   const error_t expect[] = {
+      {  2, "argument of let 'f' has no name" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash34.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6735,6 +6754,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_crash30);
    tcase_add_test(tc, test_crash31);
    tcase_add_test(tc, test_crash33);
+   tcase_add_test(tc, test_crash34);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);

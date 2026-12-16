@@ -6241,6 +6241,17 @@ static void p_let_declaration(vlog_node_t parent)
       consume(tRPAREN);
    }
 
+   // Unlike a subroutine prototype every formal of a let has a name
+   const int nports = vlog_ports(v);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t port = vlog_port(v, i);
+      if (!vlog_has_ident(port)) {
+         error_at(vlog_loc(port), "argument of let %pQ has no name",
+                  vlog_ident(v));
+         vlog_set_ident(port, error_marker());
+      }
+   }
+
    consume(tEQ);
    vlog_add_stmt(v, p_expression());
    consume(tSEMI);
