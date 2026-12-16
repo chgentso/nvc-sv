@@ -95,6 +95,21 @@ with a small example.
 - `--2state=all` with RTL islands: a fused island can publish a value at time zero that the kernel does not (an
   extra time-zero event and a different `$display` of the net); differential fuzz S1T under `--2state=all`, seed
   332, present since at least 2026-12-09.
+- Limits found by the front-end crash fuzzer of 2026-12-16, not fixed yet:
+  - A constant function whose loop never ends (`for (i = 0; ; i = i + 'z)`) used in a parameter hangs
+    analysis: the constant evaluator has no step limit.
+  - The string result of `$typename` or `$sformatf` used in arithmetic stops elaboration with a fatal error.
+  - An unused `event` formal of a checker bound to an edge expression (`c c1(posedge x)`) asserts in the
+    lowering.
+  - A class specialised with parameters taken from an interface port crashes elaboration.
+  - The initial value of a non-ANSI output port variable that reads a net of the module (`output bar; wire
+    foo = 1; logic bar = foo;`) stops elaboration: ports are lowered before the other declarations.
+  - A real operand in a concatenation (`reg [32:0] a = {1.0};`, not legal by IEEE 1800-2017 table 11-1) is not
+    reported and asserts in the lowering.
+  - The first port of an ANSI port list without a direction is an input, not an inout as IEEE 1800-2017
+    23.2.2.3 says.
+  - A top-level module with interface ports is an error (IEEE 1800-2017 23.3.3.4); there is no option to
+    create its interfaces implicitly.
 - Analysing Verilog files again over an existing work library: the files named on the command line (not those read from an `@file` list or `--files`) are registered before the first is parsed, so a forward reference from an earlier file to a unit of a later file in a list can still find the copy of the previous run and report `depends on an obsolete version`.
 
 ## Constrained random
