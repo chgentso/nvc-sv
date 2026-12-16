@@ -4692,6 +4692,27 @@ START_TEST(test_stdname)
 }
 END_TEST
 
+START_TEST(test_genfail)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/sem/genfail.vhd");
+
+   const error_t expect[] = {
+      {  7, "T is not a formal generic of INST" },
+      {  7, "missing actual for generic type G" },
+      { 11, "design unit MISSING_PKG not found in library WORK" },
+      { 12, "package P cannot be the prefix of a selected name" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_PACKAGE, T_PACKAGE, T_ENTITY);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -4912,6 +4933,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_vital2);
    tcase_add_test(tc_core, test_nonobj);
    tcase_add_test(tc_core, test_stdname);
+   tcase_add_test(tc_core, test_genfail);
    suite_add_tcase(s, tc_core);
 
    return s;

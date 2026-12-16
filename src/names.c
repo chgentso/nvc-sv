@@ -476,7 +476,11 @@ void defer_check(nametab_t *tab, defer_check_fn_t fn, tree_t t)
 
 void map_generic_type(nametab_t *tab, type_t generic, type_t actual)
 {
-   assert(type_kind(generic) == T_GENERIC);
+   // A named formal may resolve to a type that is not a generic type
+   // such as an ordinary type declaration in a non-generic package: the
+   // checker reports that against the generic map
+   if (type_kind(generic) != T_GENERIC)
+      return;
 
    if (tab->top_scope->gmap == NULL)
       tab->top_scope->gmap = hash_new(128);
@@ -2096,7 +2100,12 @@ static tree_t get_container_ref(tree_t t)
    case T_GENERIC_DECL:
       {
          if (tree_class(decl) == C_PACKAGE) {
-            tree_t pack = tree_ref(tree_value(decl));
+            // The uninstantiated package may not exist
+            tree_t value = tree_value(decl);
+            if (!tree_has_ref(value))
+               return NULL;
+
+            tree_t pack = tree_ref(value);
             assert(tree_kind(pack) == T_PACKAGE);
             return pack;
          }
