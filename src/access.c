@@ -494,6 +494,35 @@ const char *access_level_str(access_level_t level)
    }
 }
 
+void access_digest(sha256_t *ctx)
+{
+   sha256_u8(ctx, explicit_full);
+   sha256_u8(ctx, implied_full_why != NULL);
+   sha256_u8(ctx, implied_read_why != NULL);
+   sha256_u8(ctx, wave_why != NULL);
+
+   sha256_u32(ctx, specs.count);
+   for (int i = 0; i < specs.count; i++) {
+      const access_spec_t *s = &(specs.items[i]);
+      sha256_str(ctx, s->glob);
+      sha256_u8(ctx, s->level);
+      sha256_u8(ctx, s->negate);
+      sha256_u8(ctx, s->group);
+   }
+
+   sha256_u32(ctx, wave_globs.count);
+   for (int i = 0; i < wave_globs.count; i++) {
+      const wave_glob_t *wg = &(wave_globs.items[i]);
+      sha256_str(ctx, wg->glob);
+      sha256_u8(ctx, wg->include);
+      sha256_u8(ctx, wg->exact);
+   }
+
+   // A memory is visible to the dump within these limits
+   sha256_u32(ctx, opt_get_int(OPT_DUMP_ARRAYS));
+   sha256_u64(ctx, opt_get_size(OPT_DUMP_ARRAYS_BITS));
+}
+
 void access_reset(void)
 {
    for (int i = 0; i < specs.count; i++) {

@@ -4160,3 +4160,7 @@ textio_bool1    normal
 textio_bool2    normal,2008
 matchmsg1       shell,2008
 sigassoc1       shell
+svcore_cold1    shell
+svcore_cold2    shell
+elabvar1        shell
+svcore_cold3    shell

@@ -108,9 +108,33 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
 bool mir_persist_try_load(lib_t work, tree_t top, mir_context_t *mc,
                           cover_data_t *cover);
 
+// The lowering of a run whose options differ from the elaboration (--wave
+// with the static engine, NVC_2STATE, --load, --access, ...) is kept next
+// to <WORK>.<TOP>.elab.mir as <WORK>.<TOP>.elab.mir.v<hash> so that the
+// next run with the same options loads it instead of lowering the design
+// again.  A few such files are kept for each design; they are removed when
+// the design is elaborated again.
+
+typedef enum {
+   MIR_PROBE_NONE,       // Nothing was kept by the elaboration
+   MIR_PROBE_USABLE,     // Its lowering or a variant fits this run
+   MIR_PROBE_MISMATCH,   // Its lowering does not fit: make a variant
+   MIR_PROBE_DISABLED,   // Likewise, but variants are turned off
+} mir_probe_t;
+
+// What a run finds for its options before it loads anything; WHY says
+// what differs from the elaboration
+mir_probe_t mir_persist_probe(lib_t work, tree_t top, cover_data_t *cover,
+                              text_buf_t *why);
+
+// Write the MIR context lowered for this run (reheat_lower_run_variant) as
+// the variant of its options
+bool mir_persist_write_variant(lib_t work, tree_t top, mir_context_t *mc);
+
 // Diagnostic stats on persisted/lazy MIR (used by tests)
 typedef struct {
    bool     loaded;
+   bool     variant;
    unsigned total_units;
    unsigned eager_units;
    unsigned lazy_stubs;

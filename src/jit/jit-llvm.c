@@ -4588,16 +4588,22 @@ static bool jit_llvm_can_reopt(const jit_func_t *f)
       && jit_longest_block(f) <= JIT_REOPT_MAX_BLOCK;
 }
 
+// Calls of the unoptimised code of a cold function before it is compiled
+// the usual way: the threshold at which an interpreted unit of the core
+// engine counts as hot
+#define JIT_COLD_REOPT_CALLS 10
+
 static void jit_llvm_reopt_stub(jit_func_t *f, jit_anchor_t *caller,
                                 jit_scalar_t *args, tlab_t *tlab)
 {
-   // Entry point of the unoptimised code of a huge island function:
-   // counts calls and requests the optimised compile, which replaces this
-   // entry point when it is ready
+   // Entry point of the unoptimised code of a huge island function or of
+   // a cold function: counts calls and requests the optimised compile,
+   // which replaces this entry point when it is ready
    if (unlikely(relaxed_add(&f->reopt_left, -1) == 0)
        && atomic_cas(&f->reopt, 0, 1)) {
       if (opt_get_int(OPT_JIT_LOG))
          debugf("%s is hot: recompiling with optimisation", istr(f->name));
+      f->cold_tier = 0;
       jit_tier_recompile(f, jit_llvm_cgen);
    }
 
@@ -4609,7 +4615,15 @@ static void jit_llvm_arm_reopt(jit_func_t *f)
    if (load_acquire(&f->reopt_entry) == NULL || relaxed_load(&f->reopt))
       return;
 
-   f->reopt_left = opt_get_int(OPT_JIT_REOPT_THRESHOLD);
+   if (f->cold_tier) {
+      // The interpreted calls so far count: the same calls turn the
+      // function hot in this run and in one that starts with this code
+      const unsigned left = f->hotness;
+      f->reopt_left = left > 0 && left < JIT_COLD_REOPT_CALLS
+         ? left : JIT_COLD_REOPT_CALLS;
+   }
+   else
+      f->reopt_left = opt_get_int(OPT_JIT_REOPT_THRESHOLD);
    store_release(&f->reopt_stub, jit_llvm_reopt_stub);
    store_release(&f->entry, jit_llvm_reopt_stub);
 }
@@ -4868,9 +4882,11 @@ static bool unpack_and_install_mir(llvm_jit_state_t *state, jit_func_t *f,
       }
    }
 
-   const bool arm_reopt = !is_reopt && (hdr.flags & JIT_MIR_F_ARM_REOPT)
-      && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0
-      && jit_is_island_func(f) && hdr.nirs > JIT_HUGE_IRS;
+   const bool arm_reopt = !is_reopt
+      && (f->cold_tier
+          || ((hdr.flags & JIT_MIR_F_ARM_REOPT)
+              && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0
+              && jit_is_island_func(f) && hdr.nirs > JIT_HUGE_IRS));
 
    bool ok = false;
    if (jit_func_claim_for_cache(f)) {
@@ -4940,6 +4956,14 @@ static void jit_llvm_reopt_key(const jit_cache_key_t *key,
    jit_cache_derive_key(key, "reopt:O2", out);
 }
 
+// Unoptimised code of a function that an earlier run interpreted without
+// finding it hot (jit_pool_enqueue_cold)
+static void jit_llvm_cold_key(const jit_cache_key_t *key,
+                              jit_cache_key_t *out)
+{
+   jit_cache_derive_key(key, "cold:O0", out);
+}
+
 static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
                                 uint64_t start_us)
 {
@@ -4955,6 +4979,11 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
 
    jit_cache_key_t mkey;
    jit_cache_mir_key(state->cache, is_island, f->mir_digest, &mkey);
+
+   // The optimised code is looked up first also for a cold function: an
+   // earlier run may have found it hot
+   const bool cold = f->cold_tier;
+   f->cold_tier = 0;
 
    void *obj = NULL;
    size_t sz = 0;
@@ -4989,6 +5018,23 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
           && unpack_and_install_mir(state, f, robj, rsz, start_us,
                                     note, true))
          return true;
+   }
+
+   if (cold) {
+      f->cold_tier = 1;
+
+      jit_cache_key_t ckey;
+      jit_llvm_cold_key(&mkey, &ckey);
+
+      void *cobj = NULL;
+      size_t csz = 0;
+      if (jit_cache_lookup(state->cache, &ckey, &cobj, &csz)
+          && unpack_and_install_mir(state, f, cobj, csz, start_us,
+                                    "[cache hit] [cold] [mir]", false))
+         return true;
+
+      // Not a miss of the optimised code as far as a later hot lookup
+      // with generated IR is concerned, but that goes by the same key
    }
 
    f->mir_cache_missed = 1;
@@ -5031,7 +5077,7 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
    if (jit_llvm_cached_mir(state, f, start_us))
       return true;
 
-   if (f->irbuf == NULL)
+   if (f->irbuf == NULL || f->cold_tier)
       return false;
 
    bool huge;
@@ -5118,6 +5164,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    bool sym_ok = false;
    bool use_mir = false;
    bool claimed = false;
+   bool cold = false;
    if (cache_on) {
       const bool want_sym = !ENABLE_DWARF && (f->mir_hash_state == 1);
       jit_cache_prepare_slots_sym(state->cache, f, huge, (uint8_t)base_olevel,
@@ -5128,6 +5175,16 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       use_mir = want_sym && sym_ok;
       if (use_mir)
          jit_cache_mir_key(state->cache, is_island, f->mir_digest, &key);
+
+      // Cold code is found by the digest stored with the persisted MIR
+      cold = f->cold_tier && !huge && use_mir;
+      if (cold) {
+         jit_cache_key_t ckey;
+         jit_llvm_cold_key(&key, &ckey);
+         key = ckey;
+      }
+      else
+         f->cold_tier = 0;
 
       if (jit_is_shutdown(f->jit)) {
          free(sym_relocs);
@@ -5183,7 +5240,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
                                      NULL, &celf)) {
                jit_llvm_install_obj(state, f, celf, chdr.elf_size, relocs,
                                     nrelocs, start_us, "[cache hit] [mir]",
-                                    reoptable && !reopt);
+                                    (reoptable && !reopt) || cold);
                free(cached_obj);
                free(sym_relocs);
                free(slot_map);
@@ -5211,7 +5268,11 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       }
    }
 
-   const bool unopt = huge && !reopt;
+   // Without the cache nobody would find cold code again
+   if (!cache_on)
+      f->cold_tier = 0;
+
+   const bool unopt = (huge && !reopt) || cold;
    LLVMTargetMachineRef tm = llvm_target_machine(
       LLVMRelocStatic, JIT_CODE_MODEL,
       unopt ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault);
@@ -5356,7 +5417,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    }
 
    const size_t size = blob->wptr - base;
-   if (reoptable && !reopt) {
+   if ((reoptable && !reopt) || cold) {
       code_blob_finalise(blob, &(f->reopt_entry));
       jit_llvm_arm_reopt(f);
    }
@@ -5368,7 +5429,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       debugf("%s at %p [%zu bytes in %"PRIi64" us] [%u irs%s]%s",
              f->name ? istr(f->name) : "(anon)",
              entry_addr, size, end_us - start_us, f->nirs,
-             unopt ? (reoptable ? " O0" : " O0 only") : "",
+             unopt ? (cold ? " O0 cold" : reoptable ? " O0" : " O0 only") : "",
              cache_on ? " [cache miss]" : "");
    }
 

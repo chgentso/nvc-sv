@@ -19,6 +19,7 @@
 #define _ACCESS_H
 
 #include "prim.h"
+#include "sha256.h"
 
 // Visibility of design signals to run-time tools (VPI by name, waveform
 // dumps, the Tcl shell): --access=auto|full|[r:|rw:]GLOB,...
@@ -110,6 +111,10 @@ const char *access_report_file(void);
 const char *access_level_str(access_level_t level);
 
 // Forget all options (unit tests)
+// Add everything that decides what a signal's access level is to a hash:
+// call after access_finalise
+void access_digest(sha256_t *ctx);
+
 void access_reset(void);
 
 #endif  // _ACCESS_H

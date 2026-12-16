@@ -1342,7 +1342,8 @@ void model_free(rt_model_t *m)
             "funcs:%u compiled:%u ir:%zukB elab_mir:%s recovered:%u",
             m->ready_rusage.ms, ru.ms, ru.user, ru.sys, ru.rss, mem / 1024,
             nfuncs, nirfuncs, irbytes / 1024,
-            pstats.loaded ? "yes" : "no", pstats.recovered_units);
+            pstats.variant ? "variant" : pstats.loaded ? "yes" : "no",
+            pstats.recovered_units);
    }
 
    mtp_report(m->root);

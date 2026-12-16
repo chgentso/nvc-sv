@@ -367,6 +367,7 @@ typedef struct _jit_func {
    jit_entry_fn_t  reopt_stub;    // Stub installed in entry while awaiting O2
    unsigned        reopt_left;    // Calls before recompiling optimised
    uint8_t         reopt;         // Recompiling or recompiled optimised
+   uint8_t         cold_tier;     // Cold: compiled unoptimised until hot
    ffi_spec_t      spec;
    object_t       *object;
    frame_layout_t *frame;    // Variables passed to the statement probe
@@ -383,6 +384,8 @@ typedef struct _jit_func {
    unsigned        is_svcore : 1;
    unsigned        mir_eval_state : 2;
    unsigned        in_cold_ring : 1;
+   unsigned        cache_probed : 1;   // Looked up in the code cache when cold
+   unsigned        cold_queued : 1;    // Queued for a background compile
    uint8_t         mir_hash_state;   // 0 = uncomputed, 1 = eligible, 2 = ineligible
    uint8_t         mir_digest[32];
    mir_locus_map_t *loci_map;

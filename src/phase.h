@@ -56,6 +56,12 @@ void elab_set_generic(const char *name, const char *value);
 bool reheat_sv_auto(tree_t top, bool keep);
 void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
                           cover_data_t *cover, rt_model_t *m);
+
+// Lower the whole design for the options of this run so that the result
+// can be kept for later runs with the same options
+void reheat_lower_run_variant(tree_t top, unit_registry_t *ur,
+                              mir_context_t *mc, cover_data_t *cover,
+                              rt_model_t *m);
 void reheat_set_skip_elab_lower(bool skip);
 bool reheat_skip_elab_lower(void);
 void reheat_mark_elab_deferred(bool deferred);

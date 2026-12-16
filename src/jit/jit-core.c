@@ -119,6 +119,10 @@ struct _jit_pool {
    unsigned       spec_head;
    unsigned       spec_count;
    unsigned       spec_cap;
+   jit_func_t   **cold;
+   unsigned       cold_head;
+   unsigned       cold_count;
+   unsigned       cold_cap;
    bool           stop;
    bool           abandoned;   // A worker was left inside a compile
    bool           done[MAX_THREADS];
@@ -565,6 +569,37 @@ static mir_unit_t *jit_resolve_mir_unit_locked(jit_t *j, ident_t name)
    return mu;
 }
 
+static bool jit_func_stored_mir_hash(jit_func_t *f)
+{
+   // The digest kept with the persisted MIR of the function, if any: unlike
+   // jit_func_mir_hash this never reads the unit back to hash it
+
+   if (f->mir_hash_state != 0)
+      return f->mir_hash_state == 1;
+   if (f->name == NULL || f->jit->mir == NULL || !opt_get_int(OPT_JIT_CACHE))
+      return false;
+
+   jit_mutex_lock(&f->jit->mir_lock);
+
+   if (f->mir_hash_state == 0) {
+      uint8_t digest[32];
+      object_t *pre_obj = NULL;
+      bool has_loci = false;
+      if (mir_get_precomputed_hash(f->jit->mir, f->name, digest, &pre_obj,
+                                   &has_loci)) {
+         memcpy(f->mir_digest, digest, sizeof(f->mir_digest));
+         if (f->object == NULL)
+            f->object = pre_obj;
+         f->mir_has_loci = has_loci ? 1 : 0;
+         f->mir_hash_state = 1;
+      }
+   }
+
+   const bool ok = (f->mir_hash_state == 1);
+   jit_mutex_unlock(&f->jit->mir_lock);
+   return ok;
+}
+
 bool jit_func_mir_hash(jit_func_t *f)
 {
    if (f->mir_hash_state == 1)
@@ -682,6 +717,8 @@ void jit_func_finish_cache(jit_func_t *f, bool ok)
    store_release(&f->state, JIT_FUNC_PLACEHOLDER);
 }
 
+static void jit_pool_enqueue_cold(jit_func_t *f);
+
 static void jit_cold_mir_untrack_locked(jit_t *j, jit_func_t *f)
 {
    if (!f->in_cold_ring)
@@ -733,6 +770,12 @@ bool jit_interp_svcore_mir(jit_func_t *f, jit_scalar_t *args)
    }
 
    jit_mutex_unlock(&j->mir_lock);
+
+   if (ok && !f->cold_queued) {
+      f->cold_queued = 1;
+      jit_pool_enqueue_cold(f);
+   }
+
    return ok;
 }
 
@@ -1418,7 +1461,19 @@ static bool jit_try_warm_cached(jit_func_t *f, bool allow_threshold1)
    if (unlikely(f->hint_pending))
       jit_check_hint(f);
 
-   if (!f->was_hot && (!allow_threshold1 || f->hotness > 1))
+   // A unit of the core engine that never reaches the threshold (it runs
+   // only while the design settles after time zero, say) would have its
+   // MIR read back and interpreted in every run: its code is looked up
+   // once by the digest stored with the persisted MIR, which costs nothing
+   // to compute, and is there when an earlier run compiled it in the
+   // background (jit_pool_enqueue_cold)
+   bool cold_probe = false;
+   if (!f->was_hot && f->is_svcore && !f->cache_probed) {
+      f->cache_probed = 1;
+      cold_probe = jit_func_stored_mir_hash(f);
+   }
+
+   if (!f->was_hot && !cold_probe && (!allow_threshold1 || f->hotness > 1))
       return false;
 
    tier = atomic_xchg(&f->next_tier, NULL);
@@ -1426,11 +1481,16 @@ static bool jit_try_warm_cached(jit_func_t *f, bool allow_threshold1)
       return false;
 
    const bool was_hot = f->was_hot;
+   f->cold_tier = cold_probe;
    const bool hit = (*tier->plugin.cached)(f->jit, f->handle, tier->context);
+   if (!hit)
+      f->cold_tier = 0;
    if (hit) {
       f->hotness = 0;
       f->was_hot = 0;
-      if (!was_hot && tier->plugin.mark_hot != NULL)
+      // Only what reached the threshold is hinted as hot: the elaboration
+      // compiles the hinted units ahead of the run
+      if (!was_hot && !cold_probe && tier->plugin.mark_hot != NULL)
          (*tier->plugin.mark_hot)(f->jit, f->handle, tier->context);
       return true;
    }
@@ -1907,7 +1967,7 @@ static void jit_pool_drain(jit_pool_t *pool)
    for (;;) {
       jit_mutex_lock(&pool->mtx);
       const bool idle = pool->count == 0 && pool->spec_count == 0
-         && pool->in_flight == 0;
+         && pool->cold_count == 0 && pool->in_flight == 0;
       jit_mutex_unlock(&pool->mtx);
 
       if (idle || get_timestamp_us() >= deadline)
@@ -1935,6 +1995,8 @@ static void jit_pool_stop_and_join(jit_pool_t *pool)
    pool->count = 0;
    pool->spec_head  = 0;
    pool->spec_count = 0;
+   pool->cold_head  = 0;
+   pool->cold_count = 0;
    jit_cond_broadcast(&pool->cv);
    jit_mutex_unlock(&pool->mtx);
 
@@ -2010,11 +2072,15 @@ static void *jit_pool_worker(void *arg)
    jit_mutex_lock(&pool->mtx);
    const unsigned id = pool->next_worker++;
    const bool prefer_spec = (pool->nworkers > 1 && id == 1);
+   // The first worker of several never starts on a cold function, so a
+   // function that turns hot is not kept waiting behind one
+   const bool take_cold = (pool->nworkers == 1 || id != 0);
    jit_mutex_unlock(&pool->mtx);
 
    for (;;) {
       jit_mutex_lock(&pool->mtx);
-      while (!pool->stop && pool->count == 0 && pool->spec_count == 0)
+      while (!pool->stop && pool->count == 0 && pool->spec_count == 0
+             && (!take_cold || pool->cold_count == 0))
          jit_cond_wait(&pool->cv, &pool->mtx);
 
       if (pool->stop) {
@@ -2029,6 +2095,24 @@ static void *jit_pool_worker(void *arg)
          job = pool->queue[pool->head];
          pool->head = (pool->head + 1u) & (pool->cap - 1u);
          pool->count--;
+      }
+      else if (pool->spec_count == 0) {
+         // Functions of the core engine that were interpreted but are not
+         // hot: compiled when there is nothing else to do, so that a later
+         // run finds them in the code cache at their first call
+         assert(take_cold && pool->cold_count > 0);
+         jit_func_t *f = pool->cold[pool->cold_head];
+         pool->cold_head = (pool->cold_head + 1u) & (pool->cold_cap - 1u);
+         pool->cold_count--;
+         job = (jit_job_t){
+            .func = f,
+            .tier = atomic_xchg(&f->next_tier, NULL),
+            .prep = 3,
+         };
+         if (job.tier == NULL) {
+            jit_mutex_unlock(&pool->mtx);
+            continue;
+         }
       }
       else {
          // Functions that were hot in an earlier run but are not in the
@@ -2065,6 +2149,11 @@ static void *jit_pool_worker(void *arg)
             store_release(&f->next_tier, job.tier);
             goto done;
          }
+         // A function that was interpreted without reaching the threshold
+         // is compiled without optimisation, which is many times cheaper,
+         // and compiled again the usual way if it ever turns hot
+         if (job.prep == 3)
+            f->cold_tier = 1;
          const bool hit = job.tier->plugin.cached != NULL
             && (*job.tier->plugin.cached)(f->jit, f->handle,
                                           job.tier->context);
@@ -2074,7 +2163,10 @@ static void *jit_pool_worker(void *arg)
          }
          else {
             jit_fill_irbuf(f);
-            f->hotness = 0;
+            // Cold code counts the calls that were left before the
+            // function would have been hot
+            if (job.prep != 3)
+               f->hotness = 0;
             (*job.tier->plugin.cgen)(f->jit, f->handle, job.tier->context);
          }
       }
@@ -2197,6 +2289,51 @@ static void jit_pool_enqueue_spec(jit_pool_t *pool, jit_func_t *f)
    jit_mutex_unlock(&pool->mtx);
 }
 
+static void jit_pool_enqueue_cold(jit_func_t *f)
+{
+   // Called by the main thread the first time it interprets the MIR of a
+   // core engine function.  The compile only fills the code cache for
+   // later runs, so it is not started without one, and the function may
+   // still reach the threshold and be compiled as hot in this run.
+   jit_t *j = f->jit;
+   jit_tier_t *tier = relaxed_load(&f->next_tier);
+   if (tier == NULL || tier->plugin.cached == NULL || thread_id() != 0
+       || !opt_get_int(OPT_JIT_CACHE) || !opt_get_int(OPT_JIT_ASYNC)
+       || opt_get_int(OPT_JIT_WORKERS) <= 0 || jit_is_silent(j)
+       || jit_is_shutdown(j))
+      return;
+
+   jit_pool_t *pool = jit_pool_ensure(j);
+   if (pool == NULL)
+      return;
+
+   jit_mutex_lock(&pool->mtx);
+   if (pool->stop || jit_is_shutdown(j)) {
+      jit_mutex_unlock(&pool->mtx);
+      return;
+   }
+
+   if (pool->cold_count == pool->cold_cap) {
+      const unsigned newcap = MAX(64, pool->cold_cap * 2u);
+      jit_func_t **newq = xcalloc_array(newcap, sizeof(jit_func_t *));
+      for (unsigned i = 0; i < pool->cold_count; i++)
+         newq[i] = pool->cold[(pool->cold_head + i) & (pool->cold_cap - 1u)];
+      free(pool->cold);
+      pool->cold      = newq;
+      pool->cold_head = 0;
+      pool->cold_cap  = newcap;
+   }
+
+   const unsigned tail =
+      (pool->cold_head + pool->cold_count) & (pool->cold_cap - 1u);
+   pool->cold[tail] = f;
+   pool->cold_count++;
+   // Not every worker takes cold functions: a signal could wake one that
+   // does not and be lost
+   jit_cond_broadcast(&pool->cv);
+   jit_mutex_unlock(&pool->mtx);
+}
+
 static bool jit_pool_destroy(jit_t *j)
 {
    jit_pool_t *pool = load_acquire(&j->pool);
@@ -2223,6 +2360,7 @@ static bool jit_pool_destroy(jit_t *j)
    jit_mutex_destroy(&pool->mtx);
    free(pool->queue);
    free(pool->spec);
+   free(pool->cold);
    free(pool->workers);
    free(pool);
    store_release(&j->pool, NULL);

@@ -46,6 +46,7 @@
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -53,6 +54,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 #include <zstd.h>
 
 #ifndef O_BINARY
@@ -93,6 +95,7 @@ struct _mir_persist {
    unsigned                lazy_materialized;
    svsim_plan_kernel_rec_t *plan_recs;
    unsigned                nplan_recs;
+   bool                    variant;
 };
 
 typedef struct {
@@ -2109,8 +2112,221 @@ void mir_persist_unlink(lib_t work, tree_t top)
       return;
 
    LOCAL_TEXT_BUF path = tb_new();
-   if (lib_mir_path(work, tree_ident(top), path))
+   if (lib_mir_path(work, tree_ident(top), path)) {
       remove(tb_get(path));
+      lib_remove_mir_variants(tb_get(path), 0);
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Run variants
+
+// How many variants are kept for a design: the oldest are removed
+#define MIR_VARIANT_KEEP 4
+
+static bool variants_enabled(void)
+{
+   return mir_persist_enabled() && env_truthy("NVC_ELAB_MIR_VARIANTS", true);
+}
+
+static void variant_digest(const uint8_t fp_digest[32], uint8_t out[32])
+{
+   // The fingerprint only says whether there are access specifications:
+   // what they make visible decides which nets the lowering keeps
+   sha256_t ctx;
+   sha256_init(&ctx);
+   static const char tag[] = "NVC_ELAB_MIR_VARIANT_V1";
+   sha256_update(&ctx, tag, sizeof(tag) - 1);
+   sha256_update(&ctx, fp_digest, 32);
+   access_digest(&ctx);
+   sha256_final(&ctx, out);
+}
+
+static bool variant_path(lib_t work, tree_t top, const uint8_t vdigest[32],
+                         text_buf_t *tb)
+{
+   if (!lib_mir_path(work, tree_ident(top), tb))
+      return false;
+
+   tb_cat(tb, MIR_VARIANT_SUFFIX);
+   for (int i = 0; i < 8; i++)
+      tb_printf(tb, "%02x", vdigest[i]);
+   return true;
+}
+
+static const char *fp_flag_name(uint32_t bit)
+{
+   switch (bit) {
+   case MIR_FP_ISLAND_SPEC:   return "speculative two-state islands";
+   case MIR_FP_DEBUG_STMTS:   return "--debug-stmts";
+   case MIR_FP_ISLAND_FAST:   return "the fast island dispatch";
+   case MIR_FP_NO_COLLAPSE:   return "--no-collapse";
+   case MIR_FP_DUMP_ISLANDS:  return "the island dump";
+   case MIR_FP_SV_AUTO_KEPT:  return "the engines chosen by --sv-engine=auto";
+   case MIR_FP_HAS_COVER:     return "coverage";
+   case MIR_FP_ACCESS_FULL:   return "access to every signal (--access=full, "
+         "--load, --debug-stmts)";
+   case MIR_FP_ACCESS_SPECS:  return "the signals made visible (--wave, "
+         "--access, --load)";
+   case MIR_FP_SVSIM_2S:      return "NVC_SVSIM_2S";
+   case MIR_FP_SVSIM_STATS:   return "NVC_SVSIM_STATS";
+   case MIR_FP_SVSIM_STRICT:  return "NVC_SVSIM_STRICT";
+   case MIR_FP_LOWER_VERBOSE: return "--lower-verbose";
+   case MIR_FP_2STATE_TIME0:  return "--2state-time0";
+   case MIR_FP_NO_LEAF_DESC:  return "the leaf cell descriptors";
+   default:                   return "an option";
+   }
+}
+
+static const char *two_state_name(uint32_t v)
+{
+   switch (v) {
+   case TWO_STATE_OFF:     return "off";
+   case TWO_STATE_ISLANDS: return "islands";
+   case TWO_STATE_ALL:     return "all";
+   default:                return "?";
+   }
+}
+
+static void fp_explain(const mir_persist_fp_t *saved,
+                       const mir_persist_fp_t *active, text_buf_t *why)
+{
+   if (why == NULL)
+      return;
+
+   if (memcmp(saved->build_id_sha256, active->build_id_sha256, 32) != 0)
+      tb_cat(why, "it was made by another build of the simulator");
+   else if (saved->two_state != active->two_state)
+      tb_printf(why, "the two-state mode differs (elaborated with "
+                "--2state=%s, run with --2state=%s)",
+                two_state_name(saved->two_state),
+                two_state_name(active->two_state));
+   else if (saved->sv_engine != active->sv_engine
+            || saved->rtl_islands != active->rtl_islands)
+      tb_cat(why, "the SystemVerilog engine differs");
+   else if (saved->opt_flags != active->opt_flags) {
+      const uint32_t diff = saved->opt_flags ^ active->opt_flags;
+      tb_printf(why, "%s differ%s from the elaboration",
+                fp_flag_name(diff & -diff),
+                (diff & -diff) == MIR_FP_ACCESS_SPECS ? "" : "s");
+   }
+   else if (saved->sim_threads_gt1 != active->sim_threads_gt1)
+      tb_cat(why, "the number of simulation threads differs");
+   else if (memcmp(saved->env_strings_sha256, active->env_strings_sha256,
+                   32) != 0)
+      tb_cat(why, "an engine tuning variable (NVC_SV_...) differs");
+   else
+      tb_cat(why, "an option the lowering depends on differs");
+}
+
+// 1: usable with this fingerprint, 0: there but not usable, -1: no file
+static int persist_probe_file(const char *path, tree_t top,
+                              const mir_persist_fp_t *fp,
+                              const uint8_t digest[32], text_buf_t *why)
+{
+   const int fd = open(path, O_RDONLY | O_BINARY);
+   if (fd < 0)
+      return -1;
+
+   file_info_t info;
+   mir_persist_hdr_t hdr;
+   const bool rd = get_handle_info(fd, &info)
+      && info.size >= sizeof(mir_persist_hdr_t)
+      && persist_pread_all(fd, &hdr, sizeof(hdr), 0);
+   close(fd);
+
+   if (!rd || memcmp(hdr.magic, MIR_PERSIST_MAGIC, 4) != 0
+       || hdr.abi != NVC_MIR_PERSIST_ABI
+       || hdr.svsim_abi != SVSIM_ABI_VERSION
+       || hdr.file_size != (uint64_t)info.size
+       || fbuf_adler32(&hdr, offsetof(mir_persist_hdr_t, hdr_adler32))
+       != hdr.hdr_adler32) {
+      if (why != NULL)
+         tb_cat(why, "it was written by another version of the simulator "
+                "or is damaged");
+      return 0;
+   }
+
+   const uint32_t csum = arena_checksum(object_arena(tree_to_object(top)));
+   if (csum == 0 || hdr.elab_checksum != csum) {
+      if (why != NULL)
+         tb_cat(why, "it does not belong to this elaborated design");
+      return 0;
+   }
+
+   if (memcmp(&hdr.fp, fp, sizeof(hdr.fp)) != 0
+       || memcmp(hdr.fp_digest, digest, 32) != 0) {
+      fp_explain(&hdr.fp, fp, why);
+      return 0;
+   }
+
+   return 1;
+}
+
+mir_probe_t mir_persist_probe(lib_t work, tree_t top, cover_data_t *cover,
+                              text_buf_t *why)
+{
+   if (!mir_persist_enabled() || work == NULL || top == NULL
+       || error_count() > 0)
+      return MIR_PROBE_NONE;
+
+   LOCAL_TEXT_BUF path = tb_new();
+   if (!lib_mir_path(work, tree_ident(top), path))
+      return MIR_PROBE_NONE;
+
+   mir_persist_fp_t fp;
+   uint8_t digest[32];
+   mir_persist_fp_collect(&fp, digest, top, cover, false);
+
+   // Only a design whose elaboration kept its lowering has variants
+   switch (persist_probe_file(tb_get(path), top, &fp, digest, why)) {
+   case -1: return MIR_PROBE_NONE;
+   case 1:  return MIR_PROBE_USABLE;
+   }
+
+   // These never use a persisted lowering (mir_persist_try_load)
+   if (!variants_enabled() || MAX(0, env_int("NVC_SVSIM_STATS", 0)) > 0
+       || opt_get_str(OPT_LOWER_VERBOSE) != NULL)
+      return MIR_PROBE_DISABLED;
+
+   uint8_t vdigest[32];
+   variant_digest(digest, vdigest);
+
+   LOCAL_TEXT_BUF vpath = tb_new();
+   if (!variant_path(work, top, vdigest, vpath))
+      return MIR_PROBE_DISABLED;
+
+   if (persist_probe_file(tb_get(vpath), top, &fp, vdigest, NULL) == 1)
+      return MIR_PROBE_USABLE;
+
+   return MIR_PROBE_MISMATCH;
+}
+
+bool mir_persist_write_variant(lib_t work, tree_t top, mir_context_t *mc)
+{
+   if (!variants_enabled() || error_count() > 0 || work == NULL
+       || top == NULL || mc == NULL || mc->elab_meta == NULL)
+      return false;
+
+   uint8_t vdigest[32];
+   variant_digest(mc->elab_meta->fp_digest, vdigest);
+
+   LOCAL_TEXT_BUF path = tb_new();
+   LOCAL_TEXT_BUF base = tb_new();
+   if (!variant_path(work, top, vdigest, path)
+       || !lib_mir_path(work, tree_ident(top), base))
+      return false;
+
+   // Make room first so that no more than the limit ever exist
+   lib_remove_mir_variants(tb_get(base), MIR_VARIANT_KEEP - 1);
+
+   if (!mir_persist_write_file(tb_get(path), top, mc, &mc->elab_meta->fp,
+                               vdigest)) {
+      remove(tb_get(path));
+      return false;
+   }
+
+   return true;
 }
 
 bool mir_persist_write(lib_t work, tree_t top, mir_context_t *mc)
@@ -3513,8 +3729,27 @@ bool mir_persist_try_load(lib_t work, tree_t top, mir_context_t *mc,
    uint8_t digest[32];
    mir_persist_fp_collect(&fp, digest, top, cover, false);
 
-   return mir_persist_load_file(tb_get(path), mc, top, &fp, digest,
-                                true, true);
+   if (mir_persist_load_file(tb_get(path), mc, top, &fp, digest, true, true))
+      return true;
+
+   if (!variants_enabled())
+      return false;
+
+   // The lowering an earlier run made for the same options
+   uint8_t vdigest[32];
+   variant_digest(digest, vdigest);
+
+   LOCAL_TEXT_BUF vpath = tb_new();
+   if (!variant_path(work, top, vdigest, vpath)
+       || !mir_persist_load_file(tb_get(vpath), mc, top, &fp, vdigest,
+                                 true, true))
+      return false;
+
+   mc->persist->variant = true;
+
+   // The least recently used variant is the first to go
+   (void)utime(tb_get(vpath), NULL);
+   return true;
 }
 
 void mir_persist_get_stats(mir_context_t *mc, mir_persist_stats_t *out)
@@ -3528,6 +3763,7 @@ void mir_persist_get_stats(mir_context_t *mc, mir_persist_stats_t *out)
       return;
 
    out->loaded            = true;
+   out->variant           = mc->persist->variant;
    out->total_units       = mc->persist->total_units;
    out->eager_units       = mc->persist->eager_units;
    out->lazy_stubs        = mc->persist->nstubs;
