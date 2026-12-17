@@ -18,9 +18,9 @@ nvc --work=wisl -a "$SV" -e --sv-engine=islands --dump-islands vlog_sva_m6_2 > d
 # All 4 @(posedge !clk) occurrences in dut_edge must deduplicate to 1 fused assign
 grep -q "ISLAND_MODULE dut_edge.*procs=1/.*ccone=3" dump.txt
 awk '/ISLAND_MODULE dut_edge /{f=1} f && /ccone_helpers=/{
-  match($0, /ccone_helpers=([0-9]+)/, a); ch=a[1]
+  match($0, /ccone_helpers=[0-9]+/); ch=substr($0, RSTART+14, RLENGTH-14)+0
 } f && /EJECTED_PROCS:/{
-  match($0, /sva_helper=([0-9]+)/, b); sh=b[1]
+  match($0, /sva_helper=[0-9]+/); sh=substr($0, RSTART+11, RLENGTH-11)+0
   exit (ch == sh && ch > 0 ? 0 : 1)
 }' dump.txt
 
