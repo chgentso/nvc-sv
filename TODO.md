@@ -7,6 +7,7 @@ with a small example.
 ## SystemVerilog
 
 - Assertions with more than one clocking event (multi-clock sequences and properties) are not supported: analysis stops with a "sorry" error.
+- LLVM 18 (Ubuntu 24.04): `vlog_wide_inline4` aborts in the LLVM backend ("Do not know how to promote this operator's operand") on a wide-integer operation; it passes with LLVM 22. All other regress tests and unit checks pass with LLVM 18 and GCC 13.
 
 - Parser gaps found by the compliance sweep of 2026-12-16, not fixed yet:
   - `defparam c = 2'd2;` with the simple name of a parameter of the enclosing module is rejected (the target must
