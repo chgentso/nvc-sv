@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `uvm_hdl_read` of a parameter (`top.u.WIDTH`, also a bit or part select of it) returns its value at its declared width; it failed as if the path did not exist.  `uvm_hdl_deposit`, `uvm_hdl_force` and `uvm_hdl_release` of a parameter give an error that a parameter is a constant.
 - SystemVerilog: a call of a method with a class scope from a derived class (`Base::run()` in an override of `run`) calls the implementation of that class, as `super.run()` does (IEEE 1800-2017 8.23); it was dispatched virtually back to the override, which recursed until memory ran out.
 - SystemVerilog: a method call on `this` outside a class or on `super` in a class which is not derived (`this.f();` in a module) gives the error for it; analysis and `--scan` crashed after the error, so the language server got no design scan of a file with such an error.
 - SystemVerilog: a conditional expression whose operands are unpacked arrays compared with another array in a `return` statement (`return (c ? a : b) === arr_t'{...};`) is no longer rejected with "invalid operands for binary expression".

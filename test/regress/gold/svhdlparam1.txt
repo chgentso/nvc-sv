@@ -1,0 +1,14 @@
+svhdlparam1.g.u.v: ok=1 value=0000005a
+svhdlparam1.g.u.P: ok=1 value=00000003
+svhdlparam1.g.u.W: ok=1 value=00000abc
+svhdlparam1.g.u.W[7:4]: ok=1 value=0000000b
+svhdlparam1.g.u.Q: ok=1 value=00000005
+svhdlparam1.g.u.L: ok=1 value=0000000X
+svhdlparam1.g.u.N: ok=1 value=fffffffe
+svhdlparam1.g.u.NOPE: ok=0
+check_path 1
+cannot deposit, force or release svhdlparam1.g.u.P: a parameter is a constant
+deposit 0
+force 0
+release 0
+svhdlparam1.g.u.P: ok=1 value=00000003

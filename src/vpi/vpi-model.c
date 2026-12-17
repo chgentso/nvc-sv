@@ -9322,6 +9322,8 @@ typedef struct {
    bool         is_var;
    uint32_t     arena_net;
    char        *name;        // Path for a diagnostic
+   c_constant  *constant;    // Value of a parameter: no signal
+   int          width;       // Declared width of the parameter
 } hdl_target_t;
 
 static bool hdl_scope_name_equal(rt_scope_t *s, const char *name, size_t len)
@@ -9596,6 +9598,75 @@ static hdl_access_t hdl_check_access(c_abstractScope *scope,
    return HDL_HIDDEN;
 }
 
+static int hdl_param_width(c_constant *con)
+{
+   // Number of bits of the value of a parameter, zero if it has none
+
+   if (con->expr.where == NULL)
+      return 32;   // An integer computed at elaboration
+
+   switch (con->subtype) {
+   case vpiBinaryConst:
+   case vpiStringConst:
+      return number_width(vlog_number(con->expr.where));
+   default:
+      return 0;   // A real number has no bits to read
+   }
+}
+
+static bool hdl_lookup_param(c_abstractDecl *decl, const char *end,
+                             hdl_target_t *t, bool check_path, bool write)
+{
+   // A parameter is read from its value; it has no signal to write
+
+   c_constant *con = is_constantOrParam(&(decl->object));
+   if (con == NULL)
+      return false;
+
+   if (write) {
+      diag_t *d = diag_new(DIAG_ERROR, NULL);
+      diag_printf(d, "cannot deposit, force or release %s: a parameter "
+                  "is a constant", t->name);
+      diag_emit(d);
+      return false;
+   }
+
+   const int vwidth = hdl_param_width(con);
+   if (vwidth == 0)
+      return check_path && *end == '\0';
+
+   // The value of an integer parameter is held in 32 bits whatever the
+   // width of its type
+   int size = vwidth;
+   vlog_node_t dtype = vlog_get_type(decl->where);
+   if (dtype == NULL)
+      ;
+   else if (vlog_kind(dtype) != V_DATA_TYPE || vlog_ranges(dtype) > 0) {
+      const unsigned dsize = vlog_size(dtype);
+      if (dsize > 0)
+         size = dsize;
+   }
+
+   t->offset = 0;
+   t->count = size;
+
+   if (*end == '[') {
+      int64_t hi, lo;
+      if (!vlog_has_type(decl->where) || !hdl_parse_select(&end, &hi, &lo)
+          || !hdl_select(t, decl->where, size, hi, lo))
+         return false;
+   }
+
+   if (*end != '\0')
+      return false;
+
+   t->signal = NULL;
+   t->constant = con;
+   t->width = size;
+   t->is_var = false;
+   return true;
+}
+
 static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
                           bool write)
 {
@@ -9618,6 +9689,8 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
 
    if (!strncmp(path, "$root.", 6))
       path += 6;
+
+   t->constant = NULL;
 
    rt_scope_t *rt = root_scope(model);
    c_abstractScope *scope = NULL;
@@ -9669,6 +9742,9 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
          return false;
 
       int64_t hi, lo;
+      if (decl->object.type == vpiParameter)
+         return hdl_lookup_param(decl, end, t, whole_array, write);
+
       sig_shared_t **ss;
       c_regArray *arr = is_regArray(&(decl->object));
       if (arr != NULL) {
@@ -9799,6 +9875,39 @@ static void hdl_arena_refused(hdl_target_t *t, const char *what)
 
 static int hdl_read(hdl_target_t *t, svLogicVecVal *value)
 {
+   if (t->constant != NULL) {
+      s_vpi_value v = { .format = vpiVectorVal };
+      vpi_format_constant(t->constant, &v);
+      if (v.format != vpiVectorVal)
+         return 0;
+
+      // The value is extended or truncated to the declared width and
+      // the bits are counted from the most significant as in a signal
+      c_constant *con = t->constant;
+      const int vwidth = hdl_param_width(con);
+      const bool is_signed =
+         con->expr.where == NULL || vlog_is_signed(con->expr.where);
+
+      const int nwords = (t->count + 31) / 32;
+      for (int i = 0; i < nwords; i++)
+         value[i].aval = value[i].bval = 0;
+
+      for (int i = 0; i < t->count; i++) {
+         const int pos = t->count - 1 - i;
+         int bit = t->width - 1 - (t->offset + i);
+         if (bit >= vwidth && !is_signed)
+            continue;
+         else if (bit >= vwidth)
+            bit = vwidth - 1;
+         const uint32_t a = (v.value.vector[bit / 32].aval >> (bit % 32)) & 1;
+         const uint32_t b = (v.value.vector[bit / 32].bval >> (bit % 32)) & 1;
+         value[pos / 32].aval |= a << (pos % 32);
+         value[pos / 32].bval |= b << (pos % 32);
+      }
+
+      return 1;
+   }
+
    if (t->signal == NULL) {
       uint8_t *vals LOCAL = xmalloc(t->count);
       rt_svsim_hdl_read(vpi_get_model(vpi_context()), t->arena_net,
