@@ -3900,10 +3900,14 @@ static bool sem_check_fcall(tree_t t, nametab_t *tab)
    if (!sem_check_call_args(t, decl, tab))
       return false;
 
+   // The result is kept so that a long chain of operator calls is not
+   // checked again at each level of nesting
    if (sem_locally_static(t))
       tree_set_flag(t, TREE_F_LOCALLY_STATIC | TREE_F_GLOBALLY_STATIC);
    else if (sem_globally_static(t))
       tree_set_flag(t, TREE_F_GLOBALLY_STATIC);
+   else
+      tree_set_flag(t, TREE_F_NOT_STATIC);
 
    return true;
 }
@@ -6331,6 +6335,8 @@ static bool sem_locally_static(tree_t t)
          return true;  // Suppress further errors
       else if (tree_flags(t) & TREE_F_LOCALLY_STATIC)
          return true;
+      else if (tree_flags(t) & TREE_F_NOT_STATIC)
+         return false;
 
       tree_t decl = tree_ref(t);
       if (tree_kind(decl) == T_GENERIC_DECL)
@@ -6608,6 +6614,12 @@ static bool sem_globally_static(tree_t t)
 
    // A function call of a pure function with globally static actuals
    if (kind == T_FCALL) {
+      const tree_flags_t flags = tree_flags(t);
+      if (flags & TREE_F_GLOBALLY_STATIC)
+         return true;
+      else if (flags & TREE_F_NOT_STATIC)
+         return false;
+
       tree_t decl = tree_ref(t);
       if (tree_flags(decl) & TREE_F_IMPURE)
          return false;

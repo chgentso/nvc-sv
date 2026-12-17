@@ -442,6 +442,7 @@ typedef enum {
    TREE_F_BLACK_BOX       = (1 << 26),   // Port or generic inferred for a
                                          // missing unit
    TREE_F_VITAL           = (1 << 27),
+   TREE_F_NOT_STATIC      = (1 << 28),   // Call is not globally static
 } tree_flags_t;
 
 typedef enum {

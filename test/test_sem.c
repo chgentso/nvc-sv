@@ -4868,6 +4868,18 @@ START_TEST(test_incbind)
 }
 END_TEST
 
+START_TEST(test_opchain)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/opchain.vhd");
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   fail_if_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -5096,6 +5108,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_aftererr);
    tcase_add_test(tc_core, test_genidx);
    tcase_add_test(tc_core, test_incbind);
+   tcase_add_test(tc_core, test_opchain);
    suite_add_tcase(s, tc_core);
 
    return s;
