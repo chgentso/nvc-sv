@@ -6335,8 +6335,8 @@ static bool sem_locally_static(tree_t t)
          return true;  // Suppress further errors
       else if (tree_flags(t) & TREE_F_LOCALLY_STATIC)
          return true;
-      else if (tree_flags(t) & TREE_F_NOT_STATIC)
-         return false;
+      else if (tree_flags(t) & (TREE_F_NOT_STATIC | TREE_F_GLOBALLY_STATIC))
+         return false;   // Checked already and not locally static
 
       tree_t decl = tree_ref(t);
       if (tree_kind(decl) == T_GENERIC_DECL)

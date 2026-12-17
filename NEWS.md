@@ -149,6 +149,7 @@ upstream releases up to 1.23.1.
 - VHDL: the architecture of a direct entity instantiation (`entity work.e(arch)`) is no longer looked up at analysis, only at elaboration (LRM 7.3.2.2): it may be analysed later in the file, and re-analysing a design with a recursive instance no longer fails with a checksum error.
 - VHDL: the error for a call with no matching operator or subprogram listed an argument twice when it had been tried before the others (`no matching operator "+" [universal_integer, universal_integer, universal_integer, universal_integer return TIME]` for `5 + 5`).
 - VHDL: a long chain of operators that is a type error (`t <= 1 + 1 + ... + 1` for a `time` target, thousands of terms) is reported in linear time; overload resolution tried each operand again for every enclosing operator and took time quadratic in the length of the chain.
+- VHDL: a long chain of operators whose calls are globally but not locally static (`constant d : time := t + t + ... + t;` with a generic `t`, or terms that are `time` literals) is checked in linear time; the locally static check walked the whole chain below each call again.
 
 ## nvc-sv 0.27.0 - 2026-12-15
 - SystemVerilog: `--sv-engine=core` evaluates a case selector and its items at their own width and sign and extends them to the common width afterwards (IEEE 1800 12.5); a signed selector expression such as `s - 4'sb0001` with a one bit signed `s` was zero-extended in the operands and a match was missed.
