@@ -4209,3 +4209,4 @@ vlog_condarray1 verilog,gold
 vlog_condarray2 shell
 vlog_condchain1 verilog,gold
 vlog_condconstr1 verilog
+vlog_condhandle1 verilog

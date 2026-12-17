@@ -13862,6 +13862,8 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
             && !vlog_compiled_two_state(g);
          if (eti != NULL)
             type = mir_uarray_type(g->mu, 1, eti->type);
+         else if (optype != NULL && vlog_kind(optype) == V_CLASS_DECL)
+            type = vlog_type_info(g, optype)->type;   // Not a vector context
          else if (optype == NULL
              && (vlog_is_real(left_expr) || vlog_is_real(right_expr))
              && (mir_is_null(context) || mir_is_vector_type(g->mu, context))) {
