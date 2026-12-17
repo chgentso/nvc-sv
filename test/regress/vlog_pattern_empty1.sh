@@ -11,6 +11,8 @@ module t;
   bit [3:0] bad2 = '{ };
   int bad3 [2] = '{};
   localparam s_t bad4 = '{};
+  localparam int L = 2;
+  int bad5 [L] = '{};
   int q [$] = '{};
   int d [] = '{};
   int m [string] = '{};
@@ -20,6 +22,6 @@ EOS
 
 nvc -a t.sv > err.txt 2>&1 && exit 1
 cat err.txt
-test "$(grep -c 'empty assignment pattern cannot be assigned' err.txt)" = 4
+test "$(grep -c 'empty assignment pattern cannot be assigned' err.txt)" = 5
 grep "'bad4'" err.txt
 echo PASSED

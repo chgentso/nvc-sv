@@ -6,6 +6,10 @@ with a small example.
 
 ## SystemVerilog
 
+- A parameter or localparam unpacked array of one element (`localparam int a[1] = '{5};`) reads a wrong value
+  (the pattern is applied bit by bit to the element); arrays of two or more elements are right.
+- An unpacked dimension `[N]` whose size parameter is 0 in an instance is `[0:-1]`, two elements; IEEE 1800-2017
+  7.4.2 requires a positive size (a literal `[0]` is already an error).
 - The conditional operator with unpacked array operands: an unknown condition selects the second operand. IEEE
   1800-2017 11.4.11 combines the arrays element by element: equal elements are kept, differing ones become the
   Table 7-1 default of the element type (x for 4-state, 0 for 2-state), not a bit-by-bit merge. An equality

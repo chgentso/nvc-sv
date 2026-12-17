@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: an empty assignment pattern `'{}` as the default of a parameter array whose size is another parameter (`parameter int p[n] = '{}`) is accepted again at analysis: the size is only known for an instance, which may also override the array (an error since the check of `'{}` for a fixed-size target, also in this list).
 - SystemVerilog: a conditional expression whose operands are unpacked arrays compared with another array in a `return` statement (`return (c ? a : b) === arr_t'{...};`) is no longer rejected with "invalid operands for binary expression".
 - SystemVerilog: instances of an interface whose parameter is wider than 64 bits, such as a packed structure, and whose values differ only in some bits are no longer elaborated as the same specialisation (typedefs taken through the interface had the types of the other instance).
 - SystemVerilog: a negated or inverted value assigned to a string (`string s = -1;`) no longer crashes.
