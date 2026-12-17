@@ -9251,6 +9251,17 @@ static bool lower_needs_constrained_resolution(type_t type)
    return tree_kind(rname) != T_ELEM_RESOLUTION && !type_const_bounds(rtype);
 }
 
+static vcode_type_t lower_resolution_result_type(type_t type)
+{
+   // The resolution wrapper of an array type returns a pointer to the
+   // resolved value even when the bounds are not constant: the runtime
+   // calls it once for each whole value when the result is a pointer
+   if (type_is_array(type))
+      return vtype_pointer(lower_type(type_elem_recur(type)));
+   else
+      return lower_func_result_type(type);
+}
+
 static void lower_resolution_wrapper(lower_unit_t *lu, object_t *obj)
 {
    type_t type;
@@ -9286,7 +9297,7 @@ static void lower_resolution_wrapper(lower_unit_t *lu, object_t *obj)
 
    vcode_type_t velem = lower_type(type_elem_recur(elem));
    vcode_stamp_t vbounds = lower_bounds(elem);
-   vcode_type_t rtype = lower_func_result_type(elem);
+   vcode_type_t rtype = lower_resolution_result_type(elem);
    type_t func_res_type = type_result(tree_type(rdecl));
    vcode_type_t ftype = lower_func_result_type(func_res_type);
    vcode_type_t atype = vtype_pointer(velem);
@@ -9345,8 +9356,11 @@ static void lower_resolution_wrapper(lower_unit_t *lu, object_t *obj)
    vcode_reg_t call_reg = emit_fcall(rfunc, ftype, vbounds, args, nargs);
    if (vtype_kind(ftype) == VCODE_TYPE_UARRAY
        && vtype_kind(rtype) == VCODE_TYPE_POINTER) {
-      lower_check_array_sizes(lu, elem, func_res_type, VCODE_INVALID_REG,
-                              call_reg, lower_debug_locus(rname));
+      // The length of the result of the resolution function of an
+      // unconstrained subtype cannot be checked here
+      if (!type_is_unconstrained(elem))
+         lower_check_array_sizes(lu, elem, func_res_type, VCODE_INVALID_REG,
+                                 call_reg, lower_debug_locus(rname));
       emit_return(emit_unwrap(call_reg));
    }
    else
@@ -9395,7 +9409,7 @@ static void lower_emit_resolution_var(lower_unit_t *lu, ident_t prefix,
    unit_registry_defer(lu->registry, name, lu, emit_function,
                        lower_resolution_wrapper, NULL, wrap_obj);
 
-   vcode_type_t rtype = lower_func_result_type(elem);
+   vcode_type_t rtype = lower_resolution_result_type(elem);
 
    vcode_reg_t context_reg = emit_context_upref(0);
    vcode_reg_t args[1] = { context_reg };
@@ -9437,7 +9451,7 @@ static vcode_reg_t lower_lookup_resolution_var(lower_unit_t *lu,
    int hops;
    vcode_var_t var = lower_search_vcode_obj(key, lu, &hops);
    if (var == VCODE_INVALID_VAR) {
-      vcode_type_t vtype = lower_func_result_type(elem);
+      vcode_type_t vtype = lower_resolution_result_type(elem);
       ident_t var_name = ident_prefix(prefix, well_known(W_RESOLUTION), '$');
       vcode_reg_t context_reg = lower_nested_package_context(lu, rtype, true);
       if (context_reg == VCODE_INVALID_REG)
@@ -9448,7 +9462,7 @@ static vcode_reg_t lower_lookup_resolution_var(lower_unit_t *lu,
       vcode_var_t pkg_var = var & ~INSTANCE_BIT;
       vcode_reg_t pkg_reg = hops == 0 ? emit_load(pkg_var)
          : emit_load_indirect(emit_var_upref(hops, pkg_var));
-      vcode_type_t vtype = lower_func_result_type(elem);
+      vcode_type_t vtype = lower_resolution_result_type(elem);
       ident_t var_name = ident_prefix(prefix, well_known(W_RESOLUTION), '$');
       return emit_link_var(pkg_reg, var_name, vtype_resolution(vtype));
    }
@@ -9470,7 +9484,7 @@ static vcode_reg_t lower_resolution_func(lower_unit_t *lu, type_t type,
          vcode_var_t pkg_var = var & ~INSTANCE_BIT;
          vcode_reg_t pkg_reg = hops == 0 ? emit_load(pkg_var)
             : emit_load_indirect(emit_var_upref(hops, pkg_var));
-         vcode_type_t vtype = lower_func_result_type(type);
+         vcode_type_t vtype = lower_resolution_result_type(type);
          ident_t var_name =
             ident_prefix(type_ident(type), well_known(W_RESOLUTION), '$');
          return emit_link_var(pkg_reg, var_name, vtype_resolution(vtype));
@@ -9479,7 +9493,7 @@ static vcode_reg_t lower_resolution_func(lower_unit_t *lu, type_t type,
          return hops == 0 ? emit_index(var, VCODE_INVALID_REG)
             : emit_var_upref(hops, var);
       else if (!is_anonymous_subtype(type)) {
-         vcode_type_t vtype = lower_func_result_type(type);
+         vcode_type_t vtype = lower_resolution_result_type(type);
          ident_t var_name =
             ident_prefix(type_ident(type), well_known(W_RESOLUTION), '$');
          vcode_reg_t context_reg = lower_nested_package_context(lu, type, true);

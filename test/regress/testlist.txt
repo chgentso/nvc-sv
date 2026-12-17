@@ -4202,3 +4202,4 @@ ename20         normal,2008
 gensub9         normal,2008
 svdefaultarg2   verilog
 vlog_ifkey1     verilog
+resolution3     normal,2008

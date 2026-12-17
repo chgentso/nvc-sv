@@ -12539,6 +12539,26 @@ void x_pop_scope(void)
       offset = MIN(offset, pop->signals.items[i]->offset);
    pop->offset = offset;
 
+   if (pop->kind == SCOPE_ARRAY && !type_const_bounds(tree_type(pop->where))) {
+      // The size passed to x_push_scope is that of the array type
+      // which is not known before elaboration if its bounds are not
+      // constant: use the extent of its elements instead
+      unsigned end = offset;
+      for (int i = 0; i < pop->children.count; i++) {
+         const rt_scope_t *c = pop->children.items[i];
+         end = MAX(end, c->offset + c->size);
+      }
+      for (int i = 0; i < pop->signals.count; i++) {
+         const rt_signal_t *s = pop->signals.items[i];
+         const rt_nexus_t *n = &(s->nexus);
+         for (int j = 0; j < s->n_nexus; j++, n = n->chain)
+            end = MAX(end, s->offset + n->offset + n->width * n->size);
+      }
+
+      if (end > offset)
+         pop->size = end - offset;
+   }
+
    thread->active_scope = old;
 
    if (pop->kind == SCOPE_PACKAGE)
