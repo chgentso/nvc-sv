@@ -4225,3 +4225,4 @@ svcghier1       shell
 vlog_anacont1   shell
 svclkarr1       verilog,gold
 svpacked2state2 shell
+svportarrhier1  verilog,gold
