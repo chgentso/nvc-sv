@@ -4872,11 +4872,19 @@ START_TEST(test_opchain)
 {
    set_standard(STD_08);
 
+   // The two chains of 3000 terms need about 1.3 MB of tree objects:
+   // without OBJECT_ARENA_RESERVE (ASan builds) the arena cannot grow
+   // past the 1 MB set by unit_test so use the default arena size
+   const size_t old_size = opt_get_size(OPT_ARENA_SIZE);
+   opt_set_size(OPT_ARENA_SIZE, 1 << 24);
+
    input_from_file(TESTDIR "/sem/opchain.vhd");
 
    parse_and_check(T_ENTITY, T_ARCH);
 
    fail_if_errors();
+
+   opt_set_size(OPT_ARENA_SIZE, old_size);
 }
 END_TEST
 
