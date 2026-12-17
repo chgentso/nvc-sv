@@ -9425,6 +9425,23 @@ static void lower_emit_resolution_var(lower_unit_t *lu, ident_t prefix,
    lower_put_vcode_obj(key, var, lu);
 }
 
+static void *lower_resolution_key(lower_unit_t *lu, type_t type)
+{
+   // The variable holding the non-constant bounds of a named subtype is
+   // keyed by the type so key its resolution variable by its name.  The
+   // bounds variable is declared before the resolution variable in the
+   // same unit so the choice does not change once the latter exists.
+   if (is_anonymous_subtype(type) || !needs_bounds_var(type))
+      return type;
+
+   int hops;
+   vcode_var_t var = lower_search_vcode_obj(type, lu, &hops);
+   if (var != VCODE_INVALID_VAR && (var & INSTANCE_BIT))
+      return type;   // Declared in an instantiated package
+
+   return ident_prefix(type_ident(type), well_known(W_RESOLUTION), '$');
+}
+
 static void lower_resolution_var(lower_unit_t *lu, tree_t decl, type_t type)
 {
    type_t rtype_decl = find_resolution_type(type);
@@ -9438,7 +9455,8 @@ static void lower_resolution_var(lower_unit_t *lu, tree_t decl, type_t type)
    else
       prefix = type_ident(type);
 
-   lower_emit_resolution_var(lu, prefix, type, rname, type,
+   lower_emit_resolution_var(lu, prefix, type, rname,
+                             lower_resolution_key(lu, type),
                              type_to_object(type));
 }
 
@@ -9479,7 +9497,8 @@ static vcode_reg_t lower_resolution_func(lower_unit_t *lu, type_t type,
       *is_array = true;
 
       int hops;
-      vcode_var_t var = lower_search_vcode_obj(type, lu, &hops);
+      vcode_var_t var =
+         lower_search_vcode_obj(lower_resolution_key(lu, type), lu, &hops);
       if (var != VCODE_INVALID_VAR && (var & INSTANCE_BIT)) {
          vcode_var_t pkg_var = var & ~INSTANCE_BIT;
          vcode_reg_t pkg_reg = hops == 0 ? emit_load(pkg_var)
@@ -9525,8 +9544,8 @@ static vcode_reg_t lower_resolution_func(lower_unit_t *lu, type_t type,
 
    *is_array = type_is_array(elem);
 
-   return lower_lookup_resolution_var(lu, rtype, rtype, type_ident(rtype),
-                                      elem);
+   return lower_lookup_resolution_var(lu, lower_resolution_key(lu, rtype),
+                                      rtype, type_ident(rtype), elem);
 }
 
 typedef struct {

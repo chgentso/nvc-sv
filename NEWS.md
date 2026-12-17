@@ -151,6 +151,7 @@ upstream releases up to 1.23.1.
 - VHDL: a long chain of operators that is a type error (`t <= 1 + 1 + ... + 1` for a `time` target, thousands of terms) is reported in linear time; overload resolution tried each operand again for every enclosing operator and took time quadratic in the length of the chain.
 - VHDL: a long chain of operators whose calls are globally but not locally static (`constant d : time := t + t + ... + t;` with a generic `t`, or terms that are `time` literals) is checked in linear time; the locally static check walked the whole chain below each call again.
 - VHDL: a signal of a resolved array subtype whose bounds are not known until elaboration (`signal s : resolve_or bit_vector(7 downto f(x))`) is resolved with whole values; the resolution function was called for each element with garbage values.
+- VHDL: a named resolved subtype whose bounds are not known until elaboration (`subtype word is resolve bit_vector(31 downto f(x));`) can be used for a signal; elaboration stopped with "cannot use uarray len with non-uarray type".  A bound that divides by zero is now reported as such.
 
 ## nvc-sv 0.27.0 - 2026-12-15
 - SystemVerilog: `--sv-engine=core` evaluates a case selector and its items at their own width and sign and extends them to the common width afterwards (IEEE 1800 12.5); a signed selector expression such as `s - 4'sb0001` with a one bit signed `s` was zero-extended in the operands and a match was missed.
