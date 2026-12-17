@@ -31,6 +31,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdlib.h>
 
 typedef struct {
@@ -883,6 +884,27 @@ static void fold_reset_dimension(vlog_node_t v)
    vlog_set_right(v, zero);
 }
 
+static void fold_range_error(vlog_node_t dim, const loc_t *loc,
+                             const char *fmt, ...)
+{
+   // A dimension of a generate block checked when the block is
+   // elaborated may belong to a library unit which cannot be changed to
+   // avoid further errors so elaboration stops there
+
+   va_list ap;
+   va_start(ap, fmt);
+   char *msg = xvasprintf(fmt, ap);
+   va_end(ap);
+
+   if (vlog_frozen(dim))
+      fatal_at(loc, "%s", msg);
+
+   error_at(loc, "%s", msg);
+   free(msg);
+
+   fold_reset_dimension(dim);
+}
+
 static void fold_check_dimension(vlog_node_t v)
 {
    // The bounds of a range shall not contain x or z bits (1800-2017
@@ -896,20 +918,17 @@ static void fold_check_dimension(vlog_node_t v)
    number_t ln = vlog_number(left), rn = vlog_number(right);
    if (!number_is_defined(ln) || !number_is_defined(rn)) {
       vlog_node_t bad = number_is_defined(ln) ? right : left;
-      error_at(fold_bound_loc(bad, v), "range bound must not contain "
-               "unknown (x) or high-impedance (z) bits");
-      fold_reset_dimension(v);
+      fold_range_error(v, fold_bound_loc(bad, v), "range bound must not "
+                       "contain unknown (x) or high-impedance (z) bits");
       return;
    }
 
    const int64_t l = number_integer(ln), r = number_integer(rn);
    const uint64_t span = l >= r ? (uint64_t)l - r : (uint64_t)r - l;
-   if (span >= INT32_MAX) {
-      error_at(fold_bound_loc(left, v), "sorry, range [%"PRIi64":%"PRIi64"] "
-               "has more elements than the maximum supported %d", l, r,
-               INT32_MAX);
-      fold_reset_dimension(v);
-   }
+   if (span >= INT32_MAX)
+      fold_range_error(v, fold_bound_loc(left, v), "sorry, range [%"PRIi64
+                       ":%"PRIi64"] has more elements than the maximum "
+                       "supported %d", l, r, INT32_MAX);
 }
 
 static void fold_check_packed_width(vlog_node_t v)
@@ -932,11 +951,10 @@ static void fold_check_packed_width(vlog_node_t v)
       width *= span + 1;
    }
 
-   if (width > INT32_MAX) {
-      error_at(vlog_loc(vlog_range(v, 0)), "sorry, packed array has more "
-               "than the maximum supported %d bits", INT32_MAX);
-      fold_reset_dimension(vlog_range(v, 0));
-   }
+   if (width > INT32_MAX)
+      fold_range_error(vlog_range(v, 0), vlog_loc(vlog_range(v, 0)),
+                       "sorry, packed array has more than the maximum "
+                       "supported %d bits", INT32_MAX);
 }
 
 static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
@@ -952,7 +970,10 @@ static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
    if (right != NULL)
       vlog_set_right(v, right);
 
-   if (vlog_subkind(v) != V_DIM_ASSOC)
+   // A declaration in a generate block is checked when the block is
+   // elaborated: a branch that is not taken may have a range such as
+   // [W-1:0] with an unsigned W of zero that is never declared
+   if (vlog_subkind(v) != V_DIM_ASSOC && ctx->gen_depth == 0)
       fold_check_dimension(v);
 
    return v;
@@ -1661,7 +1682,8 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    case V_DIMENSION:
       return fold_dimension(v, context);
    case V_DATA_TYPE:
-      fold_check_packed_width(v);
+      if (fctx->gen_depth == 0)
+         fold_check_packed_width(v);
       return v;
    case V_SVA_OP:
       return fold_sva_op(v, context);
@@ -1882,6 +1904,70 @@ static void fold_resolve_pending_funcs(fold_ctx_t *ctx)
    }
 }
 
+typedef struct {
+   unsigned  gen_depth;
+   hset_t   *types;
+} gen_check_ctx_t;
+
+static void gen_check_pre_cb(vlog_node_t v, void *context)
+{
+   gen_check_ctx_t *ctx = context;
+   if (vlog_kind(v) == V_GEN_BLOCK)
+      ctx->gen_depth++;
+}
+
+static void gen_check_post_cb(vlog_node_t v, void *context)
+{
+   gen_check_ctx_t *ctx = context;
+
+   const vlog_kind_t kind = vlog_kind(v);
+   if (kind == V_GEN_BLOCK) {
+      ctx->gen_depth--;
+      return;
+   }
+   else if (ctx->gen_depth > 0)
+      return;   // Checked when that block is elaborated
+   else if (kind == V_DIMENSION) {
+      if (vlog_subkind(v) != V_DIM_UNSIZED && vlog_subkind(v) != V_DIM_ASSOC)
+         fold_check_dimension(v);
+      return;
+   }
+   else if (!vlog_kind_has_type(kind) || !vlog_has_type(v))
+      return;
+
+   // The visit does not follow types so check the packed dimensions of
+   // an anonymous type here
+   vlog_node_t type = vlog_type(v);
+   if (vlog_kind(type) != V_DATA_TYPE || hset_contains(ctx->types, type))
+      return;
+
+   hset_insert(ctx->types, type);
+
+   const int nranges = vlog_ranges(type);
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(type, i);
+      if (vlog_subkind(r) != V_DIM_UNSIZED && vlog_subkind(r) != V_DIM_ASSOC)
+         fold_check_dimension(r);
+   }
+
+   fold_check_packed_width(type);
+}
+
+static void fold_check_gen_body(vlog_node_t body)
+{
+   // The ranges in a generate block are not checked when the enclosing
+   // module is folded as a branch that is not taken may have a range such
+   // as [W-1:0] with an unsigned W of zero that is never declared: check
+   // them now the block is elaborated, including the declarations shared
+   // with the module that the fold of this body does not rewrite
+
+   gen_check_ctx_t ctx = {
+      .types = hset_new(64),
+   };
+   vlog_visit_prepost(body, gen_check_pre_cb, gen_check_post_cb, &ctx);
+   hset_free(ctx.types);
+}
+
 void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
 {
    fold_ctx_t ctx = {
@@ -1913,4 +1999,7 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
    if ((vlog_kind(mod) == V_MODULE || vlog_kind(mod) == V_INST_BODY)
        && error_count() == base_errors)
       fold_check_port_ranges(mod);
+
+   if (vlog_kind(mod) == V_INST_BODY && (vlog_flags(mod) & VLOG_F_GEN_BODY))
+      fold_check_gen_body(mod);
 }

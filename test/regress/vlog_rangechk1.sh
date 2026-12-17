@@ -50,4 +50,33 @@ module t6;
 endmodule
 EOS
 
+# The ranges of a generate block are checked when it is elaborated
+check "range bound must not contain unknown" "-e t7" <<'EOS'
+module t7;
+  parameter N = 1;
+  if (N > 0) begin : g
+    logic [(1/0):0] b;
+    initial b = 1;
+  end
+endmodule
+EOS
+
+check "sorry, range \[4294967295:0\] has more elements" "-e t8" <<'EOS'
+module t8;
+  localparam int unsigned Z = 0;
+  for (genvar i = 0; i < 2; i++) begin : g
+    logic [Z-1:0] v;
+    initial v = 1;
+  end
+endmodule
+EOS
+
+check "sorry, packed array has more than the maximum supported" "-e t9" <<'EOS'
+module t9 #(parameter int N = 1073741824);
+  if (1) begin : g
+    bit [N:0][3:0] x;
+  end
+endmodule
+EOS
+
 echo PASSED
