@@ -21,6 +21,7 @@ cat > want.txt <<'EOS'
 1000 o5=1
 1000 o7=1
 1500 o3=1
+2000 o9=1
 2500 o1=1
 2500 o6=1
 500 o4=1
@@ -28,4 +29,4 @@ EOS
 diff -u want.txt off.txt
 diff -u off.txt c.txt
 
-grep -q "^SVCORE-RT: regions=1" c.raw
+grep -q "^SVCORE-RT: regions=[1-9]" c.raw

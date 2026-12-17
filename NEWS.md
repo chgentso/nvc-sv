@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: with `--sv-engine=core`, an `always @` block reading bits of a net connected to a vector variable output port (`output logic [3:0] q`) of a module left to the kernel no longer runs at time 0 when the port is first written later (IEEE 1800-2017 9.4.2).
 - SystemVerilog: with `--sv-engine=fast`, an `always @(a)` block reading a net connected to a variable output port (`output logic q`) of a module left to the kernel no longer runs at time 0 when the port is first written later: the `x` the port gives the net when the simulation starts is not an event, as with `--rtl-islands=off` and `--sv-engine=core` (IEEE 1800-2017 9.4.2).
 - SystemVerilog: an unpacked dimension written as a size `[N]` whose size is zero or negative in an instance (`int x[N]` with `N` overridden to 0) is an error at elaboration naming the declaration and the size (IEEE 1800-2017 7.4.2); it was taken as `[0:-1]`, two elements.  A literal `[0]` was already an error, and a branch of a generate block that is not taken is not checked.
 - SystemVerilog: a parameter, local parameter, automatic variable or class property which is an unpacked array of one element (`localparam int a[1] = '{5};`) has the value of its assignment pattern: the pattern was applied bit by bit to the element, so `a[0]` read -2147483648.

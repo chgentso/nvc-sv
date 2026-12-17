@@ -6128,8 +6128,27 @@ static bool slot_differs_from_init(const core_rt_region_t *reg, uint32_t sn_idx)
             }
             return false;
          }
-         if (reg->in_event_seen[ii])
-            return true;
+         if (reg->in_event_seen[ii]) {
+            // A kernel process which gives the net a value with no 0 or
+            // 1 bit in the first delta cycle at time zero, such as the x
+            // of a variable output port no process has written yet, runs
+            // before the kernel processes waiting for the net start: no
+            // always @ block in the kernel sees it (as svsim_t0_unknown)
+            unsigned deltas;
+            if (model_now(reg->mgr->model, &deltas) != 0 || deltas != 0)
+               return true;
+            const core_desc_io_t *io = &(reg->d.inputs[ii]);
+            const rt_signal_t *sig = reg->in_sigs[ii].sig;
+            const bool is_2s = reg->two_state_mode
+               || (io->flags & CORE_IO_TWO_STATE) != 0
+               || (sig->shared.flags & (SIG_F_TWO_STATE | SIG_F_PACKED2)) != 0;
+            for (uint32_t w = 0; w < sn->nwords; w++) {
+               const uint64_t wm = word_mask(sn->width, w);
+               if (is_2s ? ((sa[w] & wm) != 0) : ((~sb[w] & wm) != 0))
+                  return true;
+            }
+            return false;
+         }
          const uint32_t off = reg->astar_init_off[sn_idx];
          for (uint32_t w = 0; w < sn->nwords; w++) {
             const uint64_t wm = word_mask(sn->width, w);

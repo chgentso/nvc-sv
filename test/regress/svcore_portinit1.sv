@@ -26,6 +26,10 @@ module portinit_var (output logic q);
   initial #1.5 q = 1'b0;
 endmodule
 
+module portinit_vec (output logic [3:0] q);
+  initial #2 q = 4'b1x0z;
+endmodule
+
 module portinit_x (output q);
   reg q_r;
   assign #1 q = q_r;
@@ -54,8 +58,13 @@ module portinit_m0 (output o1, o2, o3, o4, o5, o6, o7);
 endmodule
 
 module svcore_portinit1;
-  wire o1, o2, o3, o4, o5, o6, o7;
+  wire o1, o2, o3, o4, o5, o6, o7, o8, o9, u;
+  wire [3:0] a8;
   portinit_m0 dut(.*);
+  // Bits of a vector variable output port
+  portinit_vec u8(.q(a8));
+  portinit_lut l8(.o(o8), .i0(u), .i1(a8[2]));
+  portinit_lut l9(.o(o9), .i0(u), .i1(a8[3]));
   always @(o1) $display("%0t o1=%b", $realtime, o1);
   always @(o2) $display("%0t o2=%b", $realtime, o2);
   always @(o3) $display("%0t o3=%b", $realtime, o3);
@@ -63,5 +72,7 @@ module svcore_portinit1;
   always @(o5) $display("%0t o5=%b", $realtime, o5);
   always @(o6) $display("%0t o6=%b", $realtime, o6);
   always @(o7) $display("%0t o7=%b", $realtime, o7);
+  always @(o8) $display("%0t o8=%b", $realtime, o8);
+  always @(o9) $display("%0t o9=%b", $realtime, o9);
   initial #10 $finish;
 endmodule
