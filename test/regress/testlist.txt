@@ -4166,3 +4166,4 @@ vlog_pattern_empty1 shell,verilog
 vlog_pattern_skey1 shell,verilog
 vlog_enum_unsized1 shell,verilog
 vlog_string_neg1 verilog,gold
+vlog_nansi_port_param2 shell
