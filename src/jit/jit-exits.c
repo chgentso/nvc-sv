@@ -43,6 +43,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void fatal_tb(const loc_t *loc, text_buf_t **tb)
+{
+   // The message is copied to the stack and the buffer freed as jit_msg
+   // does not return: the cleanup of a LOCAL_TEXT_BUF does not run when
+   // the error unwinds
+
+   const size_t len = tb_len(*tb);
+   char msg[len + 1];
+   memcpy(msg, tb_get(*tb), len + 1);
+   tb_free(*tb);
+   *tb = NULL;
+
+   jit_msg(loc, DIAG_FATAL, "%s", msg);
+}
+
 void x_index_fail(int64_t value, int64_t left, int64_t right, int8_t dir,
                   tree_t where, tree_t hint)
 {
@@ -56,7 +71,7 @@ void x_index_fail(int64_t value, int64_t left, int64_t right, int8_t dir,
    tb_cat(tb, dir == RANGE_TO ? " to " : " downto ");
    to_string(tb, type, right);
 
-   jit_msg(tree_loc(where), DIAG_FATAL, "%s", tb_get(tb));
+   fatal_tb(tree_loc(where), &tb);
 }
 
 void x_length_fail(int64_t left, int64_t right, int32_t dim, tree_t where)
@@ -151,7 +166,7 @@ void x_length_fail(int64_t left, int64_t right, int32_t dim, tree_t where)
 
    tb_printf(tb, " length %"PRIi64, left);
 
-   jit_msg(tree_loc(where), DIAG_FATAL, "%s", tb_get(tb));
+   fatal_tb(tree_loc(where), &tb);
 }
 
 void x_dir_fail(range_kind_t value, range_kind_t dir, tree_t where)
@@ -203,14 +218,7 @@ void x_range_fail(int64_t value, int64_t left, int64_t right, int8_t dir,
       break;
    }
 
-   // The message is copied to the stack as jit_msg does not return
-   const size_t len = tb_len(tb);
-   char msg[len + 1];
-   memcpy(msg, tb_get(tb), len + 1);
-   tb_free(tb);
-   tb = NULL;
-
-   jit_msg(tree_loc(where), DIAG_FATAL, "%s", msg);
+   fatal_tb(tree_loc(where), &tb);
 }
 
 void x_exponent_fail(int64_t value, tree_t where)
@@ -226,6 +234,7 @@ void x_overflow(int64_t lhs, int64_t rhs, tree_t where)
       return;   // The result has already wrapped around
 
    LOCAL_TEXT_BUF tb = tb_new();
+   tb_cat(tb, "result of ");
    if (tree_kind(where) == T_FCALL) {
       switch (tree_subkind(tree_ref(where))) {
       case S_ADD:
@@ -246,9 +255,8 @@ void x_overflow(int64_t lhs, int64_t rhs, tree_t where)
       }
    }
 
-   jit_msg(tree_loc(where), DIAG_FATAL,
-           "result of %s cannot be represented as %pT",
-           tb_get(tb), tree_type(where));
+   tb_printf(tb, " cannot be represented as %pT", tree_type(where));
+   fatal_tb(tree_loc(where), &tb);
 }
 
 void x_null_deref(tree_t where)
@@ -288,6 +296,7 @@ void x_null_deref(tree_t where)
 
       if (decl != NULL && vlog_has_ident(decl)) {
          LOCAL_TEXT_BUF tb = tb_new();
+         tb_printf(tb, "null access: %s ", what);
          if (cls != NULL && vlog_kind(cls) == V_CLASS_DECL) {
             const char *cname = istr(vlog_ident(cls));
             const char *at = strchr(cname, '@');
@@ -296,8 +305,7 @@ void x_null_deref(tree_t where)
          }
          tb_istr(tb, vlog_ident(decl));
 
-         jit_msg(tree_loc(where), DIAG_FATAL, "null access: %s %s", what,
-                 tb_get(tb));
+         fatal_tb(tree_loc(where), &tb);
          return;
       }
    }
