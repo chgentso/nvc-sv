@@ -226,6 +226,8 @@ See GATE-LEVEL.md.
 - A signal parameter of array type given by individual association of several elements is not supported (reported at analysis).
 
 - VHDL-1987 (`--std=1987`) is not supported.
+- A record field whose subtype is a resolved array subtype (`type rec_t is record f : word; end record;` with `subtype word is resolve_word bit_vector(3 downto 0)`) driven by two processes gets the value of one driver, not the resolved value; a resolved array signal that is not in a record is resolved correctly.
+- Individual association of a subelement of an element or field of a port whose subtype is not fully constrained (`m(0).v => x` where the element of `m` has an unconstrained field `v`) is a sorry; associate the element as a whole.
 - A relative external name in the port map of an instance (`port map (d => <<signal s : bit>>)`) is looked up from the instance, not from the enclosing architecture (IEEE 1076-2008 8.7), so a signal of that architecture is "not found"; an absolute path works.
 - A name through two levels of package generics (`q.plus_one` where `q` is a generic package whose own declarations use its generic package, or `p.p.x`) stops elaboration with "variable ... not found" or "missing variable for generic".
 - A string literal of an array type whose index type is a generic type (`type t is array (i range <>) of character;` with `generic (type i is (<>))`) is a sorry; an aggregate such as `('a', 'b')` works.
