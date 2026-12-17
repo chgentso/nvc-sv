@@ -83,6 +83,8 @@ typedef struct _rt_implicit   rt_implicit_t;
 typedef struct _rt_resolution rt_resolution_t;
 typedef struct _rt_trigger    rt_trigger_t;
 typedef struct _rt_prop       rt_prop_t;
+typedef struct _sv_sparse     sv_sparse_t;
+typedef struct _rt_sparse_mgr rt_sparse_mgr_t;
 
 typedef struct waveform  waveform_t;
 typedef struct sens_list sens_list_t;

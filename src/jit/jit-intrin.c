@@ -5928,6 +5928,25 @@ static void sv_unique_warn(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_sparse_new(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].pointer = x_sv_sparse_new(args[0].integer,
+                                     (uint32_t)args[1].integer,
+                                     (uint32_t)args[2].integer,
+                                     (uint32_t)args[3].integer,
+                                     args[4].pointer,
+                                     args[5].pointer);
+}
+
+static void sv_sparse_ref(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].pointer = x_sv_sparse_ref(args[0].pointer,
+                                     args[1].integer,
+                                     (int32_t)args[2].integer);
+}
+
 static void sv_event_triggered(jit_func_t *func, jit_anchor_t *caller,
                                jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7797,7 +7816,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       alias_net_i = NULL,
       pair_inout_conv_i = NULL,
       island_bind_gen_rec_i = NULL, island_add_mirror_i = NULL,
-      island_set_proc_i = NULL, island_set_dom_bits_i = NULL;
+      island_set_proc_i = NULL, island_set_dom_bits_i = NULL,
+      sparse_new_i = NULL, sparse_ref_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -7880,6 +7900,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          tcheck_stage_finish_i    = ident_new("__nvc_tcheck_stage_finish");
          alias_net_i              = ident_new("__nvc_alias_net");
          pair_inout_conv_i        = ident_new("__nvc_pair_inout_conv");
+         sparse_new_i             = ident_new("__sv_sparse_new");
+         sparse_ref_i             = ident_new("__sv_sparse_ref");
 
          const bool want_intrinsics = !!opt_get_int(OPT_JIT_INTRINSICS);
 
@@ -8080,6 +8102,10 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_engine_claim_dead;
    else if (name == checker_khit_i)
       return sv_checker_kernel_hit;
+   else if (name == sparse_new_i)
+      return sv_sparse_new;
+   else if (name == sparse_ref_i)
+      return sv_sparse_ref;
 
    for (const jit_intrinsic_t *it = intrinsic_list; it->name; it++) {
       if (it->ident == name)
