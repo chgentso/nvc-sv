@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: in RTL islands and the fast engine, a select with a genvar index of a parameter with several packed dimensions in a loop generate block (`q[P[k]]` with `parameter logic [3:0][1:0] P`) picks the element of the parameter instead of one bit of it, and a genvar-indexed bit of a parameter counts from the declared range of the parameter; the generate blocks computed wrong values.
 - SystemVerilog: a conditional expression whose operands are unpacked arrays compared with another array in a `return` statement (`return (c ? a : b) === arr_t'{...};`) is no longer rejected with "invalid operands for binary expression".
 - SystemVerilog: instances of an interface whose parameter is wider than 64 bits, such as a packed structure, and whose values differ only in some bits are no longer elaborated as the same specialisation (typedefs taken through the interface had the types of the other instance).
 - SystemVerilog: a negated or inverted value assigned to a string (`string s = -1;`) no longer crashes.

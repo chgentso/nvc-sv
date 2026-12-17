@@ -1557,6 +1557,47 @@ typedef struct {
 
 typedef A(gen_env_entry_t) gen_env_t;
 
+static int64_t gen_bit_position(vlog_node_t sel, int64_t idx)
+{
+   // Position, counted from the least significant bit, of the one bit a
+   // constant select of a genvar or parameter picks, or -1 if the select
+   // does not pick exactly one bit: an index of a parameter with several
+   // packed dimensions selects an element wider than one bit, and the
+   // index counts from the declared range, not from zero
+
+   vlog_node_t pfx = vlog_value(sel);
+   if (vlog_kind(pfx) != V_REF || !vlog_has_ref(pfx))
+      return -1;
+
+   vlog_node_t d = vlog_ref(pfx);
+   switch (vlog_kind(d)) {
+   case V_GENVAR_DECL:
+      return idx >= 0 && idx < 32 ? idx : -1;
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      break;
+   default:
+      return -1;
+   }
+
+   if (!vlog_has_type(d))
+      return idx >= 0 ? idx : -1;   // Implicit [N-1:0]
+   else if (vlog_ranges(d) > 0 || vlog_width(sel) != 1)
+      return -1;   // Unpacked array, or an element wider than one bit
+
+   int64_t pos = idx;
+   vlog_node_t dim = vlog_get_dim(pfx, 0);
+   if (dim != NULL) {
+      int64_t left, right;
+      if (!vlog_bounds(dim, &left, &right))
+         return -1;
+      pos = left >= right ? idx - right : right - idx;
+   }
+
+   const unsigned width = vlog_width(pfx);
+   return pos >= 0 && width > 0 && pos < width ? pos : -1;
+}
+
 static bool gen_eval_number(vlog_node_t v, const gen_env_t *env, number_t *out)
 {
    if (v == NULL)
@@ -1748,21 +1789,24 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
    case V_BIT_SELECT:
       if (vlog_params(v) == 1) {
          int64_t idx;
-         if (!gen_eval_const(vlog_param(v, 0), env, &idx) || idx < 0)
+         if (!gen_eval_const(vlog_param(v, 0), env, &idx))
+            return false;
+         const int64_t pos = gen_bit_position(v, idx);
+         if (pos < 0)
             return false;
          number_t num;
          if (gen_eval_number(vlog_value(v), env, &num)) {
-            if ((uint64_t)idx >= number_width(num))
+            if ((uint64_t)pos >= number_width(num))
                return false;
-            const vlog_logic_t b = number_bit(num, (unsigned)idx);
+            const vlog_logic_t b = number_bit(num, (unsigned)pos);
             if (b != LOGIC_0 && b != LOGIC_1)
                return false;
             *out = (b == LOGIC_1) ? 1 : 0;
             return true;
          }
          int64_t base;
-         if (idx < 63 && gen_eval_const(vlog_value(v), env, &base)) {
-            *out = ((uint64_t)base >> idx) & 1u;
+         if (pos < 63 && gen_eval_const(vlog_value(v), env, &base)) {
+            *out = ((uint64_t)base >> pos) & 1u;
             return true;
          }
       }
