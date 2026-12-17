@@ -2008,9 +2008,12 @@ static vlog_node_t p_unpacked_dimension(void)
    consume(tLSQUARE);
 
    vlog_node_t left = p_constant_expression(), right;
+   bool size = false;
    if (optional(tCOLON))
       right = p_constant_expression();
    else {
+      size = true;
+
       // The size must be positive (7.4.2)
       vlog_node_t lit = left;
       bool neg = false;
@@ -2048,6 +2051,8 @@ static vlog_node_t p_unpacked_dimension(void)
    vlog_set_left(v, left);
    vlog_set_right(v, right);
    vlog_set_loc(v, CURRENT_LOC);
+   if (size)
+      vlog_set_flags(v, VLOG_F_SIZE_DIM);
 
    return v;
 }

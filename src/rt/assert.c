@@ -224,8 +224,10 @@ void _std_env_set_assert_format(jit_scalar_t *args, tlab_t *tlab)
 
    assert(level <= SEVERITY_FAILURE);
 
-   char *cstr LOCAL = null_terminate(format_ptr, format_len);
+   // The string is freed before an error as jit_msg does not return
+   char *cstr = null_terminate(format_ptr, format_len);
    format_part_t *f = check_format(cstr);
+   free(cstr);
    if (f == NULL)
       jit_msg(NULL, DIAG_FATAL, "invalid assert format: %.*s",
               (int)format_len, format_ptr);

@@ -12528,6 +12528,14 @@ static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
 
             const int32_t rhs_v = emit_net_rd(fc, syn_nid);
             record_cont_assign_lhs(fc, penv, actual, rhs_v);
+
+            // A whole net or variable connected to the port is the port
+            // (IEEE 1800-2017 23.3.3.7): the kernel has no process of its
+            // own for the connection and no event for it at time zero
+            const int32_t anid = whole_net_ref(fc, penv, actual);
+            if (anid >= 0 && r->nets.items[anid].width == fw
+                && r->nets.items[anid].driver_v == rhs_v)
+               r->nets.items[anid].flags |= CORE_NET_PORT_COPY;
          }
          else if (pk == V_PORT_INOUT) {
             blk_node_t *owner = NULL;

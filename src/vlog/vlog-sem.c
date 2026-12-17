@@ -1303,6 +1303,30 @@ static vlog_node_t vlog_target_outer_dim(vlog_node_t target)
    }
 }
 
+static bool vlog_dims_fixed(vlog_node_t decl)
+{
+   // True if the unpacked dimensions of a declaration are known before
+   // elaboration: [N] where N is a parameter has the size of the value
+   // the instance gives it
+
+   const int nranges = vlog_ranges(decl);
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(decl, i);
+      int64_t left, right;
+      if (vlog_kind(r) != V_DIMENSION
+          || (vlog_subkind(r) != V_DIM_UNPACKED
+              && vlog_subkind(r) != V_DIM_PACKED)
+          || !vlog_range_bound(vlog_left(r), &left)
+          || !vlog_range_bound(vlog_right(r), &right))
+         return false;
+
+      if (!vlog_known_before_elab(r))
+         return false;
+   }
+
+   return true;
+}
+
 static void vlog_check_empty_pattern(vlog_node_t target, vlog_node_t pat)
 {
    // An assignment pattern has at least one item (1800-2017 section
@@ -1329,7 +1353,15 @@ static void vlog_check_empty_pattern(vlog_node_t target, vlog_node_t pat)
       return;
    }
 
-   if (vlog_ranges(decl) == 0) {
+   if (vlog_ranges(decl) > 0) {
+      // The size of the array is not known until the instance gives
+      // the parameters in its dimensions a value, and the default
+      // value of a parameter array is not used when an instance
+      // overrides it
+      if (!vlog_dims_fixed(decl))
+         return;
+   }
+   else {
       if (!vlog_has_type(decl) || vlog_uses_typeparam(vlog_type(decl)))
          return;
 

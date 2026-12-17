@@ -1247,7 +1247,12 @@ static void dpi_call_finish(dpi_call_t *c, bool store)
 int64_t dpi_call(const char *sig, int64_t siglen, void *context,
                  void *result, void **argv)
 {
-   char *key LOCAL = xstrndup(sig, siglen);
+   // The key is on the stack as the foreign function may end the
+   // simulation or raise an error through an exported subroutine, which
+   // does not return here
+   char key[siglen + 1];
+   memcpy(key, sig, siglen);
+   key[siglen] = '\0';
    dpi_entry_t *e = dpi_lookup(key);
 
 #ifdef DPI_FIBERS

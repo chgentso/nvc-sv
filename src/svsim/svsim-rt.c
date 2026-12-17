@@ -9464,6 +9464,45 @@ static void svsim_defer_ingress(rt_svsim_mgr_t *mgr, uint32_t g,
    APUSH(mgr->defer_in, d);
 }
 
+// Whether net g takes a value with no bit 0 or 1 (for a two-state net: no
+// bit 1) from the kernel in the first delta cycle at time zero, such as
+// the x a port process copies from a variable output port no process has
+// written yet.  The kernel processes waiting for the net start in that
+// cycle after the port process, and a net driven to x or z when the
+// simulation starts has no event (fire_init_events), so no always @
+// block in the kernel sees it.
+static bool svsim_t0_unknown(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (mgr->model == NULL || mgr->in_reset)
+      return false;
+
+   unsigned deltas;
+   if (model_now(mgr->model, &deltas) != 0 || deltas != 0)
+      return false;
+
+   return !svsim_net_t0_known(mgr, g);
+}
+
+// The readers of net g after such an update: an always @ block waiting
+// for the net does not run, as in the kernel (1800-2017 9.4.2), while
+// the other cones, which take the value of their inputs, do
+__attribute__((noinline, cold))
+static void svsim_mark_t0_unknown(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const svsim_hotrec_t *h = &(mgr->hot[g]);
+   if (h->aux & SVSIM_HAUX_VAL1_WATCH)
+      svsim_sync_val1_net(mgr, g);
+   for (uint32_t i = mgr->nets[g].fan_lo; i < h->fan_hi; i++) {
+      const uint32_t id = mgr->fan[i] & ~SVSIM_FAN_PROC;
+      if (!(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT))
+         bits_set(&(mgr->l0), id);
+   }
+   for (uint32_t i = h->fan_hi; i < h->ff_hi; i++)
+      svsim_arm(mgr, mgr->fan[i]);
+   if (unlikely(h->flags & SVSIM_NET_SLOW))
+      svsim_mark_slow_ex(mgr, g, true, true);
+}
+
 void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
                       const uint64_t *b, bool blocking)
 {
@@ -9508,7 +9547,10 @@ void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
    if (unlikely(svsim_tracing()))
       svsim_trace_net(mgr, blocking ? "ingress (blocking)" : "ingress", g);
 
-   svsim_mark_ex(mgr, g, true, !changed);
+   if (unlikely(svsim_t0_unknown(mgr, g)))
+      svsim_mark_t0_unknown(mgr, g);
+   else
+      svsim_mark_ex(mgr, g, true, !changed);
    svsim_after_ingress(mgr, blocking);
 }
 

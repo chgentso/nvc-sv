@@ -11118,13 +11118,30 @@ static mir_value_t vlog_lower_pfmt(vlog_gen_t *g, vlog_node_t v)
    mir_type_t t_char = mir_char_type(g->mu);
    mir_type_t t_str = mir_uarray_type(g->mu, 1, t_char);
 
-   int64_t left, step, plain;
-   if (!vlog_get_const(vlog_param(v, 3), &left)
-       || !vlog_get_const(vlog_param(v, 4), &step)
-       || !vlog_get_const(vlog_param(v, 5), &plain))
+   int64_t plain;
+   if (!vlog_get_const(vlog_param(v, 5), &plain))
       should_not_reach_here();
 
    mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   // The first index and the step, or for an array whose size is set by
+   // a parameter the left and right bounds of the instance
+   mir_value_t leftv, stepv;
+   int64_t left, step;
+   if (vlog_get_const(vlog_param(v, 3), &left)
+       && vlog_get_const(vlog_param(v, 4), &step)) {
+      leftv = mir_const(g->mu, t_offset, left);
+      stepv = mir_const(g->mu, t_offset, step);
+   }
+   else {
+      leftv = vlog_lower_cast(g, t_offset,
+                              vlog_lower_rvalue(g, vlog_param(v, 3)));
+      mir_value_t rightv = vlog_lower_cast(
+         g, t_offset, vlog_lower_rvalue(g, vlog_param(v, 4)));
+      stepv = mir_build_select(
+         g->mu, t_offset, mir_build_cmp(g->mu, MIR_CMP_GT, leftv, rightv),
+         mir_const(g->mu, t_offset, -1), mir_const(g->mu, t_offset, 1));
+   }
 
    const bool assoc = vlog_params(v) > 6;
 
@@ -11161,9 +11178,7 @@ static mir_value_t vlog_lower_pfmt(vlog_gen_t *g, vlog_node_t v)
    }
    else {
       mir_value_t pos = mir_build_add(
-         g->mu, t_offset, mir_const(g->mu, t_offset, left),
-         mir_build_mul(g->mu, t_offset, mir_const(g->mu, t_offset, step),
-                       l1.i));
+         g->mu, t_offset, leftv, mir_build_mul(g->mu, t_offset, stepv, l1.i));
       mir_build_store(g->mu, idx_var, mir_build_cast(g->mu, ti->type, pos));
    }
 
@@ -49165,10 +49180,23 @@ static void vlog_store_local_init(vlog_gen_t *g, vlog_node_t d, mir_value_t var)
                   "not supported");
    }
    else if (vlog_has_value(d)) {
+      // An unpacked array of one element is held as the element: its
+      // value is the only item of the assignment pattern of each dimension
+      vlog_node_t expr = vlog_value(d);
+      const int ndims = vlog_ranges(d);
+      for (int i = 0; i < ndims && vlog_kind(expr) == V_PATTERN_EXPR; i++) {
+         vlog_node_t which, def;
+         vlog_array_pattern_slots(expr, vlog_range(d, i), &which, &def);
+         if ((expr = which ?: def) == NULL) {
+            mir_build_store(g->mu, var, vlog_lower_zero(g, ti->type));
+            return;
+         }
+      }
+
       mir_value_t value = vlog_lower_with_context(
-         g, vlog_value(d), vlog_assign_context(g, ti->type, vlog_value(d)));
+         g, expr, vlog_assign_context(g, ti->type, expr));
       mir_value_t init = vlog_lower_cast(g, ti->type, value);
-      const vlog_kind_t vk = vlog_kind(vlog_value(d));
+      const vlog_kind_t vk = vlog_kind(expr);
       if (vlog_is_dynamic_type(vlog_type(d)) && vk != V_CLASS_NEW
           && vk != V_DYNAMIC_NEW && vk != V_PATTERN_EXPR && vk != V_CONCAT)
          init = vlog_copy_value(g, init, vlog_type(d));

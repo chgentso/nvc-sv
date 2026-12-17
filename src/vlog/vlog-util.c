@@ -294,6 +294,48 @@ bool vlog_is_up(vlog_node_t v)
    return left <= right;
 }
 
+static void vlog_overridable_cb(vlog_node_t v, void *context)
+{
+   int *depth = context;
+
+   if (*depth < 0 || !vlog_has_ref(v)) {
+      *depth = -1;
+      return;
+   }
+
+   vlog_node_t decl = vlog_ref(v);
+   switch (vlog_kind(decl)) {
+   case V_LOCALPARAM:
+      if (*depth < 16 && vlog_has_value(decl)) {
+         (*depth)++;
+         vlog_visit_only(vlog_value(decl), vlog_overridable_cb, context,
+                         V_REF);
+         if (*depth >= 0)
+            (*depth)--;
+      }
+      else
+         *depth = -1;
+      break;
+   case V_ENUM_NAME:
+      break;
+   default:
+      // A parameter which an instance may override, a genvar, ...
+      *depth = -1;
+      break;
+   }
+}
+
+bool vlog_known_before_elab(vlog_node_t v)
+{
+   // True if no name in V is a parameter an instance may override, or a
+   // local parameter computed from one: [N] with N a parameter has the
+   // size of the value the instance gives N
+
+   int depth = 0;
+   vlog_visit_only(v, vlog_overridable_cb, &depth, V_REF);
+   return depth >= 0;
+}
+
 bool vlog_range_bound(vlog_node_t v, int64_t *value)
 {
    // Constant bound of an array before parameters have been folded

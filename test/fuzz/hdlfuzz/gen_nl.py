@@ -1063,6 +1063,16 @@ class NlGen:
         d = r.choice(self.udp_ff_q)
         en = self.o1 if (not self.delayed_q or r.chance(30)) else \
             r.choice(self.delayed_q)
+        if not self.paths and en == self.o1 and d in self.udp_init:
+            # An open latch passes the initial value of the flop on in
+            # time step 0: whether an always @ reading the latch output
+            # sees that change depends on the order the processes start
+            # in (IEEE 1800 4.7, 9.2.2.2.2), so d is a flop without an
+            # initial value
+            plain = [x for x in self.udp_ff_q if x not in self.udp_init]
+            if not plain:
+                return None
+            d = r.choice(plain)
         if self.paths:
             idx = self.n_ulatch
             self.n_ulatch += 1

@@ -1586,9 +1586,12 @@ static vlog_node_t simp_format_struct(vlog_node_t v, int fmt, const char *text)
 
 
 static bool pfmt_array(vlog_node_t arg, bool *dynamic, int64_t *count,
-                       int64_t *left, int64_t *step, vlog_node_t *key)
+                       int64_t *left, int64_t *step, vlog_node_t *key,
+                       bool *late)
 {
    // An unpacked array, dynamic array or queue passed to %p
+
+   *late = false;
 
    vlog_node_t base = arg;
    int consumed = 0;
@@ -1630,6 +1633,8 @@ static bool pfmt_array(vlog_node_t arg, bool *dynamic, int64_t *count,
       *count = (l > r ? l - r : r - l) + 1;
       *left = l;
       *step = l > r ? -1 : 1;
+      // [N] with N a parameter has the size the instance gives N
+      *late = !vlog_known_before_elab(dim);
       return true;
    }
 
@@ -1721,10 +1726,21 @@ static vlog_node_t pfmt_string(const char *text, const loc_t *loc)
    return str;
 }
 
+static vlog_node_t pfmt_query(ident_t name, vlog_node_t arg,
+                              const loc_t *loc)
+{
+   vlog_node_t call = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(call, name);
+   vlog_set_subkind(call, V_SYSTF_NONE);
+   vlog_set_loc(call, loc);
+   vlog_add_param(call, arg);
+   return call;
+}
+
 static vlog_node_t pfmt_array_string(vlog_node_t v, vlog_node_t arg,
                                      bool dynamic, int64_t count,
                                      int64_t left, int64_t step, bool plain,
-                                     vlog_node_t key)
+                                     vlog_node_t key, bool late)
 {
    const loc_t *loc = vlog_loc(arg);
 
@@ -1732,7 +1748,7 @@ static vlog_node_t pfmt_array_string(vlog_node_t v, vlog_node_t arg,
    while (vlog_kind(base) == V_BIT_SELECT)
       base = vlog_value(base);
 
-   if (!dynamic && key == NULL && vlog_has_ref(base)
+   if (!dynamic && key == NULL && !late && vlog_has_ref(base)
        && (vlog_kind(vlog_ref(base)) == V_PARAM_DECL
            || vlog_kind(vlog_ref(base)) == V_LOCALPARAM)) {
       // The elements of a constant array are joined at compile time so
@@ -1815,6 +1831,8 @@ static vlog_node_t pfmt_array_string(vlog_node_t v, vlog_node_t arg,
       vlog_set_ident(len, ident_new(key != NULL ? "num" : "size"));
       vlog_resolve_method(len);
    }
+   else if (late)
+      len = pfmt_query(ident_new("$size"), arg, loc);
    else
       len = pfmt_number(count, loc);
 
@@ -1878,8 +1896,15 @@ static vlog_node_t pfmt_array_string(vlog_node_t v, vlog_node_t arg,
    vlog_add_param(call, len);
    vlog_add_param(call, piece);
    vlog_add_param(call, ref);
-   vlog_add_param(call, pfmt_number(left, loc));
-   vlog_add_param(call, pfmt_number(step, loc));
+   if (late) {
+      // The bounds are those of the instance: the step follows from them
+      vlog_add_param(call, pfmt_query(ident_new("$left"), arg, loc));
+      vlog_add_param(call, pfmt_query(ident_new("$right"), arg, loc));
+   }
+   else {
+      vlog_add_param(call, pfmt_number(left, loc));
+      vlog_add_param(call, pfmt_number(step, loc));
+   }
    vlog_add_param(call, pfmt_number(plain, loc));
    if (key != NULL)
       vlog_add_param(call, arg);
@@ -2077,15 +2102,17 @@ static vlog_node_t simp_format_p(vlog_node_t v)
 
       vlog_node_t value = vlog_param(v, this);
 
-      bool dynamic;
+      bool dynamic, late;
       int64_t count, left0, step0;
       vlog_node_t key;
       if ((spec == 'p' || spec == 'P')
           && (p - start == 1 || (p - start == 2 && start[1] == '0'))
-          && pfmt_array(value, &dynamic, &count, &left0, &step0, &key)) {
+          && pfmt_array(value, &dynamic, &count, &left0, &step0, &key,
+                        &late)) {
          const bool plain = p - start == 2;
          vlog_set_param(v, this, pfmt_array_string(v, value, dynamic, count,
-                                                   left0, step0, plain, key));
+                                                   left0, step0, plain, key,
+                                                   late));
          tb_cat(tb, "%s");
          changed = true;
          continue;

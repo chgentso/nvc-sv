@@ -4188,6 +4188,9 @@ vlog_modpkg_clash1 shell,verilog
 vlog_iface_top1 shell,verilog
 vlog_slice_oob1 verilog,gold
 vlog_pattern_empty1 shell,verilog
+vlog_pattern_empty2 verilog,gold
+vlog_pfmt_param1 verilog,gold
+vlog_param_array1 verilog,gold
 vlog_pattern_skey1 shell,verilog
 vlog_enum_unsized1 shell,verilog
 vlog_string_neg1 verilog,gold
@@ -4227,3 +4230,6 @@ svclkarr1       verilog,gold
 svpacked2state2 shell
 vpi_putheld1    shell
 vpi_t0sched1    shell
+vlog_sizechk1   shell,verilog
+svcore_portinit1 shell
+svsim_portinit1 shell
