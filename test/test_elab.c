@@ -2696,6 +2696,24 @@ START_TEST(test_partial1)
 }
 END_TEST
 
+START_TEST(test_genlimit1)
+{
+   input_from_file(TESTDIR "/elab/genlimit1.vhd");
+
+   const error_t expect[] = {
+      { 8, "generate range -2147483648 to 1 has 2147483650 iterations which "
+        "is more than the maximum supported 2147483647" },
+      { 16, "generate range -2147483647 to 0 has 2147483648 iterations" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   (void)run_elab();
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_elab_tests(void)
 {
    Suite *s = suite_create("elab");
@@ -2811,6 +2829,7 @@ Suite *get_elab_tests(void)
    tcase_add_test(tc, test_mixed3);
    tcase_add_test(tc, test_vlogshim1);
    tcase_add_test(tc, test_partial1);
+   tcase_add_test(tc, test_genlimit1);
    tcase_add_test(tc, test_shimentity);
    tcase_add_test(tc, test_clone2);
    tcase_add_test(tc, test_issue1333);

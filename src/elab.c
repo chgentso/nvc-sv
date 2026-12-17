@@ -11636,6 +11636,15 @@ static void elab_for_generate(tree_t t, const elab_ctx_t *ctx)
    int64_t low, high;
    elab_generate_range(tree_range(t, 0), &low, &high, ctx);
 
+   if (high > low && (uint64_t)high - (uint64_t)low >= INT32_MAX) {
+      // Each iteration is a separate block
+      error_at(tree_loc(tree_range(t, 0)), "generate range %"PRIi64" to "
+               "%"PRIi64" has %"PRIu64" iterations which is more than the "
+               "maximum supported %d", low, high,
+               (uint64_t)high - (uint64_t)low + 1, INT32_MAX);
+      return;
+   }
+
    ident_t label = tree_ident(t), first = NULL;
 
    for (int64_t i = low; i <= high; i++) {
