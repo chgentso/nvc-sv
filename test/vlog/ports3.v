@@ -46,5 +46,5 @@ endmodule // ports3d
 module ports3e (o);
   parameter N = 8;
   output [N:0] o;
-  wire [7:0] o;               // Error
+  wire [7:0] o;               // Error for the default N, at elaboration
 endmodule // ports3e
