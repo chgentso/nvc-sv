@@ -1425,11 +1425,11 @@ static void llvm_native_setup(void)
       if (!LLVMIsMultithreaded())
          fatal("LLVM was built without multithreaded support");
 
-#if LLVM_HAS_PASS_BUILDER && LLVM_VERSION_MAJOR >= 22
-      // LLVMPassBuilderOptionsSetSLPVectorization(false) no longer stops the
-      // default<O2> pipeline running the SLP vectorizer, which makes up most
-      // of the compile time of a large island function, so also turn it off
-      // with its command line flag
+#if LLVM_HAS_PASS_BUILDER && LLVM_VERSION_MAJOR >= 18
+      // LLVMPassBuilderOptionsSetSLPVectorization(false) does not stop the
+      // default<O2> pipeline running the SLP vectorizer (seen with LLVM 18
+      // and 22), which makes up most of the compile time of a large island
+      // function, so also turn it off with its command line flag
       static const char *args[] = { "nvc", "-vectorize-slp=false" };
       LLVMParseCommandLineOptions(ARRAY_LEN(args), args, NULL);
 #endif
