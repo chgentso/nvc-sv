@@ -44,7 +44,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  20u
+#define CORE_DESC_VERSION  21u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -81,6 +81,7 @@ typedef enum {
    CORE_INIT_Z     = 1,
    CORE_INIT_ZERO  = 2,
    CORE_INIT_CONST = 3,
+   CORE_INIT_NET_X = 4,   // Guard sensitivity: a net with a driver
 } core_desc_init_kind_t;
 
 typedef struct {
@@ -571,6 +572,29 @@ static inline bool desc_xmask_test(const uint64_t *u64_pool,
    if (w < m.lo_w || w >= (uint32_t)m.lo_w + m.n_w)
       return false;
    return (u64_pool[m.off + (w - m.lo_w)] & (UINT64_C(1) << (bit & 63u))) != 0;
+}
+
+static int32_t port_copy_source(const core_region_t *r, const core_sched_t *s,
+                                int32_t nid)
+{
+   // A net connected to the output port of a cutout is the input of the
+   // region which the port drives: the guard of an always @ reading the
+   // net watches the events of that input, as the kernel has
+   const core_net_t *net = &(r->nets.items[nid]);
+   if (!(net->flags & CORE_NET_PORT_COPY) || net->driver_v < 0)
+      return nid;
+
+   const core_vert_t *v = &(r->verts.items[net->driver_v]);
+   if (v->op != CORE_OP_NET_RD || v->a < 0 || v->a >= (int32_t)r->nets.count)
+      return nid;
+
+   const core_net_t *src = &(r->nets.items[v->a]);
+   if (!(src->flags & CORE_NET_INPUT) || src->width != net->width
+       || src->is_two_state != net->is_two_state
+       || s->net_slot[v->a] == CORE_NO_SLOT)
+      return nid;
+
+   return v->a;
 }
 
 void *svcore_build_desc(const core_region_t *r, size_t *out_size)
@@ -1298,7 +1322,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          continue;
       const uint32_t s_off = astar_sens.count;
       for (unsigned j = 0; j < sa->sens_nets.count; j++) {
-         const int32_t snid = sa->sens_nets.items[j];
+         const int32_t snid = port_copy_source(r, s, sa->sens_nets.items[j]);
          const uint32_t sl = s->net_slot[snid];
          if (sl == CORE_NO_SLOT)
             continue;
@@ -1332,9 +1356,15 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
                   && vlog_kind(sn->decl) == V_NET_DECL) {
             kind = CORE_INIT_Z;
          }
-         // Note: in NVC's kernel, driven Verilog nets (wire) start at X (0x03)
-         // at time 0, so a continuous assign driving X does not generate a t=0
-         // event for always @(wire), while driving 0/1/Z does (island_arm1).
+         else if (!(sn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT))
+                  && sn->decl != NULL && vlog_kind(sn->decl) == V_NET_DECL) {
+            // A driven net has an event at time zero only if its first
+            // value has a bit which is 0 or 1, as in the kernel (see
+            // fire_init_events): x or z is no change from the initial
+            // value, such as a net connected to an output port whose
+            // continuous assignment has a delay
+            kind = CORE_INIT_NET_X;
+         }
          uint32_t mnba_bk = CORE_NO_SLOT;
          if (sn->flags & CORE_NET_MULTI_NBA) {
             for (unsigned b = 0; b < s->ff_banks.count && mnba_bk == CORE_NO_SLOT; b++) {
@@ -4791,6 +4821,14 @@ static rt_svcore_mgr_t *get_or_create_mgr(rt_model_t *m)
    return *ref;
 }
 
+static bool astar_sens_snapshot(const core_rt_region_t *reg, uint32_t s)
+{
+   // The value at the end of time zero is kept for an input and for a
+   // driven net: a later change from it fires the guard
+   return reg->astar_in_idx[s] != CORE_NO_SLOT
+      || reg->d.astar_sens[s].init_kind == CORE_INIT_NET_X;
+}
+
 void *x_svcore_register(const void *desc_blob, size_t size)
 {
    rt_model_t *m = get_model();
@@ -5432,7 +5470,7 @@ void *x_svcore_register(const void *desc_blob, size_t size)
 
       uint32_t tot_words = 0;
       for (uint32_t s = 0; s < h->n_astar_sens; s++) {
-         if (reg->astar_in_idx[s] != CORE_NO_SLOT) {
+         if (astar_sens_snapshot(reg, s)) {
             reg->astar_init_off[s] = tot_words;
             tot_words += reg->d.astar_sens[s].nwords;
          }
@@ -5756,6 +5794,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             const uint64_t wm = word_mask(di->width, w);
             switch ((core_desc_init_kind_t)di->kind) {
             case CORE_INIT_X:
+            case CORE_INIT_NET_X:
                sa[w] = two_state ? 0 : wm;
                sb[w] = two_state ? 0 : wm;
                break;
@@ -6102,11 +6141,33 @@ static bool slot_differs_from_init(const core_rt_region_t *reg, uint32_t sn_idx)
       }
    }
    const bool ts = reg->two_state_mode;
+   if (sn->init_kind == CORE_INIT_NET_X) {
+      if (reg->mgr->in_reset || reg->astar_init_a == NULL) {
+         // The first value of a driven net is an event only if a bit is
+         // 0 or 1 (1 in two-state, where x and z read as 0)
+         for (uint32_t w = 0; w < sn->nwords; w++) {
+            const uint64_t wm = word_mask(sn->width, w);
+            if (ts ? ((sa[w] & wm) != 0) : ((~sb[w] & wm) != 0))
+               return true;
+         }
+         return false;
+      }
+      // After time zero any change from the value it had then
+      const uint32_t off = reg->astar_init_off[sn_idx];
+      for (uint32_t w = 0; w < sn->nwords; w++) {
+         const uint64_t wm = word_mask(sn->width, w);
+         if ((sa[w] & wm) != reg->astar_init_a[off + w]
+             || (sb[w] & wm) != reg->astar_init_b[off + w])
+            return true;
+      }
+      return false;
+   }
    for (uint32_t w = 0; w < sn->nwords; w++) {
       const uint64_t wm = word_mask(sn->width, w);
       uint64_t ea = 0, eb = 0;
       switch ((core_desc_init_kind_t)sn->init_kind) {
       case CORE_INIT_X:
+      case CORE_INIT_NET_X:
          ea = ts ? 0 : wm;
          eb = ts ? 0 : wm;
          break;
@@ -6280,7 +6341,7 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
 
       if (reg->astar_init_a != NULL) {
          for (uint32_t s = 0; s < h->n_astar_sens; s++) {
-            if (reg->astar_in_idx[s] == CORE_NO_SLOT)
+            if (!astar_sens_snapshot(reg, s))
                continue;
             const core_desc_astar_sens_t *sn = &(d->astar_sens[s]);
             const uint32_t off = reg->astar_init_off[s];

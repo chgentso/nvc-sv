@@ -39,6 +39,7 @@ typedef enum {
    CORE_NET_MULTI_NBA     = (1u << 10),
    CORE_NET_PROC_COMB     = (1u << 11),
    CORE_NET_DIRECT_SLICE  = (1u << 12), // Synthetic $astar_sl_* or direct port-slice alias
+   CORE_NET_PORT_COPY     = (1u << 13), // Whole net fed by an output port of a cutout
 } core_net_flags_t;
 
 typedef enum {
