@@ -197,6 +197,7 @@ See GATE-LEVEL.md.
 - A signal parameter of array type given by individual association of several elements is not supported (reported at analysis).
 
 - VHDL-1987 (`--std=1987`) is not supported.
+- A name through two levels of package generics (`q.plus_one` where `q` is a generic package whose own declarations use its generic package, or `p.p.x`) stops elaboration with "variable ... not found" or "missing variable for generic".
 - A string literal of an array type whose index type is a generic type (`type t is array (i range <>) of character;` with `generic (type i is (<>))`) is a sorry; an aggregate such as `('a', 'b')` works.
 - IEEE package warnings are limited per call site (`--ieee-warn-limit`, default 10); `report` and `assert` statements of the design itself are not.
 - PSL support is partial: a property without a clock is a sorry (declare a `default clock`), and the built-in

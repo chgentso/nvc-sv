@@ -4169,3 +4169,4 @@ svcore_cold1    shell
 svcore_cold2    shell
 elabvar1        shell
 svcore_cold3    shell
+genpack22       normal,2008
