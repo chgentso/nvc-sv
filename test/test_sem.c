@@ -4740,6 +4740,25 @@ START_TEST(test_badkind)
 }
 END_TEST
 
+START_TEST(test_fewcons)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/fewcons.vhd");
+
+   const error_t expect[] = {
+      {  6, "expected 2 constraints for type INT3D but found 1" },
+      {  9, "expected 2 constraints for type INT3D but found 1" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_nonvalue)
 {
    set_standard(STD_08);
@@ -4991,6 +5010,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_genfail);
    tcase_add_test(tc_core, test_badkind);
    tcase_add_test(tc_core, test_nonvalue);
+   tcase_add_test(tc_core, test_fewcons);
    suite_add_tcase(s, tc_core);
 
    return s;

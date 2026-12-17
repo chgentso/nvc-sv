@@ -1160,6 +1160,22 @@ START_TEST(test_nullchoice)
 }
 END_TEST
 
+START_TEST(test_badrange)
+{
+   input_from_file(TESTDIR "/bounds/badrange.vhd");
+
+   const error_t expect[] = {
+      { 12, "cannot evaluate the bounds of this case choice range" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_check_and_simplify(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_bounds_tests(void)
 {
    Suite *s = suite_create("bounds");
@@ -1218,6 +1234,7 @@ Suite *get_bounds_tests(void)
    tcase_add_test(tc_core, test_constcase);
    tcase_add_test(tc_core, test_recothers);
    tcase_add_test(tc_core, test_nullchoice);
+   tcase_add_test(tc_core, test_badrange);
    suite_add_tcase(s, tc_core);
 
    return s;

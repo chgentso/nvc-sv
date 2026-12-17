@@ -1345,6 +1345,12 @@ static tree_t simp_choice(tree_t t, simp_ctx_t *ctx)
    else if (tree_ranges(t) > 0) {
       assert(tree_ranges(t) == 1);
       tree_t range = tree_range(t, 0);
+
+      // A range attribute of a subtype with an error is not folded
+      const range_kind_t kind = tree_subkind(range);
+      if (kind != RANGE_TO && kind != RANGE_DOWNTO)
+         return t;
+
       tree_t l = tree_left(range);
       tree_set_left(range, simp_static_expr(l, ctx));
       tree_t r = tree_right(range);

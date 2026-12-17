@@ -3256,6 +3256,11 @@ bool calculate_aggregate_bounds(tree_t expr, range_kind_t *kind,
 
       case A_POS:
          {
+            // The index range may be an attribute or an earlier error
+            const range_kind_t bkind = tree_subkind(base_r);
+            if (bkind != RANGE_TO && bkind != RANGE_DOWNTO)
+               return false;
+
             int64_t ileft;
             if (!folded_int(tree_left(base_r), &ileft))
                return false;

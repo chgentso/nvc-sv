@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: a case choice range whose bounds cannot be evaluated (`integer range 2**(8 - 1e10) to ...`, a negative exponent) is reported as an error; analysis crashed or stopped with "locally static range not folded".  An array subtype with fewer index constraints than dimensions no longer crashes a later attribute or static check.
 - VHDL: a name that denotes a design unit, library, package or label where a value or type is needed (a range bound, `type t is range lbl;`, `p.all`, the prefix of an attribute such as `'pos` or `'succ`, an operand compared with `=`, an element of an aggregate) is reported as an invalid use of that name; analysis crashed.
 - VHDL before 2008: an operand of a PSL implication in parentheses (`assert (i -> b);`) whose type is not BOOLEAN, BIT or STD_ULOGIC is reported as not a PSL Boolean; analysis stopped with a fatal error.
 - VHDL: several errors no longer crash or stop analysis with a fatal error after they are reported: a disconnection specification naming a design unit or block label, a group template, attribute specification or type conversion used as a type mark or expression, an expanded name of an overloaded enumeration literal without a signature (`std.standard.'1'`, now reported as ambiguous), `postponed` before a name that is not a procedure, an external name without a path name, and a component port declared as `type`.

@@ -1259,8 +1259,14 @@ static void bounds_check_scalar_case(tree_t t, type_t type, bool matching)
             tree_t r = tree_range(a, 0);
             const range_kind_t dir = tree_subkind(r);
 
-            if (dir == RANGE_EXPR)
-               fatal_at(tree_loc(r), "locally static range not folded");
+            if (dir == RANGE_EXPR) {
+               // A locally static range is folded unless evaluating its
+               // bounds failed, for example with an overflow
+               error_at(tree_loc(r), "cannot evaluate the bounds of this "
+                        "case choice range");
+               have_others = true;
+               continue;
+            }
 
             tree_t left = tree_left(r);
             tree_t right = tree_right(r);
