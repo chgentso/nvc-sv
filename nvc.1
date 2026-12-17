@@ -347,7 +347,11 @@ operator.  The
 .Ar size
 parameter takes an optional k, m, or g suffix to indicate kilobytes,
 megabytes, and gigabytes respectively.  The default size is 1024
-megabytes.
+megabytes.  Process, protected type and subprogram variables are also
+allocated in this heap: a design with a memory modelled as a large array
+variable may need a larger heap.  A single object is limited to 2
+gigabytes; a sparse memory model such as the OSVVM MemoryPkg can model
+a larger address space.
 .\" --ieee-warnings
 .It Fl \-ieee-warnings= Ns Bo Cm on Ns | Ns Cm off Ns | Ns Cm off-at-0 Bc
 Enable or disable warning messages from the standard IEEE packages.  The
