@@ -198,7 +198,9 @@ NVC_REPORT_ORDER=immediate nvc --std=2008 --work=w_on -r rord1_tb \
     > imm_env.log 2>&1 || true
 nodebug imm_env.log
 diff -u imm.log imm_env.log
-diff -u <(sort expect.log) <(sort imm.log)
+(sort expect.log) > ps1.tmp || true
+(sort imm.log) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 if nvc --std=2008 --work=w_on -r --report-order=sorted rord1_tb \
        > bad.log 2>&1; then

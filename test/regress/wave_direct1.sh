@@ -86,7 +86,9 @@ NVC_WAVE_DIRECT=0 nvc -r --wave=off.vcd --format=vcd wavedir1 > /dev/null 2>&1
 nvc -r --wave=on.vcd --format=vcd wavedir1 > /dev/null 2>&1
 
 grep -q '^seen' off.txt
-diff <(grep '^seen' off.txt) <(grep '^seen' on.txt)
+(grep '^seen' off.txt) > ps1.tmp || true
+(grep '^seen' on.txt) > ps2.tmp || true
+diff ps1.tmp ps2.tmp
 
 # The core engine ran the design and fed nets to the dump
 grep -q 'SVCORE-RT: wave direct nets=[1-9]' on.txt

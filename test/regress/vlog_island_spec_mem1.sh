@@ -64,7 +64,8 @@ for mode in "" NVC_ISLAND_SPEC_HOLD_WAIT=0 NVC_ISLAND_SPEC_FORCE=A \
             NVC_ISLAND_SPEC_STRESS=3; do
     env $mode NVC_ISLAND_SPEC_STATS=1 nvc --work=w_s -r specmem1 2>&1 \
         | nodebug > s_raw.log
-    diff -u off.log <(grep -v '^ISLAND_SPEC' s_raw.log)
+    (grep -v '^ISLAND_SPEC' s_raw.log) > ps1.tmp || true
+    diff -u off.log ps1.tmp
     cp s_raw.log "s_${mode:-default}.log"
 done
 

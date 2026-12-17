@@ -18,6 +18,8 @@ for p in proc assign; do
   ! nvc --work=wf -r svsim_comb3 +$p > f_$p.txt 2>&1
   grep -q '^\*\* Fatal: 5ns+10000: limit of 10000 delta cycles reached' \
        off_$p.txt
-  diff <(grep '^\*\* Fatal' off_$p.txt) <(grep '^\*\* Fatal' f_$p.txt)
+  (grep '^\*\* Fatal' off_$p.txt) > ps1.tmp || true
+  (grep '^\*\* Fatal' f_$p.txt) > ps2.tmp || true
+  diff ps1.tmp ps2.tmp
   ! grep -q 'not reached' f_$p.txt
 done

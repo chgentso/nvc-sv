@@ -20,6 +20,8 @@ grep -v '^SVSIM' f.raw > f.txt
 diff -u $TESTDIR/regress/gold/svsim_ffq1.txt off.txt
 # Lines inside a time step may come in another order where IEEE 1800
 # leaves the order of processes open: compared as sets
-diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f.txt)
+(LC_ALL=C sort off.txt) > ps1.tmp || true
+(LC_ALL=C sort f.txt) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 grep -q "^SVSIM: WF.F_CORE#0 svsim (" f.raw

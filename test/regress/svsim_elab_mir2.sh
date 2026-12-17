@@ -36,12 +36,14 @@ for eng in auto fast; do
   rm -rf "$NVC_JIT_CACHE_DIR"
   w="w_${eng}"
   NVC_LOWER_THREADS=2 nvc --work=$w -a $src -e --sv-engine=$eng svsim_elab_mir2
-  test -f "$w/${w^^}.SVSIM_ELAB_MIR2.elab.mir"
+  W=$(echo "$w" | tr a-z A-Z)
+  test -f "$w/$W.SVSIM_ELAB_MIR2.elab.mir"
 
   nvc --work=$w -r --access=auto svsim_elab_mir2 > cold_${eng}.raw 2>&1
   strip_debug < cold_${eng}.raw > cold_${eng}.txt
   diff -u ref_${eng}.txt cold_${eng}.txt
-  diff -u off.norm <(nodelta < cold_${eng}.txt | LC_ALL=C sort)
+  (nodelta < cold_${eng}.txt | LC_ALL=C sort) > ps1.tmp || true
+  diff -u off.norm ps1.tmp
 
   nvc --work=$w -r --access=auto svsim_elab_mir2 > warm_${eng}.raw 2>&1
   grep -q '\[cache hit\].*\[mir\]' warm_${eng}.raw

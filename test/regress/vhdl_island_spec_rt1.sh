@@ -253,7 +253,9 @@ nvc --std=2008 --work=w_b --rtl-islands=hier -e rt1_tb \
     -r --wave=b.vcd --format=vcd $mon 2>&1 | grep -v '^\*\* Debug' > b.log
 sed -i '/^\*\* Debug: /d' *.log   # debug builds only: JIT code footprint etc.
 diff -u off.log b.log
-diff -u <(nd off.vcd) <(nd b.vcd)
+(nd off.vcd) > ps1.tmp || true
+(nd b.vcd) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 export NVC_ISLAND_SPEC=1
 # Promote holding values at once, not after the default wait
@@ -267,17 +269,23 @@ for st in 0 1 2 5; do
     grep -v '^ISLAND_SPEC' s${st}_raw.log > s$st.log
     sed -i '/^\*\* Debug: /d' *.log   # debug builds only: JIT code footprint etc.
     diff -u off.log s$st.log
-    diff -u <(nd off.vcd) <(nd s$st.vcd)
+    (nd off.vcd) > ps1.tmp || true
+    (nd s$st.vcd) > ps2.tmp || true
+    diff -u ps1.tmp ps2.tmp
 done
 NVC_ISLAND_SPEC_STATS=1 nvc --std=2008 --work=w_s -r --no-island-fast \
     rt1_tb 2>&1 | grep -v '^\*\* Debug' > nf_raw.log
 sed -i '/^\*\* Debug: /d' *.log   # debug builds only: JIT code footprint etc.
-diff -u off.log <(grep -v '^ISLAND_SPEC' nf_raw.log)
+(grep -v '^ISLAND_SPEC' nf_raw.log) > ps1.tmp || true
+diff -u off.log ps1.tmp
 NVC_ISLAND_SPEC_STATS=1 nvc --std=2008 --work=w_s -r --wave=full.vcd \
     --format=vcd rt1_tb 2>&1 | grep -v '^\*\* Debug' > full_raw.log
 sed -i '/^\*\* Debug: /d' *.log   # debug builds only: JIT code footprint etc.
-diff -u off.log <(grep -v '^ISLAND_SPEC' full_raw.log)
-diff -u <(nd offfull.vcd) <(nd full.vcd)
+(grep -v '^ISLAND_SPEC' full_raw.log) > ps1.tmp || true
+diff -u off.log ps1.tmp
+(nd offfull.vcd) > ps1.tmp || true
+(nd full.vcd) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 cat s0_raw.log full_raw.log | grep ISLAND_SPEC
 # The 'U' register reaches comb logic, the next island and the monitor,

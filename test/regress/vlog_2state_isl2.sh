@@ -18,5 +18,6 @@ for e in "isl:--sv-engine=islands" "sv:--sv-engine=fast" \
   w=${e%%:*}
   nvc --work=w$w -a $TESTDIR/regress/vlog_2state_isl2.sv \
       -e ${e#*:} --2state vlog_2state_isl2 -r 2>&1 | nodebug > $w.txt
-  diff -u $TESTDIR/regress/gold/vlog_2state_isl2.txt <(t0sort $w.txt)
+  (t0sort $w.txt) > ps1.tmp || true
+  diff -u $TESTDIR/regress/gold/vlog_2state_isl2.txt ps1.tmp
 done

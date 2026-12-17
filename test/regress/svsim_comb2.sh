@@ -22,7 +22,9 @@ diff -u $TESTDIR/regress/gold/svsim_comb2.txt off.txt
 # The order of lines inside a time step may differ where IEEE 1800 leaves
 # the order of processes open (every line starts with the time): the
 # lines are compared as sets
-diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f.txt)
+(LC_ALL=C sort off.txt) > ps1.tmp || true
+(LC_ALL=C sort f.txt) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 for m in SVSIM_COMB2 B_BUF B_MIX B_PAIR; do
   grep -q "^SVSIM: WF.$m#0 svsim (" f.raw

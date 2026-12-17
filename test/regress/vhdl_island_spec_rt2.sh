@@ -94,7 +94,8 @@ for st in 0 1 3; do
         nvc --std=2008 --work=w_s -r rt2_tb 2>&1 \
         | grep -v '^\*\* Debug' > s${st}_raw.log
     sed -i '/^\*\* Debug: /d' *.log   # debug builds only: JIT code footprint etc.
-    diff -u off.log <(grep -v '^ISLAND_SPEC' s${st}_raw.log)
+    (grep -v '^ISLAND_SPEC' s${st}_raw.log) > ps1.tmp || true
+    diff -u off.log ps1.tmp
 done
 cat s0_raw.log | grep ISLAND_SPEC
 grep -q '^ISLAND_SPEC_RT: deopts literal=[1-9]' s0_raw.log

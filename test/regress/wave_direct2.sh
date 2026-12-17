@@ -71,7 +71,9 @@ check plain
 grep -q 'SVCORE-RT: wave direct nets=[1-9]' plain.on.txt
 grep -q 'wavedir2.q300' plain.off.dump
 grep -q 'wavedir2.u130.inv.*x' plain.off.dump
-diff <(grep '^peek' plain.off.txt) <(grep '^peek' plain.on.txt)
+(grep '^peek' plain.off.txt) > ps1.tmp || true
+(grep '^peek' plain.on.txt) > ps2.tmp || true
+diff ps1.tmp ps2.tmp
 
 check incl --include=':wavedir2:u130:*'
 grep -q 'u130' incl.off.dump
@@ -85,11 +87,15 @@ grep -q 'mem' arr.off.dump
 NVC_WAVE_DIRECT=0 nvc -r --wave=off.vcd --format=vcd wavedir2 >/dev/null 2>&1
 nvc -r --wave=on.vcd --format=vcd wavedir2 >/dev/null 2>&1
 nv() { sed -e '/^\$date/,/^\$end/d' -e '/^\$version/,/^\$end/d' "$1" | sort; }
-diff -u <(nv off.vcd) <(nv on.vcd)
+(nv off.vcd) > ps1.tmp || true
+(nv on.vcd) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 # Two-state
 nvc --work=w2 -a wavedir2.sv -e --2state=all wavedir2
 NVC_WAVE_DIRECT=0 nvc --work=w2 -r --wave=off2.fst wavedir2 >/dev/null 2>&1
 NVC_SV_CORE_STATS=1 nvc --work=w2 -r --wave=on2.fst wavedir2 >on2.txt 2>&1
 grep -q 'SVCORE-RT: wave direct nets=[1-9]' on2.txt
-diff -u <(norm off2.fst) <(norm on2.fst)
+(norm off2.fst) > ps1.tmp || true
+(norm on2.fst) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp

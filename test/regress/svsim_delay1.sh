@@ -18,7 +18,9 @@ NVC_SVSIM_STATS=1 nvc --work=wf -a $TESTDIR/regress/svsim_delay1.v \
 
 grep -v '^SVSIM' f.raw > f.txt
 diff -u $TESTDIR/regress/gold/svsim_delay1.txt off.txt
-diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f.txt)
+(LC_ALL=C sort off.txt) > ps1.tmp || true
+(LC_ALL=C sort f.txt) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 # Every delayed assignment is a cone
 grep -q "^SVSIM-DESC: WF.SVSIM_DELAY1_DUT#0 procs=8/11 cones=8 (assign=8 " f.raw

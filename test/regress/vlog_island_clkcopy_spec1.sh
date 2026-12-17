@@ -129,7 +129,9 @@ run() {   # run <work> <mode> <variant>
        --wave=s.vcd --format=vcd clkcopy_spec1 +$3 2>&1 | nodebug > raw.log
    grep -v '^ISLAND' raw.log > s.log
    diff -u off_$3.log s.log
-   diff -u <(nd off_$3.vcd) <(nd s.vcd)
+   (nd off_$3.vcd) > ps1.tmp || true
+   (nd s.vcd) > ps2.tmp || true
+   diff -u ps1.tmp ps2.tmp
    cp raw.log "${1}_${2:-default}_$3.log"
 }
 

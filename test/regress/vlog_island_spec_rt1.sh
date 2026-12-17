@@ -183,12 +183,15 @@ for mode in "" NVC_ISLAND_SPEC_FORCE=A NVC_ISLAND_SPEC_STRESS=3 \
         --format=vcd spec1 2>&1 | nodebug > s_raw.log
     grep -v '^ISLAND_SPEC' s_raw.log > s.log
     diff -u off.log s.log
-    diff -u <(nd off.vcd) <(nd s.vcd)
+    (nd off.vcd) > ps1.tmp || true
+    (nd s.vcd) > ps2.tmp || true
+    diff -u ps1.tmp ps2.tmp
     cp s_raw.log "s_${mode:-default}.log"
 done
 NVC_ISLAND_SPEC_STATS=1 nvc --work=w_s -r --no-island-fast spec1 2>&1 \
     | nodebug > nf_raw.log
-diff -u off.log <(grep -v '^ISLAND_SPEC' nf_raw.log)
+(grep -v '^ISLAND_SPEC' nf_raw.log) > ps1.tmp || true
+diff -u off.log ps1.tmp
 
 grep ISLAND_SPEC s_default.log s_NVC_ISLAND_SPEC_FORCE=A.log
 # The x register reaches comb logic, the next island and the monitor

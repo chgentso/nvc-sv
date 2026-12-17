@@ -115,7 +115,9 @@ for st in 0 1 3; do
     grep -v '^ISLAND_SPEC' s${st}_raw.log > s$st.log
     sed -i '/^\*\* Debug: /d' *.log   # debug builds only: JIT code footprint etc.
     diff -u off.log s$st.log
-    diff -u <(nd off.vcd) <(nd s$st.vcd)
+    (nd off.vcd) > ps1.tmp || true
+    (nd s$st.vcd) > ps2.tmp || true
+    diff -u ps1.tmp ps2.tmp
 done
 
 cat s0_raw.log | grep ISLAND_SPEC

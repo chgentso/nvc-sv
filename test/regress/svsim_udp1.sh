@@ -18,7 +18,8 @@ NVC_SVSIM_STATS=1 nvc --work=wf -a $TESTDIR/regress/svsim_udp1.v \
     -e --sv-engine=fast svsim_udp1 -r 2>&1 | nodebug > f.raw
 
 grep -v '^SVSIM' f.raw > f.txt
-diff -u <(nodebug < $TESTDIR/regress/gold/svsim_udp1.txt) off.txt
+(nodebug < $TESTDIR/regress/gold/svsim_udp1.txt) > ps1.tmp || true
+diff -u ps1.tmp off.txt
 diff -u off.txt f.txt
 
 # Every table and gate is a cone, the cells with only an instance have

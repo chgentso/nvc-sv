@@ -26,7 +26,11 @@ grep -v '^SVSIM' f.raw > f.txt
 diff -u $TESTDIR/regress/gold/svsim_uniq1.txt off.txt
 # Lines inside a time step may come in another order where IEEE 1800
 # leaves the order of processes open: compared as sets
-diff -u <(nodelta < off.txt | LC_ALL=C sort) <(nodelta < f.txt | LC_ALL=C sort)
-diff -u <(nodelta < off.txt | LC_ALL=C sort) <(nodelta < f2.txt | LC_ALL=C sort)
+(nodelta < off.txt | LC_ALL=C sort) > ps1.tmp || true
+(nodelta < f.txt | LC_ALL=C sort) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
+(nodelta < off.txt | LC_ALL=C sort) > ps1.tmp || true
+(nodelta < f2.txt | LC_ALL=C sort) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 # Both processes are cones
 grep -q "^SVSIM-DESC: WF.UNIQ1_DUT#0 procs=2/2 " f.raw

@@ -22,7 +22,9 @@ diff -u $TESTDIR/regress/gold/svsim_func1.txt off.txt
 # (a glitch across delta cycles), not in svsim: the last line of each time
 # step is compared
 laststep() { awk '$1 != t && NR > 1 { print l } { t = $1; l = $0 } END { print l }'; }
-diff -u <(laststep < off.txt) <(laststep < f.txt)
+(laststep < off.txt) > ps1.tmp || true
+(laststep < f.txt) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 # Both processes of the body are cones
 grep -q "^SVSIM-DESC: WF.SVSIM_FUNC1_TAB#0 procs=2/2 " f.raw
