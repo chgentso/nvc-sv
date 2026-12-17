@@ -4205,3 +4205,4 @@ vlog_ifkey1     verilog
 vlog_rangechk2  verilog
 vlog_genbitsel1 verilog
 vlog_fillport1  verilog,$NVC_SV_ENGINE=fast
+vlog_dynparam1  verilog

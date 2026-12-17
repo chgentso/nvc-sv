@@ -1987,6 +1987,12 @@ static vlog_select_t vlog_lower_param_value(vlog_gen_t *g, vlog_node_t decl)
             && (!is_implicit_data_type(vlog_type(decl))
                 || vlog_ranges(vlog_type(decl)) > 0))
       value = vlog_lower_with_context(g, vlog_value(decl), ti->type);
+   else if (vlog_kind(vlog_value(decl)) == V_CONCAT
+            && vlog_is_dynamic_type(vlog_type(decl)))
+      // The value of a dynamic array or queue parameter is an unpacked
+      // array concatenation of its elements (IEEE 1800-2017 10.10), not
+      // a packed vector
+      value = vlog_lower_with_context(g, vlog_value(decl), ti->type);
    else
       value = vlog_lower_rvalue(g, vlog_value(decl));
 
@@ -48726,7 +48732,13 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
                                           vlog_ident(d), MIR_VAR_CONST);
             mir_put_object(g->mu, d, var);
 
-            mir_value_t value = vlog_lower_rvalue(g, vlog_value(d));
+            // An unpacked array concatenation gives the elements of a
+            // dynamic array or queue (IEEE 1800-2017 10.10)
+            vlog_node_t pv = vlog_value(d);
+            mir_value_t value =
+               vlog_kind(pv) == V_CONCAT && vlog_is_dynamic_type(vlog_type(d))
+               ? vlog_lower_with_context(g, pv, ti->type)
+               : vlog_lower_rvalue(g, pv);
             mir_value_t init = vlog_lower_cast(g, ti->type, value);
             mir_build_store(g->mu, var, init);
          }
