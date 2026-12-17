@@ -867,7 +867,9 @@ static tree_t find_binding(tree_t inst)
          if (unit_i != NULL) {
             tree_t ldecl = NULL;
             query_name(nametab, lib_i, &ldecl);
-            if (ldecl != NULL && tree_kind(ldecl) == T_LIBRARY)
+            // A library that was not found has no second identifier
+            if (ldecl != NULL && tree_kind(ldecl) == T_LIBRARY
+                && tree_has_ident2(ldecl))
                lib = lib_require(tree_ident2(ldecl));
          }
          else {
@@ -14050,7 +14052,7 @@ static tree_t p_block_statement(ident_t label)
    EXTEND("block statement");
 
    tree_t b = tree_new(T_BLOCK);
-   tree_set_ident(b, label);
+   tree_set_ident(b, label ?: error_marker());
 
    consume(tBLOCK);
 

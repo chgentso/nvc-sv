@@ -38,8 +38,8 @@ static void psl_check_static(tree_t t)
          return;
       break;
    case T_REF:
-      if (class_of(tree_ref(t)) == C_CONSTANT)
-         return;
+      if (!tree_has_ref(t) || class_of(tree_ref(t)) == C_CONSTANT)
+         return;   // Unresolved name was reported earlier
       break;
    case T_RANGE:
       {

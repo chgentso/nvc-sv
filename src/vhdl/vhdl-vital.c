@@ -105,7 +105,9 @@ void vital_check(tree_t unit)
 
       // TODO: should check it's the declaration from VITAL_TIMING
 
-      if (tree_ref(d) != unit) {
+      if (!tree_has_ref(d))
+         continue;   // Error parsing the entity name
+      else if (tree_ref(d) != unit) {
          error_at(tree_loc(d), "%pI attribute specfication must refer to the "
                   "enclosing %pC", tree_ident(d), unit);
          break;

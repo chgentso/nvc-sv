@@ -7912,6 +7912,44 @@ START_TEST(test_badsyn)
 }
 END_TEST
 
+START_TEST(test_recover)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/parse/recover.vhd");
+
+   const error_t expect[] = {
+      {   5, "library MISSING_LIB not found" },
+      {  12, "block statement must have a label" },
+      {  14, "found at least 2 positional actuals" },
+      {  28, "port X in component COMP has no corresponding port" },
+      {  30, "component instantiation statement must have a label" },
+      {  28, "instance U1 not found" },
+      {  41, "design unit NOTHING not found in library WORK" },
+      {  50, "design unit MISSING5 not found in library WORK" },
+      {  56, "ambiguous use of enumeration literal '0'" },
+      {  69, "unexpected : while parsing component specification" },
+      {  74, "object S has no attribute FOO" },
+      {  99, "no visible subprogram F matches signature [T return NATURAL]" },
+      { 111, "unexpected : while parsing PSL property declaration" },
+      { 111, "sorry, unclocked properties are not supported" },
+      { 125, "design unit NONE not found in library WORK" },
+      { 127, "package G9 cannot be instantiated until its body" },
+      { 122, "missing package body for nested package G9" },
+      { 136, "unexpected : while parsing designator" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH, T_ENTITY, T_ARCH, T_ENTITY, T_ARCH,
+                   T_ARCH, T_ENTITY, T_ARCH, T_PACKAGE, T_PACK_BODY,
+                   T_ENTITY, T_ARCH, T_ENTITY, T_ARCH, T_ENTITY, T_ARCH,
+                   T_ENTITY);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_pslbool)
 {
    set_standard(STD_02);
@@ -8150,6 +8188,7 @@ Suite *get_parse_tests(void)
    tcase_add_test(tc_core, test_universal);
    tcase_add_test(tc_core, test_badsyn);
    tcase_add_test(tc_core, test_pslbool);
+   tcase_add_test(tc_core, test_recover);
    suite_add_tcase(s, tc_core);
 
    return s;

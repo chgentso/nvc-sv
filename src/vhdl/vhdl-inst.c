@@ -104,7 +104,8 @@ static void rename_mangled(copy_ctx_t *ctx, ident_t dotted,
                tree_t p = tree_port(decl, k);
                if (tree_class(p) == C_SIGNAL)
                   tb_printf(tb, "s");
-               mangle_one_type(tb, tree_type(p));
+               if (tree_has_type(p))   // Not after an error in the port
+                  mangle_one_type(tb, tree_type(p));
             }
 
             if (nports > 0 || is_func)

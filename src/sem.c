@@ -5238,7 +5238,7 @@ static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
             tree_t du = find_enclosing(tab, S_DESIGN_UNIT);
             const bool same_entity = du == decl
                || (du != NULL && tree_kind(du) == T_ARCH
-                   && tree_primary(du) == decl);
+                   && tree_has_primary(du) && tree_primary(du) == decl);
             if (!same_entity && !sem_locally_static(tree_value(t)))
                sem_error(t, "cannot read non-static attribute %pI of "
                          "entity %pI from outside its declarative region",
@@ -5717,8 +5717,11 @@ static bool sem_check_port_map(tree_t t, tree_t unit, nametab_t *tab)
                      "mode view indication %pT", tree_ident(formals[i].decl),
                      tree_type(tree_value(formals[i].decl)));
 
-         type_t ftype = tree_type(formals[i].decl);
-         if (mode != PORT_IN && type_is_unconstrained(ftype))
+         // The port has no type after a syntax error in its declaration
+         type_t ftype = get_type_or_null(formals[i].decl);
+         if (ftype == NULL)
+            continue;
+         else if (mode != PORT_IN && type_is_unconstrained(ftype))
             error_at(tree_loc(t), "missing actual for port %pI with "
                      "unconstrained array type", tree_ident(formals[i].decl));
          else if (mode == PORT_IN && tree_has_value(formals[i].decl)

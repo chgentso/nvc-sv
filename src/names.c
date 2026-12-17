@@ -1401,6 +1401,8 @@ static scope_t *private_scope_for(nametab_t *tab, tree_t unit)
          const tree_kind_t dkind = tree_kind(d);
          if (dkind == T_TYPE_DECL && (tree_flags(d) & TREE_F_HIDDEN))
             continue;   // Hidden types such as universal_integer
+         else if (dkind == T_SPEC && !tree_has_ident(d))
+            continue;   // Specification without a label after an error
          else if (dkind == T_ALIAS || dkind == T_TYPE_DECL
                   || dkind == T_PROT_DECL) {
             // Handle special cases: an alias may make the same
@@ -1446,10 +1448,9 @@ static scope_t *private_scope_for(nametab_t *tab, tree_t unit)
                   if (value == NULL)
                      assert(error_count() > 0
                             || is_uninstantiated_package(unit));
-                  else if (tree_kind(value) == T_REF && tree_has_ref(value)) {
-                     decl = tree_ref(value);
-                     assert(is_subprogram(decl));
-                  }
+                  else if (tree_kind(value) == T_REF && tree_has_ref(value)
+                           && is_subprogram(tree_ref(value)))
+                     decl = tree_ref(value);   // Otherwise reported by sem
                }
 
                make_visible_fast(s, tree_ident(g), decl);
@@ -1818,7 +1819,7 @@ name_mask_t query_name(nametab_t *tab, ident_t name, tree_t *p_decl)
 
 tree_t query_spec(nametab_t *tab, tree_t object)
 {
-   if (!tree_has_ref(object))
+   if (!tree_has_ref(object) || !tree_has_ident(object))
       return NULL;   // Was earlier error
 
    spec_t *others = NULL;
@@ -1879,6 +1880,8 @@ static const symbol_t *iterate_symbol_for(nametab_t *tab, ident_t name)
          const decl_t *dd = get_decl(sym, i);
          if (dd->visibility == HIDDEN)
             continue;
+         else if (dd->kind == T_LIBRARY && !tree_has_ident2(dd->tree))
+            continue;   // Library clause naming a library that was not found
          else if (dd->kind == T_LIBRARY || is_container(dd->tree))
             ss = private_scope_for(tab, dd->tree);
          else if (dd->kind == T_GENERIC_DECL
@@ -2430,10 +2433,17 @@ tree_t resolve_name(nametab_t *tab, const loc_t *loc, ident_t name)
              || !(tree_flags(dd->origin->container) & TREE_F_SYNTHETIC_NAME));
 
       if (has_named_origin) {
-         tree_t primary = is_design_unit(dd->origin->container)
-            ? primary_unit_of(dd->origin->container) : dd->origin->container;
+         // A secondary unit of a primary unit that was not found has
+         // no primary unit
+         tree_t container = dd->origin->container, primary = container;
+         const tree_kind_t ckind = tree_kind(container);
+         const bool secondary = ckind == T_ARCH || ckind == T_PACK_BODY
+            || ckind == T_CONFIGURATION;
+         if (is_design_unit(container)
+             && (!secondary || tree_has_primary(container)))
+            primary = primary_unit_of(container);
          tb_printf(tb, " from %pI%s", tree_ident(primary),
-                   primary != dd->origin->container ? " body" : "");
+                   primary != container ? " body" : "");
       }
 
       diag_hint(d, tree_loc(dd->tree), "%s", tb_get(tb));
