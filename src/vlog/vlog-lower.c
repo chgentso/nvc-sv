@@ -47675,6 +47675,31 @@ static bool vlog_has_hier_ref(vlog_node_t v)
    return found;
 }
 
+static bool vlog_init_has_hier_ref(vlog_node_t decl)
+{
+   // The initial value of a variable refers to a hierarchical name, or
+   // constructs a class whose body does, such as a covergroup with a
+   // coverpoint of a name in an instance: the instance may not have been
+   // created yet when the declaration is elaborated
+
+   if (!vlog_has_value(decl))
+      return false;
+
+   vlog_node_t value = vlog_value(decl);
+   if (vlog_has_hier_ref(value))
+      return true;
+
+   if (vlog_kind(value) != V_CLASS_NEW)
+      return false;
+
+   vlog_node_t class = vlog_get_type(value);
+   if (class == NULL || vlog_kind(class) != V_CLASS_DECL)
+      class = vlog_get_type(decl);
+
+   return class != NULL && vlog_kind(class) == V_CLASS_DECL
+      && vlog_has_hier_ref(class);
+}
+
 static void vlog_lower_one_local(vlog_gen_t *g, vlog_node_t d, ident_t name);
 
 static hash_t *sv_ic_nettypes = NULL;   // Interconnect to its net type
@@ -48322,7 +48347,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    }
 
    if (vlog_is_dynamic_type(vlog_type(v))) {
-      if (sv_elab_only || (vlog_has_value(v) && vlog_has_hier_ref(vlog_value(v)))) {
+      if (sv_elab_only || vlog_init_has_hier_ref(v)) {
          // The instance is not known until it has been elaborated so
          // initialise the variable when the processes are reset
          mir_value_t var = vlog_add_local_var(g, v, vlog_ident(v));
@@ -48358,7 +48383,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    assert(wrap != NULL);
 
    const bool defer_init =
-      sv_elab_only || (vlog_has_value(v) && vlog_has_hier_ref(vlog_value(v)));
+      sv_elab_only || vlog_init_has_hier_ref(v);
 
    if (allow_pack && vlog_var_can_pack(g, v)) {
       mir_value_t value;

@@ -13,6 +13,10 @@ with a small example.
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or
   package that follows the class at compilation-unit scope: the class is stored when that description begins, so a later
   definition is rejected with a sorry.
+- The initial value of a variable that calls a function which reads a hierarchical name in an instance created
+  later (`int x = get();` with `get` returning `u.cnt`) stops with "u has not yet been elaborated": only a
+  hierarchical name in the initialiser itself or in the class it constructs (a covergroup) delays the
+  initialisation until the instances exist.
 - A covergroup with a clocking event declared at compilation-unit scope (outside any module, interface or
   package) is rejected with a sorry, as in a package: its sampling process has no scope to go in.
 - A concatenation as the output terminal of a single gate instance (`not ({y}, a);`) is rejected with a sorry:
