@@ -5183,6 +5183,20 @@ static void sv_queue_wait(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_mailbox_wait(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_mailbox_wait(args[0].pointer, args[1].pointer);
+   args[0].integer = 0;
+}
+
+static void sv_mailbox_resumed(jit_func_t *func, jit_anchor_t *caller,
+                               jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_mailbox_resumed();
+   args[0].integer = 0;
+}
+
 static void sv_program_begin(jit_func_t *func, jit_anchor_t *caller,
                              jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7171,6 +7185,8 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_vif_child", sv_vif_child },
    { "__sv_event_wait", sv_event_wait },
    { "__sv_queue_wait", sv_queue_wait },
+   { "__sv_mailbox_wait", sv_mailbox_wait },
+   { "__sv_mailbox_resumed", sv_mailbox_resumed },
    { "__sv_program_begin", sv_program_begin },
    { "__sv_reactive_yield", sv_reactive_yield },
    { "__sv_sva_yield", sv_sva_yield },

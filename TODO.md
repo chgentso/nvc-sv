@@ -6,6 +6,9 @@ with a small example.
 
 ## SystemVerilog
 
+- A process killed (`disable fork`, `kill()`) while it waits in `get` of a semaphore keeps its place in the queue of
+  waiting requests, so later requests of that semaphore wait for ever even when keys are put back.  A killed `get` of a
+  mailbox gives its place back.
 - The conditional operator with unpacked array operands: an unknown condition selects the second operand. IEEE
   1800-2017 11.4.11 combines the arrays element by element: equal elements are kept, differing ones become the
   Table 7-1 default of the element type (x for 4-state, 0 for 2-state), not a bit-by-bit merge. An equality

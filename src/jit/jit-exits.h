@@ -139,6 +139,8 @@ int32_t *x_get_counters(jit_handle_t handle);
 
 void x_sv_event_wait(void *event);
 void x_sv_queue_wait(void *event);
+void x_sv_mailbox_wait(void *event, int64_t *count);
+void x_sv_mailbox_resumed(void);
 int64_t x_sv_program_begin(void);
 int64_t x_sv_reactive_yield(void);
 int64_t x_sv_sva_yield(void);

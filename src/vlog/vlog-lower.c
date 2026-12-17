@@ -14431,6 +14431,32 @@ static void vlog_lower_queue_wait(vlog_gen_t *g, mir_value_t event)
    vlog_wait_resume(g);
 }
 
+static void vlog_lower_mailbox_wait(vlog_gen_t *g, mir_value_t event,
+                                    mir_value_t count)
+{
+   // As vlog_lower_queue_wait for a get of a mailbox which counts itself
+   // among the waiting getters: the runtime gives the count back if the
+   // process is killed before it runs again
+
+   mir_value_t args[] = { event, count };
+   mir_value_t res = mir_build_fcall(g->mu, ident_new("__sv_mailbox_wait"),
+                                     mir_offset_type(g->mu), MIR_NULL_STAMP,
+                                     args, 2);
+   mir_build_consume(g->mu, res);
+
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   vlog_wait_mark(g);
+   mir_build_wait(g->mu, wait_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+   vlog_wait_resume(g);
+
+   mir_value_t res2 = mir_build_fcall(g->mu, ident_new("__sv_mailbox_resumed"),
+                                      mir_offset_type(g->mu), MIR_NULL_STAMP,
+                                      NULL, 0);
+   mir_build_consume(g->mu, res2);
+}
+
 static void vlog_lower_event_trigger(vlog_gen_t *g, mir_value_t event)
 {
    mir_value_t args[] = { event };
@@ -24727,8 +24753,9 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
                         take_bb, wait_bb);
 
          mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
-         vlog_lower_queue_wait(g, mir_build_load(
-                                  g->mu, mir_build_record_ref(g->mu, rec, 1)));
+         vlog_lower_mailbox_wait(g, mir_build_load(
+                                    g->mu, mir_build_record_ref(g->mu, rec, 1)),
+                                 mir_build_record_ref(g->mu, rec, 3));
          mir_build_jump(g->mu, test_bb);
 
          mir_set_cursor(g->mu, take_bb, MIR_APPEND);

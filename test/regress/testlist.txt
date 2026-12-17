@@ -4206,3 +4206,4 @@ vlog_rangechk2  verilog
 scan_this1      shell,verilog
 vlog_scopecall1 verilog,gold
 svhdlparam1     verilog,gold
+vlog_mboxkill1  verilog,gold
