@@ -10,6 +10,8 @@ set -xe
 #                once; release of a net an always_comb block writes
 #   vpi_island4  deposits from the start-of-simulation callback (clk z->1)
 #                are no edge at 0+0: the flip-flops keep their initial values
+#                (made at once, NVC_VPI_T0_SCHEDULE=0: vpi_t0sched1 has the
+#                default order)
 #   vpi_island5  force and release of unconnected outputs
 #   vpi_island_cb1  value-change callbacks registered at the start of the
 #                simulation see the first value of always_comb outputs at
@@ -20,7 +22,9 @@ export NVC_SVSIM_STRICT=1 NVC_SVSIM_STATS=1
 
 for t in vpi3 vpi_island2 vpi_island4 vpi_island5 vpi_island_cb1; do
   nvc --work=w_$t -a $TESTDIR/regress/$t.sv -e --sv-engine=fast $t
-  TEST_NAME=$t nvc --work=w_$t -r --load=$NVC_PLUGIN_PATH/vpi_test.so $t \
+  t0=${NVC_VPI_T0_SCHEDULE:-1}; [ $t = vpi_island4 ] && t0=0
+  NVC_VPI_T0_SCHEDULE=$t0 TEST_NAME=$t \
+    nvc --work=w_$t -r --load=$NVC_PLUGIN_PATH/vpi_test.so $t \
     > $t.log 2>&1 || { cat $t.log; exit 1; }
   grep -q '^SVSIM: .* svsim (' $t.log
   grep -q 'PASSED' $t.log

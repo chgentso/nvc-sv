@@ -19,6 +19,8 @@ static void put_delay0(const char *name, int v)
 
 // t=0 ReadOnlySynch: Z->1 clk deposit from cbStartOfSimulation must NOT fire
 // island always @(posedge clk) at 0ms+0, so decl-init q=0x5a must survive.
+// That is the order where the put is made before the processes start
+// (NVC_VPI_T0_SCHEDULE=0 in the test list); vpi_t0sched1 has the default.
 static PLI_INT32 at_0_ro(p_cb_data cb)
 {
    check_int(get_int(vpi_test_lookup("vpi_island4.ready1")), 1);

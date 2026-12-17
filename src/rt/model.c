@@ -9320,6 +9320,13 @@ bool model_in_reset(rt_model_t *m)
    return m != NULL && m->in_reset;
 }
 
+bool model_procs_started(rt_model_t *m)
+{
+   // Whether the first delta cycle of time zero, in which the processes
+   // start, has begun (model_cycle)
+   return m->iteration >= 0 || m->now > 0;
+}
+
 int64_t model_now(rt_model_t *m, unsigned *deltas)
 {
    if (deltas != NULL)
