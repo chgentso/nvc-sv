@@ -48698,10 +48698,23 @@ static void vlog_store_local_init(vlog_gen_t *g, vlog_node_t d, mir_value_t var)
                   "not supported");
    }
    else if (vlog_has_value(d)) {
+      // An unpacked array of one element is held as the element: its
+      // value is the only item of the assignment pattern of each dimension
+      vlog_node_t expr = vlog_value(d);
+      const int ndims = vlog_ranges(d);
+      for (int i = 0; i < ndims && vlog_kind(expr) == V_PATTERN_EXPR; i++) {
+         vlog_node_t which, def;
+         vlog_array_pattern_slots(expr, vlog_range(d, i), &which, &def);
+         if ((expr = which ?: def) == NULL) {
+            mir_build_store(g->mu, var, vlog_lower_zero(g, ti->type));
+            return;
+         }
+      }
+
       mir_value_t value = vlog_lower_with_context(
-         g, vlog_value(d), vlog_assign_context(g, ti->type, vlog_value(d)));
+         g, expr, vlog_assign_context(g, ti->type, expr));
       mir_value_t init = vlog_lower_cast(g, ti->type, value);
-      const vlog_kind_t vk = vlog_kind(vlog_value(d));
+      const vlog_kind_t vk = vlog_kind(expr);
       if (vlog_is_dynamic_type(vlog_type(d)) && vk != V_CLASS_NEW
           && vk != V_DYNAMIC_NEW && vk != V_PATTERN_EXPR && vk != V_CONCAT)
          init = vlog_copy_value(g, init, vlog_type(d));
