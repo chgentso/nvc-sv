@@ -5931,7 +5931,7 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
       case ATTR_POS:
       case ATTR_PRED:
       case ATTR_SUCC:
-         type_set_add(tab, tree_type(prefix), NULL);
+         type_set_add(tab, get_type_or_null(prefix), NULL);
          break;
       case ATTR_VALUE:
          type_set_add(tab, std_type(NULL, STD_STRING), NULL);
@@ -6006,13 +6006,14 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
    case ATTR_LAST_VALUE:
    case ATTR_DRIVING_VALUE:
    case ATTR_CONVERSE:
-      assert(prefix_type != NULL);
-      type = prefix_type;
+      // The checker reports a prefix without a type such as a label
+      type = prefix_type ?: type_new(T_NONE);
       break;
 
    case ATTR_VALUE:
-      assert(prefix_type != NULL);
-      if (vhdl_is_range_attr(prefix) && !type_is_none(prefix_type)) {
+      if (prefix_type == NULL)
+         type = type_new(T_NONE);   // Reported by the checker
+      else if (vhdl_is_range_attr(prefix) && !type_is_none(prefix_type)) {
          type = find_range_record_type(tab, prefix_type);
          if (type == NULL) {
             error_at(tree_loc(t), "type %pT does not have a range record",
@@ -6606,8 +6607,24 @@ static tree_t solve_all(nametab_t *tab, tree_t t)
    tree_t prefix = solve_types(tab, tree_value(t), NULL);
    tree_set_value(t, prefix);   // May have been rewritten to a function call
 
-   type_t type = tree_type(prefix);
-   if (type_is_access(type)) {
+   type_t type = get_type_or_null(prefix);
+   if (type == NULL) {
+      // The prefix denotes something that is not an object such as a
+      // package or design unit
+      diag_t *d = diag_new(DIAG_ERROR, tree_loc(prefix));
+      diag_printf(d, "prefix of a selected name with suffix ALL must "
+                  "have access type");
+      tree_t ref = name_to_ref(prefix);
+      if (ref != NULL && tree_has_ref(ref))
+         diag_hint(d, tree_loc(prefix), "%pI is a %s", tree_ident(ref),
+                   class_str(class_of(tree_ref(ref))));
+      diag_lrm(d, STD_08, "8.3");
+      diag_emit(d);
+
+      type = type_new(T_NONE);
+      tree_set_type(prefix, type);
+   }
+   else if (type_is_access(type)) {
       type = type_designated(type);
       if (type_is_incomplete(type)
           && (type = resolve_type(tab, type)) == NULL) {
@@ -6813,7 +6830,8 @@ static tree_t solve_range(nametab_t *tab, tree_t r)
 
          tree_set_value(r, value);
 
-         type_t vtype = tree_type(value);
+         // The checker reports a name without a type such as a label
+         type_t vtype = get_type_or_null(value) ?: type_new(T_NONE);
          if (standard() >= STD_19 && type_is_range_record(vtype))
             tree_set_type(r, range_record_bound_type(vtype));
          else

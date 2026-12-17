@@ -3325,11 +3325,13 @@ type_t calculate_aggregate_subtype(tree_t expr)
    const int ndims = dimension_of(type);
    type_t a0_type = NULL;
    if (ndims > 1) {
-      a0_type = tree_type(tree_value(tree_assoc(expr, 0)));
-      if (type_is_unconstrained(a0_type))
+      // The element may not be an aggregate of the right shape: the
+      // checker reports that
+      a0_type = get_type_or_null(tree_value(tree_assoc(expr, 0)));
+      if (a0_type == NULL || !type_is_array(a0_type)
+          || type_is_unconstrained(a0_type)
+          || dimension_of(a0_type) != ndims - 1)
          return NULL;
-
-      assert(dimension_of(a0_type) == ndims - 1);
    }
 
    type_t index_type = index_type_of(type, 0);
@@ -3351,11 +3353,14 @@ type_t calculate_aggregate_subtype(tree_t expr)
          elem_src = type_elem(tree_type(tree_value(a0)));
          break;
       default:
-         elem_src = ndims > 1 ? type_elem(a0_type) : tree_type(tree_value(a0));
+         elem_src = ndims > 1
+            ? type_elem(a0_type) : get_type_or_null(tree_value(a0));
          break;
       }
 
-      if (!type_is_unconstrained(elem_src))
+      if (elem_src == NULL)
+         return NULL;   // The value names something without a type
+      else if (!type_is_unconstrained(elem_src))
          elem = elem_src;
    }
 

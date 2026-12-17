@@ -4740,6 +4740,34 @@ START_TEST(test_badkind)
 }
 END_TEST
 
+START_TEST(test_nonvalue)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/nonvalue.vhd");
+
+   const error_t expect[] = {
+      { 11, "invalid use of architecture TEST" },
+      { 12, "prefix of 'HIGH attribute does not have a range" },
+      { 13, "range right bound does not have a type" },
+      { 13, "invalid use of package NONVALUE_PKG" },
+      { 14, "prefix of a selected name with suffix ALL must have access" },
+      { 15, "invalid use of package NONVALUE_PKG in subprogram actual" },
+      { 17, "name TEST in discrete range does not refer to a type" },
+      { 23, "prefix of attribute POS does not have a type" },
+      { 24, "invalid use of entity NONVALUE" },
+      { 25, "invalid use of architecture TEST in subprogram actual" },
+      { 47, "invalid use of package NONVALUE_PKG2" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_PACKAGE, T_ENTITY, T_ARCH, T_PACKAGE, T_PACK_BODY);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -4962,6 +4990,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_stdname);
    tcase_add_test(tc_core, test_genfail);
    tcase_add_test(tc_core, test_badkind);
+   tcase_add_test(tc_core, test_nonvalue);
    suite_add_tcase(s, tc_core);
 
    return s;

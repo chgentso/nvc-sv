@@ -62,6 +62,7 @@ static bool sem_check_generic_map(tree_t t, tree_t unit, nametab_t *tab);
 static bool sem_check_port_map(tree_t t, tree_t unit, nametab_t *tab);
 static bool sem_check_subtype(tree_t decl, type_t type, nametab_t *tab);
 static bool sem_check_incomplete(tree_t t, type_t type);
+static bool sem_check_has_type(tree_t t);
 
 // An error which --relaxed would accept: see diag_hint_relaxable
 #define sem_relaxable_error(t, ...) do {              \
@@ -188,6 +189,9 @@ static bool sem_check_range(tree_t r, type_t expect, nametab_t *tab)
    case RANGE_EXPR:
       {
          tree_t expr = tree_value(r);
+
+         if (!sem_check_has_type(expr))
+            return false;
 
          type_t type = tree_type(expr);
          if (type_is_none(type))
@@ -599,8 +603,29 @@ static bool sem_check_type(tree_t t, type_t expect, nametab_t *tab)
    return false;
 }
 
+static bool sem_check_has_type(tree_t t)
+{
+   // A name that denotes something other than an object or value such
+   // as a package or label has no type
+   if (get_type_or_null(t) != NULL)
+      return true;
+
+   tree_t ref = name_to_ref(t);
+   if (ref != NULL && tree_has_ref(ref))
+      error_at(tree_loc(t), "invalid use of %s %pI",
+               class_str(class_of(tree_ref(ref))), tree_ident(ref));
+   else
+      error_at(tree_loc(t), "expression does not have a type");
+
+   tree_set_type(t, type_new(T_NONE));
+   return false;
+}
+
 static bool sem_check_same_type(tree_t left, tree_t right)
 {
+   if (!sem_check_has_type(left) || !sem_check_has_type(right))
+      return true;   // Suppress cascading errors
+
    type_t left_type  = tree_type(left);
    type_t right_type = tree_type(right);
 
@@ -3562,7 +3587,8 @@ static bool sem_check_call_args(tree_t t, tree_t decl, nametab_t *tab)
                             "supported here");
 
                formal_conv = name;
-               conv_type = tree_type(name);
+               if ((conv_type = get_type_or_null(name)) == NULL)
+                  return false;   // Earlier error resolving the conversion
 
                if (name_kind == T_TYPE_CONV) {
                   type_t from_type = tree_type(tree_value(name));
@@ -4905,6 +4931,32 @@ static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
    if (!sem_check_attr_prefix(name, prefix_can_be_range, tab, &named_type))
       return false;
 
+   switch (predef) {
+   case ATTR_USER:
+   case ATTR_PATH_NAME:
+   case ATTR_INSTANCE_NAME:
+   case ATTR_SIMPLE_NAME:
+   case ATTR_LENGTH:
+   case ATTR_IMAGE:
+   case ATTR_REFLECT:
+      break;   // Any named entity or checked below
+   default:
+      if (tree_has_type(t) && type_is_none(tree_type(t)))
+         return false;   // Reported while resolving the attribute
+      else if (get_type_or_null(name) == NULL) {
+         // The prefix denotes a design unit, label or other named
+         // entity that is not an object or a type
+         diag_t *d = diag_new(DIAG_ERROR, tree_loc(name));
+         diag_printf(d, "prefix of attribute %pI does not have a type", attr);
+         tree_t ref = name_to_ref(name);
+         if (ref != NULL && tree_has_ref(ref))
+            diag_hint(d, tree_loc(name), "%pI is a %s name", tree_ident(ref),
+                      class_str(class_of(tree_ref(ref))));
+         diag_emit(d);
+         return false;
+      }
+   }
+
    if (predef == ATTR_INSTANCE_NAME)
       tree_set_global_flags(t, TREE_GF_INSTANCE_NAME);
    else if (predef == ATTR_PATH_NAME)
@@ -6209,10 +6261,10 @@ static bool sem_locally_static(tree_t t)
 {
    // Rules for locally static expressions are in LRM 93 7.4.1
 
-   type_t type = tree_type(t);
+   type_t type = get_type_or_null(t);
    tree_kind_t kind = tree_kind(t);
 
-   if (type_is_none(type))
+   if (type == NULL || type_is_none(type))
       return true;   // Prevents further cascading errors
 
    // Any literal other than of type time
@@ -6474,10 +6526,10 @@ static bool sem_globally_static(tree_t t)
 {
    // Rules for globally static expressions are in LRM 93 7.4.2
 
-   type_t type = tree_type(t);
+   type_t type = get_type_or_null(t);
    tree_kind_t kind = tree_kind(t);
 
-   if (type_is_none(type))
+   if (type == NULL || type_is_none(type))
       return true;   // Prevents further cascading errors
 
    // A literal of type TIME

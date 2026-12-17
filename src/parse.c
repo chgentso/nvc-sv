@@ -3993,8 +3993,10 @@ static tree_t p_discrete_range(tree_t head)
             && tree_has_ref(expr1)
             && is_type_decl(tree_ref(expr1));
 
-         type_t constraint = tree_type(expr1);
-         if (!is_type && !type_is_none(constraint)) {
+         type_t constraint = get_type_or_null(expr1);
+         if (constraint == NULL)
+            constraint = type_new(T_NONE);   // Checker reports the name
+         else if (!is_type && !type_is_none(constraint)) {
             parse_error(tree_loc(expr1), "expected type mark while parsing "
                         "discrete range");
             constraint = type_new(T_NONE);
@@ -4022,11 +4024,13 @@ static tree_t p_discrete_range(tree_t head)
       {
          expr1 = solve_types(nametab, expr1, NULL);
 
-         type_t type = tree_type(expr1);
+         // The name may denote a design unit or label without a type
+         type_t type = get_type_or_null(expr1);
 
          if (tree_kind(expr1) == T_ATTR_REF)
             return p_range(expr1);   // Special attributes such as 'RANGE
-         else if (standard() >= STD_19 && type_is_range_record(type)) {
+         else if (standard() >= STD_19 && type != NULL
+                  && type_is_range_record(type)) {
             tree_t r = tree_new(T_RANGE);
             tree_set_loc(r, tree_loc(expr1));
             tree_set_subkind(r, RANGE_EXPR);
@@ -4050,7 +4054,7 @@ static tree_t p_discrete_range(tree_t head)
                parse_error(CURRENT_LOC, "name %pI in discrete range does not "
                            "refer to a type", tree_ident(expr1));
          }
-         else if (!type_is_none(type))
+         else if (type != NULL && !type_is_none(type))
             parse_error(CURRENT_LOC, "expecting a discrete range");
 
          // Not a valid discrete range
