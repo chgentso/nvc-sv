@@ -849,19 +849,28 @@ static void m2_compute_boundaries(vlog_island_m2_t *m2)
       m2->sig_ext_w[i] = ext_w;
    }
 
-   // Without islands an always_comb or always @* block first runs at time
+   // Without islands an always_comb or always_latch block first runs at time
    // zero, whereas continuous assignments are settled before the start of
    // simulation.  Mark the signals written by such a block and those
    // computed from them by continuous assignments: the island must not
-   // publish their values before time zero.
+   // publish their values before time zero.  An explicit always @(...) or
+   // always @* block does not run at time zero unless an input has an event,
+   // so continuous assignments reading its variables still settle before time
+   // zero.
    memset(m2->sig_proc_w, 0, MAX(1u, nsigs) * sizeof(bool));
    memset(m2->sig_late, 0, MAX(1u, nsigs) * sizeof(bool));
    for (uint32_t p = 0; p < isl->nprocs; p++) {
       const island_proc_t *ip = &(isl->procs[p]);
       if (!m2->fused_proc[p] || ip->kind != IPROC_COMB)
          continue;
-      for (uint32_t j = 0; j < ip->nwrites; j++)
-         m2->sig_proc_w[ip->writes[j]] = m2->sig_late[ip->writes[j]] = true;
+      const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
+      const bool late = ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
+         || ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE;
+      for (uint32_t j = 0; j < ip->nwrites; j++) {
+         m2->sig_proc_w[ip->writes[j]] = true;
+         if (late)
+            m2->sig_late[ip->writes[j]] = true;
+      }
    }
 
    for (bool changed = true; changed; ) {
@@ -3128,15 +3137,24 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
             r_cl = mir_const(inst_mu, t_offset, 0);
 
          // An always_comb block runs at time zero even when it assigns
-         // nothing the island publishes (only reports a violation)
+         // nothing the island publishes (only reports a violation); a fused
+         // always @(...) or always @* block also needs the time-zero pass in
+         // case its reset snapshot saw an initial event on an internal or
+         // direct-linked signal (ISLAND_ARM_PENDING / ISLAND_GUARD_RUN).
          bool has_comb0 = false;
          for (uint32_t p = 0; p < isl->nprocs && !has_comb0; p++) {
             const island_proc_t *ip = &(isl->procs[p]);
-            if ((m2->fused_proc[p] && ip->kind == IPROC_COMB)
-                || (m2->report_proc[p] && ip->report_comb
-                    && !ip->report_dead)) {
+            if (m2->fused_proc[p] && ip->kind == IPROC_COMB) {
                const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
-               has_comb0 = ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE;
+               has_comb0 = ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
+                  || ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE
+                  || ip->arm_off != 0 || ip->guard_off != 0;
+            }
+            else if (m2->report_proc[p] && ip->report_comb
+                     && !ip->report_dead) {
+               const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
+               has_comb0 = ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
+                  || ip->arm_off != 0 || ip->guard_off != 0;
             }
          }
          const unsigned rflags = (m2->skip_sv_reset ? RT_ISLAND_RESET_SKIP : 0)

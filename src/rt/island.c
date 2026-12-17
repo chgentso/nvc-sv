@@ -444,6 +444,7 @@ struct _rt_island_mgr {
    A(struct _island_memrel *) memrel;
    uint32_t                memrel_live;   // Entries with released pages
    bool                    late_pending;
+   bool                    in_ext_put;
    bool                    pub_pending;   // Dormant RT_ISIG_DIRECT_PUB
    bool                    mt_deps_built;
    bool                    mt_has_comb_deps;
@@ -4441,6 +4442,54 @@ static inline const uint8_t *island_spec_row_x(const rt_island_t *isl,
 static void island_clk_fanout(rt_model_t *m, rt_island_t *isl,
                               const rt_island_sig_t *s);
 
+// Whether an SV island output publish happens during reset or the first delta
+// cycle at time zero: a value with no 0 or 1 bit (or no 1 bit for a 2-state
+// signal) updates kernel storage and non-event readers without waking
+// event-waiting always @(...) blocks (matching fire_init_events / svsim).
+static inline bool island_in_t0_init(rt_model_t *m, const rt_island_t *isl,
+                                     const rt_island_sig_t *s)
+{
+   if (likely(model_now(m, NULL) > 0))
+      return false;
+   if ((s->flags & RT_ISIG_VHDL) || isl->mgr->in_ext_put)
+      return false;
+   unsigned deltas;
+   return model_in_reset(m) || (model_now(m, &deltas) == 0 && deltas == 0);
+}
+
+static inline void island_deposit_sig(rt_model_t *m, const rt_island_t *isl,
+                                      const rt_island_sig_t *s,
+                                      rt_signal_t *sig, const void *values,
+                                      int offset, size_t count)
+{
+   if (unlikely(island_in_t0_init(m, isl, s))) {
+      const bool prev = rt_island_set_t0_filter(m, true);
+      deposit_signal(m, sig, values, offset, count);
+      rt_island_set_t0_filter(m, prev);
+   }
+   else
+      deposit_signal(m, sig, values, offset, count);
+}
+
+static inline void island_deposit_packed_sig(rt_model_t *m,
+                                             const rt_island_t *isl,
+                                             const rt_island_sig_t *s,
+                                             rt_signal_t *sig,
+                                             uint32_t msb_off, uint32_t count,
+                                             uint64_t a_val, uint64_t b_val,
+                                             uint32_t src_flags)
+{
+   if (unlikely(island_in_t0_init(m, isl, s))) {
+      const bool prev = rt_island_set_t0_filter(m, true);
+      rt_island_deposit_packed(m, sig, msb_off, count, a_val, b_val,
+                               src_flags);
+      rt_island_set_t0_filter(m, prev);
+   }
+   else
+      rt_island_deposit_packed(m, sig, msb_off, count, a_val, b_val,
+                               src_flags);
+}
+
 __attribute__((noinline))
 static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
                                      rt_island_sig_t *s)
@@ -4511,15 +4560,15 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
          if (nwords == 1) {
             const uint64_t a0 = src_a[0] & top_mask;
             const uint64_t b0 = src_b != NULL ? (src_b[0] & top_mask) : 0;
-            rt_island_deposit_packed(m, sig, 0, width, a0, b0,
-                                     PACK_SRC_SCALAR
-                                     | (two_state ? PACK_SRC_VEC2 : 0));
+            island_deposit_packed_sig(m, isl, s, sig, 0, width, a0, b0,
+                                      PACK_SRC_SCALAR
+                                      | (two_state ? PACK_SRC_VEC2 : 0));
          }
          else {
-            rt_island_deposit_packed(m, sig, 0, width,
-                                     (uint64_t)(uintptr_t)src_a,
-                                     (uint64_t)(uintptr_t)src_b,
-                                     two_state ? PACK_SRC_VEC2 : 0);
+            island_deposit_packed_sig(m, isl, s, sig, 0, width,
+                                      (uint64_t)(uintptr_t)src_a,
+                                      (uint64_t)(uintptr_t)src_b,
+                                      two_state ? PACK_SRC_VEC2 : 0);
          }
          return;
       }
@@ -4548,9 +4597,9 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
                if (!changed)
                   continue;
             }
-            rt_island_deposit_packed(m, sig, msb_off, width, na, nb,
-                                     PACK_SRC_SCALAR
-                                     | (two_state ? PACK_SRC_VEC2 : 0));
+            island_deposit_packed_sig(m, isl, s, sig, msb_off, width, na, nb,
+                                      PACK_SRC_SCALAR
+                                      | (two_state ? PACK_SRC_VEC2 : 0));
          }
          else {
             if (isl->mgr->fast) {
@@ -4578,10 +4627,10 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
                if (!changed)
                   continue;
             }
-            rt_island_deposit_packed(m, sig, msb_off, width,
-                                     (uint64_t)(uintptr_t)ea,
-                                     (uint64_t)(uintptr_t)eb,
-                                     two_state ? PACK_SRC_VEC2 : 0);
+            island_deposit_packed_sig(m, isl, s, sig, msb_off, width,
+                                      (uint64_t)(uintptr_t)ea,
+                                      (uint64_t)(uintptr_t)eb,
+                                      two_state ? PACK_SRC_VEC2 : 0);
          }
       }
       return;
@@ -4595,7 +4644,7 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
       const uint8_t sv = (uint8_t)(a | (b << 1));
       const uint8_t out_b = is_std ? sv_to_std_logic(sv) : sv;
       if (sig->shared.data[s->sig_offset] != out_b)
-         deposit_signal(m, sig, &out_b, s->sig_offset, 1);
+         island_deposit_sig(m, isl, s, sig, &out_b, s->sig_offset, 1);
       return;
    }
 
@@ -4639,7 +4688,7 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
       }
       const uint8_t *cur = sig->shared.data + s->sig_offset;
       if (memcmp(cur, out_bytes, width) != 0)
-         deposit_signal(m, sig, out_bytes, s->sig_offset, width);
+         island_deposit_sig(m, isl, s, sig, out_bytes, s->sig_offset, width);
       return;
    }
 
@@ -4675,7 +4724,7 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
 
    const uint8_t *cur = sig->shared.data + s->sig_offset;
    if (memcmp(cur, out_bytes, total) != 0)
-      deposit_signal(m, sig, out_bytes, s->sig_offset, total);
+      island_deposit_sig(m, isl, s, sig, out_bytes, s->sig_offset, total);
 
    free(heap_buf);
 }
@@ -4756,10 +4805,11 @@ static void island_sync_out_slice(rt_model_t *m, rt_island_t *isl,
             a = (a << 1) | ba;
             b = (b << 1) | bb;
          }
-         rt_island_deposit_packed(m, sig, (uint32_t)s->sig_offset + local_off,
-                                  local_cnt, a, b,
-                                  PACK_SRC_SCALAR
-                                  | (two_state ? PACK_SRC_VEC2 : 0));
+         island_deposit_packed_sig(m, isl, s, sig,
+                                   (uint32_t)s->sig_offset + local_off,
+                                   local_cnt, a, b,
+                                   PACK_SRC_SCALAR
+                                   | (two_state ? PACK_SRC_VEC2 : 0));
       }
       else {
          const uint32_t out_nw = (local_cnt + 63u) / 64u;
@@ -4780,10 +4830,11 @@ static void island_sync_out_slice(rt_model_t *m, rt_island_t *isl,
             if (bb)
                wb[dst_bit / 64u] |= UINT64_C(1) << (dst_bit & 63u);
          }
-         rt_island_deposit_packed(m, sig, (uint32_t)s->sig_offset + local_off,
-                                  local_cnt, (uint64_t)(uintptr_t)wa,
-                                  (uint64_t)(uintptr_t)wb,
-                                  two_state ? PACK_SRC_VEC2 : 0);
+         island_deposit_packed_sig(m, isl, s, sig,
+                                   (uint32_t)s->sig_offset + local_off,
+                                   local_cnt, (uint64_t)(uintptr_t)wa,
+                                   (uint64_t)(uintptr_t)wb,
+                                   two_state ? PACK_SRC_VEC2 : 0);
          free(wa);
       }
       return;
@@ -4821,7 +4872,8 @@ static void island_sync_out_slice(rt_model_t *m, rt_island_t *isl,
 
    const uint32_t sig_off = (uint32_t)s->sig_offset + local_off;
    if (memcmp(sig->shared.data + sig_off, out_bytes, local_cnt) != 0)
-      deposit_signal(m, sig, out_bytes, (int)sig_off, (int)local_cnt);
+      island_deposit_sig(m, isl, s, sig, out_bytes, (int)sig_off,
+                         (int)local_cnt);
 
    free(heap_buf);
 }
@@ -17411,7 +17463,10 @@ bool rt_island_vpi_put(rt_model_t *m, rt_signal_t *sig,
       const uint32_t cnt = MIN(width, total);
       island_write_bits_slice(s->isl, s, 0, cnt, NULL, a_val, b_val,
                               true, width, is_force);
+      const bool prev_put = mgr->in_ext_put;
+      mgr->in_ext_put = true;
       island_sync_out_slice(m, s->isl, s, 0, cnt);
+      mgr->in_ext_put = prev_put;
 
       if (is_force || !(s->flags & RT_ISIG_COMB_WRITTEN)) {
          if ((s->flags & RT_ISIG_COMB_READ)
@@ -17766,7 +17821,10 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
          island_hold_take(s->isl, s, r_start - s_start, r_end - r_start,
                           &hsv);
       island_note_put(s->isl, s, before_p);
+      const bool prev_put = mgr->in_ext_put;
+      mgr->in_ext_put = true;
       island_sync_out_slice(m, s->isl, s, r_start - s_start, r_end - r_start);
+      mgr->in_ext_put = prev_put;
 
       if (is_force || !(s->flags & RT_ISIG_COMB_WRITTEN)) {
          if ((s->flags & RT_ISIG_COMB_READ)
