@@ -6,6 +6,11 @@ with a small example.
 
 ## SystemVerilog
 
+- The conditional operator with unpacked array operands: an unknown condition selects the second operand instead
+  of combining the two arrays element by element (IEEE 1800-2017 11.4.11), and an equality comparison of such a
+  conditional expression (`(c ? a : b) == a`) compares the wrong values.
+- Writing an unknown value to the 2-state member of a packed union that also has a 4-state member keeps the `x`
+  instead of converting it to 0 (IEEE 1800-2023 7.3.1).
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or
   package that follows the class at compilation-unit scope: the class is stored when that description begins, so a later
   definition is rejected with a sorry.

@@ -5376,6 +5376,10 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
       return (common & (TM_INTEGRAL | TM(DT_STRING)))
          | (vmask & lmask & rmask & TM_CONST);
    }
+   else if ((common & TM_ARRAY) && !(common & TM_INTEGRAL)) {
+      // Both operands are unpacked arrays of the same type (11.4.11)
+      return common & TM_ARRAY;
+   }
 
    return TM_INTEGRAL | (vmask & lmask & rmask & TM_CONST);
 }
