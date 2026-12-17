@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: an automatic variable of an unpacked array type declared with a typedef and initialised from a module array (`automatic arr_t a = b;`) gets the elements of that array; they were garbage, and an array of reals stopped with "unhandled cast".  The same holds when the value is a conditional expression of arrays, also in an assignment.
 - SystemVerilog: an `always_comb` or `always_latch` block wakes up when a value read by the initial value of an automatic array variable declared in it changes (`automatic logic [3:0] t [2] = a;`); such reads were left out of its implicit sensitivity list.
 - SystemVerilog: the conditional operator with an x or z condition on unpacked structures, on arrays, dynamic arrays and queues of them, and on multi-dimensional arrays of strings combines the operands per IEEE 1800-2017 11.4.11 in every engine: equal values are kept and a structure that differs is the default value of its type (x for four-state members, 0, 0.0 or an empty string for the others); it chose the second operand.
 - SystemVerilog: a conditional expression of class handles compared with a handle or `null` (`(c ? h1 : h2) == h1`) compares the handles; it was evaluated as a vector, so the comparison was false, or with a `null` operand stopped with "the type of this null handle cannot be determined".

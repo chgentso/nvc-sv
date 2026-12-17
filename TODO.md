@@ -6,8 +6,6 @@ with a small example.
 
 ## SystemVerilog
 
-- An automatic variable of an unpacked array type declared with a typedef (`automatic arr_t a = b;`) is initialised as
-  a single value, so its elements are wrong; a declaration with the dimensions written out is right.
 - `%p` of a conditional expression of unpacked arrays (`$display("%p", c ? a : b)`) prints the elements as one
   number; assign the expression to a variable first.
 - The conditional operator with an x or z condition on unpacked unions, or on unpacked structures with a member of a

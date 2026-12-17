@@ -4213,3 +4213,4 @@ vlog_condhandle1 verilog
 vlog_condstruct2 verilog,gold
 vlog_condstruct3 shell
 vlog_combinit1 shell
+vlog_tdlocal1 shell

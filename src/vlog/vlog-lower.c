@@ -3407,6 +3407,14 @@ static vlog_node_t vlog_cond_array_operand(vlog_node_t v)
    return vlog_unpacked_dims(v, dims) > 0 ? v : NULL;
 }
 
+static vlog_node_t vlog_array_source(vlog_node_t v)
+{
+   // The expression whose unpacked dimensions are those of v: a
+   // conditional expression has the dimensions of its array operands
+
+   return vlog_kind(v) == V_COND_EXPR ? vlog_cond_array_operand(v) : v;
+}
+
 typedef struct {
    mir_value_t diff;      // Some member is known to differ
    mir_value_t unknown;   // Some member compares as x
@@ -6779,10 +6787,11 @@ static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
       vlog_check_virtual_types(ttype, vlog_get_type(rhs), vlog_loc(rhs));
 
    vlog_node_t rdims[MAX_UNPACKED_DIMS];
-   if (ttype != NULL && rhs != NULL && vlog_kind(ttype) == V_DATA_TYPE
+   vlog_node_t rsrc = rhs == NULL ? NULL : vlog_array_source(rhs);
+   if (ttype != NULL && rsrc != NULL && vlog_kind(ttype) == V_DATA_TYPE
        && (vlog_subkind(ttype) == DT_DYNARRAY || vlog_subkind(ttype) == DT_QUEUE)
-       && mir_is_vector(g->mu, value) && vlog_unpacked_dims(rhs, rdims) > 0)
-      value = vlog_fixed_to_dynamic(g, ttype, rhs, value);
+       && mir_is_vector(g->mu, value) && vlog_unpacked_dims(rsrc, rdims) > 0)
+      value = vlog_fixed_to_dynamic(g, ttype, rsrc, value);
    else if (ttype != NULL && rhs != NULL && vlog_kind(ttype) == V_DATA_TYPE
             && (vlog_subkind(ttype) == DT_DYNARRAY
                 || vlog_subkind(ttype) == DT_QUEUE)
@@ -49170,8 +49179,27 @@ static void vlog_store_local_init(vlog_gen_t *g, vlog_node_t d, mir_value_t var)
                   "not supported");
    }
    else if (vlog_has_value(d)) {
-      mir_value_t value = vlog_lower_with_context(
-         g, vlog_value(d), vlog_assign_context(g, ti->type, vlog_value(d)));
+      // A variable of a fixed size unpacked array type declared with a
+      // typedef is held as a dynamic array: an array held as a vector,
+      // or as separate reals, is copied into one as for an assignment
+      vlog_node_t vtype = vlog_get_type(d), rhs = vlog_value(d);
+      const bool to_dynamic = vtype != NULL && vlog_kind(vtype) == V_DATA_TYPE
+         && (vlog_subkind(vtype) == DT_DYNARRAY
+             || vlog_subkind(vtype) == DT_QUEUE);
+
+      mir_value_t value;
+      vlog_node_t rdims[MAX_UNPACKED_DIMS];
+      if (to_dynamic && vlog_is_real_unpacked(g, rhs))
+         value = vlog_real_unpacked_to_dynamic(g, rhs);
+      else {
+         value = vlog_lower_with_context(
+            g, rhs, vlog_assign_context(g, ti->type, rhs));
+         vlog_node_t src = vlog_array_source(rhs);
+         if (to_dynamic && src != NULL && mir_is_vector(g->mu, value)
+             && vlog_unpacked_dims(src, rdims) > 0)
+            value = vlog_fixed_to_dynamic(g, vtype, src, value);
+      }
+
       mir_value_t init = vlog_lower_cast(g, ti->type, value);
       const vlog_kind_t vk = vlog_kind(vlog_value(d));
       if (vlog_is_dynamic_type(vlog_type(d)) && vk != V_CLASS_NEW
