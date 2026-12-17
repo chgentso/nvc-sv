@@ -905,6 +905,7 @@ void rt_island_force_unowned_packed(rt_model_t *m, rt_signal_t *s,
 void rt_island_force_unowned_bytes(rt_model_t *m, rt_signal_t *s,
                                    const void *values, int offset,
                                    size_t count);
+bool rt_island_set_t0_filter(rt_model_t *m, bool enable);
 void rt_island_request_delta(rt_model_t *m);
 jit_t *rt_island_model_jit(rt_model_t *m);
 rt_island_mgr_t *rt_island_model_mgr(rt_model_t *m);

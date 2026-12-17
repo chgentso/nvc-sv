@@ -4236,3 +4236,4 @@ svsim_portinit1 shell
 vlog_assocgrow1 verilog
 vlog_assocgrow2 verilog
 vlog_hrefspec1  shell
+vlog_island_portinit1 shell

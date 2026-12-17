@@ -346,6 +346,8 @@ typedef struct _rt_model {
    bool               has_verilog;
    bool               has_level_trigger;
    bool               skip_comb;
+   bool               t0_filter_unknown;
+   bool               t0_suppress_event;
    bool               shuffle;
    bool               liveness;
    bool               sv_poll_mem_dirty;
@@ -5702,6 +5704,8 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
       rt_proc_t *proc = container_of(obj, rt_proc_t, wakeable);
       if (unlikely(m->skip_comb) && proc->comb)
          return;
+      if (unlikely(m->t0_suppress_event) && !proc->comb && !obj->reschedule)
+         return;
 
       TRACE("%s %sprocess %s", obj->reschedule ? "reschedule" : "wakeup",
             obj->postponed ? "postponed " : "", istr(proc->name));
@@ -5812,15 +5816,21 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
          TRACE("wakeup trigger %p", t);
 
          if (!m->blocking_update) {
+            if (unlikely(m->t0_suppress_event))
+               break;
             deferq_do(&m->triggerq, async_run_trigger, t);
             set_pending(obj);
          }
          else if (t->level_only) {
+            if (unlikely(m->t0_suppress_event)) {
+               wakeup_all(m, &(t->pending));
+               break;
+            }
             t->result.integer = 1;
             t->epoch = m->trigger_epoch;
             wakeup_all(m, &(t->pending));
          }
-         else if (run_trigger(m, t))
+         else if (!m->t0_suppress_event && run_trigger(m, t))
             wakeup_all(m, &(t->pending));
       }
       break;
@@ -5963,22 +5973,24 @@ static inline void set_event_flag(rt_model_t *m, rt_signal_t *s);
 
 static void notify_event(rt_model_t *m, rt_nexus_t *n)
 {
-   n->last_event = m->now;
-   n->event_delta = m->iteration;
-   if (unlikely(m->has_level_trigger)
-       && !(n->signal->shared.flags & SIG_F_PACKED))
-      n->signal->last_event_seq = m->event_seq;
-   if (unlikely(mtp.on))
-      mtp.events++;
+   if (likely(!m->t0_suppress_event)) {
+      n->last_event = m->now;
+      n->event_delta = m->iteration;
+      if (unlikely(m->has_level_trigger)
+          && !(n->signal->shared.flags & SIG_F_PACKED))
+         n->signal->last_event_seq = m->event_seq;
+      if (unlikely(mtp.on))
+         mtp.events++;
 
-   // Triggers run synchronously in blocking update phase
-   if (unlikely(m->blocking_update))
-      m->trigger_epoch++;
+      // Triggers run synchronously in blocking update phase
+      if (unlikely(m->blocking_update))
+         m->trigger_epoch++;
 
-   if (n->flags & NET_F_CACHE_EVENT)
-      set_event_flag(m, n->signal);
+      if (n->flags & NET_F_CACHE_EVENT)
+         set_event_flag(m, n->signal);
 
-   sv_poll_notify_sig(n->signal);
+      sv_poll_notify_sig(n->signal);
+   }
 
    m->wake_nexus = n;
    wakeup_all(m, &(n->pending));
@@ -6586,6 +6598,51 @@ static void notify_alias_init_events(rt_model_t *m, rt_nexus_t *n)
    }
 }
 
+static bool packed_t0_known(const rt_signal_t *s)
+{
+   const uint32_t w = s->bit_width;
+   const int nwords = (w + 63) / 64;
+   if (s->shared.flags & SIG_F_PACKED2) {
+      const uint64_t *abits = (const uint64_t *)s->shared.data;
+      for (int j = 0; j < nwords; j++) {
+         const uint64_t mask = (j == nwords - 1 && (w & 63))
+            ? ((UINT64_C(1) << (w & 63)) - 1) : ~UINT64_C(0);
+         if (abits[j] & mask)
+            return true;
+      }
+   }
+   else {
+      const uint64_t *bbits = (const uint64_t *)s->shared.data + nwords;
+      for (int j = 0; j < nwords; j++) {
+         const uint64_t mask = (j == nwords - 1 && (w & 63))
+            ? ((UINT64_C(1) << (w & 63)) - 1) : ~UINT64_C(0);
+         if ((~bbits[j]) & mask)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool bytes_t0_known(const rt_signal_t *s, const unsigned char *eff,
+                           size_t nbytes)
+{
+   if (s->shared.flags & SIG_F_STD_LOGIC)
+      return true;
+   if (s->shared.flags & SIG_F_TWO_STATE) {
+      for (size_t j = 0; j < nbytes; j++) {
+         if ((eff[j] & 3) == 1)
+            return true;
+      }
+   }
+   else {
+      for (size_t j = 0; j < nbytes; j++) {
+         if ((eff[j] & 2) == 0)
+            return true;
+      }
+   }
+   return false;
+}
+
 static void fire_init_events(rt_model_t *m)
 {
    // A net driven to 0 or 1 when the simulation starts has an event so
@@ -6604,31 +6661,7 @@ static void fire_init_events(rt_model_t *m)
          if (n->flags & NET_F_EFFECTIVE)
             continue;
 
-         bool known = false;
-         if (s->shared.flags & SIG_F_PACKED2) {
-            const uint32_t w = s->bit_width;
-            const int nwords = (w + 63) / 64;
-            const uint64_t *abits = (const uint64_t *)s->shared.data;
-            for (int j = 0; j < nwords && !known; j++) {
-               const uint64_t mask = (j == nwords - 1 && (w & 63))
-                  ? ((UINT64_C(1) << (w & 63)) - 1) : ~UINT64_C(0);
-               if (abits[j] & mask)
-                  known = true;
-            }
-         }
-         else {
-            const uint32_t w = s->bit_width;
-            const int nwords = (w + 63) / 64;
-            const uint64_t *bbits = (const uint64_t *)s->shared.data + nwords;
-            for (int j = 0; j < nwords && !known; j++) {
-               const uint64_t mask = (j == nwords - 1 && (w & 63))
-                  ? ((UINT64_C(1) << (w & 63)) - 1) : ~UINT64_C(0);
-               if ((~bbits[j]) & mask)
-                  known = true;
-            }
-         }
-
-         if (known) {
+         if (packed_t0_known(s)) {
             notify_event(m, n);
             m->quiet.next_is_delta = true;
          }
@@ -7995,6 +8028,18 @@ static void packed_rmw_range(uint64_t *dst_a, uint64_t *dst_b,
 
 static void deposit_notify(rt_model_t *m, rt_nexus_t *n);
 
+static inline void deposit_packed_notify(rt_model_t *m, rt_signal_t *s)
+{
+   if (unlikely(m->t0_filter_unknown) && !packed_t0_known(s)) {
+      const bool prev = m->t0_suppress_event;
+      m->t0_suppress_event = true;
+      deposit_notify(m, &(s->nexus));
+      m->t0_suppress_event = prev;
+   }
+   else
+      deposit_notify(m, &(s->nexus));
+}
+
 static bool packed_range_differs(const uint64_t *eff_a, const uint64_t *eff_b,
                                  uint32_t width, uint32_t msb_off,
                                  uint32_t count, const uint64_t *src_a,
@@ -8097,7 +8142,7 @@ static void deposit_packed_apply(rt_model_t *m, rt_signal_t *s,
          packed_merge_last_word(last_a, last_b, 0, oa, ob, na, nb, is4);
       m->trigger_epoch++;
       if (!defer)
-         deposit_notify(m, &(s->nexus));
+         deposit_packed_notify(m, s);
       return;
    }
 
@@ -8155,7 +8200,7 @@ static void deposit_packed_apply(rt_model_t *m, rt_signal_t *s,
       }
       m->trigger_epoch++;
       if (!defer)
-         deposit_notify(m, &(s->nexus));
+         deposit_packed_notify(m, s);
       return;
    }
 
@@ -8199,7 +8244,7 @@ static void deposit_packed_apply(rt_model_t *m, rt_signal_t *s,
    }
    m->trigger_epoch++;
    if (!defer)
-      deposit_notify(m, &(s->nexus));
+      deposit_packed_notify(m, s);
 }
 
 static void async_packed_deposit(rt_model_t *m, void *arg)
@@ -8891,16 +8936,18 @@ static void deposit_notify(rt_model_t *m, rt_nexus_t *n)
    // A cached result of a trigger may predate the event
    m->trigger_epoch++;
 
-   n->last_event = m->now;
-   n->event_delta = m->iteration;
-   if (unlikely(m->has_level_trigger)
-       && !(n->signal->shared.flags & SIG_F_PACKED))
-      n->signal->last_event_seq = m->event_seq;
+   if (likely(!m->t0_suppress_event)) {
+      n->last_event = m->now;
+      n->event_delta = m->iteration;
+      if (unlikely(m->has_level_trigger)
+          && !(n->signal->shared.flags & SIG_F_PACKED))
+         n->signal->last_event_seq = m->event_seq;
 
-   if (n->flags & NET_F_CACHE_EVENT)
-      set_event_flag(m, n->signal);
+      if (n->flags & NET_F_CACHE_EVENT)
+         set_event_flag(m, n->signal);
 
-   sv_poll_notify_sig(n->signal);
+      sv_poll_notify_sig(n->signal);
+   }
 
    m->wake_nexus = n;
    wakeup_all(m, &(n->pending));
@@ -9020,11 +9067,19 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
          copy2(last, eff, vptr, valuesz);
          m->trigger_epoch++;
 
+         const bool suppress = unlikely(m->t0_filter_unknown)
+            && !bytes_t0_known(target->signal, eff, valuesz);
+         const bool prev_sup = m->t0_suppress_event;
+         if (suppress)
+            m->t0_suppress_event = true;
+
          if (!defer)
             deposit_notify(m, target);
 
          if (hub != NULL)
             propagate_inout_effective_now(m, hub);
+
+         m->t0_suppress_event = prev_sup;
       }
 
       if (target->flags & NET_F_PENDING) {
@@ -14591,6 +14646,13 @@ void rt_island_force_unowned_bytes(rt_model_t *m, rt_signal_t *s,
                                    size_t count)
 {
    force_signal_raw(m, s, values, offset, count);
+}
+
+bool rt_island_set_t0_filter(rt_model_t *m, bool enable)
+{
+   const bool prev = m->t0_filter_unknown;
+   m->t0_filter_unknown = enable;
+   return prev;
 }
 
 void rt_island_request_delta(rt_model_t *m)
