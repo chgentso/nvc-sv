@@ -15469,9 +15469,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (error_count() > 0) {
       if (has_vlog_root) {
          model_free(elab_m);
-         jit_free(elab_jit);
-         unit_registry_free(elab_ur);
-         mir_context_free(elab_mc);
+         if (jit_free(elab_jit)) {
+            unit_registry_free(elab_ur);
+            mir_context_free(elab_mc);
+         }
          vlog_lower_forget_context();
          vhdl_island_lower_forget();
          dpi_forget_design();
@@ -15507,9 +15508,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (has_vlog_root) {
       model_finalize_net_aliases(elab_m, false);
       model_free(elab_m);
-      jit_free(elab_jit);
-      unit_registry_free(elab_ur);
-      mir_context_free(elab_mc);
+      if (jit_free(elab_jit)) {
+         unit_registry_free(elab_ur);
+         mir_context_free(elab_mc);
+      }
       vlog_lower_forget_context();
       vhdl_island_lower_forget();
       dpi_forget_design();

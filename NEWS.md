@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- JIT: exiting a simulation while an async LLVM JIT worker is still compiling no longer frees the MIR context and unit registry underneath the worker or lets `exit()` run `fbuf_cleanup` and libLLVM C++ static destructors before `_Exit()`; this fixed intermittent segmentation faults (and rare LLVM code-selection errors) after `$finish` on designs with slow background compiles.
 - SystemVerilog: in the fast engine (`--sv-engine=fast`, or `auto` when it picks it) a variable of a child instance read by a hierarchical name from a module body shared by several instances (`assign held = child.cnt_q == 3;`, with the child a different specialisation in each instance) is kept in every specialisation; the run stopped at time zero with "has no variable cnt_q" (OpenTitan chip_earlgrey, the Ibex core with its lockstep copy).
 - SystemVerilog: writing a new key above every existing key of an associative array appends it in place; loading a program byte by byte into a memory model (`logic [7:0] mem[logic [31:0]]`) took time quadratic in its size (200,000 entries 21 s, now 0.02 s).
 - SystemVerilog: a parameter of a dynamic array or queue type whose value is an unpacked array concatenation (`parameter bit [11:0] P[] = {12'h0, 12'h4};`) holds those elements; reading an element or using the parameter as the set of `inside` crashed ("cannot convert value kind 0 to address") or gave wrong results.

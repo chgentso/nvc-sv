@@ -236,9 +236,10 @@ static void ensure_model_for_run(cmd_state_t *state, tree_t top,
       }
 
       model_free(state->model);
-      jit_free(state->jit);
-      unit_registry_free(state->registry);
-      mir_context_free(state->mir);
+      if (jit_free(state->jit)) {
+         unit_registry_free(state->registry);
+         mir_context_free(state->mir);
+      }
 
       vlog_lower_forget_context();
       vhdl_island_lower_forget();
@@ -299,9 +300,10 @@ static void prepare_run_variant(cmd_state_t *state, tree_t top,
    opt_set_int(OPT_RT_STATS, 0);
    model_free(m);
    opt_set_int(OPT_RT_STATS, stats);
-   jit_free(state->jit);
-   unit_registry_free(state->registry);
-   mir_context_free(state->mir);
+   if (jit_free(state->jit)) {
+      unit_registry_free(state->registry);
+      mir_context_free(state->mir);
+   }
 
    vlog_lower_forget_context();
    vhdl_island_lower_forget();
@@ -1514,20 +1516,18 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       state->model = NULL;
    }
 
-   if (state->jit != NULL) {
-      jit_free(state->jit);
-      state->jit = NULL;
-   }
+   const bool jit_freed = (state->jit == NULL) || jit_free(state->jit);
+   state->jit = NULL;
 
-   if (state->registry != NULL) {
-      unit_registry_free(state->registry);
-      state->registry = NULL;
-   }
+   if (jit_freed) {
+      if (state->registry != NULL)
+         unit_registry_free(state->registry);
 
-   if (state->mir != NULL) {
-      mir_context_free(state->mir);
-      state->mir = NULL;
+      if (state->mir != NULL)
+         mir_context_free(state->mir);
    }
+   state->registry = NULL;
+   state->mir = NULL;
 
    state->mir = mir_context_new();
    state->registry = unit_registry_new(state->mir);
@@ -1579,9 +1579,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    if (elab_vhdl_top_has_vlog()) {
       model_free(state->model);
-      jit_free(state->jit);
-      unit_registry_free(state->registry);
-      mir_context_free(state->mir);
+      if (jit_free(state->jit)) {
+         unit_registry_free(state->registry);
+         mir_context_free(state->mir);
+      }
       vlog_lower_forget_context();
       vhdl_island_lower_forget();
       svcore_reset();
@@ -4303,19 +4304,30 @@ int main(int argc, char **argv)
    if (state.model != NULL)
       model_free(state.model);
 
-   if (state.jit != NULL)
-      jit_free(state.jit);   // JIT must be shut down before exiting
+   const bool jit_freed = (state.jit == NULL) || jit_free(state.jit);
 
-   if (state.registry != NULL)
-      unit_registry_free(state.registry);
+   if (jit_freed) {
+      if (state.registry != NULL)
+         unit_registry_free(state.registry);
 
-   if (state.mir != NULL)
-      mir_context_free(state.mir);
+      if (state.mir != NULL)
+         mir_context_free(state.mir);
+   }
 
    if (state.cover != NULL)
       cover_data_free(state.cover);
 
    free((char *)state.plugins);
+
+   // An abandoned thread (e.g. an async LLVM JIT worker still compiling
+   // after the grace period) may still be inside libLLVM or reading fbufs:
+   // returning from main() would invoke atexit handlers (fbuf_cleanup) and
+   // libLLVM C++ static destructors registered after thread_init() before
+   // on_exit() gets to run _exit().
+   if (thread_has_abandoned()) {
+      fflush(NULL);
+      _Exit(ret);
+   }
 
    return ret;
 }

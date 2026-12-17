@@ -69,9 +69,11 @@ void *thread_join(nvc_thread_t *thread);
 int thread_get_id(const nvc_thread_t *thread);
 
 // Give up a thread that is still running at process exit instead of
-// joining it: the process then ends with _exit after all the other exit
-// handlers.  Returns false where that is not supported
+// joining it: the caller must then end the process with _Exit before
+// exit() runs atexit handlers or C++ static destructors under it.
+// Returns false where that is not supported
 bool thread_abandon(nvc_thread_t *thread);
+bool thread_has_abandoned(void);
 
 nvc_thread_t *get_thread(int id);
 
