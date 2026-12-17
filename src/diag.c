@@ -629,8 +629,15 @@ const char *diag_get_fix_title(diag_t *d)
 void diag_clear(diag_t *d)
 {
    d->prefix = false;
+
+   for (int i = 0; i < d->hints.count; i++)
+      free(d->hints.items[i].text);
    ACLEAR(d->hints);
+
+   for (int i = 0; i < d->trace.count; i++)
+      free(d->trace.items[i].text);
    ACLEAR(d->trace);
+
    tb_rewind(d->msg);
 }
 
