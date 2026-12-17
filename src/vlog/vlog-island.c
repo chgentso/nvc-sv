@@ -28,6 +28,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -537,6 +538,11 @@ static bool check_sig_type_eligible(vlog_node_t decl, uint32_t *width_out,
 
    if (vlog_is_real(decl)) {
       *reason_out = ISIG_EJ_REAL_TYPE;
+      return false;
+   }
+
+   if (vlog_sparse_is(decl)) {
+      *reason_out = ISIG_EJ_DYNAMIC_TYPE;
       return false;
    }
 

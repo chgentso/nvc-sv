@@ -30,6 +30,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -561,7 +562,7 @@ static bool decl_type_info(vlog_node_t d, uint32_t *width_out,
                            bool *is_mem_out, uint32_t *mem_depth_out,
                            int64_t *mem_lo_out, bool *mem_up_out)
 {
-   if (!vlog_has_type(d))
+   if (!vlog_has_type(d) || vlog_sparse_is(d))
       return false;
 
    vlog_node_t dt = unwrap_typedef(vlog_type(d));
@@ -809,6 +810,9 @@ static int core_query_dims(vlog_node_t v, vlog_node_t *dims, int max_dims,
                   nunp++;
             }
          }
+
+         if (vlog_sparse_is(decl))
+            return -1;
 
          vlog_node_t t = vlog_has_type(decl) ? unwrap_typedef(vlog_type(decl)) : NULL;
          if (t != NULL && vlog_kind(t) == V_DATA_TYPE

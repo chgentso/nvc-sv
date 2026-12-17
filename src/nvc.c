@@ -57,6 +57,7 @@
 #include "vhdl/vhdl-phase.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sparse.h"
 #include "vpi/vpi-model.h"
 
 #include <getopt.h>
@@ -2298,6 +2299,13 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    prepare_run_variant(state, top, state->cover);
 
+   vlog_sparse_plan_t *sparse_plan = NULL;
+   vlog_sparse_plan_t *saved_sparse = vlog_sparse_plan_current();
+   if (saved_sparse == NULL) {
+      sparse_plan = vlog_sparse_plan_build(top);
+      vlog_sparse_plan_set_current(sparse_plan);
+   }
+
    svsim_plan_t *access_plan = access_plan_new(top);
 
    ensure_model_for_run(state, top, state->cover, access_plan);
@@ -2369,6 +2377,11 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    state->model = NULL;
 
    svsim_plan_free(access_plan);
+
+   if (sparse_plan != NULL) {
+      vlog_sparse_plan_set_current(saved_sparse);
+      vlog_sparse_plan_free(sparse_plan);
+   }
 
    argc -= next_cmd - 1;
    argv += next_cmd - 1;
