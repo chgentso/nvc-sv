@@ -4212,3 +4212,4 @@ vlog_condconstr1 verilog
 vlog_condhandle1 verilog
 vlog_condstruct2 verilog,gold
 vlog_condstruct3 shell
+vlog_combinit1 shell

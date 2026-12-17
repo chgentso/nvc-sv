@@ -479,10 +479,17 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       // Fall-through
    case V_SEQ_BLOCK:
       {
-         // Ignore local variables
+         // Ignore local variables but not what their initial values read
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++)
             hset_insert(set, vlog_decl(v, i));
+
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            if (vlog_kind(d) == V_LOCAL_DECL && vlog_has_value(d)
+                && !(vlog_flags(d) & VLOG_F_STATIC))
+               build_sensitivity(ctrl, vlog_value(d), set, is_comb);
+         }
 
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
