@@ -9501,7 +9501,9 @@ PLI_INT32 vpi_func_type(ident_t name)
 // Access by hierarchical name for the UVM backdoor routines
 
 typedef struct {
-   rt_signal_t *signal;      // NULL: a net only svsim holds (arena_net)
+   rt_signal_t *signal;      // NULL: svsim arena (arena_net) or sparse array
+   sv_sparse_t *sparse;      // Non-NULL: sparse array element
+   int64_t      sparse_pos;  // 0-based element position in sparse array
    int          offset;
    int          count;
    bool         is_var;
@@ -9784,6 +9786,10 @@ static hdl_access_t hdl_check_access(c_abstractScope *scope,
 static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
                           bool write)
 {
+   t->signal     = NULL;
+   t->sparse     = NULL;
+   t->sparse_pos = 0;
+
    vpi_context_t *c = vpi_context();
    rt_model_t *model = vpi_get_model(c);
 
@@ -9864,33 +9870,56 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
          if (*end != '[' || !hdl_parse_select(&end, &hi, &lo) || hi != lo)
             return false;
 
-         if (arr->decl.storage != STORE_SIGNAL)
-            return false;
-
-         int64_t aleft, aright;
-         vpi_array_bounds(arr, &aleft, &aright);
-
-         const int64_t count = aleft > aright ? aleft - aright + 1
-            : aright - aleft + 1;
-         const int64_t low = aleft < aright ? aleft : aright;
-         if (hi < low || hi >= low + count)
-            return false;
-
-         const int size = vlog_size(vlog_type(decl->where));
-         uint32_t g;
-         if (hdl_check_access(scope, decl, write, &g) != HDL_SIGNAL)
-            return false;   // A memory only svsim holds is not supported
-         if ((ss = vpi_get_ptr(decl)) == NULL)
-            return false;
-         t->offset = vpi_frame_offset(ss)
-            + (aleft > aright ? (count - 1 - (hi - low)) : (hi - low)) * size;
-         t->count = size;
-
-         if (*end == '[') {
-            if (!hdl_parse_select(&end, &hi, &lo)
-                || !hdl_select(t, decl->where, size, hi, lo))
+         if (arr->decl.storage == STORE_SPARSE) {
+            if (arr->sparse == NULL)
                return false;
+
+            const int64_t aleft = arr->left64, aright = arr->right64;
+            const int64_t pos = aleft > aright ? aleft - hi : hi - aleft;
+            if (pos < 0 || pos >= arr->count64)
+               return false;
+
+            const int size = (int)rt_sparse_width(arr->sparse);
+            t->sparse     = arr->sparse;
+            t->sparse_pos = pos;
+            t->offset     = 0;
+            t->count      = size;
+            ss            = NULL;
+
+            if (*end == '[') {
+               if (!hdl_parse_select(&end, &hi, &lo)
+                   || !hdl_select(t, decl->where, size, hi, lo))
+                  return false;
+            }
          }
+         else if (arr->decl.storage == STORE_SIGNAL) {
+            int64_t aleft, aright;
+            vpi_array_bounds(arr, &aleft, &aright);
+
+            const int64_t count = aleft > aright ? aleft - aright + 1
+               : aright - aleft + 1;
+            const int64_t low = aleft < aright ? aleft : aright;
+            if (hi < low || hi >= low + count)
+               return false;
+
+            const int size = vlog_size(vlog_type(decl->where));
+            uint32_t g;
+            if (hdl_check_access(scope, decl, write, &g) != HDL_SIGNAL)
+               return false;   // A memory only svsim holds is not supported
+            if ((ss = vpi_get_ptr(decl)) == NULL)
+               return false;
+            t->offset = vpi_frame_offset(ss)
+               + (aleft > aright ? (count - 1 - (hi - low)) : (hi - low)) * size;
+            t->count = size;
+
+            if (*end == '[') {
+               if (!hdl_parse_select(&end, &hi, &lo)
+                   || !hdl_select(t, decl->where, size, hi, lo))
+                  return false;
+            }
+         }
+         else
+            return false;
       }
       else {
          if (is_valueDecl(&(decl->object)) == NULL
@@ -9982,8 +10011,38 @@ static void hdl_arena_refused(hdl_target_t *t, const char *what)
    diag_emit(d);
 }
 
+static void hdl_sparse_refused(hdl_target_t *t, const char *what)
+{
+   diag_t *d = diag_new(DIAG_ERROR, NULL);
+   diag_printf(d, "sorry, %s on sparse array %s is not supported",
+               what, t->name);
+   diag_emit(d);
+}
+
 static int hdl_read(hdl_target_t *t, svLogicVecVal *value)
 {
+   if (t->sparse != NULL) {
+      const uint64_t *cell =
+         (const uint64_t *)x_sv_sparse_ref(t->sparse, t->sparse_pos, 0);
+      const int width = (int)rt_sparse_width(t->sparse);
+      const bool four = rt_sparse_kind(t->sparse) == SV_SPARSE_VEC4;
+      const uint64_t abits = cell[0];
+      const uint64_t bbits = four ? cell[1] : 0;
+
+      const int nwords = (t->count + 31) / 32;
+      for (int i = 0; i < nwords; i++)
+         value[i].aval = value[i].bval = 0;
+
+      for (int i = 0; i < t->count; i++) {
+         const int pos = t->count - 1 - i;
+         const int bit = width - 1 - (t->offset + i);
+         value[pos / 32].aval |= (uint32_t)((abits >> bit) & 1) << (pos % 32);
+         value[pos / 32].bval |= (uint32_t)((bbits >> bit) & 1) << (pos % 32);
+      }
+
+      return 1;
+   }
+
    if (t->signal == NULL) {
       uint8_t *vals LOCAL = xmalloc(t->count);
       rt_svsim_hdl_read(vpi_get_model(vpi_context()), t->arena_net,
@@ -10042,6 +10101,36 @@ static int hdl_read(hdl_target_t *t, svLogicVecVal *value)
 
 static int hdl_write(hdl_target_t *t, const svLogicVecVal *value, bool force)
 {
+   if (t->sparse != NULL) {
+      if (force) {
+         hdl_sparse_refused(t, "force");
+         return 0;
+      }
+
+      uint64_t *cell =
+         (uint64_t *)x_sv_sparse_ref(t->sparse, t->sparse_pos, 1);
+      const int width = (int)rt_sparse_width(t->sparse);
+      const bool four = rt_sparse_kind(t->sparse) == SV_SPARSE_VEC4;
+
+      for (int i = 0; i < t->count; i++) {
+         const int pos = t->count - 1 - i;
+         const uint32_t a = (value[pos / 32].aval >> (pos % 32)) & 1;
+         const uint32_t b = (value[pos / 32].bval >> (pos % 32)) & 1;
+         const int bit = width - 1 - (t->offset + i);
+         const uint64_t mask = UINT64_C(1) << bit;
+         if (four) {
+            cell[0] = (cell[0] & ~mask) | (a ? mask : 0);
+            cell[1] = (cell[1] & ~mask) | (b ? mask : 0);
+         }
+         else {
+            const uint32_t bit2 = (a && !b) ? 1 : 0;
+            cell[0] = (cell[0] & ~mask) | (bit2 ? mask : 0);
+         }
+      }
+
+      return 1;
+   }
+
    uint8_t *vals LOCAL = xmalloc(t->count);
    for (int i = 0; i < t->count; i++) {
       const int pos = t->count - 1 - i;
@@ -10119,6 +10208,10 @@ int uvm_hdl_release(const char *path)
    hdl_target_t t;
    if (!hdl_lookup(path, &t, true))
       return 0;
+   else if (t.sparse != NULL) {
+      hdl_sparse_refused(&t, "release");
+      return 0;
+   }
    else if (t.signal == NULL) {
       hdl_arena_refused(&t, "release");
       return 0;
@@ -10133,6 +10226,10 @@ int uvm_hdl_release_and_read(const char *path, svLogicVecVal *value)
    hdl_target_t t;
    if (!hdl_lookup(path, &t, true))
       return 0;
+   else if (t.sparse != NULL) {
+      hdl_sparse_refused(&t, "release");
+      return 0;
+   }
    else if (t.signal == NULL) {
       hdl_arena_refused(&t, "release");
       return 0;
