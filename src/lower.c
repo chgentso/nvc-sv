@@ -712,6 +712,31 @@ static size_t lower_array_const_size(type_t type)
    return type_is_array(elem) ? size * lower_array_const_size(elem) : size;
 }
 
+// The size in bytes of the largest object that can be allocated: the
+// sizes of array and record types are 32-bit in the code generator
+#define MAX_OBJECT_BYTES INT32_MAX
+
+static int lower_carray_size(type_t type)
+{
+   const size_t count = lower_array_const_size(type);
+   if (count > MAX_OBJECT_BYTES) {
+      // Objects are checked by lower_check_object_size so this is a
+      // temporary value such as an aggregate
+      diag_t *d = diag_new(DIAG_FATAL, vcode_last_loc());
+      diag_printf(d, "sorry, a value of type %pT with ", type);
+      if (count == SIZE_MAX)
+         diag_printf(d, "more than %zu", SIZE_MAX);
+      else
+         diag_printf(d, "%zu", count);
+      diag_printf(d, " elements is larger than the maximum supported "
+                  "%d elements", MAX_OBJECT_BYTES);
+      diag_emit(d);
+      fatal_exit(EXIT_FAILURE);
+   }
+
+   return count;
+}
+
 static vcode_type_t lower_array_type(type_t type)
 {
    type_t elem = type_elem_recur(type);
@@ -719,9 +744,125 @@ static vcode_type_t lower_array_type(type_t type)
    vcode_type_t elem_type = lower_type(elem);
 
    if (type_const_bounds(type))
-      return vtype_carray(lower_array_const_size(type), elem_type);
+      return vtype_carray(lower_carray_size(type), elem_type);
    else
       return vtype_uarray(nested_dimension_of(type), elem_type);
+}
+
+static uint64_t lower_type_bytes(type_t type);
+
+static unsigned lower_type_align(type_t type)
+{
+   // Alignment of an object of this type as laid out by the code generator
+   if (type_is_array(type)) {
+      if (type_const_bounds(type))
+         return lower_type_align(type_elem_recur(type));
+      else
+         return sizeof(void *);
+   }
+   else if (type_is_record(type))
+      return sizeof(double);
+   else
+      return lower_type_bytes(type);   // Scalars are 1, 2, 4 or 8 bytes
+}
+
+static uint64_t lower_type_bytes(type_t type)
+{
+   // Size in bytes of an object of this type as laid out by the code
+   // generator, or UINT64_MAX if it does not fit
+
+   if (type_is_array(type)) {
+      if (!type_const_bounds(type))
+         return sizeof(void *) + 2 * sizeof(int64_t) * dimension_of(type);
+
+      const size_t count = lower_array_const_size(type);
+      const uint64_t elem = lower_type_bytes(type_elem_recur(type));
+
+      uint64_t bytes;
+      if (count == SIZE_MAX || __builtin_mul_overflow(count, elem, &bytes))
+         return UINT64_MAX;
+
+      return bytes;
+   }
+   else if (type_is_record(type)) {
+      uint64_t bytes = 0;
+      const int nfields = type_fields(type);
+      for (int i = 0; i < nfields; i++) {
+         tree_t f = type_field(type, i), cons;
+         type_t ftype = tree_type(f);
+         if ((cons = type_constraint_for_field(type, f)))
+            ftype = tree_type(cons);
+
+         const uint64_t fbytes = lower_type_bytes(ftype);
+         if (fbytes == UINT64_MAX)
+            return UINT64_MAX;
+
+         bytes = ALIGN_UP(bytes, lower_type_align(ftype));
+         if (__builtin_add_overflow(bytes, fbytes, &bytes))
+            return UINT64_MAX;
+      }
+
+      return ALIGN_UP(bytes, sizeof(double));
+   }
+   else if (type_is_integer(type) || type_is_enum(type)
+            || type_is_physical(type)) {
+      vcode_type_t vtype = lower_type(type);
+      const int bits = bits_for_range(vtype_low(vtype), vtype_high(vtype));
+      return ALIGN_UP(bits, 8) / 8;
+   }
+   else
+      return sizeof(double);   // Real, access, file, protected
+}
+
+static void lower_check_object_size(tree_t decl, type_t type)
+{
+   // Report an object whose size does not fit in the code generator's
+   // 32-bit sizes before it is lowered
+
+   if (!type_is_array(type) && !type_is_record(type))
+      return;
+
+   const uint64_t bytes = lower_type_bytes(type);
+   if (bytes <= MAX_OBJECT_BYTES)
+      return;
+
+   const char *what = class_str(class_of(decl));
+   if (tree_kind(decl) == T_VAR_DECL && (tree_flags(decl) & TREE_F_SHARED))
+      what = "shared variable";
+
+   diag_t *d = diag_new(DIAG_FATAL, tree_loc(decl));
+   diag_printf(d, "sorry, %s %pI ", what, tree_ident(decl));
+   if (bytes == UINT64_MAX)
+      diag_printf(d, "is larger than %"PRIu64" bytes", UINT64_MAX);
+   else
+      diag_printf(d, "has a size of %"PRIu64" bytes", bytes);
+   if (type_is_array(type) && type_const_bounds(type)) {
+      // Elements of the outermost array
+      uint64_t count = 1;
+      const int ndims = dimension_of(type);
+      for (int i = 0; i < ndims; i++) {
+         int64_t low, high;
+         range_bounds(range_of(type, i), &low, &high);
+         if (__builtin_mul_overflow(count, MAX(high - low + 1, 0), &count))
+            count = UINT64_MAX;
+      }
+
+      const uint64_t ebytes = lower_type_bytes(type_elem(type));
+      if (count != UINT64_MAX && ebytes != UINT64_MAX)
+         diag_printf(d, " (%"PRIu64" elements of %"PRIu64" bytes)",
+                     count, ebytes);
+   }
+   diag_printf(d, " which is larger than the maximum supported object size "
+               "of %d bytes", MAX_OBJECT_BYTES);
+
+   if (class_of(decl) == C_SIGNAL)
+      diag_hint(d, NULL, "a memory modelled with a variable in a process "
+                "or a protected type needs much less storage than a signal");
+   diag_hint(d, NULL, "a memory model that allocates storage only for the "
+             "locations written, such as the OSVVM MemoryPkg, can model a "
+             "large sparse memory");
+   diag_emit(d);
+   fatal_exit(EXIT_FAILURE);
 }
 
 vcode_type_t lower_type(type_t type)
@@ -855,7 +996,7 @@ static vcode_type_t lower_signal_type(type_t type)
       else {
          vcode_type_t base = lower_signal_type(type_elem_recur(type));
          if (type_const_bounds(type))
-            return vtype_carray(lower_array_const_size(type), base);
+            return vtype_carray(lower_carray_size(type), base);
          else
             return vtype_uarray(nested_dimension_of(type), base);
       }
@@ -3717,6 +3858,14 @@ static vcode_reg_t lower_var_ref(lower_unit_t *lu, tree_t decl, expr_ctx_t ctx)
    int hops = 0;
    vcode_var_t var = lower_get_var(lu, decl, &hops);
    if (var == VCODE_INVALID_VAR && lu->mode == LOWER_THUNK
+       && type_is_array(type) && type_const_bounds(type)
+       && lower_type_bytes(type) > MAX_OBJECT_BYTES) {
+      // Too large to fold: reported when the declaration is lowered
+      emit_comment("Cannot expand %s", istr(tree_ident(decl)));
+      vcode_type_t velem = lower_type(type_elem_recur(type));
+      return emit_undefined(vtype_pointer(velem), VCODE_INVALID_STAMP);
+   }
+   else if (var == VCODE_INVALID_VAR && lu->mode == LOWER_THUNK
        && ctx == EXPR_RVALUE
        && tree_kind(decl) == T_CONST_DECL && tree_has_value(decl)) {
       tree_t container = tree_container(decl);
@@ -9183,6 +9332,8 @@ static vcode_reg_t lower_var_constraints(lower_unit_t *lu, type_t var_type,
 static void lower_var_decl(lower_unit_t *lu, tree_t decl)
 {
    type_t type = tree_type(decl);
+   lower_check_object_size(decl, type);
+
    vcode_type_t vtype = lower_type(type);
    vcode_type_t vbounds = lower_bounds(type);
    const bool is_const = tree_kind(decl) == T_CONST_DECL;

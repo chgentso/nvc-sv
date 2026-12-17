@@ -155,6 +155,7 @@ upstream releases up to 1.23.1.
 - VHDL: a subelement of an element or field of a port whose subtype is not fully constrained can be associated on its own when the subtype of that element or field is fully constrained (`port map (m(0).v => x, m(0).c => c, ...)` for `m : rec_array`); elaboration crashed.  When that subtype is not fully constrained either it is a "sorry" error.
 - VHDL: a for-generate range with more than 2147483647 iterations (`for i in integer'low to 1 generate`) is an error; elaboration ran until it was killed.
 - VHDL: a record aggregate whose array field value, folded during analysis, has the wrong length (`(to_signed(0, 16), to_signed(0, 17))` for a 16-bit or null-range field) is a length error; the constant was built with the wrong field type and the mismatch was not reported.
+- VHDL: a variable, constant, shared variable or protected type member larger than 2 GiB (`variable mem : mem_t(0 to 2**27 - 1)` of 32-bit words) is a "sorry" error that names the object and its size, before any storage is allocated; its size was truncated to 32 bits, so the simulation crashed, reported a stack overflow or ran out of memory with a negative size.
 
 ## nvc-sv 0.27.0 - 2026-12-15
 - SystemVerilog: `--sv-engine=core` evaluates a case selector and its items at their own width and sign and extends them to the common width afterwards (IEEE 1800 12.5); a signed selector expression such as `s - 4'sb0001` with a one bit signed `s` was zero-extended in the operands and a match was missed.

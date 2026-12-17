@@ -4206,3 +4206,4 @@ resolution3     normal,2008
 resolution4     normal,2008
 portelem1       normal,2008
 record41        fail,gold,2008
+bigobj1         shell
