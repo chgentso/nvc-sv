@@ -1397,8 +1397,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       case OPT_CLI_SDF_RECORDS:
          if (annot == NULL)
             annot = sdf_annot_new();
-         if (!sdf_annot_add_records(annot, optarg))
+         if (!sdf_annot_add_records(annot, optarg)) {
+            sdf_annot_free(annot);
             return EXIT_FAILURE;
+         }
          break;
       case OPT_CLI_DUMP_SDF_RECORDS:
          dump_sdf_records = true;
