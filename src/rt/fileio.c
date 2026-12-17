@@ -475,34 +475,43 @@ void x_file_open(int8_t *status, void **_fp, const uint8_t *name_bytes,
 {
    file_handle_t *handle = (file_handle_t *)_fp;
 
-   char *fname LOCAL = xmalloc(name_len + 1);
-   memcpy(fname, name_bytes, name_len);
-   fname[name_len] = '\0';
-
    if (status != NULL)
       *status = OPEN_OK;
 
+   // Nothing is allocated before an error as jit_msg does not return
    if (*handle != 0) {
       if (status == NULL)
          jit_msg(NULL, DIAG_FATAL, "file object already associated "
                  "with an external file");
       else
          *status = STATUS_ERROR;
+      return;
    }
    else if (name_len == 0) {
       if (status == NULL)
          jit_msg(NULL, DIAG_FATAL, "empty file name in FILE_OPEN");
       else
          *status = NAME_ERROR;
+      return;
    }
-   else if (strcmp(fname, "STD_INPUT") == 0)
+
+   char *fname LOCAL = xmalloc(name_len + 1);
+   memcpy(fname, name_bytes, name_len);
+   fname[name_len] = '\0';
+
+   if (strcmp(fname, "STD_INPUT") == 0)
       *handle = handle_for(stdin, fname, FILE_PREDEF, mode);
    else if (strcmp(fname, "STD_OUTPUT") == 0)
       *handle = handle_for(stdout, fname, FILE_PREDEF, mode);
    else if ((*handle = file_open(fname, mode)) == 0) {
-      if (status == NULL)
-         jit_msg(NULL, DIAG_FATAL, "failed to open %s: %s", fname,
-                 strerror(errno));
+      if (status == NULL) {
+         const char *reason = strerror(errno);
+         char copy[name_len + 1];
+         memcpy(copy, fname, name_len + 1);
+         free(fname);
+         fname = NULL;
+         jit_msg(NULL, DIAG_FATAL, "failed to open %s: %s", copy, reason);
+      }
       else {
          switch (errno) {
          case ENOENT: *status = NAME_ERROR; break;
