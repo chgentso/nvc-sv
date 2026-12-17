@@ -7278,8 +7278,29 @@ static bool sem_check_all(tree_t t, nametab_t *tab)
 
 static bool sem_check_binding(tree_t t, nametab_t *tab)
 {
-   if (!tree_has_ref(t))
-      return false;
+   if (!tree_has_ref(t)) {
+      if (tree_class(t) != C_DEFAULT)
+         return false;   // Entity aspect with an error
+
+      // An incremental binding indication is matched with the bound
+      // entity at elaboration but its actuals can be checked here
+      bool ok = true;
+      const int ngenmaps = tree_genmaps(t);
+      for (int i = 0; i < ngenmaps; i++) {
+         tree_t value = tree_value(tree_genmap(t, i));
+         if (tree_kind(value) != T_OPEN)
+            ok &= sem_check(value, tab);
+      }
+
+      const int nparams = tree_params(t);
+      for (int i = 0; i < nparams; i++) {
+         tree_t value = tree_value(tree_param(t, i));
+         if (tree_kind(value) != T_OPEN)
+            ok &= sem_check(value, tab);
+      }
+
+      return ok;
+   }
 
    tree_t unit = primary_unit_of(tree_ref(t));
    if (tree_kind(unit) == T_ENTITY) {
@@ -7374,7 +7395,7 @@ static bool sem_check_spec(tree_t t, nametab_t *tab)
    assert(tree_kind(bind) == T_BINDING);
 
    if (!tree_has_ref(bind))
-      return true;   // Incremental binding checked when elaborated
+      return sem_check(bind, tab);   // Formals checked when elaborated
 
    if (!sem_check(bind, tab))
       return false;

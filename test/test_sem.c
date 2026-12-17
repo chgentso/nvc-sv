@@ -4850,6 +4850,24 @@ START_TEST(test_genidx)
 }
 END_TEST
 
+START_TEST(test_incbind)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/incbind.vhd");
+
+   const error_t expect[] = {
+      { 21, "invalid use of subtype DELAY_LENGTH" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH, T_ENTITY, T_ARCH, T_CONFIGURATION);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -5077,6 +5095,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_ndindex);
    tcase_add_test(tc_core, test_aftererr);
    tcase_add_test(tc_core, test_genidx);
+   tcase_add_test(tc_core, test_incbind);
    suite_add_tcase(s, tc_core);
 
    return s;

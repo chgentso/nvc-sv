@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: the actuals of an incremental binding indication in a configuration (`for u : c port map (b => x); end for;`) are checked at analysis: a type or subtype name there is reported; elaboration stopped with "cannot lower reference".
 - VHDL: `open` as the actual of a generic subprogram with a default (`generic map (open)`) uses the default; elaboration stopped with a fatal error.
 - VHDL: an external name as the actual of a port of mode `inout` or `out` (`port map (d => <<signal .top.s : bit>>)`) no longer fails an assertion during elaboration.
 - VHDL: a configuration declaration with a use clause or attribute specification before its block configuration can be elaborated and bound; elaboration failed an assertion or the binding was not found.
