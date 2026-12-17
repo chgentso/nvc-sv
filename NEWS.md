@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: a configuration declaration with a use clause or attribute specification before its block configuration can be elaborated and bound; elaboration failed an assertion or the binding was not found.
 - VHDL: instantiating a package whose generic package is an instance of a package that has only a package generic and no declarations no longer fails an assertion.
 - VHDL: an array type whose index type is not discrete (`array (real range <>)`) is reported where the index type is written, and aggregates and string literals of it no longer crash.  A string literal of an array type whose index type is a generic type (`generic (type i is (<>)); type t is array (i range <>) of character;`) is a "sorry" error; analysis stopped with a fatal error.
 - VHDL: an index constraint on an access type to a constrained array, `'subtype` before VHDL-2008 of an array with an unconstrained element type, a constant whose initial value has an error, a slice of an object whose subtype names an unconstrained array type as its index range, and an index into a protected type object are reported as errors; analysis crashed or stopped with a fatal error.

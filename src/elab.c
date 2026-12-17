@@ -11005,7 +11005,9 @@ static void elab_configuration(tree_t inst, tree_t unit, const elab_ctx_t *ctx)
 
    new_ctx.library = lib_require(ident_until(tree_ident(unit), '.'));
 
-   tree_t config = tree_decl(unit, 0);
+   // The block configuration follows any use clauses and attribute
+   // specifications of the configuration declarative part
+   tree_t config = tree_decl(unit, tree_decls(unit) - 1);
    assert(tree_kind(config) == T_BLOCK_CONFIG);
 
    tree_t arch = tree_ref(config);
@@ -11865,7 +11867,9 @@ static void elab_vhdl_root(tree_t t, const elab_ctx_t *ctx)
       break;
    case T_CONFIGURATION:
       {
-         tree_t config = tree_decl(t, 0);
+         // The block configuration follows any use clauses and attribute
+         // specifications of the configuration declarative part
+         tree_t config = tree_decl(t, tree_decls(t) - 1);
          assert(tree_kind(config) == T_BLOCK_CONFIG);
 
          tree_t inst = elab_top_level_binding(tree_ref(config), ctx);

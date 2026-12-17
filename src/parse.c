@@ -17402,7 +17402,9 @@ static tree_t instance_design_unit(tree_t inst)
       return ref;
    case T_CONFIGURATION:
       {
-         tree_t bcfg = tree_decl(ref, 0);
+         // The block configuration follows any use clauses and attribute
+         // specifications of the configuration declarative part
+         tree_t bcfg = tree_decl(ref, tree_decls(ref) - 1);
          if (tree_kind(bcfg) == T_BLOCK_CONFIG && tree_has_ref(bcfg))
             return tree_ref(bcfg);
          else
@@ -17423,7 +17425,9 @@ static tree_t instance_design_unit(tree_t inst)
             if (tree_kind(unit) == T_ARCH)
                return unit;
             else if (tree_kind(unit) == T_CONFIGURATION) {
-               tree_t bcfg = tree_decl(unit, 0);
+               // The block configuration follows any use clauses and attribute
+               // specifications of the configuration declarative part
+               tree_t bcfg = tree_decl(unit, tree_decls(unit) - 1);
                if (tree_kind(bcfg) == T_BLOCK_CONFIG && tree_has_ref(bcfg))
                   return tree_ref(bcfg);
                else
