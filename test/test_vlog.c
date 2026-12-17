@@ -2550,6 +2550,35 @@ START_TEST(test_number3)
 }
 END_TEST
 
+START_TEST(test_number4)
+{
+   // A decimal literal costs its digits, not its size
+
+   uint64_t a, b;
+
+   number_t big = number_new("16777216'd12", NULL);
+   ck_assert_int_eq(number_width(big), 16777216);
+   number_word(big, 0, &a, &b);
+   ck_assert_uint_eq(a, 12);
+   ck_assert_uint_eq(b, 0);
+   number_word(big, 1, &a, &b);
+   ck_assert_uint_eq(a, 0);
+
+   number_t two65 = number_new("100'd36893488147419103232", NULL);
+   number_word(two65, 0, &a, &b);
+   ck_assert_uint_eq(a, 0);
+   number_word(two65, 1, &a, &b);
+   ck_assert_uint_eq(a, 2);
+
+   number_t wrap = number_new("4'd17", NULL);
+   ck_assert_int_eq(number_integer(wrap), 1);
+
+   number_t full = number_new("64'd18446744073709551615", NULL);
+   number_word(full, 0, &a, &b);
+   ck_assert_uint_eq(a, UINT64_MAX);
+}
+END_TEST
+
 START_TEST(test_pp20)
 {
    add_include_dir(TESTDIR "/vlog");
@@ -5694,6 +5723,377 @@ static void rec_probe_cb(const void *key, void *value)
    }
 }
 
+START_TEST(test_crash19)
+{
+   // A missing number in the range of an enum name must not free the
+   // value of the token that was dropped instead
+
+   const error_t expect[] = {
+      {  2, "unexpected identifier while parsing enum name declaration, "
+         "expecting unsigned number" },
+      {  3, "unexpected identifier while parsing enum name declaration, "
+         "expecting unsigned number" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash19.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash20)
+{
+   // The end of the file in a method body that is kept for later is
+   // reported once and the body is not parsed
+
+   const error_t expect[] = {
+      {  4, "unexpected end of file while parsing function body declaration, "
+         "expecting endfunction" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash20.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash21)
+{
+   // A parameterised class cut short by the end of the file is not
+   // specialised
+
+   const error_t expect[] = {
+      {  3, "unexpected end of file while parsing parameterised class, "
+         "expecting endclass" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash21.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash22)
+{
+   // Nested parentheses deeper than the parser can look ahead are an
+   // expression
+
+   input_from_file(TESTDIR "/vlog/crash22.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   fail_if_errors();
+}
+END_TEST
+
+START_TEST(test_crash23)
+{
+   // A constructor argument without a name after a syntax error
+
+   const error_t expect[] = {
+      {  2, "unexpected ; while parsing class constructor declaration, "
+         "expecting one of , or )" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash23.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash27)
+{
+   // An argument of a randsequence production must have a name
+
+   const error_t expect[] = {
+      {  4, "argument of production 'f' has no name" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash27.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash24)
+{
+   // A DPI import declaration is not a block item
+
+   const error_t expect[] = {
+      {  3, "a DPI import declaration is not allowed in a procedural block or "
+         "subroutine" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash24.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash25)
+{
+   // A parenthesis after assign that does not start a drive strength and
+   // a gate output that cannot be a drive strength either
+
+   const error_t expect[] = {
+      {  3, "unexpected ( while parsing net lvalue, expecting one of { or "
+         "identifier" },
+      {  8, "sorry, a concatenation as the output terminal of a single gate "
+         "instance is not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash25.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash26)
+{
+   // A clocking block in a package
+
+   const error_t expect[] = {
+      {  3, "a clocking block cannot be declared in a package" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash26.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash32)
+{
+   // A clocking signal whose expression names nothing
+
+   const error_t expect[] = {
+      {  4, "no visible declaration for 'nosuch'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash32.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash28)
+{
+   // The sampling process of a covergroup cannot go in the compilation
+   // unit
+
+   const error_t expect[] = {
+      {  1, "sorry, a clocking event at compilation-unit scope is not "
+         "supported in a covergroup" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash28.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash29)
+{
+   // A bare forward typedef completed through a type declared with it
+
+   const error_t expect[] = {
+      {  4, "recursive typedef 't1'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash29.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash30)
+{
+   // A member that is a task has no type for an assignment pattern
+
+   const error_t expect[] = {
+      {  8, "cannot determine type of assignment pattern" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash30.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash31)
+{
+   // The name of a void function in foreach has no dimensions
+
+   const error_t expect[] = {
+      {  3, "foreach has more loop variables than the array has dimensions" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash31.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash33)
+{
+   // A struct which holds the type that it completes
+
+   const error_t expect[] = {
+      {  5, "recursive typedef" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash33.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash34)
+{
+   // Every formal of a let has a name
+
+   const error_t expect[] = {
+      {  2, "argument of let 'f' has no name" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash34.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash35)
+{
+   // The scope argument of an assertion control task at end of file
+
+   const error_t expect[] = {
+      {  3, "unexpected end of file" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash35.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash36)
+{
+   // The variables bound by a pattern in a generate condition
+
+   const error_t expect[] = {
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash36.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash37)
+{
+   // A reg declaration does not declare the output of a primitive
+
+   const error_t expect[] = {
+      {  1, "port 'q' of a primitive is not declared as an output" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash37.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6277,6 +6677,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_pp19);
    tcase_add_test(tc, test_pp21);
    tcase_add_test(tc, test_pp22);
+   tcase_add_test(tc, test_number4);
    tcase_add_test(tc, test_pp20);
    tcase_add_test(tc, test_crv1);
    tcase_add_test(tc, test_crv2);
@@ -6393,6 +6794,25 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_fwdref1);
    tcase_add_test(tc, test_parallel_lower_parity);
    tcase_add_test(tc, test_time0);
+   tcase_add_test(tc, test_crash19);
+   tcase_add_test(tc, test_crash20);
+   tcase_add_test(tc, test_crash21);
+   tcase_add_test(tc, test_crash22);
+   tcase_add_test(tc, test_crash23);
+   tcase_add_test(tc, test_crash27);
+   tcase_add_test(tc, test_crash24);
+   tcase_add_test(tc, test_crash25);
+   tcase_add_test(tc, test_crash26);
+   tcase_add_test(tc, test_crash32);
+   tcase_add_test(tc, test_crash28);
+   tcase_add_test(tc, test_crash29);
+   tcase_add_test(tc, test_crash30);
+   tcase_add_test(tc, test_crash31);
+   tcase_add_test(tc, test_crash33);
+   tcase_add_test(tc, test_crash34);
+   tcase_add_test(tc, test_crash35);
+   tcase_add_test(tc, test_crash36);
+   tcase_add_test(tc, test_crash37);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);

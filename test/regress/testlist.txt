@@ -4187,3 +4187,7 @@ vlog_pattern_skey1 shell,verilog
 vlog_enum_unsized1 shell,verilog
 vlog_string_neg1 verilog,gold
 vlog_nansi_port_param2 shell
+crashb_drvstr1    verilog,gold
+crashb_realgen1   verilog,gold
+crashb_ppredef1   verilog,gold
+crashb_extern1    shell

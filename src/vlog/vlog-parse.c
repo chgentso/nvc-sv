@@ -143,6 +143,7 @@ static vlog_node_t p_nonbinary_expression(void);
 static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec);
 static vlog_node_t p_case_matches(vlog_case_kind_t kind, vlog_node_t expr);
 static int match_depth = 0;
+static void match_unwind(int depth);
 
 static void scope_leave(void)
 {
@@ -209,6 +210,7 @@ static vlog_node_t p_scope_prefix(void);
 static void p_class_constructor_arg_list(vlog_node_t parent);
 static vlog_node_t p_attribute_instance(void);
 static vlog_node_t  p_drive_strength(void);
+static bool         scan_drive_strength(void);
 static vlog_strength_t p_strength0(void);
 static vlog_strength_t p_strength1(void);
 static void p_action_block(vlog_node_t parent);
@@ -1922,8 +1924,13 @@ static vlog_node_t p_constant_expression(void)
 
    BEGIN("constant expression");
 
-   // Checked for constant-ness later
-   return p_expression();
+   // Checked for constant-ness later.  The variables bound by a pattern
+   // in it are not visible after it: a generate block which follows a
+   // condition must not be declared in their scope
+   const int depth = match_depth;
+   vlog_node_t v = p_expression();
+   match_unwind(depth);
+   return v;
 }
 
 static void p_constant_range(vlog_node_t *left, vlog_node_t *right)
@@ -2108,14 +2115,23 @@ static void p_enum_name_declaration(vlog_node_t parent)
    if (optional(tLSQUARE)) {
       sequence = true;
 
-      consume(tUNSNUM);
-      first = last = atoi(state.last_lval.str);
-      free(state.last_lval.str);
+      // The token value is only ours when the number was there: after a
+      // syntax error last_lval belongs to whatever token was dropped and
+      // the declaration names just the one enum constant
+      if (consume(tUNSNUM)) {
+         first = last = atoi(state.last_lval.str);
+         free(state.last_lval.str);
+      }
+      else
+         sequence = false;
 
       if (optional(tCOLON)) {
-         consume(tUNSNUM);
-         last = atoi(state.last_lval.str);
-         free(state.last_lval.str);
+         if (consume(tUNSNUM)) {
+            last = atoi(state.last_lval.str);
+            free(state.last_lval.str);
+         }
+         else
+            sequence = false;
       }
       else {
          last = first - 1;
@@ -5044,9 +5060,9 @@ static void p_list_of_arguments(vlog_node_t call)
             drop_token(&state);
          }
 
-         ident_t last = ident_new(tb_get(path));
-         if (!simple || tb_len(path) == 0 || expect_id)
-            last = ident_new(" ");
+         // The path is empty when the argument is missing
+         const bool valid = simple && tb_len(path) > 0 && !expect_id;
+         ident_t last = ident_new(valid ? tb_get(path) : " ");
 
          vlog_node_t str = vlog_new(V_STRING);
          vlog_set_number(str, number_from_string(istr(last),
@@ -6289,6 +6305,17 @@ static void p_let_declaration(vlog_node_t parent)
       consume(tRPAREN);
    }
 
+   // Unlike a subroutine prototype every formal of a let has a name
+   const int nports = vlog_ports(v);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t port = vlog_port(v, i);
+      if (!vlog_has_ident(port)) {
+         error_at(vlog_loc(port), "argument of let %pQ has no name",
+                  vlog_ident(v));
+         vlog_set_ident(port, error_marker());
+      }
+   }
+
    consume(tEQ);
    vlog_add_stmt(v, p_expression());
    consume(tSEMI);
@@ -7492,8 +7519,10 @@ static vlog_node_t pattern_type_of(vlog_node_t lhs)
    if (type == NULL && vlog_kind(lhs) == V_BIT_SELECT)
       type = vlog_select_type_packed(lhs);
    if (type == NULL) {
+      // The member may be a subroutine, which has no type to give
       vlog_node_t decl = hier_member_decl(lhs);
-      if (decl != NULL && vlog_has_type(decl))
+      if (decl != NULL && vlog_kind_has_type(vlog_kind(decl))
+          && vlog_has_type(decl))
          type = vlog_get_type(vlog_type(decl));
    }
 
@@ -9389,8 +9418,10 @@ static bool is_paren_event_expr(void)
    if (peek() != tLPAREN)
       return false;
 
+   // Looking further ahead than the token queue holds is not possible:
+   // something that long is parsed as an expression
    int depth = 0;
-   for (int n = 1; ; n++) {
+   for (int n = 1; n < TOKENQ_SIZE - 8; n++) {
       const token_t tok = peek_nth(n);
       if (tok == tEOF)
          return false;
@@ -9405,6 +9436,8 @@ static bool is_paren_event_expr(void)
                || (depth == 1 && tok == tCOMMA))
          return true;
    }
+
+   return false;
 }
 
 static void p_event_expression(vlog_node_t ctrl)
@@ -12072,7 +12105,8 @@ static int foreach_dimensions(vlog_node_t decl, foreach_dim_t *dims)
       };
    }
 
-   vlog_node_t t = vlog_get_type(vlog_type(decl));
+   // A void function has no return value variable to iterate over
+   vlog_node_t t = vlog_has_type(decl) ? vlog_get_type(vlog_type(decl)) : NULL;
    while (t != NULL && vlog_kind(t) == V_DATA_TYPE && n < MAX_FOREACH_DIMS
           && (vlog_subkind(t) == DT_DYNARRAY || vlog_subkind(t) == DT_QUEUE
               || vlog_subkind(t) == DT_ASSOC)) {
@@ -14383,7 +14417,14 @@ static void p_rs_production(rs_seq_t *seq)
       for (int i = 0; i < nports; i++) {
          vlog_node_t port = vlog_port(hdr, i);
          vlog_node_t d = vlog_new(V_LOCAL_DECL);
-         vlog_set_ident(d, vlog_ident(port));
+         if (vlog_has_ident(port))
+            vlog_set_ident(d, vlog_ident(port));
+         else {
+            // Only a prototype can leave out the name of an argument
+            error_at(vlog_loc(port), "argument of production %pQ has "
+                     "no name", prod->name);
+            vlog_set_ident(d, error_marker());
+         }
          vlog_set_type(d, vlog_type(port));
          vlog_set_loc(d, vlog_loc(port));
          if (vlog_has_value(port))
@@ -14395,8 +14436,10 @@ static void p_rs_production(rs_seq_t *seq)
    consume(tCOLON);
 
    vlog_symtab_push(symtab, scope);
-   for (int i = 0; i < prod->nformals; i++)
-      vlog_symtab_put(symtab, prod->formals[i]);
+   for (int i = 0; i < prod->nformals; i++) {
+      if (vlog_ident(prod->formals[i]) != error_marker())
+         vlog_symtab_put(symtab, prod->formals[i]);
+   }
 
    ident_t saved_return = rs_return_name;
    rs_return_name = prod->block;
@@ -15273,7 +15316,7 @@ static void p_continuous_assign(vlog_node_t mod)
 
    vlog_node_t delay = NULL;
    vlog_node_t strength = NULL;
-   if (peek() == tLPAREN) {
+   if (scan_drive_strength()) {
       strength = p_drive_strength();
       if (peek() == tHASH)
          delay = p_delay3();
@@ -15403,6 +15446,31 @@ static void p_list_of_net_decl_assignments(vlog_node_t mod,
    } while (optional(tCOMMA));
 }
 
+static bool scan_drive_strength(void)
+{
+   // A parenthesis that starts a drive strength rather than an expression
+   // or a list of terminals
+
+   if (peek() != tLPAREN)
+      return false;
+
+   switch (peek_nth(2)) {
+   case tHIGHZ0:
+   case tHIGHZ1:
+   case tSUPPLY0:
+   case tSUPPLY1:
+   case tSTRONG0:
+   case tSTRONG1:
+   case tPULL0:
+   case tPULL1:
+   case tWEAK0:
+   case tWEAK1:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static vlog_node_t p_drive_strength(void)
 {
    //( strength0 , strength1 ) | ( strength1 , strength0 )
@@ -15458,7 +15526,10 @@ static vlog_node_t p_drive_strength(void)
       }
       break;
    default:
-      should_not_reach_here();
+      one_of(tSUPPLY0, tSTRONG0, tPULL0, tWEAK0, tHIGHZ0,
+             tSUPPLY1, tSTRONG1, tPULL1, tWEAK1, tHIGHZ1);
+      s0 = s1 = V_STRENGTH_STRONG;
+      break;
    }
 
    consume(tRPAREN);
@@ -16402,12 +16473,27 @@ static void name_anonymous_type(vlog_node_t v, bool is_enum)
    vlog_set_ident(v, ident_new(tb_get(tb)));
 }
 
-static bool type_contains_decl(vlog_node_t dt, vlog_node_t target)
+static bool type_refers_to(vlog_node_t dt, vlog_node_t target, int depth)
 {
-   for (int depth = 0; dt != NULL && depth < 32; depth++) {
+   // True if the type is the target or holds it: through the members of
+   // a struct or union too, which cannot hold themselves either
+
+   for (; dt != NULL && depth < 32; depth++) {
       if (dt == target)
          return true;
       switch (vlog_kind(dt)) {
+      case V_STRUCT_DECL:
+      case V_UNION_DECL:
+         {
+            const int ndecls = vlog_decls(dt);
+            for (int i = 0; i < ndecls; i++) {
+               vlog_node_t d = vlog_decl(dt, i);
+               if (vlog_kind_has_type(vlog_kind(d)) && vlog_has_type(d)
+                   && type_refers_to(vlog_type(d), target, depth + 1))
+                  return true;
+            }
+         }
+         return false;
       case V_TYPE_DECL:
       case V_DATA_TYPE:
       case V_ENUM_DECL:
@@ -16511,7 +16597,7 @@ static vlog_node_t p_type_declaration(void)
        && (vlog_flags(existing) & VLOG_F_FORWARD)) {
       v = existing;
       vlog_clear_flags(v, VLOG_F_FORWARD);
-      if (type_contains_decl(dt, v)) {
+      if (type_refers_to(dt, v, 0)) {
          error_at(&state.last_loc, "recursive typedef %pQ", id);
          dt = logic_type();
       }
@@ -16531,6 +16617,13 @@ static vlog_node_t p_type_declaration(void)
    vlog_node_t fwd_cls = vlog_symtab_query_local(symtab, vlog_ident(v));
    if (fwd_cls != NULL && vlog_kind(fwd_cls) == V_CLASS_DECL
        && (vlog_flags(fwd_cls) & VLOG_F_FORWARD)) {
+      // A bare forward typedef completed through a type that was declared
+      // with the forward name itself
+      if (type_refers_to(dt, fwd_cls, 0)) {
+         error_at(&state.last_loc, "recursive typedef %pQ", id);
+         dt = logic_type();
+      }
+
       for (int i = 0; i < forward_classes.count; i++) {
          if (forward_classes.items[i] == fwd_cls) {
             for (int j = i; j < forward_classes.count - 1; j++)
@@ -17128,6 +17221,13 @@ static vlog_node_t find_extern_proto(vlog_node_t class, ident_t cname,
    else if (vlog_flags(class) & VLOG_F_GENERIC) {
       error_at(cloc, "sorry, a method of a parameterised class cannot be "
                "defined outside of the class");
+      return NULL;
+   }
+   else if (vlog_frozen(class)) {
+      // The class was in an earlier description which is already stored
+      error_at(mloc, "sorry, a method of class %pQ defined outside of the "
+               "class after the end of the description which declares the "
+               "class is not supported", cname);
       return NULL;
    }
 
@@ -17944,7 +18044,8 @@ static void p_class_constructor_arg(vlog_node_t parent, v_port_kind_t *kind,
    BEGIN("class constructor argument");
 
    vlog_node_t v = p_tf_port_item(kind, dt);
-   vlog_symtab_put(symtab, v);
+   if (vlog_has_ident(v))   // Unnamed in a prototype or after an error
+      vlog_symtab_put(symtab, v);
    vlog_add_param(parent, v);
 }
 
@@ -19539,6 +19640,13 @@ static void p_covergroup_declaration(vlog_node_t parent)
 
       if (vlog_kind(parent) == V_PACKAGE)
          cov_sorry(cp, "a clocking event on a covergroup in a package");
+      else if (vlog_kind(parent) == V_NAMESPACE) {
+         // The sampling process is expanded into the enclosing scope and
+         // the compilation unit cannot hold a process
+         cov_sorry_at(cp, &state.last_loc, "a clocking event at "
+                      "compilation-unit scope");
+         g->has_event = false;
+      }
    }
 
    consume(tSEMI);
@@ -19916,6 +20024,12 @@ static void p_extern_constraint(void)
    else if (vlog_flags(class) & VLOG_F_GENERIC) {
       error_at(&cloc, "sorry, a constraint of a parameterised class cannot "
                "be defined outside of the class");
+      class = NULL;
+   }
+   else if (vlog_frozen(class)) {
+      error_at(&mloc, "sorry, a constraint of class %pQ defined outside of "
+               "the class after the end of the description which declares "
+               "the class is not supported", cname);
       class = NULL;
    }
    else {
@@ -20437,8 +20551,9 @@ static void add_pfmt_methods(vlog_node_t class)
    char *copy = xmalloc(len + 1);
    memcpy(copy, tb_get(tb), len + 1);
 
-   tokenq_t *toks = NULL;
-   int ntoks = 0;
+   // The text grows with the number of properties: the array of tokens
+   // grows by doubling so that a class with very many is not quadratic
+   A(tokenq_t) toks = AINIT;
 
    scan_text_begin(copy, len);
 
@@ -20453,17 +20568,17 @@ static void add_pfmt_methods(vlog_node_t class)
 
       yylloc = *loc;
       tokenq_t t = { tok, yylval, *loc };
-      COV_PUSH(toks, ntoks, t);
+      APUSH(toks, t);
    }
 
    scan_text_end();
    free(copy);
 
-   if (ntoks > 0) {
-      tokenq_t eof = toks[ntoks - 1];
+   if (toks.count > 0) {
+      tokenq_t eof = toks.items[toks.count - 1];
       eof.token = tEOF;
-      COV_PUSH(toks, ntoks, eof);
-      ntoks--;
+      APUSH(toks, eof);
+      toks.count--;
    }
 
    vlog_node_t self_td = vlog_new(V_TYPE_DECL);
@@ -20472,10 +20587,10 @@ static void add_pfmt_methods(vlog_node_t class)
    vlog_set_loc(self_td, loc);
    vlog_symtab_put(symtab, self_td);
 
-   cov_replay(class, toks, ntoks);
+   cov_replay(class, toks.items, toks.count);
 
-   free_token_texts(toks, ntoks);
-   free(toks);
+   free_token_texts(toks.items, toks.count);
+   ACLEAR(toks);
 }
 
 static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
@@ -20952,10 +21067,12 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
    // Record everything up to the end of the class
 
    int depth = 0;
+   bool complete = true;
    for (;;) {
       const token_t tok = peek();
       if (tok == tEOF) {
          expect(tENDCLASS);
+         complete = false;   // Not a body that can be specialised
          break;
       }
 
@@ -21048,7 +21165,7 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
    const bool bare_ref = fwd != NULL && bare_forward_refs != NULL
       && hset_contains(bare_forward_refs, fwd);
 
-   if (bare_ref && all_default) {
+   if (bare_ref && all_default && complete) {
       // Bare references to a forward-declared generic class refer to its
       // default specialisation
       spec_into = fwd;
@@ -21059,7 +21176,7 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
       if (fwd != NULL)
          vlog_clear_flags(fwd, VLOG_F_FORWARD);
 
-      if ((flags & VLOG_F_INTERFACE) && all_default) {
+      if ((flags & VLOG_F_INTERFACE) && all_default && complete) {
          // Specialise with the default values so that errors in the
          // declaration are found even if it is never used
          (void)specialise_class(v);
@@ -21879,7 +21996,7 @@ static void spec_key_for(text_buf_t *tb, vlog_node_t type)
 static void set_decl_scopes(vlog_node_t container, ident_t prefix);
 static void add_scope_init(vlog_node_t mod, ident_t name);
 static generic_class_t *load_generic_class(vlog_node_t generic);
-static void capture_tokens_until(generic_class_t *c, token_t end_token);
+static bool capture_tokens_until(generic_class_t *c, token_t end_token);
 static void replay_generic_extern(generic_class_t *ext, vlog_node_t spec,
                                   vlog_scope_t *scope);
 
@@ -22391,7 +22508,12 @@ static bool capture_generic_extern(token_t end_token)
       return false;
 
    generic_class_t *ext = xcalloc(sizeof(generic_class_t));
-   capture_tokens_until(ext, end_token);
+   if (!capture_tokens_until(ext, end_token)) {
+      free_token_texts(ext->tokens, ext->ntokens);
+      free(ext->tokens);
+      free(ext);
+      return true;
+   }
 
    g->externs = xrealloc_array(g->externs, g->nexterns + 1,
                                sizeof(generic_class_t *));
@@ -22403,15 +22525,17 @@ static bool capture_generic_extern(token_t end_token)
    return true;
 }
 
-static void capture_tokens_until(generic_class_t *c, token_t end_token)
+static bool capture_tokens_until(generic_class_t *c, token_t end_token)
 {
-   // Keep the tokens up to the end token and its optional label
+   // Keep the tokens up to the end token and its optional label: false if
+   // the file ended first, which is reported here, as the tokens kept are
+   // not a whole body that can be parsed later
 
    for (;;) {
       const token_t tok = peek();
       if (tok == tEOF) {
          expect(end_token);
-         return;
+         return false;
       }
 
       tokenq_t saved = state.tokenq[state.tokenq_tail];
@@ -22437,6 +22561,8 @@ static void capture_tokens_until(generic_class_t *c, token_t end_token)
             (void)peek();
       }
    }
+
+   return true;
 }
 
 static bool defer_property_init(vlog_node_t decl)
@@ -22511,9 +22637,13 @@ static bool defer_subr_body(vlog_node_t subr, token_t end_token)
       .container      = spec_container,
    };
 
-   capture_tokens_until(&d.body, end_token);
+   if (capture_tokens_until(&d.body, end_token))
+      APUSH(deferred_bodies, d);
+   else {
+      free_token_texts(d.body.tokens, d.body.ntokens);
+      free(d.body.tokens);
+   }
 
-   APUSH(deferred_bodies, d);
    return true;
 }
 
@@ -22622,7 +22752,12 @@ static void put_generic_tokens(text_buf_t *tb, const tokenq_t *tokens, int n)
          tb_catn(tb, tb_get(t->lval.text), tb_len(t->lval.text));
          break;
       case tREAL:
-         tb_printf(tb, "%a", t->lval.real);
+         {
+            // Exact in hexadecimal, which the printf of tb_printf lacks
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%a", t->lval.real);
+            tb_cat(tb, buf);
+         }
          break;
       default:
          break;
@@ -23292,8 +23427,19 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tEVENT:
    case tVIRTUAL:
    case tVAR:
-   case tIMPORT:
       p_data_declaration(parent, V_LOCAL_DECL);
+      break;
+   case tIMPORT:
+      if (peek_nth(2) == tSTRING) {
+         // A DPI import declaration is a module or package item: the
+         // subroutine it declares cannot be in the scope of a block
+         const loc_t loc = state.tokenq[state.tokenq_tail].loc;
+         error_at(&loc, "a DPI import declaration is not allowed in a "
+                  "procedural block or subroutine");
+         drop_tokens_until(&state, tSEMI);
+      }
+      else
+         p_data_declaration(parent, V_LOCAL_DECL);
       break;
    case tLOCALPARAM:
       p_local_parameter_declaration(parent);
@@ -24832,7 +24978,9 @@ static bool clocking_expr_cb(vlog_node_t v, void *ctx)
 static vlog_node_t clocking_sigref(const clock_var_t *cv, vlog_node_t sig,
                                    const loc_t *loc)
 {
-   if (cv->expr != NULL && vlog_kind(cv->expr) == V_REF)
+   // A name that was not found has no declaration and its error is out
+   if (cv->expr != NULL && vlog_kind(cv->expr) == V_REF
+       && vlog_has_ref(cv->expr))
       return clocking_ref(vlog_ref(cv->expr), loc);
    else if (cv->expr != NULL)
       return vlog_copy(cv->expr, clocking_expr_cb, cv->expr);
@@ -25470,6 +25618,14 @@ static void p_clocking_declaration(vlog_node_t parent, bool is_default)
 
    BEGIN("clocking declaration");
 
+   // A clocking block is a module, interface, program or checker item: in
+   // a package or the compilation unit there is nothing it could sample in
+   const vlog_kind_t pkind = vlog_kind(parent);
+   if (pkind == V_PACKAGE || pkind == V_NAMESPACE)
+      error_at(&state.tokenq[state.tokenq_tail].loc, "a clocking block "
+               "cannot be declared in a %s", pkind == V_PACKAGE ? "package"
+               : "compilation unit");
+
    consume(tCLOCKING);
 
    ident_t name = NULL;
@@ -25524,7 +25680,9 @@ static void p_clocking_declaration(vlog_node_t parent, bool is_default)
    if (optional(tCOLON))
       (void)p_identifier();
 
-   if (name != NULL) {
+   if (pkind == V_PACKAGE || pkind == V_NAMESPACE)
+      return;
+   else if (name != NULL) {
       if (clocking_blocks == NULL)
          clocking_blocks = hash_new(16);
       hash_put(clocking_blocks, name, ctrl);
@@ -25961,6 +26119,24 @@ static vlog_node_t p_pull_gate_instance(vlog_gate_kind_t kind, vlog_node_t st)
    return v;
 }
 
+static vlog_node_t p_gate_output_terminal(vlog_node_t gate)
+{
+   // output_terminal ::= net_lvalue
+   //
+   // An array of instances splits a concatenation among its elements but
+   // a single instance cannot drive one yet
+
+   const int nparams = vlog_params(gate);
+   const bool array = nparams > 0
+      && vlog_kind(vlog_param(gate, nparams - 1)) == V_DIMENSION;
+
+   vlog_node_t v = p_net_lvalue();
+   if (vlog_kind(v) == V_CONCAT && !array)
+      error_at(vlog_loc(v), "sorry, a concatenation as the output terminal "
+               "of a single gate instance is not supported");
+   return v;
+}
+
 static vlog_node_t p_n_terminal_gate_instance(vlog_gate_kind_t kind,
                                               vlog_node_t st)
 {
@@ -25982,7 +26158,7 @@ static vlog_node_t p_n_terminal_gate_instance(vlog_gate_kind_t kind,
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   vlog_set_target(v, p_net_lvalue());
+   vlog_set_target(v, p_gate_output_terminal(v));
 
    consume(tCOMMA);
 
@@ -26016,7 +26192,7 @@ static vlog_node_t p_enable_gate_instance(vlog_gate_kind_t kind,
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   vlog_set_target(v, p_net_lvalue());
+   vlog_set_target(v, p_gate_output_terminal(v));
 
    consume(tCOMMA);
 
@@ -26252,7 +26428,7 @@ static void p_gate_instantiation(vlog_node_t mod)
    case tBUF:
       {
          vlog_node_t st;
-         if (peek() == tLPAREN && peek_nth(2) != tID)
+         if (scan_drive_strength())
             st = p_drive_strength();
          else {
             st = vlog_new(V_STRENGTH);
@@ -26280,7 +26456,7 @@ static void p_gate_instantiation(vlog_node_t mod)
    case tNOTIF1:
       {
          vlog_node_t st;
-         if (peek() == tLPAREN && peek_nth(2) != tID)
+         if (scan_drive_strength())
             st = p_drive_strength();
          else {
             st = vlog_new(V_STRENGTH);
@@ -28480,6 +28656,9 @@ static bool scan_type_cast(void)
    while (peek_nth(n) == tLSQUARE) {
       int depth = 0;
       do {
+         if (n >= TOKENQ_SIZE - 8)
+            return false;   // Further than the token queue can look ahead
+
          const token_t tok = peek_nth(n++);
          if (tok == tEOF)
             return false;
@@ -32011,8 +32190,15 @@ static vlog_node_t p_udp_declaration(void)
       } while (not_at_token(tTABLE, tINITIAL));
 
       const int nports = vlog_ports(udp);
-      for (int i = 0; i < nports; i++)
-         vlog_symtab_lookup(symtab, vlog_port(udp, i));
+      for (int i = 0; i < nports; i++) {
+         vlog_node_t p = vlog_port(udp, i);
+         vlog_symtab_lookup(symtab, p);
+
+         // A reg declaration alone does not declare the output port
+         if (vlog_has_ref(p) && vlog_kind(vlog_ref(p)) != V_PORT_DECL)
+            error_at(vlog_loc(p), "port %pQ of a primitive is not declared "
+                     "as an %s", vlog_ident(p), i == 0 ? "output" : "input");
+      }
    }
    else
       udp = p_udp_ansi_declaration(&has_reg);

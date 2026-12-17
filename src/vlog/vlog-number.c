@@ -264,6 +264,31 @@ static number_t number_intern(const bignum_t *in)
 
 #define MAX_NUMBER_WIDTH (1 << 24)
 
+static void vec2_mask(int size, uint64_t *a);
+
+static void vec2_mul_add_small(int size, uint64_t *a, int *nused,
+                               uint64_t mul, uint64_t add)
+{
+   // a = a * mul + add where only the first *nused words of a are not zero
+
+   const int nwords = BIGNUM_WORDS(size);
+   unsigned __int128 carry = add;
+   int i = 0;
+   for (; i < *nused; i++) {
+      const unsigned __int128 t = (unsigned __int128)a[i] * mul + carry;
+      a[i] = (uint64_t)t;
+      carry = t >> 64;
+   }
+
+   if (carry != 0 && i < nwords)
+      a[i++] = (uint64_t)carry;
+
+   *nused = i;
+
+   if (i == nwords)
+      vec2_mask(size, a);
+}
+
 number_t number_new(const char *str, const loc_t *loc)
 {
    int width = 32;
@@ -388,24 +413,14 @@ number_t number_new(const char *str, const loc_t *loc)
          break;
       default:
          {
-            uint64_t ten_small[1], *ten = ten_small;
-            uint64_t digit_small[1], *digit = digit_small;
-
-            if (width > 64) {
-               ten = xcalloc_array(BIGNUM_WORDS(width), sizeof(uint64_t));
-               digit = xcalloc_array(BIGNUM_WORDS(width), sizeof(uint64_t));
-            }
-
+            // Only the words that hold a part of the value so far are
+            // multiplied, so a short literal of a wide size costs little
+            int nused = 0;
             for (; *p; p++) {
                switch (*p) {
                case '0'...'9':
-                  {
-                     ten[0] = 10;
-                     digit[0] = *p - '0';
-
-                     vec2_mul(width, result->words, ten);
-                     vec2_add(width, result->words, digit);
-                  }
+                  vec2_mul_add_small(width, result->words, &nused,
+                                     10, *p - '0');
                   break;
                case '_':
                   continue;
@@ -413,11 +428,6 @@ number_t number_new(const char *str, const loc_t *loc)
                   error_at(loc, "invalid character '%c' in decimal number %s",
                            *p, str);
                }
-            }
-
-            if (width > 64) {
-               free(ten);
-               free(digit);
             }
          }
       }

@@ -859,6 +859,7 @@ void vlog_visit(vlog_node_t v, vlog_visit_fn_t fn, void *context);
 void vlog_visit_prepost(vlog_node_t v, vlog_visit_fn_t pre,
                         vlog_visit_fn_t post, void *context);
 bool vlog_kind_has_type(vlog_kind_t kind);
+bool vlog_frozen(vlog_node_t v);
 void vlog_visit_only(vlog_node_t v, vlog_visit_fn_t fn, void *context,
                      vlog_kind_t kind);
 

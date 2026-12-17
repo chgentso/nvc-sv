@@ -26,6 +26,28 @@ upstream releases up to 1.23.1.
 - SystemVerilog: a loop generate construct whose genvar takes the same value twice is an error (IEEE 1800-2017 27.4) instead of running until memory is exhausted.
 - SystemVerilog: a constant wider than 64 bits such as `65536'h0` can be a range bound, size or attribute value; one whose value does not fit in 64 bits gives the range size error.  Both crashed.
 - SystemVerilog: a range bound with x or z bits (`[(1/0):0]`, `arr['z]`) is an error, and a range, packed array, part-select or array of instances with more than 2^31-1 elements is a "sorry" error; both crashed or ran out of memory.
+- SystemVerilog: a method or constraint defined outside of its class after a module, package or program that follows the class declaration gives a "sorry" message; it crashed with a write to a stored design unit.
+- SystemVerilog: a primitive whose output port is declared only with `reg` (no `output` declaration) gives an error instead of crashing.
+- SystemVerilog: the variables bound by a pattern match (`matches`) in a constant expression such as a generate condition are no longer in scope after it; declarations in the generate block that followed crashed.
+- SystemVerilog: an assertion control task such as `$assertcontrol` cut off at the end of the file gives a syntax error instead of crashing.
+- SystemVerilog: a `let` formal argument without a name (`let f(int) = 1;`) gives an error; a use of the `let` crashed.
+- SystemVerilog: a struct which holds the type that it completes through a forward typedef (`typedef t; typedef struct { t x; } t;`) gives the error "recursive typedef"; elaboration crashed on it.
+- SystemVerilog: a macro whose text redefines or undefines the macro itself (`` `define D `define D 5 ``) is expanded correctly; the preprocessor read the freed text of the old definition.
+- SystemVerilog: a real literal in a parameterised class no longer stops the analysis with "unhandled character 'a' in format".
+- SystemVerilog: a decimal literal with a very large size (`16777216'd1`) is read in time proportional to its digits instead of hanging the analysis.
+- SystemVerilog: a class with very many properties no longer makes the analysis take quadratic time while the methods behind `%p` are added.
+- SystemVerilog: `foreach` over the name of a void function is reported instead of crashing the parser.
+- SystemVerilog: an assignment pattern compared with a class member that is a task is an error instead of an internal error.
+- SystemVerilog: a bare forward typedef completed through a type declared with it (`typedef t; typedef t u; typedef u t;`) is reported as a recursive typedef instead of crashing at elaboration.
+- SystemVerilog: a covergroup with a clocking event declared in the compilation unit is reported as not supported instead of crashing the parser.
+- SystemVerilog: a clocking signal whose expression names an undeclared signal (`output q = nosuch;`) is reported once instead of crashing the parser.
+- SystemVerilog: a clocking block in a package or in the compilation unit is reported as not allowed there instead of crashing the parser.
+- SystemVerilog: a parenthesis after `assign` or a gate keyword that does not start a drive strength is a syntax error instead of an internal error, and a single gate instance whose output terminal is a concatenation (`not ({y}, a);`) gets a "sorry, not supported".
+- SystemVerilog: a DPI import declaration inside a procedural block or a subroutine is reported as not allowed there instead of crashing the parser.
+- SystemVerilog: a class constructor argument without a name after a syntax error (`function new(;`) no longer crashes the parser, and an argument of a `randsequence` production without a name is reported.
+- SystemVerilog: an event control or a cast with nested brackets longer than the parser can look ahead (about 2000 tokens) is parsed as an expression instead of stopping with an internal error.
+- SystemVerilog: the end of the file inside a class method body or a parameterised class is reported once; the parser no longer crashes on the cut-short body.
+- SystemVerilog: an enum name whose range is missing its number (`enum { s[t] }`) is a syntax error; the parser freed memory it did not own and could crash.
 - SystemVerilog: `--sv-engine=core` with `--wave` writes the nets which only the waveform reads (no hierarchical name, observer, force, VPI access or port connection uses them) straight from the state of the engine to the FST or VCD dump instead of publishing them to kernel signals first: the main thread runs 1.2-1.5x faster with `--wave` (RISC-V cores, a netlist and an FPGA netlist; instructions 1.36-1.49x fewer), and the dump is identical.  A net which gets a reader at run time (a VPI callback or read, a late hierarchical name) goes back to the kernel path with its current value.  Memories dumped with `--dump-arrays`, ports and designs run with `--threads` above one keep the kernel path.  `NVC_WAVE_DIRECT=0` turns the direct feed off when debugging.
 - `nvc-sv hello.vhd` (a file without a command) and `-r` of a unit that is not elaborated now say what to type instead of only "missing command" and "not elaborated".
 - A `` `include `` of a file that is not found in the include directories is also searched in `<prefix>/share/nvc-sv/uvm-src` of a binary package, so `nvc-sv -a tb.sv -e top -r +UVM_TESTNAME=test` finds `uvm_macros.svh` without `-I`.
