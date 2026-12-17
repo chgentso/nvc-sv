@@ -846,8 +846,14 @@ static int irgen_size_bytes(jit_irgen_t *g, mir_type_t type)
 
    case MIR_TYPE_CARRAY:
       {
+         // Larger objects are rejected by lower_check_object_size
          mir_type_t elem = mir_get_elem(g->mu, type);
-         return mir_get_size(g->mu, type) * irgen_size_bytes(g, elem);
+         int bytes;
+         if (__builtin_mul_overflow(mir_get_size(g->mu, type),
+                                    irgen_size_bytes(g, elem), &bytes))
+            fatal_trace("array of %u elements is too large",
+                        mir_get_size(g->mu, type));
+         return bytes;
       }
 
    case MIR_TYPE_RECORD:
@@ -862,6 +868,9 @@ static int irgen_size_bytes(jit_irgen_t *g, mir_type_t type)
             bytes = ALIGN_UP(bytes, align);
             bytes += fb;
          }
+
+         if (ALIGN_UP(bytes, sizeof(double)) > INT32_MAX)
+            fatal_trace("record of %zu bytes is too large", bytes);
 
          return ALIGN_UP(bytes, sizeof(double));
       }

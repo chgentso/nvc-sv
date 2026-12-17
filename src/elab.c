@@ -1586,6 +1586,50 @@ static void elab_collect_port_refs(tree_t t, void *ctx)
       hset_insert(ctx, tree_ref(t));
 }
 
+static bool elab_check_partial_formal(tree_t port, tree_t name)
+{
+   // The constraints of a port whose subtype is not fully constrained
+   // come from the associations of the elements or fields selected
+   // directly from it: a subelement of one of those can only be
+   // associated on its own if its subtype is fully constrained
+
+   if (!type_is_unconstrained(tree_type(port)))
+      return true;
+
+   tree_t outer = name;
+   for (;;) {
+      const tree_kind_t kind = tree_kind(outer);
+      if (kind != T_ARRAY_REF && kind != T_ARRAY_SLICE
+          && kind != T_RECORD_REF)
+         return true;
+
+      tree_t prefix = tree_value(outer);
+      if (tree_kind(prefix) == T_REF)
+         break;
+
+      outer = prefix;
+   }
+
+   if (outer == name)
+      return true;
+
+   const bool is_field = tree_kind(outer) == T_RECORD_REF;
+   type_t sub = is_field
+      ? tree_type(tree_ref(outer)) : type_elem(tree_type(port));
+   if (!type_is_unconstrained(sub))
+      return true;
+
+   diag_t *d = diag_new(DIAG_ERROR, tree_loc(name));
+   diag_printf(d, "sorry, individual association of a subelement of %s "
+               "of port %pI whose subtype is not fully constrained is not "
+               "supported", is_field ? "a record field" : "an array element",
+               tree_ident(port));
+   diag_hint(d, NULL, "associate %s as a whole",
+             is_field ? "the field" : "the element");
+   diag_emit(d);
+   return false;
+}
+
 static void elab_ports(tree_t entity, tree_t bind, const elab_ctx_t *ctx)
 {
    hset_t *used_comp_ports = NULL;
@@ -1609,6 +1653,7 @@ static void elab_ports(tree_t entity, tree_t bind, const elab_ctx_t *ctx)
    for (int i = 0; i < nports; i++) {
       tree_t p = tree_port(entity, i), map = NULL;
       ident_t pname = tree_ident(p);
+      bool partial_ok = true;
 
       // A local OUT/INOUT/BUFFER port of a bound component that is not
       // associated in the binding indication's port map has no sources
@@ -1655,6 +1700,9 @@ static void elab_ports(tree_t entity, tree_t bind, const elab_ctx_t *ctx)
 
                if (!ident_casecmp(tree_ident(ref), pname))
                   continue;
+
+               if (!is_conv && partial_ok)
+                  partial_ok = elab_check_partial_formal(p, name);
 
                map = tree_new(T_PARAM);
                tree_set_loc(map, tree_loc(m));
@@ -11587,6 +11635,15 @@ static void elab_for_generate(tree_t t, const elab_ctx_t *ctx)
 {
    int64_t low, high;
    elab_generate_range(tree_range(t, 0), &low, &high, ctx);
+
+   if (high > low && (uint64_t)high - (uint64_t)low >= INT32_MAX) {
+      // Each iteration is a separate block
+      error_at(tree_loc(tree_range(t, 0)), "generate range %"PRIi64" to "
+               "%"PRIi64" has %"PRIu64" iterations which is more than the "
+               "maximum supported %d", low, high,
+               (uint64_t)high - (uint64_t)low + 1, INT32_MAX);
+      return;
+   }
 
    ident_t label = tree_ident(t), first = NULL;
 

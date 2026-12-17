@@ -1,0 +1,1 @@
+value length 2 does not match field B length 0

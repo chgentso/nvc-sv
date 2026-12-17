@@ -184,10 +184,13 @@ static void jit_oom_cb(mspace_t *m, size_t size, void *ctx)
    diag_t *d = diag_new(DIAG_FATAL, NULL);
    diag_printf(d, "out of memory attempting to allocate %zu byte object", size);
 
+   // The heap must hold the new object as well as the live ones
    const size_t heapsize = opt_get_size(OPT_HEAP_SIZE);
+   const size_t suggest =
+      MAX(heapsize * 2, heapsize + size + heapsize / 4);
    diag_hint(d, NULL, "the current heap size is %zu bytes which you can "
              "increase with the $bold$-H$$ option, for example $bold$-H %zum$$",
-             heapsize, MAX(1, (heapsize * 2) / 1024 / 1024));
+             heapsize, MAX(1, ALIGN_UP(suggest, 1 << 20) / 1024 / 1024));
 
    diag_emit(d);
    jit_abort_with_status(EXIT_FAILURE);

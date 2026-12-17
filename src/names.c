@@ -183,13 +183,25 @@ typedef struct _scope {
    symbol_t       *inlinetab[];
 } scope_t;
 
+typedef struct {
+   scope_t     *scope;
+   type_pred_t  pred;
+   tree_t       target;
+   bool         port_default;
+   unsigned     nbefore;
+   unsigned     nafter;
+   type_t       types[];   // Context before the trial then after it
+} trial_failure_t;
+
 typedef struct _nametab {
-   scope_t    *top_scope;
-   type_set_t *top_type_set;
-   hash_t     *globalmap;
-   scope_t    *globals;
-   tree_t      std;
-   tree_t      psl;
+   scope_t     *top_scope;
+   type_set_t  *top_type_set;
+   hash_t      *globalmap;
+   scope_t     *globals;
+   tree_t       std;
+   tree_t       psl;
+   hash_t      *trial_failures;
+   mem_pool_t  *trial_pool;
 } nametab_t;
 
 static tree_t _solve_types(nametab_t *tab, tree_t t);
@@ -221,6 +233,15 @@ static void type_set_pop(nametab_t *tab, type_set_t *ts)
    assert(tab->top_type_set == ts);
    tab->top_type_set = ts->down;
    ACLEAR(ts->members);
+
+   if (tab->top_type_set == NULL && tab->trial_failures != NULL) {
+      // Failed trial solves are only remembered within one complete
+      // expression
+      hash_free(tab->trial_failures);
+      pool_free(tab->trial_pool);
+      tab->trial_failures = NULL;
+      tab->trial_pool = NULL;
+   }
 }
 
 static void type_set_describe(nametab_t *tab, diag_t *d, const loc_t *loc,
@@ -4647,6 +4668,18 @@ static tree_t overload_find_port(tree_t decl, tree_t param)
    return NULL;
 }
 
+static void overload_add_param(overload_t *o, tree_t p)
+{
+   // A parameter whose trial was cancelled is added again when it is
+   // solved later
+   for (unsigned i = 0; i < o->params.count; i++) {
+      if (o->params.items[i] == p)
+         return;
+   }
+
+   APUSH(o->params, p);
+}
+
 static void overload_next_argument(overload_t *o, tree_t p)
 {
    assert(tree_kind(p) == T_PARAM);
@@ -4746,7 +4779,7 @@ static void overload_next_argument(overload_t *o, tree_t p)
    if (type != NULL && type_is_none(type))
       o->error = true;  // Suppress further errors
 
-   APUSH(o->params, p);
+   overload_add_param(o, p);
 
    type_set_pop(o->nametab, &o->typeset);
 
@@ -4784,7 +4817,7 @@ static void overload_cancel_argument(overload_t *o, tree_t p)
       ATRIM(o->candidates, wptr);
    }
 
-   APUSH(o->params, p);
+   overload_add_param(o, p);
 
    type_set_pop(o->nametab, &o->typeset);
    o->state = O_IDLE;
@@ -5199,11 +5232,8 @@ static tree_t resolve_fcall(nametab_t *tab, tree_t fcall, tree_t decl,
    return fcall;
 }
 
-static tree_t try_solve_fcall(nametab_t *tab, tree_t t)
+static tree_t try_overload_fcall(nametab_t *tab, tree_t t)
 {
-   if (tree_has_type(t))
-      return t;
-
    const tree_kind_t kind = tree_kind(t);
 
    tree_t prefix = NULL;
@@ -5237,6 +5267,106 @@ static tree_t try_solve_fcall(nametab_t *tab, tree_t t)
       return NULL;
 
    return resolve_fcall(tab, t, decl, o.could_be_index);
+}
+
+static bool trial_failure_matches(nametab_t *tab, const trial_failure_t *f)
+{
+   const type_set_t *ts = tab->top_type_set;
+
+   if (f->scope != tab->top_scope
+       || f->pred != ts->pred
+       || f->target != ts->target
+       || f->port_default != ts->port_default
+       || f->nbefore != ts->members.count)
+      return false;
+
+   for (unsigned i = 0; i < f->nbefore; i++) {
+      if (f->types[i] != ts->members.items[i].type)
+         return false;
+   }
+
+   return true;
+}
+
+static void trial_failure_replay(nametab_t *tab, const trial_failure_t *f)
+{
+   // A failed trial restricts the context to the result types of the
+   // remaining candidates which the caller uses to prune its own
+   type_set_t *ts = tab->top_type_set;
+   const type_t *after = f->types + f->nbefore;
+
+   unsigned wptr = 0;
+   for (unsigned i = 0, j = 0; i < ts->members.count; i++) {
+      if (j < f->nafter && ts->members.items[i].type == after[j]) {
+         ts->members.items[wptr++] = ts->members.items[i];
+         j++;
+      }
+   }
+   ATRIM(ts->members, wptr);
+
+   assert(wptr == f->nafter);
+}
+
+static tree_t try_solve_fcall(nametab_t *tab, tree_t t)
+{
+   if (tree_has_type(t))
+      return t;
+
+   // A trial with an empty type set fills it with the result types of
+   // the candidates and a field selection looks further down the stack
+   type_set_t *ts = tab->top_type_set;
+   if (tree_kind(t) != T_FCALL || ts->members.count == 0 || ts->field != NULL)
+      return try_overload_fcall(tab, t);
+
+   // Trying an expression again in the same context gives the same
+   // result as its subexpressions can only change when it is tried in
+   // another context, which replaces the entry.  Without this a long
+   // chain of operators that is a type error takes quadratic time as
+   // each operand is tried again when solving its parent.
+
+   if (tab->trial_failures != NULL) {
+      const trial_failure_t *f = hash_get(tab->trial_failures, t);
+      if (f != NULL && trial_failure_matches(tab, f)) {
+         trial_failure_replay(tab, f);
+         return NULL;
+      }
+   }
+
+   const unsigned nbefore = ts->members.count;
+   LOCAL type_t *before = xmalloc_array(nbefore, sizeof(type_t));
+   for (unsigned i = 0; i < nbefore; i++)
+      before[i] = ts->members.items[i].type;
+
+   tree_t result = try_overload_fcall(tab, t);
+   if (result != NULL)
+      return result;
+
+   assert(tab->top_type_set == ts);
+   assert(ts->members.count <= nbefore);
+
+   if (tab->trial_failures == NULL) {
+      tab->trial_failures = hash_new(64);
+      tab->trial_pool = pool_new();
+   }
+
+   const unsigned nafter = ts->members.count;
+   trial_failure_t *f = pool_malloc_flex(tab->trial_pool,
+                                         sizeof(trial_failure_t),
+                                         nbefore + nafter, sizeof(type_t));
+   f->scope        = tab->top_scope;
+   f->pred         = ts->pred;
+   f->target       = ts->target;
+   f->port_default = ts->port_default;
+   f->nbefore      = nbefore;
+   f->nafter       = nafter;
+
+   for (unsigned i = 0; i < nbefore; i++)
+      f->types[i] = before[i];
+   for (unsigned i = 0; i < nafter; i++)
+      f->types[nbefore + i] = ts->members.items[i].type;
+
+   hash_put(tab->trial_failures, t, f);
+   return NULL;
 }
 
 static tree_t solve_fcall(nametab_t *tab, tree_t t)

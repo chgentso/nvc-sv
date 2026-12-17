@@ -4206,3 +4206,8 @@ vlog_rangechk2  verilog
 vlog_genbitsel1 verilog
 vlog_fillport1  verilog,$NVC_SV_ENGINE=fast
 vlog_dynparam1  verilog
+resolution3     normal,2008
+resolution4     normal,2008
+portelem1       normal,2008
+record41        fail,gold,2008
+bigobj1         shell

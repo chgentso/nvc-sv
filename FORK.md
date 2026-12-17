@@ -144,6 +144,17 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 - Many parser, semantic and library conformance fixes found with the
   VHDL conformance suites, plus `force`/`release` on integer signals.
 - `-e lib.unit` accepts a library qualified name.
+- Large memories in VHDL testbenches: model them with a variable in a
+  process or a protected type, not a signal (a signal keeps three copies
+  of its value plus per-element state).  A dense array variable works up
+  to 2 GiB; one above about 1 GiB needs a larger heap (`-H`, the error
+  suggests a size), and the default initialisation touches every page,
+  so a 512 MiB variable costs about 580 MB of memory.  For a larger or
+  sparse address space use a model that allocates storage only for the
+  locations written, such as the OSVVM MemoryPkg (`NewID`, `MemWrite`,
+  `MemRead`): 20,000 random writes over a 2^32-word space run in under a
+  second in about 400 MB.  An object above 2 GiB is a "sorry" error that
+  names it.
 
 ## Lint
 
@@ -380,6 +391,9 @@ nvc-sv builds and runs on Windows x64 with MSYS2.
 - With `--access=auto` (the default), a signal that nothing in the design
   reads or writes may be optimised away and unavailable to VPI/VHPI or
   Tcl; use `--access=full` when full run-time visibility is needed.
+- A VHDL object (variable, constant, protected type member) is limited
+  to 2 GiB and a signal to 2^31 sub-elements; there are no sparse VHDL
+  arrays (see "Large memories" under VHDL above).
 - SystemVerilog RTL islands follow IEEE 1800 per time step rather than
   per delta cycle; `--rtl-islands=off` is the exact reference mode.
 - SystemVerilog support is large but still evolving.  Report what you
