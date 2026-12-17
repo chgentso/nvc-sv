@@ -420,6 +420,8 @@ typedef struct _vpi_context {
    hash_t        *classdesc;   // Layout of each class
    vpiObjectList  pins;        // Objects kept alive for a debugger
    struct _vpi_put_event *puts; // Puts with a delay, by time (vpi_put_later)
+   bool           t0_armed;    // Zero-delay puts made before the time-zero
+                               // processes started wait (vpi_put_t0)
    svsim_plan_t  *access_plan; // Visibility plan of access_epoch
    uint32_t       access_epoch;
 } vpi_context_t;
@@ -5202,6 +5204,52 @@ static void vpi_put_matured(rt_model_t *m, void *arg)
    }
 }
 
+static void vpi_put_t0_matured(rt_model_t *m, void *arg)
+{
+   vpi_context_t *c = arg;
+   c->t0_armed = false;
+   vpi_put_matured(m, c);
+}
+
+static void vpi_put_t0_flush(rt_model_t *m, rt_signal_t *s)
+{
+   // A put with no delay, a force or a release on an object with
+   // zero-delay puts that wait for the time-zero processes (vpi_put_t0)
+   // comes after them: they are made first, in their order
+   vpi_context_t *c = vpi_context();
+   if (!c->t0_armed)
+      return;
+   for (vpi_put_event_t *it = c->puts; it != NULL && it->when == 0;
+        it = it->next) {
+      if (it->signal == s && !it->cancelled) {
+         vpi_put_now(m, it->signal, it->offset, it->count, it->values);
+         it->cancelled = true;
+      }
+   }
+}
+
+static bool vpi_put_t0(rt_model_t *m)
+{
+   // A put in inertial or transport mode schedules an event of the object
+   // with the delay given (IEEE 1800-2017 38.34); with a zero delay that
+   // is an event of the current time step.  One made before the processes
+   // of time zero started (from a cbStartOfSimulation callback, as
+   // testbench libraries start their clocks) takes effect once the
+   // processes started and the delta cycles of time zero settled: the
+   // initial and always procedures are waiting on their event controls
+   // (9.2, 9.4.2), the always_comb procedures and continuous assignments
+   // were evaluated (9.2.2.2, 10.3.2), so a procedure waiting on an edge
+   // sees it and a value change callback reads the values the design
+   // gives its nets.  The order of events in one time step is not defined
+   // otherwise (4.7).  NVC_VPI_T0_SCHEDULE=0 makes such a put at once.
+   static int enabled = -1;
+   if (enabled == -1) {
+      const char *env = getenv("NVC_VPI_T0_SCHEDULE");
+      enabled = env == NULL || atoi(env) != 0;
+   }
+   return enabled && !model_procs_started(m);
+}
+
 static void vpi_put_later(rt_model_t *m, rt_signal_t *s, uint32_t off,
                           uint32_t count, size_t elemsz, const void *values,
                           PLI_INT32 mode, int64_t delay)
@@ -5239,7 +5287,13 @@ static void vpi_put_later(rt_model_t *m, rt_signal_t *s, uint32_t off,
    e->next = *p;
    *p = e;
 
-   if (delay <= 0)
+   if (delay <= 0 && vpi_put_t0(m)) {
+      // At the end of the time-zero delta cycles (cbReadWriteSynch)
+      if (!c->t0_armed)
+         model_set_phase_cb(m, LAST_KNOWN_DELTA_CYCLE, vpi_put_t0_matured, c);
+      c->t0_armed = true;
+   }
+   else if (delay <= 0)
       vpi_put_matured(m, c);
    else if (timeout)
       model_set_timeout_cb(m, when, vpi_put_matured, c);
@@ -5263,11 +5317,18 @@ static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s, uint32_t off,
       else if (sv)
          s->shared.flags |= SIG_F_VPI_PUT;
    }
+   const bool sched = mode == vpiInertialDelay || mode == vpiTransportDelay
+      || mode == vpiPureTransportDelay;
+   if (sv && !sched)
+      vpi_put_t0_flush(m, s);
    if (!sv)
       vpi_write_signal_now(d, s, off, values, flags, delay);
-   else if (delay <= 0 && (mode == vpiInertialDelay
-                           || mode == vpiTransportDelay
-                           || mode == vpiPureTransportDelay)) {
+   else if (delay <= 0 && sched && vpi_put_t0(m)) {
+      const int count = d->storage == STORE_REAL ? 1 : d->size;
+      const size_t elemsz = d->storage == STORE_REAL ? sizeof(double) : 1;
+      vpi_put_later(m, s, off, count, elemsz, values, mode, 0);
+   }
+   else if (delay <= 0 && sched) {
       // A put with a zero delay is an event of this time step, not a
       // change made now: a testbench library puts a value this way and
       // then registers the callback that waits for the change, which must

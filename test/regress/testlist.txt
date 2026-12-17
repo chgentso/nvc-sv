@@ -3267,7 +3267,7 @@ island_mt2      shell
 vpi_island1     verilog,vpi,$NVC_RTL_ISLANDS=module
 vpi_island2     verilog,vpi,$NVC_RTL_ISLANDS=hier
 vpi_island3     verilog,vpi,$NVC_RTL_ISLANDS=hier
-vpi_island4     verilog,vpi,$NVC_RTL_ISLANDS=hier
+vpi_island4     verilog,vpi,$NVC_RTL_ISLANDS=hier,$NVC_VPI_T0_SCHEDULE=0
 vhdl_island1    shell
 svpollclass1    verilog
 svpoll_dirty1   shell
@@ -4225,3 +4225,5 @@ svcghier1       shell
 vlog_anacont1   shell
 svclkarr1       verilog,gold
 svpacked2state2 shell
+vpi_putheld1    shell
+vpi_t0sched1    shell
