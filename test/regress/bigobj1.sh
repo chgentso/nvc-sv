@@ -16,4 +16,8 @@ check bigobj1_proc "sorry, variable MEM has a size of 4294967296 bytes"
 check bigobj1_const "sorry, constant C has a size of 4294967296 bytes"
 check bigobj1_rec "sorry, variable R has a size of 3221225488 bytes"
 check bigobj1_sig "signal MEM has 4294967296 sub-elements"
+grep -q "a variable in a process or a protected type" err
 check bigobj1_new "attempting to allocate 4294967336 byte object"
+grep -q "OSVVM MemoryPkg" err
+check bigobj1_heap "out of memory attempting to allocate 10737418"
+grep -qE "for example -H (2[1-9][0-9][0-9]|[3-9][0-9][0-9][0-9])m" err

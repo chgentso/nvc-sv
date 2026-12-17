@@ -162,3 +162,20 @@ begin
         wait;
     end process;
 end architecture;
+
+-------------------------------------------------------------------------------
+
+use work.bigobj1_pack.all;
+
+entity bigobj1_heap is
+end entity;
+
+architecture test of bigobj1_heap is
+begin
+    process is
+        variable mem : mem_t(0 to 2**25 - 1);   -- 1 GiB: needs a larger heap
+    begin
+        mem(5) := x"12345678";
+        wait;
+    end process;
+end architecture;

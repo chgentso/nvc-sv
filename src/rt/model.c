@@ -10703,10 +10703,19 @@ static sig_shared_t *init_signal_in_scope(rt_model_t *m, rt_scope_t *scope,
                                           sig_flags_t flags, tree_t where,
                                           int32_t offset)
 {
-   if (count > INT32_MAX)
-      jit_msg(tree_loc(where), DIAG_FATAL, "signal %s has %"PRIi64
-              " sub-elements which is greater than the maximum supported %d",
-              istr(tree_ident(where)), count, INT32_MAX);
+   if (count > INT32_MAX) {
+      diag_t *d = diag_new(DIAG_FATAL, tree_loc(where));
+      diag_printf(d, "signal %s has %"PRIi64" sub-elements which is greater "
+                  "than the maximum supported %d", istr(tree_ident(where)),
+                  count, INT32_MAX);
+      diag_hint(d, NULL, "a memory modelled with a variable in a process "
+                "or a protected type needs much less storage than a signal");
+      diag_hint(d, NULL, "a memory model that allocates storage only for "
+                "the locations written, such as the OSVVM MemoryPkg, can "
+                "model a large sparse memory");
+      diag_emit(d);
+      jit_abort_with_status(EXIT_FAILURE);
+   }
 
    const size_t datasz = MAX(3 * count * size, 8);
    rt_signal_t *s = static_alloc(m, sizeof(rt_signal_t) + datasz);

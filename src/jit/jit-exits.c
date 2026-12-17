@@ -1934,17 +1934,26 @@ void _debug_dump(const uint8_t *ptr, int32_t len)
    fflush(stdout);
 }
 
+void x_object_too_large(uint64_t size)
+{
+   diag_t *d = diag_new(DIAG_FATAL, NULL);
+   diag_printf(d, "attempting to allocate %"PRIu64" byte object which is "
+               "larger than the maximum supported %u bytes", size, UINT32_MAX);
+   diag_hint(d, NULL, "a memory model that allocates storage only for the "
+             "locations written, such as the OSVVM MemoryPkg, can model a "
+             "large sparse memory");
+   diag_emit(d);
+   jit_abort_with_status(EXIT_FAILURE);
+   __builtin_unreachable();
+}
+
 DLLEXPORT
 void *__nvc_mspace_alloc(uintptr_t size, jit_anchor_t *anchor)
 {
    jit_thread_local_t *thread = jit_attach_thread(anchor);
 
-   if (unlikely(size > UINT32_MAX)) {
-      jit_msg(NULL, DIAG_FATAL, "attempting to allocate %zu byte object "
-              "which is larger than the maximum supported %u bytes",
-              size, UINT32_MAX);
-      __builtin_unreachable();
-   }
+   if (unlikely(size > UINT32_MAX))
+      x_object_too_large(size);
    else if (size == 0)
       size = 1;   // Never return a NULL pointer
 
