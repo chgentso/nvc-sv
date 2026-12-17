@@ -1935,6 +1935,35 @@ static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
    }
 }
 
+static void scan_class_hrefs(build_index_t *idx, blk_node_t *bn,
+                             vlog_node_t class)
+{
+   // A class declared in a module, such as a covergroup, can read a
+   // hierarchical name in its methods and property initialisers
+
+   const unsigned ndecls = vlog_decls(class);
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(class, i);
+      switch (vlog_kind(d)) {
+      case V_VAR_DECL:
+         if (vlog_has_value(d))
+            scan_hrefs_node(idx, bn, vlog_value(d), false);
+         break;
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+      case V_CONSTRUCTOR:
+         for (unsigned k = 0; k < vlog_stmts(d); k++)
+            scan_hrefs_node(idx, bn, vlog_stmt(d, k), false);
+         break;
+      case V_CLASS_DECL:
+         scan_class_hrefs(idx, bn, d);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 static void scan_all_hrefs(build_index_t *idx)
 {
    for (unsigned i = 0; i < idx->all_blocks.count; i++) {
@@ -1954,6 +1983,8 @@ static void scan_all_hrefs(build_index_t *idx)
             for (unsigned k = 0; k < vlog_stmts(d); k++)
                scan_hrefs_node(idx, bn, vlog_stmt(d, k), false);
          }
+         else if (vlog_kind(d) == V_CLASS_DECL)
+            scan_class_hrefs(idx, bn, d);
       }
 
       const unsigned nstmts = vlog_stmts(bn->body);
