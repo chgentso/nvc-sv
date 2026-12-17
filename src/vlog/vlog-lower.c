@@ -12883,8 +12883,16 @@ static mir_value_t vlog_lower_pattern_with_type(vlog_gen_t *g, vlog_node_t v,
          mir_value_t fv = vlog_lower_with_context(
             g, vlog_right(item),
             vlog_assign_context(g, fti->type, vlog_right(item)));
-         mir_build_store(g->mu, mir_build_record_ref(g->mu, rec, field),
-                         vlog_lower_cast(g, fti->type, fv));
+         mir_value_t init = vlog_lower_cast(g, fti->type, fv);
+
+         // A member which is a structure, string or array gets a copy of
+         // the value, not a reference to the variable it is read from
+         const vlog_kind_t vk = vlog_kind(vlog_right(item));
+         if (vlog_is_dynamic_type(vlog_type(fd)) && vk != V_CLASS_NEW
+             && vk != V_DYNAMIC_NEW && vk != V_PATTERN_EXPR && vk != V_CONCAT)
+            init = vlog_copy_value(g, init, vlog_type(fd));
+
+         mir_build_store(g->mu, mir_build_record_ref(g->mu, rec, field), init);
       }
 
       if (def != NULL) {
