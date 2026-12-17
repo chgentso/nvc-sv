@@ -585,7 +585,8 @@ static bool decl_type_info(vlog_node_t d, uint32_t *width_out,
       if (!vlog_bounds(r, &l, &rr))
          return false;
       const uint64_t depth = (uint64_t)(l <= rr ? (rr - l + 1) : (l - rr + 1));
-      if (depth == 0 || depth > (UINT32_C(1) << 28))
+      if (depth == 0 || depth > (UINT32_C(1) << 28)
+          || depth > (uint64_t)INT32_MAX / elem_w)
          return false;
       *is_mem_out = true;
       *mem_depth_out = (uint32_t)depth;

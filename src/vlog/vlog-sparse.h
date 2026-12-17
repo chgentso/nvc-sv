@@ -26,6 +26,7 @@ vlog_sparse_plan_t *vlog_sparse_plan_build(tree_t top);
 void vlog_sparse_plan_free(vlog_sparse_plan_t *p);
 vlog_sparse_plan_t *vlog_sparse_plan_set_current(vlog_sparse_plan_t *p);
 vlog_sparse_plan_t *vlog_sparse_plan_current(void);
+tree_t vlog_sparse_plan_top(const vlog_sparse_plan_t *p);
 
 bool vlog_sparse_is(vlog_node_t decl);
 bool vlog_sparse_disqualified(vlog_node_t decl, const loc_t **use_loc,

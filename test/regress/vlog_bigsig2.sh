@@ -13,6 +13,6 @@ endmodule
 EOS
 
 nvc --std=2019 -a big.sv
-nvc -e big > out.txt 2>&1 && exit 1
+nvc -e --sparse-threshold=0 big > out.txt 2>&1 && exit 1
 grep "sorry, 'mem' has 6291456000 bits which is greater than the maximum" out.txt
 echo PASSED

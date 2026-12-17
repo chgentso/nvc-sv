@@ -926,9 +926,12 @@ static void reheat_lower_eager(tree_t top, unit_registry_t *ur,
       access_defer_env(true);
    // Keep the sparse plan alive for the lifetime of mc so deferred units
    // lowered during mir_persist_write or a chained -r run see the same plan.
-   vlog_sparse_plan_t *elab_sparse = vlog_sparse_plan_build(top);
-   vlog_sparse_plan_set_current(elab_sparse);
-   mir_context_on_free(mc, reheat_sparse_plan_free, elab_sparse);
+   vlog_sparse_plan_t *cur_sparse = vlog_sparse_plan_current();
+   if (cur_sparse == NULL || vlog_sparse_plan_top(cur_sparse) != top) {
+      vlog_sparse_plan_t *elab_sparse = vlog_sparse_plan_build(top);
+      vlog_sparse_plan_set_current(elab_sparse);
+      mir_context_on_free(mc, reheat_sparse_plan_free, elab_sparse);
+   }
 
    svsim_plan_t *saved_plan = svsim_plan_current();
    svsim_plan_t *elab_plan = NULL;

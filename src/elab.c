@@ -50,6 +50,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-sdfval.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -15236,6 +15237,11 @@ static void elab_check_net_aliases(tree_t top)
    hash_free(parent_map);
 }
 
+static void elab_sparse_plan_free(void *arg)
+{
+   vlog_sparse_plan_free(arg);
+}
+
 tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
             mir_context_t *mc, cover_data_t *cover, sdf_annot_t *sdf,
             rt_model_t *m)
@@ -15492,15 +15498,35 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       unit_registry_flush(ur, vu_name);
    }
 
+   const bool sv_auto = opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO
+      && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER;
+   const bool need_sparse = has_vlog_root || stats.vlog_scopes > 0
+      || stats.gen_bodies > 0;
+   vlog_sparse_plan_t *elab_sparse = NULL;
+   vlog_sparse_plan_t *saved_sparse = NULL;
+   bool sparse_owned_by_mc = false;
+   if (need_sparse && (sv_auto || !reheat_skip_elab_lower())) {
+      elab_sparse = vlog_sparse_plan_build(e);
+      saved_sparse = vlog_sparse_plan_set_current(elab_sparse);
+      if (has_vlog_root && !reheat_skip_elab_lower() && mc != NULL) {
+         mir_context_on_free(mc, elab_sparse_plan_free, elab_sparse);
+         sparse_owned_by_mc = true;
+      }
+   }
+
    // --sv-engine=auto: the engine of each Verilog subtree is chosen once
    // the whole design is elaborated and kept in the design for a later run
-   if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO
-       && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER)
+   if (sv_auto)
       reheat_sv_auto(e, true);
 
    // --sv-engine=core: flatten eligible Verilog subtrees into word-level DFG
    if (!reheat_skip_elab_lower())
       svcore_prepare_design(e, mc, cover, true);
+
+   if (elab_sparse != NULL && !sparse_owned_by_mc) {
+      vlog_sparse_plan_set_current(saved_sparse);
+      vlog_sparse_plan_free(elab_sparse);
+   }
 
    elab_check_net_aliases(e);
 

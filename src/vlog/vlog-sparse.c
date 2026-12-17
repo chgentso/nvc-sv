@@ -47,6 +47,7 @@ typedef struct {
 } sparse_cand_t;
 
 struct _vlog_sparse_plan {
+   tree_t              top;
    hash_t             *cands;      // V_VAR_DECL -> sparse_cand_t *
    A(sparse_cand_t *)  order;      // Deterministic declaration order
    A(sparse_cand_t *)  iface_cands;
@@ -1598,6 +1599,7 @@ vlog_sparse_plan_t *vlog_sparse_plan_build(tree_t top)
    assert(tree_kind(top) == T_ELAB);
 
    vlog_sparse_plan_t *p = xcalloc(sizeof(vlog_sparse_plan_t));
+   p->top         = top;
    p->threshold   = (uint64_t)opt_get_size(OPT_SPARSE_THRESHOLD);
    p->cands       = hash_new(64);
    p->seen_bodies = hset_new(64);
@@ -1697,6 +1699,11 @@ vlog_sparse_plan_t *vlog_sparse_plan_set_current(vlog_sparse_plan_t *p)
 vlog_sparse_plan_t *vlog_sparse_plan_current(void)
 {
    return current_sparse_plan;
+}
+
+tree_t vlog_sparse_plan_top(const vlog_sparse_plan_t *p)
+{
+   return p != NULL ? p->top : NULL;
 }
 
 bool vlog_sparse_is(vlog_node_t decl)
