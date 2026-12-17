@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a clocking block input or inout whose signal is an unpacked array (`logic [3:0] a [2]; clocking cb ...; input a;`) is sampled as a whole; it was rejected with "cannot assign scalar value to unpacked array" (IEEE 1800-2017 14.3).
 - Verilog: after a unit with an error, the units which follow it in the same `-a` command are still checked and visible to each other, so a package analysed after the error no longer gives "no package named" and parse errors in the units which import it.
 - SystemVerilog: a covergroup whose coverpoints, guards or sampling event are hierarchical names in an instance declared in the same module, constructed in the declaration of its variable (`cg cgi = new;`), works; elaboration crashed, and with `--sv-engine=core` it stopped with "missing body".  A variable initialiser that reaches such a name through a function call is now an error that says the instance has not yet been elaborated (crashed).
 - SystemVerilog: a two-state member of a four-state packed structure or union (`union packed { logic [7:0] l; bit [7:0] b; }`) reads x and z bits as 0, and x and z bits written to it become 0 (IEEE 1800-2017 7.2.1, 7.3.1); both kept the x.
