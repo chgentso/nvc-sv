@@ -10,9 +10,9 @@ with a small example.
   a single value, so its elements are wrong; a declaration with the dimensions written out is right.
 - `%p` of a conditional expression of unpacked arrays (`$display("%p", c ? a : b)`) prints the elements as one
   number; assign the expression to a variable first.
-- The conditional operator with an x or z condition on multi-dimensional unpacked arrays of strings, or arrays of
-  unpacked structures, chooses the second operand instead of combining the elements (IEEE 1800-2017 11.4.11);
-  one-dimensional arrays and arrays of integral or real elements are combined.
+- The conditional operator with an x or z condition on unpacked unions, or on unpacked structures with a member of a
+  class, dynamic array, queue or associative array type, chooses the second operand instead of giving the default
+  value when they differ (IEEE 1800-2017 11.4.11).
 - Writing an unknown value to the 2-state member of a packed union that also has a 4-state member keeps the `x`
   instead of converting it to 0 (IEEE 1800-2023 7.3.1).
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or

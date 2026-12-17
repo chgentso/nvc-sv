@@ -3407,7 +3407,67 @@ static vlog_node_t vlog_cond_array_operand(vlog_node_t v)
    return vlog_unpacked_dims(v, dims) > 0 ? v : NULL;
 }
 
-static bool vlog_cond_mergeable(vlog_gen_t *g, mir_type_t type)
+typedef struct {
+   mir_value_t diff;      // Some member is known to differ
+   mir_value_t unknown;   // Some member compares as x
+} vlog_cmp_t;
+
+static vlog_cmp_t vlog_struct_compare(vlog_gen_t *g, vlog_node_t v,
+                                      vlog_node_t type, mir_value_t left,
+                                      mir_value_t right, bool casecmp);
+
+static bool vlog_struct_comparable(vlog_gen_t *g, vlog_node_t type, int depth)
+{
+   // An unpacked structure whose members vlog_struct_compare can compare
+   // without stopping with a "sorry"
+
+   if (depth > 8 || vlog_kind(type) != V_STRUCT_DECL
+       || (vlog_flags(type) & VLOG_F_PACKED))
+      return false;
+
+   const int ndecls = vlog_decls(type);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(type, i);
+      if (vlog_is_fixed_unpacked(d) && vlog_size(d) > 256)
+         return false;
+
+      vlog_node_t ft = vlog_type(d);
+      const type_info_t *fti = vlog_type_info(g, ft);
+      switch (mir_get_class(g->mu, fti->type)) {
+      case MIR_TYPE_VEC2:
+      case MIR_TYPE_VEC4:
+      case MIR_TYPE_REAL:
+         continue;
+      case MIR_TYPE_ACCESS:
+         if (!vlog_struct_comparable(g, fti->node, depth + 1))
+            return false;
+         continue;
+      default:
+         if (vlog_kind(fti->node) != V_DATA_TYPE
+             || vlog_subkind(fti->node) != DT_STRING)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static const type_info_t *vlog_cond_nested(vlog_gen_t *g,
+                                           const type_info_t *ti)
+{
+   // The elements of an array held as a uarray whose elements are arrays
+   // or strings
+
+   if (ti == NULL || mir_get_class(g->mu, ti->type) != MIR_TYPE_UARRAY
+       || vlog_kind(ti->node) != V_DATA_TYPE
+       || (vlog_subkind(ti->node) != DT_DYNARRAY
+           && vlog_subkind(ti->node) != DT_QUEUE))
+      return NULL;
+
+   return vlog_type_info(g, vlog_type(ti->node));
+}
+
+static bool vlog_cond_mergeable_type(vlog_gen_t *g, mir_type_t type)
 {
    // Values of these types are compared when the condition is x or z
 
@@ -3425,7 +3485,22 @@ static bool vlog_cond_mergeable(vlog_gen_t *g, mir_type_t type)
    }
 }
 
-static mir_value_t vlog_cond_same(vlog_gen_t *g, mir_value_t l, mir_value_t r)
+static bool vlog_cond_mergeable(vlog_gen_t *g, const type_info_t *ti)
+{
+   // As above, and also an unpacked structure and an array of arrays
+   // whose elements can be compared
+
+   if (vlog_cond_mergeable_type(g, ti->type))
+      return true;
+   else if (mir_get_class(g->mu, ti->type) == MIR_TYPE_ACCESS)
+      return vlog_struct_comparable(g, ti->node, 0);
+
+   const type_info_t *eti = vlog_cond_nested(g, ti);
+   return eti != NULL && vlog_cond_mergeable(g, eti);
+}
+
+static mir_value_t vlog_cond_same(vlog_gen_t *g, mir_value_t l, mir_value_t r,
+                                  const type_info_t *ti)
 {
    // The values are logically equivalent (11.4.5)
 
@@ -3447,6 +3522,15 @@ static mir_value_t vlog_cond_same(vlog_gen_t *g, mir_value_t l, mir_value_t r)
          return mir_build_cmp(g->mu, MIR_CMP_NEQ, eq,
                               mir_const(g->mu, t_offset, 0));
       }
+   case MIR_TYPE_ACCESS:
+      if (ti != NULL && vlog_struct_comparable(g, ti->node, 0)) {
+         // Every member is known to be equal
+         vlog_cmp_t cmp =
+            vlog_struct_compare(g, ti->node, ti->node, l, r, false);
+         return mir_build_not(g->mu, mir_build_or(g->mu, cmp.diff,
+                                                  cmp.unknown));
+      }
+      // Fall through
    default:
       return mir_build_cmp(g->mu, MIR_CMP_EQ, l, r);   // NaN differs
    }
@@ -3485,7 +3569,7 @@ static void vlog_lower_cond_merge(vlog_gen_t *g, mir_value_t result,
    mir_type_t type = mir_get_type(g->mu, l);
 
    if (eti == NULL) {
-      vlog_store_choice(g, result, vlog_cond_same(g, l, r), l,
+      vlog_store_choice(g, result, vlog_cond_same(g, l, r, ti), l,
                         vlog_lower_default_value(g, ti));
       return;
    }
@@ -3526,9 +3610,13 @@ static void vlog_lower_cond_merge(vlog_gen_t *g, mir_value_t result,
       g->mu, mir_build_array_ref(g->mu, mir_build_unwrap(g->mu, l), i));
    mir_value_t relem = mir_build_load(
       g->mu, mir_build_array_ref(g->mu, mir_build_unwrap(g->mu, r), i));
-   vlog_store_choice(g, mir_build_array_ref(g->mu, data, i),
-                     vlog_cond_same(g, lelem, relem), lelem,
-                     vlog_lower_default_value(g, eti));
+   mir_value_t dptr = mir_build_array_ref(g->mu, data, i);
+   const type_info_t *neti = vlog_cond_nested(g, eti);
+   if (neti != NULL && mir_get_class(g->mu, neti->type) != MIR_TYPE_INT)
+      vlog_lower_cond_merge(g, dptr, lelem, relem, NULL, neti);
+   else
+      vlog_store_choice(g, dptr, vlog_cond_same(g, lelem, relem, eti), lelem,
+                        vlog_lower_default_value(g, eti));
    mir_build_store(g->mu, index,
                    mir_build_add(g->mu, t_offset, i,
                                  mir_const(g->mu, t_offset, 1)));
@@ -4038,7 +4126,8 @@ static mir_value_t vlog_real_array_ptr(vlog_gen_t *g, vlog_node_t expr,
          mir_value_t le = mir_build_load(g->mu, lptr);
          mir_value_t re =
             mir_build_load(g->mu, mir_build_array_ref(g->mu, r, idx));
-         vlog_store_choice(g, lptr, vlog_cond_same(g, le, re), le, def);
+         vlog_store_choice(g, lptr, vlog_cond_same(g, le, re, NULL), le,
+                           def);
       }
       mir_build_jump(g->mu, done_bb);
 
@@ -7457,14 +7546,6 @@ static mir_value_t vlog_lower_array_compare(vlog_gen_t *g, vlog_node_t v,
                            mir_const_vec(g->mu, t_bit, 0, 0));
 }
 
-typedef struct {
-   mir_value_t diff;      // Some member is known to differ
-   mir_value_t unknown;   // Some member compares as x
-} vlog_cmp_t;
-
-static vlog_cmp_t vlog_struct_compare(vlog_gen_t *g, vlog_node_t v,
-                                      vlog_node_t type, mir_value_t left,
-                                      mir_value_t right, bool casecmp);
 
 static vlog_cmp_t vlog_cmp_join(vlog_gen_t *g, vlog_cmp_t a, vlog_cmp_t b)
 {
@@ -13821,7 +13902,7 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
             const type_info_t *aeti = vlog_array_elem_info(g, arr);
             if (mir_is_vector_type(g->mu, aeti->type))
                return vlog_lower_cond_flat(g, v, value, adims, andims, aeti);
-            else if (andims == 1 && vlog_cond_mergeable(g, aeti->type)
+            else if (andims == 1 && vlog_cond_mergeable(g, aeti)
                      && mir_get_class(g->mu, aeti->type) != MIR_TYPE_REAL)
                eti = aeti;
          }
@@ -13852,7 +13933,7 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
              && (vlog_subkind(optype) == DT_DYNARRAY
                  || vlog_subkind(optype) == DT_QUEUE)) {
             const type_info_t *dti = vlog_type_info(g, vlog_type(optype));
-            if (vlog_cond_mergeable(g, dti->type))
+            if (vlog_cond_mergeable(g, dti))
                eti = dti;
          }
 
@@ -13906,7 +13987,9 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
             // than integral are evaluated and give the default value of
             // the type if they differ (11.4.11)
             const bool merge = !mir_is_vector_type(g->mu, type)
-               && (eti != NULL || vlog_cond_mergeable(g, type));
+               && (eti != NULL || vlog_cond_mergeable_type(g, type)
+                   || (optype != NULL
+                       && vlog_cond_mergeable(g, vlog_type_info(g, optype))));
 
             mir_value_t is_x =
                vlog_cond_split(g, value, merge, left_bb, right_bb);
@@ -13932,8 +14015,8 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
                    || mir_get_class(g->mu, type) == MIR_TYPE_REAL) {
                   if (ti == NULL && eti == NULL) {
                      mir_value_t zero = mir_const_real(g->mu, type, 0.0);
-                     vlog_store_choice(g, result, vlog_cond_same(g, l, r),
-                                       l, zero);
+                     vlog_store_choice(g, result,
+                                       vlog_cond_same(g, l, r, NULL), l, zero);
                   }
                   else
                      vlog_lower_cond_merge(g, result, l, r, ti, eti);
