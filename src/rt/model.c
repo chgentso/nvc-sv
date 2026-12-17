@@ -12866,42 +12866,55 @@ void x_sched_deposit(sig_shared_t *ss, uint32_t offset, int32_t count,
    sched_deposit(m, s, values, offset, count, after, true);
 }
 
+static void put_driver_proc(rt_model_t *m, rt_proc_t *proc, rt_signal_t *s,
+                            uint32_t offset, int32_t count, const void *values);
+
 __attribute__((noinline))
 static void put_driver_held(rt_model_t *m, rt_signal_t *s, rt_proc_t *proc,
                             uint32_t offset, int32_t count,
                             const uint8_t *values)
 {
    // A value put on a net from VPI overrides its resolved value until one
-   // of its drivers changes value (IEEE 1800-2017 38.34): the elements
-   // whose driver value is unchanged keep the value they have, those whose
-   // value changes take the value of their drivers
+   // of the drivers of the net changes value, when the net is evaluated
+   // again from its drivers (IEEE 1800-2017 38.34): a driver that runs
+   // again with the value it had keeps the value put, one that changes
+   // value gives every element of the net the value of its drivers, also
+   // the elements other drivers give a value
    const size_t elemsz = s->nexus.size;
-   bool *changed LOCAL = xmalloc_array(count, sizeof(bool));
 
+   bool changed = false;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
-   for (int32_t pos = 0; pos < count; n = n->chain) {
+   for (int32_t pos = 0; pos < count && !changed; n = n->chain) {
       rt_source_t *d = find_driver(n, proc);
       assert(d != NULL);
 
       // A pending transaction is replaced, as by put_driver
-      const bool pending = d->u.driver.waveforms.next != NULL;
       const uint8_t *old = value_ptr(n, &(d->u.driver.waveforms.value));
-      for (uint32_t i = 0; i < n->width; i++, pos++)
-         changed[pos] = pending
-            || !cmp_bytes(old + i * elemsz, values + pos * elemsz, elemsz);
+      changed = d->u.driver.waveforms.next != NULL
+         || !cmp_bytes(old, values + pos * elemsz, n->width * elemsz);
+      pos += n->width;
    }
+
+   if (!changed)
+      return;
 
    assert(!m->held_put);
    m->held_put = true;
-   for (int32_t pos = 0; pos < count; ) {
-      const int32_t first = pos;
-      while (pos < count && changed[pos] == changed[first])
-         pos++;
-      if (changed[first])
-         x_put_driver(&(s->shared), offset + first, pos - first,
-                      (void *)(values + first * elemsz));
-   }
+   put_driver_proc(m, proc, s, offset, count, values);
    m->held_put = false;
+
+   // The other elements of the net take the value of their drivers once
+   // the processes of this delta cycle ran, so that a driver which changes
+   // value in the same cycle is seen with its new value, as in the RTL
+   // islands (island_hold_eval) and svsim (svsim_vhold_flush)
+   const bool hosted = !!(s->shared.flags & (SIG_F_ISLAND | SIG_F_SVSIM));
+   n = &(s->nexus);
+   for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
+      if (n->n_sources > 0 || !hosted) {
+         defer_driving_update(m, n);
+         m->quiet.next_is_delta = true;
+      }
+   }
 }
 
 static void put_driver_proc(rt_model_t *m, rt_proc_t *proc, rt_signal_t *s,

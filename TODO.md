@@ -104,6 +104,11 @@ with a small example.
 - VPI: an element of an array of interface ports with more than one unpacked dimension (`sv_if p[2][3]`)
   cannot be selected through the port (`vpi_handle_by_index`, `p[1][2]` in `vpi_handle_by_name`); the
   port's `vpiActual` and its IO declaration's range (first dimension) are available.
+- VPI: a value put on a net (`vpi_put_value` with no delay or a delay, not a force) is kept while a continuous
+  assignment without a delay runs again with the value it had, and the whole net takes the value of its
+  drivers when one of them changes value (IEEE 1800-2017 38.34).  A driver with a delay (`assign #1 o = ...`, a
+  gate with a delay) still takes the value put back when its transaction matures with the value it had, and
+  then gives a value to its own bits only; the same in every engine.
 - Covergroups: a sized array of transition bins (`bins t[2] = (1 => 2), (3 => 4);`) and a few other rare bin
   forms are a sorry naming the form.
 - `--2state=all` with RTL islands: a fused island can publish a value at time zero that the kernel does not (an

@@ -308,8 +308,9 @@ typedef A(svsim_vhold_save_t) svsim_vhold_saves_t;
 // Bits of a net that cones write with a value put from VPI or forced
 // (svsim_vhold_*): nwords words each of the held bits, the forced bits, the
 // bits held while the inputs of the combinational process that writes the
-// net keep their values, the value put or forced (A, B) and the value the
-// writers last gave them (A, B); the values of those inputs then
+// net keep their values, the value put or forced (A, B), the value the
+// writers last gave them (A, B) and the value of the writers of the whole
+// net before the writer that runs (A, B); the values of those inputs then
 typedef struct {
    uint32_t  g;
    bool      checked;      // svsim_vhold_resolve ran in this writer run
@@ -322,6 +323,9 @@ typedef struct {
    uint64_t *val_b;
    uint64_t *drv_a;
    uint64_t *drv_b;
+   uint64_t *pre_a;
+   uint64_t *pre_b;
+   bool      pend;         // A writer changed value (svsim_vhold_flush)
 } svsim_vhold_t;
 
 // A writer of a net in vholds runs through svsim_vhold_chunk in place of
@@ -1083,6 +1087,7 @@ struct _rt_svsim_mgr {
    A(svsim_vwrap_t) vwraps;      // Their writers (svsim_vhold_chunk)
    A(uint64_t)     vhold_snap;   // Values before a writer ran
    uint32_t        vhold_run;    // Cone run by svsim_vhold_chunk
+   uint32_t        vhold_pend;   // Holds to end (svsim_vhold_flush)
    bool            release_woke; // Writers woken by a release
                                  // (rt_svsim_release_now)
    struct _svsim_s0_stats *s0_stats; // NVC_SVSIM_RTSTATS, else NULL
@@ -6610,6 +6615,23 @@ static void svsim_vhold_resolve(rt_svsim_mgr_t *mgr, svsim_vhold_t *h)
    // put, which stays otherwise
    const bool ran = h->inputs.count > 0
       && (h->stale || !svsim_vhold_inputs(mgr, h, false));
+   // A net keeps the value put while its writers keep their values.  When
+   // one of them changes value every bit of the net takes the value of its
+   // writers (IEEE 1800-2017 38.34): the bits the writer changed now, the
+   // others once the cones of this pass ran (svsim_vhold_flush), so that a
+   // writer of other bits that changes value in the same pass is seen
+   // with its new value, as the kernel does (put_driver_held)
+   bool drv_changed = false;
+   for (uint32_t w = 0; w < mgr->hot[g].nwords; w++) {
+      const uint64_t bw = two ? 0 : b[w];
+      const uint64_t chg = ((a[w] ^ h->pre_a[w]) | (bw ^ h->pre_b[w]))
+         & ~h->cmask[w];
+      drv_changed |= chg != 0;
+   }
+   if (drv_changed && !h->pend) {
+      h->pend = true;
+      mgr->vhold_pend++;
+   }
    for (uint32_t w = 0; w < mgr->hot[g].nwords; w++) {
       const uint64_t bw = two ? 0 : b[w];
       const uint64_t same =
@@ -6655,12 +6677,20 @@ static void svsim_vhold_pre(rt_svsim_mgr_t *mgr, uint32_t id)
    for (unsigned i = 0; i < mgr->vholds.count; i++) {
       svsim_vhold_t *h = &(mgr->vholds.items[i]);
       h->checked = false;
-      if (!svsim_cone_writes(mgr, id, h->g)
-          || mgr->cw_lo[h->g + 1] - mgr->cw_lo[h->g] < 2)
+      if (!svsim_cone_writes(mgr, id, h->g))
          continue;
       const uint32_t g = h->g;
       const bool two = net_two_state(mgr, g);
       uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+      // The value the writers give the net now, which svsim_vhold_resolve
+      // compares with the value after the writer ran
+      for (uint32_t w = 0; w < mgr->hot[g].nwords; w++) {
+         const uint64_t m = h->mask[w] | h->fmask[w];
+         h->pre_a[w] = (a[w] & ~m) | (h->drv_a[w] & m);
+         h->pre_b[w] = two ? 0 : ((b[w] & ~m) | (h->drv_b[w] & m));
+      }
+      if (mgr->cw_lo[g + 1] - mgr->cw_lo[g] < 2)
+         continue;
       for (uint32_t w = 0; w < mgr->hot[g].nwords; w++) {
          const uint64_t m = h->mask[w] | h->fmask[w];
          a[w] = (a[w] & ~m) | (h->drv_a[w] & m);
@@ -6721,6 +6751,48 @@ static void svsim_vhold_post(rt_svsim_mgr_t *mgr, uint32_t id)
       if (!h->checked && svsim_cone_writes(mgr, id, h->g))
          svsim_vhold_resolve(mgr, h);
    }
+}
+
+__attribute__((noinline, cold))
+static bool svsim_vhold_flush(rt_svsim_mgr_t *mgr)
+{
+   // The cones of this pass ran: the held bits of a net one of whose
+   // writers changed value take the value the writers give them
+   // (svsim_vhold_resolve).  Whether a net changed.
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   bool any = false;
+   for (unsigned i = 0; i < mgr->vholds.count; i++) {
+      svsim_vhold_t *h = &(mgr->vholds.items[i]);
+      if (!h->pend)
+         continue;
+      h->pend = false;
+      const uint32_t g = h->g;
+      const bool two = net_two_state(mgr, g);
+      uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+      bool changed = false;
+      for (uint32_t w = 0; w < mgr->hot[g].nwords; w++) {
+         const uint64_t m = h->mask[w];
+         const uint64_t na = (a[w] & ~m) | (h->drv_a[w] & m);
+         changed |= na != a[w];
+         a[w] = na;
+         if (!two) {
+            const uint64_t nb = (b[w] & ~m) | (h->drv_b[w] & m);
+            changed |= nb != b[w];
+            b[w] = nb;
+         }
+         h->mask[w] = 0;
+      }
+      if (mgr->hot[g].aux & SVSIM_HAUX_VAL1_WATCH)
+         svsim_sync_val1_net(mgr, g);
+      if (changed) {
+         svsim_mark(mgr, g);
+         any = true;
+      }
+   }
+   mgr->vhold_pend = 0;
+   svsim_vhold_prune(mgr);
+   return any;
 }
 
 static int32_t svsim_vhold_chunk(void *aux, svsim_inst_ctx_t *ctx,
@@ -8407,7 +8479,12 @@ static bool svsim_settle_l0_finish(rt_svsim_mgr_t *mgr)
 static inline __attribute__((always_inline))
 bool svsim_settle_l0_any(rt_svsim_mgr_t *mgr, bool finishing)
 {
-   return finishing ? svsim_settle_l0_finish(mgr) : svsim_settle_l0(mgr);
+   for (;;) {
+      if (!(finishing ? svsim_settle_l0_finish(mgr) : svsim_settle_l0(mgr)))
+         return false;
+      else if (likely(mgr->vhold_pend == 0) || !svsim_vhold_flush(mgr))
+         return true;
+   }
 }
 
 // The body of rt_svsim_eval and rt_svsim_eval_finish: `finishing` is a
@@ -17656,7 +17733,7 @@ static svsim_vhold_t *svsim_vhold_new(rt_svsim_mgr_t *mgr, uint32_t g)
    const uint32_t nw = mgr->hot[g].nwords;
    const svsim_vhold_t new = {
       .g    = g,
-      .mask = xcalloc_array(7 * nw, sizeof(uint64_t)),
+      .mask = xcalloc_array(9 * nw, sizeof(uint64_t)),
    };
    APUSH(mgr->vholds, new);
    svsim_vhold_t *h = &(mgr->vholds.items[mgr->vholds.count - 1]);
@@ -17666,6 +17743,8 @@ static svsim_vhold_t *svsim_vhold_new(rt_svsim_mgr_t *mgr, uint32_t g)
    h->val_b = h->val_a + nw;
    h->drv_a = h->val_b + nw;
    h->drv_b = h->drv_a + nw;
+   h->pre_a = h->drv_b + nw;
+   h->pre_b = h->pre_a + nw;
    svsim_vhold_writers(mgr, g);
    return h;
 }
@@ -18249,7 +18328,7 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
 
 static bool svsim_settle_now(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
 {
-   if (!svsim_settle_l0(mgr))
+   if (!svsim_settle_l0_any(mgr, false))
       return false;
    if (unlikely(mgr->stage_q.count > 0 || mgr->kstage_replay_q.count > 0)
        && !svsim_flush_stages_loop(mgr, false))

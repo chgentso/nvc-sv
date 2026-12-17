@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VPI: a value put on a net (`vpi_put_value` with `vpiNoDelay` or a delay) stays until one of the drivers of the net changes value, and then the whole net takes the value of its drivers again (IEEE 1800-2017 38.34): before, only the bits whose driver value changed did, so that the net mixed bits of the value put with bits of its drivers (a cocotb `setimmediatevalue` on an output of a verilog-axi FIFO bench corrupted the data words read after it).  Every engine; wrong since 0.25.0.
 - SystemVerilog: a conditional expression whose operands are unpacked arrays compared with another array in a `return` statement (`return (c ? a : b) === arr_t'{...};`) is no longer rejected with "invalid operands for binary expression".
 - SystemVerilog: instances of an interface whose parameter is wider than 64 bits, such as a packed structure, and whose values differ only in some bits are no longer elaborated as the same specialisation (typedefs taken through the interface had the types of the other instance).
 - SystemVerilog: a negated or inverted value assigned to a string (`string s = -1;`) no longer crashes.

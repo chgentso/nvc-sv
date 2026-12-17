@@ -12486,18 +12486,25 @@ static bool island_hold_eval(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                              tlab_t *tlab)
 {
    // The held bits have the value the island last gave them while it
-   // evaluates (island_hold_*)
-   for (uint32_t i = 0; i < isl->n_holds; i++) {
+   // evaluates (island_hold_*): the net then has the value of its
+   // drivers, noted to see whether one of them changes value
+   uint32_t ntotal = 0;
+   for (uint32_t i = 0; i < isl->n_holds; i++)
+      ntotal += isl->sigs[isl->holds[i].sig_idx].nwords;
+   uint64_t *pre LOCAL = xmalloc_array(2 * MAX(ntotal, 1), sizeof(uint64_t));
+   for (uint32_t i = 0, j = 0; i < isl->n_holds; i++) {
       const rt_island_hold_t *h = &(isl->holds[i]);
       const rt_island_sig_t *s = &(isl->sigs[h->sig_idx]);
       uint64_t *ap = (uint64_t *)(isl->state + s->a_off);
       uint64_t *bp = (s->flags & RT_ISIG_TWO_STATE)
          ? NULL : (uint64_t *)(isl->state + s->b_off);
-      for (uint32_t w = 0; w < s->nwords; w++) {
+      for (uint32_t w = 0; w < s->nwords; w++, j += 2) {
          const uint64_t m = h->mask[w] | h->fmask[w];
          ap[w] = (ap[w] & ~m) | (h->drv_a[w] & m);
          if (bp != NULL)
             bp[w] = (bp[w] & ~m) | (h->drv_b[w] & m);
+         pre[j] = ap[w];
+         pre[j + 1] = bp != NULL ? bp[w] : 0;
       }
    }
 
@@ -12509,10 +12516,12 @@ static bool island_hold_eval(jit_t *jit, rt_model_t *m, rt_island_t *isl,
       return false;
    }
 
-   // A bit with the same value keeps the value put, one with another
-   // value loses the hold.  A forced bit notes the value for a release.
+   // A net keeps the value put while its drivers keep their values; when
+   // one of them changes value the net takes the value of its drivers
+   // (IEEE 1800-2017 38.34), every bit of it.  A forced bit notes the
+   // value for a release.
    bool again = false;
-   for (uint32_t i = 0; i < isl->n_holds; i++) {
+   for (uint32_t i = 0, j = 0; i < isl->n_holds; i++) {
       rt_island_hold_t *h = &(isl->holds[i]);
       const rt_island_sig_t *s = &(isl->sigs[h->sig_idx]);
       uint64_t *ap = (uint64_t *)(isl->state + s->a_off);
@@ -12523,14 +12532,19 @@ static bool island_hold_eval(jit_t *jit, rt_model_t *m, rt_island_t *isl,
       // value put, which stays otherwise
       const bool ran = h->inputs != NULL
          && (h->stale || !island_hold_inputs(isl, s, h, false));
+      bool drv_changed = false;
+      for (uint32_t w = 0; w < s->nwords; w++, j += 2) {
+         const uint64_t b = bp != NULL ? bp[w] : 0;
+         drv_changed |= (((ap[w] ^ pre[j]) | (b ^ pre[j + 1]))
+                         & ~h->cmask[w]) != 0;
+      }
       bool kept = false;
       for (uint32_t w = 0; w < s->nwords; w++) {
          if (ran)
             h->cmask[w] = 0;
          kept |= h->cmask[w] != 0;
          const uint64_t b = bp != NULL ? bp[w] : 0;
-         const uint64_t same =
-            ~((ap[w] ^ h->drv_a[w]) | (b ^ h->drv_b[w])) & h->mask[w];
+         const uint64_t same = drv_changed ? 0 : h->mask[w];
          h->mask[w] = same;
          kept |= (same & ((h->val_a[w] ^ h->drv_a[w])
                           | (h->val_b[w] ^ h->drv_b[w]))) != 0;

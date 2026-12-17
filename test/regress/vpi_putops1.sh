@@ -37,11 +37,13 @@ run() {
 run force2 "21 force kc[0] 1; 21 force kc[0] 0" "wisl wf"
 grep -q '^21: pc\[0\]=0011 nc\[0\]=0100$' woff.force2
 
-# A value put on a net stays until the driver of a bit changes value: g
-# changes but not the value of the assignment to kc
+# A value put on a net stays until one of its drivers changes value: g
+# changes but not the value of the assignments to kc; at 25 the driver of
+# kc[1:0] changes and all of kc takes the value of its drivers
 run hold1 "21 put kc 1011; 21 put g 01" "wisl wf"
 grep -q '^21: kc=1011 ' woff.hold1
-grep -q '^190: clk=0 kc=1000 ' woff.hold1
+grep -q '^25: clk=1 kc=0011 ' woff.hold1
+grep -q '^190: clk=0 kc=0000 ' woff.hold1
 
 # Sibling bits forced and released, which re-runs the assignment in an
 # engine, keep a value put
