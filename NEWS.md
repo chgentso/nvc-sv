@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: an unpacked dimension written as a size `[N]` whose size is zero or negative in an instance (`int x[N]` with `N` overridden to 0) is an error at elaboration naming the declaration and the size (IEEE 1800-2017 7.4.2); it was taken as `[0:-1]`, two elements.  A literal `[0]` was already an error, and a branch of a generate block that is not taken is not checked.
 - SystemVerilog: a parameter, local parameter, automatic variable or class property which is an unpacked array of one element (`localparam int a[1] = '{5};`) has the value of its assignment pattern: the pattern was applied bit by bit to the element, so `a[0]` read -2147483648.
 - SystemVerilog: `%p` of an unpacked array whose size is set by a parameter (`int v[n]`, `parameter int p[n]`) prints the elements of the instance: an instance which overrides `n` printed as many elements as the default value of `n` gave.
 - SystemVerilog: with `--sv-engine=core` (which `auto` chooses for many designs), an `always @(a or b)` block reading a net that is still `z` or `x` at time 0, such as a net connected to the output port of a cell whose continuous assignment has a delay, no longer runs at time 0; it waits for the net to change, as in the other engines (IEEE 1800-2017 9.4.2).

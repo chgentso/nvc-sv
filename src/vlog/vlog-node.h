@@ -687,6 +687,8 @@ typedef enum {
    VLOG_F_FOREACH_INNER = VLOG_F_PRIORITY,   // Inner dim var of multi-dim foreach
    VLOG_F_STRUCT_NET = VLOG_F_UNIQUE,  // On a variable holding a net of an
                                        // unpacked structure type
+   VLOG_F_SIZE_DIM = VLOG_F_FILL,    // On an unpacked dimension written as
+                                     // a size [N], the same as [0:N-1]
    VLOG_F_PORT_VAR = (1U << 31),     // Var backing a module/interface port
 } vlog_flags_t;
 

@@ -4206,4 +4206,5 @@ gensub9         normal,2008
 svdefaultarg2   verilog
 vlog_ifkey1     verilog
 vlog_rangechk2  verilog
+vlog_sizechk1   shell,verilog
 svcore_portinit1 shell

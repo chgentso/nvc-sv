@@ -935,6 +935,36 @@ static void fold_check_dimension(vlog_node_t v)
                        "supported %d", l, r, INT32_MAX);
 }
 
+static void fold_check_sizes(vlog_node_t decl)
+{
+   // A dimension written as a size [N] shall have a positive N (1800-2017
+   // section 7.4.2): with N a parameter this is known in the instance
+
+   const int nranges = vlog_ranges(decl);
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(decl, i);
+      if (vlog_kind(r) != V_DIMENSION || !(vlog_flags(r) & VLOG_F_SIZE_DIM))
+         continue;
+
+      vlog_node_t right = vlog_right(r);
+      if (vlog_kind(right) != V_NUMBER
+          || !number_is_defined(vlog_number(right)))
+         continue;
+
+      const int64_t size = number_integer(vlog_number(right)) + 1;
+      if (size > 0)
+         continue;
+
+      if (vlog_kind(decl) == V_DATA_TYPE)
+         fold_range_error(r, vlog_loc(r), "the size of an unpacked array "
+                          "dimension must be positive but is %"PRIi64, size);
+      else
+         fold_range_error(r, vlog_loc(r), "the size of unpacked array "
+                          "dimension %d of '%s' must be positive but is %"
+                          PRIi64, i + 1, istr(vlog_ident(decl)), size);
+   }
+}
+
 static void fold_check_packed_width(vlog_node_t v)
 {
    // The width of a packed array is limited as for a range
@@ -1678,16 +1708,30 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    case V_BINARY:
       return fold_binary(v);
    case V_LOCALPARAM:
+      if (fctx->gen_depth == 0)
+         fold_check_sizes(v);
       return fold_localparam(v, context);
    case V_PARAM_DECL:
+      if (fctx->gen_depth == 0)
+         fold_check_sizes(v);
       return fold_param_decl(v, context);
    case V_ENUM_DECL:
       return fold_enum_decl(v, context);
    case V_DIMENSION:
       return fold_dimension(v, context);
    case V_DATA_TYPE:
-      if (fctx->gen_depth == 0)
+      if (fctx->gen_depth == 0) {
          fold_check_packed_width(v);
+         fold_check_sizes(v);
+      }
+      return v;
+   case V_PORT_DECL:
+   case V_NET_DECL:
+   case V_VAR_DECL:
+   case V_TF_PORT_DECL:
+   case V_LOCAL_DECL:
+      if (fctx->gen_depth == 0)
+         fold_check_sizes(v);
       return v;
    case V_SVA_OP:
       return fold_sva_op(v, context);
@@ -1936,7 +1980,22 @@ static void gen_check_post_cb(vlog_node_t v, void *context)
          fold_check_dimension(v);
       return;
    }
-   else if (!vlog_kind_has_type(kind) || !vlog_has_type(v))
+
+   switch (kind) {
+   case V_PORT_DECL:
+   case V_NET_DECL:
+   case V_VAR_DECL:
+   case V_TF_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      fold_check_sizes(v);
+      break;
+   default:
+      break;
+   }
+
+   if (!vlog_kind_has_type(kind) || !vlog_has_type(v))
       return;
 
    // The visit does not follow types so check the packed dimensions of
@@ -1955,6 +2014,7 @@ static void gen_check_post_cb(vlog_node_t v, void *context)
    }
 
    fold_check_packed_width(type);
+   fold_check_sizes(type);
 }
 
 static void fold_check_gen_body(vlog_node_t body)

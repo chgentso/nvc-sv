@@ -9,8 +9,6 @@ with a small example.
 - `--sv-engine=fast`: an `always @(a)` block reading a net connected to a variable output port (`output logic q`)
   of a module the fast engine leaves to the kernel runs at time 0 although the port is first written later
   (`--rtl-islands=off` and `--sv-engine=core` wait for the write).
-- An unpacked dimension `[N]` whose size parameter is 0 in an instance is `[0:-1]`, two elements; IEEE 1800-2017
-  7.4.2 requires a positive size (a literal `[0]` is already an error).
 - The conditional operator with unpacked array operands: an unknown condition selects the second operand. IEEE
   1800-2017 11.4.11 combines the arrays element by element: equal elements are kept, differing ones become the
   Table 7-1 default of the element type (x for 4-state, 0 for 2-state), not a bit-by-bit merge. An equality
