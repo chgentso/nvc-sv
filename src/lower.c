@@ -14940,6 +14940,13 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
 
    if (gflags & TREE_GF_EXTERNAL_NAME)
       tree_visit_only(block, lower_external_name_cache, lu, T_EXTERNAL_NAME);
+   else {
+      // An external name in the port map comes from the parent unit
+      const int nparams = tree_params(block);
+      for (int i = 0; i < nparams; i++)
+         tree_visit_only(tree_value(tree_param(block, i)),
+                         lower_external_name_cache, lu, T_EXTERNAL_NAME);
+   }
 
    if (is_design_unit(unit))
       lower_dependencies(lu, unit);

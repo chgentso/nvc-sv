@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: an external name as the actual of a port of mode `inout` or `out` (`port map (d => <<signal .top.s : bit>>)`) no longer fails an assertion during elaboration.
 - VHDL: a configuration declaration with a use clause or attribute specification before its block configuration can be elaborated and bound; elaboration failed an assertion or the binding was not found.
 - VHDL: instantiating a package whose generic package is an instance of a package that has only a package generic and no declarations no longer fails an assertion.
 - VHDL: an array type whose index type is not discrete (`array (real range <>)`) is reported where the index type is written, and aggregates and string literals of it no longer crash.  A string literal of an array type whose index type is a generic type (`generic (type i is (<>)); type t is array (i range <>) of character;`) is a "sorry" error; analysis stopped with a fatal error.
