@@ -36,6 +36,7 @@ bool vlog_is_open_array(vlog_node_t port);
 bool vlog_range_bound(vlog_node_t v, int64_t *value);
 bool vlog_is_real(vlog_node_t v);
 unsigned vlog_size(vlog_node_t v);
+uint64_t vlog_size64(vlog_node_t v);
 unsigned vlog_packed_offset(vlog_node_t type, vlog_node_t member);
 unsigned vlog_tag_bits(vlog_node_t v);
 unsigned vlog_width(vlog_node_t v);
@@ -58,6 +59,8 @@ vlog_node_t vlog_class_prop_enum(vlog_node_t class, vlog_node_t prop);
 vlog_node_t vlog_select_type(vlog_node_t v);
 bool vlog_is_dynamic_type(vlog_node_t type);
 bool vlog_unpacked_size(vlog_node_t decl, uint64_t *length, uint64_t *bits);
+bool vlog_unpacked_count64(vlog_node_t decl, uint64_t *count,
+                           uint64_t *elem_bits);
 bool vlog_nettype_is_flat(vlog_node_t type);
 bool is_implicit_data_type(vlog_node_t v);
 vlog_node_t vlog_longest_static_prefix(vlog_node_t v);

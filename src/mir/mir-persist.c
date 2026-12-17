@@ -248,6 +248,8 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
    sha256_env(&ectx, "NVC_SV_CORE_AUTO_MAX_MAT_PCT");
    sha256_env(&ectx, "NVC_SV_CORE_AUTO_MAX_IO_PER_FF");
    sha256_env(&ectx, "NVC_SV_CORE_AUTO_MAX_CUT_PCT");
+   sha256_env(&ectx, "NVC_SPARSE_THRESHOLD");
+   sha256_u64(&ectx, (uint64_t)opt_get_size(OPT_SPARSE_THRESHOLD));
    if (!elab_default) {
       const char *lv = opt_get_str(OPT_LOWER_VERBOSE);
       sha256_u8(&ectx, lv != NULL ? 1 : 0);

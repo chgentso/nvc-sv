@@ -43,6 +43,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 #include "vhdl/vhdl-island.h"
 #include "vhdl/vhdl-island-lower.h"
@@ -924,6 +925,9 @@ static void reheat_lower_eager(tree_t top, unit_registry_t *ur,
    else
       svsim_plan_set_current(NULL);
 
+   vlog_sparse_plan_t *elab_sparse = vlog_sparse_plan_build(top);
+   vlog_sparse_plan_t *saved_sparse = vlog_sparse_plan_set_current(elab_sparse);
+
    rt_scope_t *root = create_scope(m, top, NULL);
 
    reheat_ctx_t ctx = {
@@ -984,6 +988,8 @@ static void reheat_lower_eager(tree_t top, unit_registry_t *ur,
 
    svsim_plan_set_current(saved_plan);
    svsim_plan_free(elab_plan);
+   vlog_sparse_plan_set_current(saved_sparse);
+   vlog_sparse_plan_free(elab_sparse);
    if (!run_variant)
       access_defer_env(false);
 
@@ -1459,6 +1465,13 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    object_arena_t *saved_arena = detach_global_arena();
    make_scratch_arena();
 
+   vlog_sparse_plan_t *local_sparse = NULL;
+   vlog_sparse_plan_t *saved_sparse = vlog_sparse_plan_current();
+   if (saved_sparse == NULL) {
+      local_sparse = vlog_sparse_plan_build(top);
+      vlog_sparse_plan_set_current(local_sparse);
+   }
+
    vlog_island_lower_lazy_gen(true);
    vlog_island_lower_reset_thread_kept_arena();
 
@@ -1470,6 +1483,11 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
       reheat_block(tree_stmt(top, i), &ctx);
 
    model_finish_reheat(m);
+
+   if (local_sparse != NULL) {
+      vlog_sparse_plan_set_current(saved_sparse);
+      vlog_sparse_plan_free(local_sparse);
+   }
 
    vlog_island_lower_lazy_gen(false);
 

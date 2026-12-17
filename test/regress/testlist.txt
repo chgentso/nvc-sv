@@ -4225,3 +4225,4 @@ svcghier1       shell
 vlog_anacont1   shell
 svclkarr1       verilog,gold
 svpacked2state2 shell
+vlog_sparse_disqual1 shell,verilog,gold

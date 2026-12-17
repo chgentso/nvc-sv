@@ -1,0 +1,10 @@
+sorry, 'mem' has 4294967296 bits which is greater than the maximum supported 2147483647 and cannot use sparse storage (whole-array event control or wait)
+sparse storage prevented here: whole-array event control or wait
+sorry, 'mem' has 4294967296 bits which is greater than the maximum supported 2147483647 and cannot use sparse storage (array slice not supported for sparse arrays)
+sparse storage prevented here: array slice not supported for sparse arrays
+sorry, 'mem' has 4294967296 bits which is greater than the maximum supported 2147483647 and cannot use sparse storage (whole-array port connection)
+sparse storage prevented here: whole-array port connection
+sorry, $bits result (4294967296) exceeds the maximum supported 32-bit integer 2147483647
+sparse array 'WORK.VLOG_SPARSE_DISQUAL1_OPT#0.mem_ok' (16 x 32 = 512 bits): sparse (optional)
+sparse array 'WORK.VLOG_SPARSE_DISQUAL1_OPT#0.mem_ev' (16 x 32 = 512 bits): dense (optional) -- whole-array event control or wait
+ok=3

@@ -52,6 +52,7 @@
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-sdfval.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 #include "vpi/vpi-model.h"
 #include "vpi/vpi_user.h"
@@ -11242,9 +11243,25 @@ static mir_value_t vlog_lower_pfmt(vlog_gen_t *g, vlog_node_t v)
    return vlog_wrap_array(g, data, size);
 }
 
-static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, int64_t *bits);
+static inline uint64_t vlog_sat_mul_u64(uint64_t a, uint64_t b)
+{
+   if (a == 0 || b == 0)
+      return 0;
+   if (a > UINT64_MAX / b)
+      return UINT64_MAX;
+   return a * b;
+}
 
-static bool vlog_decl_bits(vlog_gen_t *g, vlog_node_t decl, int64_t *bits)
+static inline uint64_t vlog_sat_add_u64(uint64_t a, uint64_t b)
+{
+   if (a > UINT64_MAX - b)
+      return UINT64_MAX;
+   return a + b;
+}
+
+static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, uint64_t *bits);
+
+static bool vlog_decl_bits(vlog_gen_t *g, vlog_node_t decl, uint64_t *bits)
 {
    // Bits of a member or variable including its unpacked dimensions
 
@@ -11254,15 +11271,16 @@ static bool vlog_decl_bits(vlog_gen_t *g, vlog_node_t decl, int64_t *bits)
    const int nranges = vlog_ranges(decl);
    for (int i = 0; i < nranges; i++) {
       vlog_node_t r = vlog_range(decl, i);
-      if (vlog_subkind(r) != V_DIM_UNPACKED || vlog_size(r) == 0)
+      const uint64_t rsz = vlog_size64(r);
+      if (vlog_subkind(r) != V_DIM_UNPACKED || rsz == 0)
          return false;
-      *bits *= vlog_size(r);
+      *bits = vlog_sat_mul_u64(*bits, rsz);
    }
 
    return true;
 }
 
-static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, int64_t *bits)
+static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, uint64_t *bits)
 {
    switch (vlog_kind(type)) {
    case V_TYPE_DECL:
@@ -11275,17 +11293,18 @@ static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, int64_t *bits)
    case V_UNION_DECL:
       {
          const bool is_union = vlog_kind(type) == V_UNION_DECL;
-         int64_t total = 0;
+         uint64_t total = 0;
          const int ndecls = vlog_decls(type);
          for (int i = 0; i < ndecls; i++) {
-            int64_t member;
+            uint64_t member;
             if (!vlog_decl_bits(g, vlog_decl(type, i), &member))
                return false;
-            total = is_union ? MAX(total, member) : total + member;
+            total = is_union ? MAX(total, member)
+                             : vlog_sat_add_u64(total, member);
          }
 
          if (is_union && (vlog_flags(type) & VLOG_F_TAGGED))
-            total += ilog2(ndecls);   // The tag
+            total = vlog_sat_add_u64(total, ilog2(ndecls));   // The tag
 
          *bits = total;
          return true;
@@ -11293,11 +11312,11 @@ static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, int64_t *bits)
    case V_DATA_TYPE:
       if (vlog_subkind(type) == DT_DYNARRAY && vlog_ranges(type) > 0) {
          // Fixed size array from a typedef
-         int64_t elem;
+         uint64_t elem;
          if (!vlog_type_bits(g, vlog_type(type), &elem))
             return false;
 
-         *bits = elem * vlog_size(vlog_range(type, 0));
+         *bits = vlog_sat_mul_u64(elem, vlog_size64(vlog_range(type, 0)));
          return true;
       }
 
@@ -11323,13 +11342,13 @@ static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, int64_t *bits)
       default:
          if (vlog_has_type(type)) {
             // A packed array of another type
-            int64_t elem;
+            uint64_t elem;
             if (!vlog_type_bits(g, vlog_type(type), &elem))
                return false;
 
             const int nranges = vlog_ranges(type);
             for (int i = 0; i < nranges; i++)
-               elem *= vlog_size(vlog_range(type, i));
+               elem = vlog_sat_mul_u64(elem, vlog_size64(vlog_range(type, i)));
 
             *bits = elem;
             return true;
@@ -11341,6 +11360,21 @@ static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, int64_t *bits)
    default:
       return false;
    }
+}
+
+static mir_value_t vlog_bits_const(vlog_gen_t *g, vlog_node_t v,
+                                   mir_type_t t_integer, uint64_t total)
+{
+   if (total > (uint64_t)INT32_MAX) {
+      if (total == UINT64_MAX)
+         fatal_at(vlog_loc(v), "sorry, $bits result exceeds the maximum "
+                  "supported 32-bit integer %d", INT32_MAX);
+      else
+         fatal_at(vlog_loc(v), "sorry, $bits result (%"PRIu64") exceeds the "
+                  "maximum supported 32-bit integer %d", total, INT32_MAX);
+   }
+
+   return mir_const_vec(g->mu, t_integer, (int64_t)total, 0);
 }
 
 static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
@@ -11435,15 +11469,15 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
          mir_type_t t_integer = mir_vec4_type(g->mu, 32, true);
          vlog_node_t param = vlog_param(v, 0);
 
-         int64_t total;
+         uint64_t total;
          if (vlog_kind(param) == V_CAST && vlog_subkind(param) == V_CAST_TYPEREF
              && vlog_type_bits(g, vlog_type(param), &total))
-            return mir_const_vec(g->mu, t_integer, total, 0);
+            return vlog_bits_const(g, v, t_integer, total);
 
          if (vlog_kind(param) == V_REF && vlog_has_ref(param)
              && is_data_type(vlog_ref(param))
              && vlog_type_bits(g, vlog_ref(param), &total))
-            return mir_const_vec(g->mu, t_integer, total, 0);
+            return vlog_bits_const(g, v, t_integer, total);
 
          if (vlog_is_string(param)) {
             // A string has a byte for each character
@@ -11467,9 +11501,9 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
                  || pkind == V_REF || pkind == V_MEMBER_REF
                  || pkind == V_HIER_REF)
              && vlog_type_bits(g, ptype, &total)) {
-            if (npdims > 0)
-               total *= vlog_unpacked_count(pdims, npdims);
-            return mir_const_vec(g->mu, t_integer, total, 0);
+            for (int i = 0; i < npdims; i++)
+               total = vlog_sat_mul_u64(total, vlog_size64(pdims[i]));
+            return vlog_bits_const(g, v, t_integer, total);
          }
 
          if (vlog_kind(param) == V_REF) {
@@ -42914,12 +42948,29 @@ static int vlog_decl_total_size(vlog_node_t v, const type_info_t *ti)
 {
    // Number of scalar elements of a signal or variable: the count and
    // offsets of signals are 32-bit so larger declarations cannot be lowered
-   const uint64_t total = (uint64_t)ti->size * vlog_size(v);
-   if (total > INT32_MAX)
+   const uint64_t total = vlog_sat_mul_u64((uint64_t)ti->size, vlog_size64(v));
+   if (total > INT32_MAX) {
+      const loc_t *use_loc = NULL;
+      const char *reason = NULL;
+      if (vlog_sparse_disqualified(v, &use_loc, &reason)) {
+         diag_t *d = diag_new(DIAG_FATAL, vlog_loc(v));
+         diag_suppress(d, false);
+         diag_printf(d, "sorry, %pQ has %"PRIu64" bits which is greater "
+                     "than the maximum supported %d and cannot use sparse "
+                     "storage (%s)", vlog_ident(v), total, INT32_MAX, reason);
+         if (use_loc != NULL && !loc_invalid_p(use_loc)
+             && !loc_eq(use_loc, vlog_loc(v)))
+            diag_hint(d, use_loc, "sparse storage prevented here: %s", reason);
+         diag_set_consumer(NULL, NULL);
+         diag_emit(d);
+         fatal_exit(EXIT_FAILURE);
+      }
+
       fatal_at(vlog_loc(v), "sorry, %pQ has %"PRIu64" bits which is greater "
                "than the maximum supported %d", vlog_ident(v), total,
                INT32_MAX);
-   return total;
+   }
+   return (int)total;
 }
 
 static mir_value_t vlog_lower_var_init_value(vlog_gen_t *g, vlog_node_t v,
@@ -48793,6 +48844,34 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    }
 
    mir_type_t t_offset = mir_offset_type(g->mu);
+
+   // During elaboration (before the design-wide sparse plan has been built),
+   // defer huge candidate unpacked arrays to the real lowering in reheat so
+   // the sparse plan can decide sparse storage or emit its two-location sorry.
+   if (sv_elaborating && vlog_sparse_plan_current() == NULL
+       && opt_get_size(OPT_SPARSE_THRESHOLD) > 0
+       && vlog_kind(v) == V_VAR_DECL && vlog_is_fixed_unpacked(v)
+       && !(vlog_flags(v) & (VLOG_F_VHDL | VLOG_F_USERNET | VLOG_F_STRUCT_NET
+                             | VLOG_F_SIGNAL_STATIC | VLOG_F_NESTED_INST))
+       && !vlog_has_ident2(v)
+       && vlog_sat_mul_u64((uint64_t)ti->size, vlog_size64(v)) > INT32_MAX) {
+      assert(wrap != NULL);
+      mir_value_t value = mir_get_class(g->mu, ti->unpacked) == MIR_TYPE_REAL
+         ? mir_const_real(g->mu, ti->unpacked, 0.0)
+         : mir_const(g->mu, ti->unpacked, LOGIC_0);
+      mir_value_t count = mir_const(g->mu, t_offset, 1);
+      mir_value_t size  = mir_const(g->mu, t_offset, ti->elemsz);
+      mir_value_t flags = mir_const(g->mu, t_offset, extra_flags);
+      mir_value_t locus = mir_build_debug_locus(g->mu, tree_to_object(wrap));
+      mir_value_t signal = mir_build_init_signal(g->mu, ti->unpacked, count,
+                                                 size, value, flags, locus,
+                                                 MIR_NULL_VALUE);
+      mir_value_t var = mir_add_var(g->mu, ti->signal, MIR_NULL_STAMP,
+                                    vlog_ident(v), MIR_VAR_SIGNAL);
+      mir_build_store(g->mu, var, signal);
+      mir_put_object(g->mu, v, var);
+      return;
+   }
 
    const int total_size = vlog_decl_total_size(v, ti);
 
