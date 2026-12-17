@@ -8,9 +8,11 @@ not a synthesis tool: it implements the simulation behaviour of IEEE
 
 The simulator alone is on the
 [releases page of this repository](https://github.com/chgentso/nvc-sv/releases).
-The full toolchain (simulator, Surfer waveform viewer, project runner
-`nvc-sv-project`, language server and debugger) and the VS Code
-extension are on the
+The complete package has everything in one download, with nothing else
+to install: the simulator with the precompiled UVM library, the Surfer
+waveform viewer, the project runner `nvc-sv-project`, the language
+server and the debugger.  It and the VS Code extension, which carries
+the same tools, are on the
 [nvc-sv-packaging releases page](https://gitlab.com/cgentsos/nvc-sv-packaging/-/releases).
 
 ![The nvc-sv IDE in VS Code after a run of a UVM test: benches and tests, coverage and waves](https://gitlab.com/cgentsos/nvc-sv-ide/-/raw/main/vscode/media/readme/waves.png)
@@ -46,71 +48,8 @@ Run them in an empty folder (nvc-sv writes its library `work` there):
 Each of these runs takes well under a second.  `$E/uvm/README.md`
 describes the UVM bench; `+UVM_TESTNAME=demo_err_test` runs the same
 test with one injected error.  The Windows zip has the same layout
-(`bin\nvc-sv.exe`).  With the full toolchain, `surfer tb_top.fst` shows
+(`bin\nvc-sv.exe`).  With the complete package, `surfer tb_top.fst` shows
 the waves and `nvc-sv -r --surfer tb_top` runs the bench live in Surfer.
-
-## Why nvc-sv
-
-- One simulator for VHDL, SystemVerilog and UVM test benches, mixed in
-  either direction, with the four-state, event-driven semantics of IEEE
-  1076 and IEEE 1800.
-- No C or C++ build step: designs are compiled to native code
-  in-process; change a file and run again.
-- A waveform viewer that controls the running simulation, a debugger, a
-  VS Code IDE and a command-line runner for CI, all free software.
-
-How fast: CoreMark on two RISC-V cores of the RTLMeter collection,
-measured on 2026-12-16 on one desktop machine (Intel Core i7-12700KF,
-Linux) with nvc-sv 0.27.0 and Verilator 5.055, the reference for speed
-among open simulators.  Wall-clock seconds, medians of three runs; every
-simulation runs on one thread and all print the same CoreMark result.
-
-| XuanTie C906, 2.6 million clock cycles | build | first run | later runs |
-|----------------------------------------|------:|----------:|-----------:|
-| nvc-sv, four-state (default)           |     1 |       100 |         89 |
-| nvc-sv, `--2state=all`                 |     1 |        42 |         39 |
-| Verilator, two-state                   |    47 |        27 |         27 |
-
-| XuanTie C910, 0.2 million clock cycles | build | first run | later runs |
-|----------------------------------------|------:|----------:|-----------:|
-| nvc-sv, four-state (default)           |     7 |        90 |         48 |
-| nvc-sv, `--2state=all`                 |     6 |        44 |         26 |
-| Verilator, two-state                   |   120 |        45 |         45 |
-
-"Build" is analysis and elaboration for nvc-sv; for Verilator it is the
-translation and the C++ compilation with four compiler jobs (101 s and
-386 s with one job, 49 s and 89 s with fifteen), with the options of
-RTLMeter (`--timing`) and the default compiler flags.  nvc-sv compiles
-the design to native code during the first run, here on up to four
-cores, and keeps the code for later runs.
-
-Once built, Verilator runs the C906 1.5 times as fast as nvc-sv in
-two-state mode; on the C910, two-state nvc-sv is 1.7 times as fast as
-Verilator.  Four-state simulation takes nvc-sv 2.3 times as long as
-two-state on the C906 and 1.8 times on the C910; what it buys is below.
-
-What nvc-sv simulates that Verilator, by its documentation, does not:
-
-- Constrained random with uniform sampling, as IEEE 1800 requires
-  (18.5.10): every legal combination of values is equally likely, so
-  random tests cover the whole legal space instead of crowding into the
-  solutions a solver finds first.  The solver is built in and samples
-  exactly uniformly in its rejection and BDD stages, which answered
-  99.96% of 674,133 randomize calls on 48 OpenTitan and UVM benches.
-  Verilator hands constraints to an external SMT solver (Z3, installed
-  separately) and does not document the distribution of its solutions.
-- Four-state values: `x` and `z` propagate as IEEE 1800 defines, so a
-  missing reset, a bus with two drivers or an undriven input shows up
-  as `x` in the waveforms and in `===` checks.  Verilator computes with
-  0 and 1: an `x` is replaced by a constant or random value, `===`
-  between two signals becomes `==`, and `z` is handled only in simple
-  tristate structures (its four-state option is experimental and off by
-  default).  nvc-sv runs four-state by default and two-state with
-  `--2state=all`, the second row of each table, when speed matters more.
-- VHDL, and VHDL mixed with SystemVerilog in one hierarchy; Verilator
-  reads Verilog and SystemVerilog.
-- Gate-level timing: `specify` path delays, timing checks and SDF
-  back-annotation, which Verilator ignores.
 
 ## Main features
 
@@ -120,7 +59,7 @@ What nvc-sv simulates that Verilator, by its documentation, does not:
   built in.
 - Constrained random (`randomize()`, `rand`/`randc`, `soft`, `dist`)
   with an exact uniform solver.
-- PSL and SystemVerilog assertions (SVA)
+- PSL and SystemVerilog assertions (SVA).
 - Functional coverage (`covergroup`) and code coverage for VHDL, Verilog
   and mixed designs.
 - Fast simulation: compiled RTL islands and a fast SystemVerilog engine,
@@ -141,9 +80,58 @@ What nvc-sv simulates that Verilator, by its documentation, does not:
 The full list is in [FORK.md](FORK.md), the changes of each release in
 [NEWS.md](NEWS.md) and the known limits in [TODO.md](TODO.md).
 
+## Why nvc-sv
+
+**One simulator.**  VHDL, SystemVerilog and UVM test benches, mixed in
+either direction, with the four-state, event-driven semantics of IEEE
+1076 and IEEE 1800: `x` and `z` show a missing reset, a bus with two
+drivers or an undriven input in the waveforms and in `===` checks.
+
+**UVM as it is.**  UVM test benches run unchanged: `import uvm_pkg::*;`
+finds the precompiled UVM library, and no define, C compiler or DPI
+library is needed.  46 of the 50 OpenTitan UVM test benches we run pass
+their smoke test.
+
+**One download.**  Everything comes in one package, for Linux and
+Windows: the simulator, a waveform viewer that controls the running
+simulation, a debugger, a VS Code IDE and a command-line runner for CI,
+all free software.
+
+**Speed.**  Of the free and open-source simulators we know, only
+Verilator was faster than nvc-sv on any of the designs we tested.  On
+thirteen test benches of open-source VHDL and SystemVerilog processors,
+verification libraries and gate-level netlists, nvc-sv simulated 2.2 to
+35 times as fast as GHDL and Icarus Verilog, 3 to 11 times as fast as
+xezim, and as fast as or up to 4 times as fast as upstream nvc, on which
+it is based.  Verilator builds a two-state C++ model of the design: for
+CoreMark on two RISC-V cores of the RTLMeter collection that took it 47
+and 120 s with four compiler jobs, against 1 and 7 s for nvc-sv.  Once
+built, Verilator ran the XuanTie C906 1.5 times as fast as nvc-sv with
+`--2state=all`, and nvc-sv ran the C910 1.7 times as fast as Verilator;
+the four-state default takes nvc-sv about twice as long.  The tables,
+versions and conditions are in [COMPARISON.md](COMPARISON.md).
+
+**Uniform constrained random.**  Constrained random follows IEEE 1800
+(18.4.1, 18.5.10): each call to `randomize()` draws every legal
+combination with equal probability, independently of earlier calls, so
+random tests cover the whole legal space instead of crowding into the
+solutions a solver finds first.  The built-in solver samples exactly in
+its rejection and BDD stages, which answered 99.96% of 667,658 randomize
+calls with a free variable on 49 OpenTitan and UVM benches.  For
+reference, Verilator 5.055 with Z3 also spread its draws evenly over the
+solutions in our test of six constraint sets over ten seeds, but it
+rarely repeated the previous solution: 1.2% of calls, where 11.1% would
+be expected.  That pattern is closer to `randc` than to `rand`.
+
+**Compared with Verilator.**  nvc-sv also simulates what Verilator, by
+its documentation, does not: four-state values, VHDL and mixed-language
+designs, and gate-level timing with SDF.  Verilator in turn has features
+nvc-sv lacks, such as multithreaded simulation and models exported as
+C++ or SystemC.  Both lists are in [COMPARISON.md](COMPARISON.md).
+
 ## Installing
 
-Binary releases of the full toolchain (simulator, precompiled UVM,
+Binary releases of the complete package (simulator, precompiled UVM,
 Surfer, `nvc-sv-project`, language server and debugger) are on the
 [nvc-sv-packaging releases page](https://gitlab.com/cgentsos/nvc-sv-packaging/-/releases):
 a Linux AppImage and tarball, a Windows zip, and VS Code extension
@@ -270,7 +258,7 @@ without a Tcllib installed, point Tcl at them:
 
 ## Projects, tests and CI: nvc-sv-project
 
-The full toolchain and the VS Code extension contain `nvc-sv-project`,
+The complete package and the VS Code extension contain `nvc-sv-project`,
 the runner the IDE uses, for the command line and CI.  It finds the
 sources, libraries, benches and UVM tests of a folder by itself (or
 reads its FuseSoC, Bender, hdlmake, Hog or VUnit files, or an
