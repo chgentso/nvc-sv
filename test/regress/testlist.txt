@@ -4247,3 +4247,4 @@ vlog_tdlocal1 shell
 vlog_patcopy1 shell
 vlog_condfmt1 shell
 vlog_island_portinit1 shell
+svportarrhier1  verilog,gold

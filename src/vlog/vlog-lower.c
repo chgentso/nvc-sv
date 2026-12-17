@@ -43909,13 +43909,23 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    // wait for an event on it
    const bool in_memory = vlog_uses_memory_member(vlog_value(v));
 
-   // An assignment pattern for an unpacked array port is a flat vector with
-   // a signal element for each element of the array
-   const bool pattern_array = vlog_subkind(port) == V_PORT_INPUT
-      && vlog_kind(vlog_value(v)) == V_PATTERN_EXPR
+   // The value of an unpacked array input port which is not aliased to its
+   // actual, such as a hierarchical name or an assignment pattern, is a
+   // flat vector with a signal element for each element of the array
+   const bool flat_array = vlog_subkind(port) == V_PORT_INPUT
       && vlog_is_fixed_unpacked(vlog_ref(port))
       && mir_get_class(g->mu, ti->type) != MIR_TYPE_REAL;
-   const unsigned psize = pattern_array
+   const bool pattern_array = flat_array
+      && vlog_kind(vlog_value(v)) == V_PATTERN_EXPR;
+   const unsigned psize = flat_array
+      ? ti->size * vlog_size(vlog_ref(port)) : ti->size;
+
+   // Likewise every element of an unpacked array output port is copied to
+   // the actual
+   const bool flat_output = vlog_subkind(port) == V_PORT_OUTPUT
+      && vlog_is_fixed_unpacked(vlog_ref(port))
+      && mir_get_class(g->mu, ti->type) != MIR_TYPE_REAL;
+   const unsigned osize = flat_output
       ? ti->size * vlog_size(vlog_ref(port)) : ti->size;
 
    {
@@ -43934,7 +43944,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
             if (!in_memory)
                vlog_lower_driver(g, vlog_value(v));
 
-            mir_value_t count = mir_const(g->mu, t_offset, ti->size);
+            mir_value_t count = mir_const(g->mu, t_offset, osize);
             mir_build_sched_event(g->mu, signal, count);
          }
          break;
@@ -44043,6 +44053,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
             mir_type_t t_pack = vlog_kind(vlog_ref(port)) == V_NET_DECL
                ? mir_vec4_type(g->mu, ti->size * vlog_size(port),
                                mir_get_signed(g->mu, ti->type))
+               : flat_output ? vlog_vec_type_for(g->mu, ti->type, osize, false)
                : ti->type;
             bool any_vec4 = !g->two_state;
             for (int i = 0; !any_vec4 && i < nlvalues; i++) {
@@ -44073,6 +44084,9 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
              && mir_get_class(g->mu, t_in) == MIR_TYPE_VEC2)
             t_in = mir_vec4_type(g->mu, psize, mir_get_signed(g->mu, t_in));
 
+         const mir_type_t t_flat = flat_array
+            ? vlog_vec_type_for(g->mu, t_in, psize, false) : t_in;
+
          mir_value_t value;
          if (vlog_kind(vlog_value(v)) == V_REF
              && vlog_is_sized_dynarray(vlog_value(v)))
@@ -44093,15 +44107,14 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
                                                  vlog_type(port), t_in);
          else
             value = vlog_lower_with_context(
-               g, vlog_value(v), vlog_assign_context(g, t_in, vlog_value(v)));
+               g, vlog_value(v), vlog_assign_context(g, t_flat, vlog_value(v)));
          assert(mir_is_vector(g->mu, value)
                 || mir_is(g->mu, value, MIR_TYPE_REAL));
 
          if (mir_get_class(g->mu, t_in) == MIR_TYPE_REAL)
             resize = vlog_lower_cast(g, t_in, value);
-         else if (pattern_array)
-            resize = vlog_lower_cast(
-               g, vlog_vec_type_for(g->mu, t_in, psize, false), value);
+         else if (flat_array)
+            resize = vlog_lower_cast(g, t_flat, value);
          else
             resize = mir_build_cast(g->mu, t_in, value);
 
