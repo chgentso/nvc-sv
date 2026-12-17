@@ -179,6 +179,61 @@ typedef vcode_reg_t (*arith_fn_t)(vcode_reg_t, vcode_reg_t);
    const loc_t _old_loc = *vcode_last_loc();            \
    emit_debug_info(tree_loc((t)));                      \
 
+static bool lower_is_const(tree_t t);
+static size_t lower_array_const_size(type_t type);
+
+static bool lower_const_field_matches(tree_t value, type_t type, tree_t f)
+{
+   // An array value for a field of a record constant must have the
+   // length of the field: otherwise the aggregate is not constant and
+   // the length is checked when it is evaluated
+
+   type_t ftype = tree_type(f);
+   if (!type_is_array(ftype))
+      return true;
+
+   tree_t cons = type_constraint_for_field(type, f);
+   if (cons != NULL)
+      ftype = tree_type(cons);
+
+   if (type_is_unconstrained(ftype) || !type_const_bounds(ftype))
+      return false;
+
+   if (tree_kind(value) == T_AGGREGATE && tree_assocs(value) == 1
+       && tree_subkind(tree_assoc(value, 0)) == A_OTHERS)
+      return true;   // Takes the bounds of the field
+   else if (tree_kind(value) == T_STRING) {
+      int64_t flen;
+      return dimension_of(ftype) == 1
+         && folded_length(range_of(ftype, 0), &flen)
+         && flen == tree_chars(value);
+   }
+
+   type_t vtype = tree_type(value);
+   if (type_is_unconstrained(vtype) || !type_const_bounds(vtype))
+      return false;
+
+   const int ndims = dimension_of(ftype);
+   if (dimension_of(vtype) != ndims)
+      return false;
+
+   for (int i = 0; i < ndims; i++) {
+      int64_t flen, vlen;
+      if (!folded_length(range_of(ftype, i), &flen))
+         return false;
+      else if (!folded_length(range_of(vtype, i), &vlen))
+         return false;
+      else if (flen != vlen)
+         return false;
+   }
+
+   type_t felem = type_elem(ftype), velem = type_elem(vtype);
+   if (type_is_array(felem))
+      return lower_array_const_size(felem) == lower_array_const_size(velem);
+
+   return true;
+}
+
 static bool lower_is_const(tree_t t)
 {
    switch (tree_kind(t)) {
@@ -229,6 +284,41 @@ static bool lower_is_const(tree_t t)
 
             if (!lower_is_const(tree_value(a)))
                return false;
+
+            if (type_is_record(type)) {
+               tree_t value = tree_value(a);
+               switch (tree_subkind(a)) {
+               case A_POS:
+                  if (!lower_const_field_matches(
+                         value, type, type_field(type, tree_pos(a))))
+                     return false;
+                  break;
+               case A_NAMED:
+                  if (!lower_const_field_matches(
+                         value, type, tree_ref(tree_name(a))))
+                     return false;
+                  break;
+               case A_OTHERS:
+                  {
+                     const int nfields = type_fields(type);
+                     for (int j = 0; j < nfields; j++) {
+                        tree_t f = type_field(type, j);
+                        bool named = false;
+                        for (int k = 0; k < i && !named; k++) {
+                           tree_t ak = tree_assoc(t, k);
+                           if (tree_subkind(ak) == A_POS)
+                              named = (tree_pos(ak) == j);
+                           else if (tree_subkind(ak) == A_NAMED)
+                              named = (tree_ref(tree_name(ak)) == f);
+                        }
+
+                        if (!named && !lower_const_field_matches(value, type, f))
+                           return false;
+                     }
+                  }
+                  break;
+               }
+            }
          }
 
          return true;
