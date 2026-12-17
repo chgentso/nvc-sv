@@ -10765,13 +10765,30 @@ static mir_value_t vlog_lower_pfmt(vlog_gen_t *g, vlog_node_t v)
    mir_type_t t_char = mir_char_type(g->mu);
    mir_type_t t_str = mir_uarray_type(g->mu, 1, t_char);
 
-   int64_t left, step, plain;
-   if (!vlog_get_const(vlog_param(v, 3), &left)
-       || !vlog_get_const(vlog_param(v, 4), &step)
-       || !vlog_get_const(vlog_param(v, 5), &plain))
+   int64_t plain;
+   if (!vlog_get_const(vlog_param(v, 5), &plain))
       should_not_reach_here();
 
    mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   // The first index and the step, or for an array whose size is set by
+   // a parameter the left and right bounds of the instance
+   mir_value_t leftv, stepv;
+   int64_t left, step;
+   if (vlog_get_const(vlog_param(v, 3), &left)
+       && vlog_get_const(vlog_param(v, 4), &step)) {
+      leftv = mir_const(g->mu, t_offset, left);
+      stepv = mir_const(g->mu, t_offset, step);
+   }
+   else {
+      leftv = vlog_lower_cast(g, t_offset,
+                              vlog_lower_rvalue(g, vlog_param(v, 3)));
+      mir_value_t rightv = vlog_lower_cast(
+         g, t_offset, vlog_lower_rvalue(g, vlog_param(v, 4)));
+      stepv = mir_build_select(
+         g->mu, t_offset, mir_build_cmp(g->mu, MIR_CMP_GT, leftv, rightv),
+         mir_const(g->mu, t_offset, -1), mir_const(g->mu, t_offset, 1));
+   }
 
    const bool assoc = vlog_params(v) > 6;
 
@@ -10808,9 +10825,7 @@ static mir_value_t vlog_lower_pfmt(vlog_gen_t *g, vlog_node_t v)
    }
    else {
       mir_value_t pos = mir_build_add(
-         g->mu, t_offset, mir_const(g->mu, t_offset, left),
-         mir_build_mul(g->mu, t_offset, mir_const(g->mu, t_offset, step),
-                       l1.i));
+         g->mu, t_offset, leftv, mir_build_mul(g->mu, t_offset, stepv, l1.i));
       mir_build_store(g->mu, idx_var, mir_build_cast(g->mu, ti->type, pos));
    }
 

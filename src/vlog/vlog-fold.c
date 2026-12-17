@@ -354,13 +354,17 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
             }
             else if (vlog_ident(v) == ident_new("$__pfmt")
                      && vlog_params(v) >= 6
-                     && vlog_kind(vlog_param(v, 0)) == V_METHOD_CALL) {
+                     && (vlog_kind(vlog_param(v, 0)) == V_METHOD_CALL
+                         || vlog_kind(vlog_param(v, 0)) == V_SYS_FCALL)) {
                // The elements of a constant queue, dynamic array or
                // associative array are only known once its value is
-               // evaluated so the formatting is deferred with it
+               // evaluated so the formatting is deferred with it, as are
+               // those of an array whose size is set by a parameter
                vlog_node_t len = vlog_param(v, 0);
                vlog_node_t array = vlog_params(v) > 6
-                  ? vlog_param(v, 6) : vlog_value(len);
+                  ? vlog_param(v, 6)
+                  : vlog_kind(len) == V_SYS_FCALL ? vlog_param(len, 0)
+                  : vlog_value(len);
                fold_state_t state = get_fold_state(array, ctx);
                return state == FOLD_CONST || state == FOLD_POSSIBLE
                   ? FOLD_LATER : state;

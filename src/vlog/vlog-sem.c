@@ -1303,37 +1303,6 @@ static vlog_node_t vlog_target_outer_dim(vlog_node_t target)
    }
 }
 
-static void vlog_overridable_cb(vlog_node_t v, void *context)
-{
-   int *depth = context;
-
-   if (*depth < 0 || !vlog_has_ref(v)) {
-      *depth = -1;
-      return;
-   }
-
-   vlog_node_t decl = vlog_ref(v);
-   switch (vlog_kind(decl)) {
-   case V_LOCALPARAM:
-      if (*depth < 16 && vlog_has_value(decl)) {
-         (*depth)++;
-         vlog_visit_only(vlog_value(decl), vlog_overridable_cb, context,
-                         V_REF);
-         if (*depth >= 0)
-            (*depth)--;
-      }
-      else
-         *depth = -1;
-      break;
-   case V_ENUM_NAME:
-      break;
-   default:
-      // A parameter which an instance may override, a genvar, ...
-      *depth = -1;
-      break;
-   }
-}
-
 static bool vlog_dims_fixed(vlog_node_t decl)
 {
    // True if the unpacked dimensions of a declaration are known before
@@ -1351,9 +1320,7 @@ static bool vlog_dims_fixed(vlog_node_t decl)
           || !vlog_range_bound(vlog_right(r), &right))
          return false;
 
-      int depth = 0;
-      vlog_visit_only(r, vlog_overridable_cb, &depth, V_REF);
-      if (depth < 0)
+      if (!vlog_known_before_elab(r))
          return false;
    }
 

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `%p` of an unpacked array whose size is set by a parameter (`int v[n]`, `parameter int p[n]`) prints the elements of the instance: an instance which overrides `n` printed as many elements as the default value of `n` gave.
 - SystemVerilog: with `--sv-engine=core` (which `auto` chooses for many designs), an `always @(a or b)` block reading a net that is still `z` or `x` at time 0, such as a net connected to the output port of a cell whose continuous assignment has a delay, no longer runs at time 0; it waits for the net to change, as in the other engines (IEEE 1800-2017 9.4.2).
 - SystemVerilog: an empty assignment pattern `'{}` as the default of a parameter array whose size is another parameter (`parameter int p[n] = '{}`) is accepted again at analysis: the size is only known for an instance, which may also override the array (an error since the check of `'{}` for a fixed-size target, also in this list).
 - SystemVerilog: a conditional expression whose operands are unpacked arrays compared with another array in a `return` statement (`return (c ? a : b) === arr_t'{...};`) is no longer rejected with "invalid operands for binary expression".
