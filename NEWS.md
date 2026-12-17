@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a conditional expression whose operands have the same packed structure or union type is evaluated at the width of that type when the context is narrower (`r[8 +: 16] <= (c ? st : st) >> 1;`); it was evaluated at the width of the context in every engine but `--sv-engine=core`.
 - SystemVerilog: a signed literal wider than 64 bits in an unsigned expression (`u | 65'sb1...1` with `u` unsigned) is zero extended to the width of the expression (IEEE 1800-2017 11.8.2); it was sign extended in every engine but `--sv-engine=core`.
 - SystemVerilog: a conditional expression whose operands are unpacked arrays compared with another array in a `return` statement (`return (c ? a : b) === arr_t'{...};`) is no longer rejected with "invalid operands for binary expression".
 - SystemVerilog: instances of an interface whose parameter is wider than 64 bits, such as a packed structure, and whose values differ only in some bits are no longer elaborated as the same specialisation (typedefs taken through the interface had the types of the other instance).

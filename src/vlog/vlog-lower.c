@@ -13477,8 +13477,15 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
          // A class handle or string has the type of its operands
          vlog_node_t optype = vlog_get_type(v);
 
+         // Operands of the same packed structure or union type are
+         // integral and the context does not make them narrower (11.6.1)
+         const bool packed_optype = optype != NULL
+            && (vlog_kind(optype) == V_STRUCT_DECL
+                || vlog_kind(optype) == V_UNION_DECL)
+            && (vlog_flags(optype) & VLOG_F_PACKED);
+
          unsigned size = 0;
-         if (optype == NULL)
+         if (optype == NULL || packed_optype)
             size = MAX(vlog_width(left_expr), vlog_width(right_expr));
 
          mir_type_t type;
