@@ -4787,6 +4787,30 @@ START_TEST(test_nonvalue)
 }
 END_TEST
 
+START_TEST(test_aftererr)
+{
+   set_standard(STD_02);
+
+   input_from_file(TESTDIR "/sem/aftererr.vhd");
+
+   const error_t expect[] = {
+      {  6, "array BVA cannot have unconstrained element type" },
+      {  8, "unexpected integer while parsing type mark" },
+      { 13, "cannot change constraints of constrained array type A2BASE" },
+      { 25, "cannot change constraints of constrained array type BIT_VECTOR" },
+      { 26, "subtype attribute is not supported in VHDL-2002" },
+      { 32, "cannot index non-array type PT" },
+      {  7, "missing body for function F [return BVA]" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -5011,6 +5035,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_badkind);
    tcase_add_test(tc_core, test_nonvalue);
    tcase_add_test(tc_core, test_fewcons);
+   tcase_add_test(tc_core, test_aftererr);
    suite_add_tcase(s, tc_core);
 
    return s;

@@ -5759,7 +5759,10 @@ static tree_t solve_array_ref(nametab_t *tab, tree_t t)
          tree_set_subkind(p, P_POS);
       }
 
-      type_t index_type = index_type_of(base_type, i);
+      type_t index_type = NULL;
+      if (type_is_array(base_type))
+         index_type = index_type_of(base_type, i);
+
       if (index_type == NULL)
          index_type = type_new(T_NONE);   // Out of bounds or earlier error
 

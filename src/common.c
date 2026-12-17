@@ -1216,15 +1216,16 @@ range_kind_t direction_of(type_t type, unsigned dim)
                return rkind;
             }
 
-            DEBUG_ONLY({
-                  const attr_kind_t attr = tree_subkind(value);
-                  assert(attr == ATTR_RANGE || attr == ATTR_REVERSE_RANGE);
-               });
+            const attr_kind_t attr = tree_subkind(value);
+            if (attr != ATTR_RANGE && attr != ATTR_REVERSE_RANGE)
+               return rkind;   // Reported as an error
 
             tree_t name = tree_name(value);
             if (tree_kind(name) == T_REF && tree_has_ref(name)) {
                tree_t decl = tree_ref(name);
-               if (is_type_decl(decl))
+               // An unconstrained array type has no range: an error
+               if (is_type_decl(decl)
+                   && !type_is_unconstrained(tree_type(decl)))
                   return direction_of(tree_type(decl), 0);
             }
          }
@@ -3420,6 +3421,10 @@ bool can_be_signal(type_t type)
 type_t merge_constraints(type_t to, type_t from)
 {
    assert(type_is_unconstrained(to));
+
+   if (type_is_none(from))
+      return to;   // Initial value with an error
+
    assert(type_eq(to, from));
 
    tree_t cto = NULL;

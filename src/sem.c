@@ -403,10 +403,12 @@ static bool sem_check_subtype_helper(tree_t decl, type_t type, nametab_t *tab)
    type_t base = type_base(type);
    if (type_is_none(base))
       return false;
-   else if (type_is_access(base))
+   else if (type_is_access(base)) {
+      // The designated subtype may be anonymous and constrained already
       base = type_designated(base);
-
-   assert(!is_anonymous_subtype(base));
+   }
+   else
+      assert(!is_anonymous_subtype(base));
 
    if (type_is_protected(base)
        && (standard() < STD_08 || type_has_constraint(type)
@@ -440,9 +442,8 @@ static bool sem_check_subtype_helper(tree_t decl, type_t type, nametab_t *tab)
        && type_has_elem(type)) {
       type_t elem = type_elem(type);
       if (is_anonymous_subtype(elem)) {
-         // Anonymous subtype created for array element constraint
-         assert(standard() >= STD_08);
-
+         // Anonymous subtype created for array element constraint which
+         // may also come from 'SUBTYPE reported as an error before 2008
          if (!sem_check_subtype_helper(decl, elem, tab))
             return false;
       }
