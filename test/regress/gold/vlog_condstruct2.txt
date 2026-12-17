@@ -1,0 +1,16 @@
+param '{'{first:1, second:2}, '{first:x, second:x}}
+struct 1: '{first:1, second:2}
+struct 0: '{first:1, second:3}
+struct x: '{first:x, second:x}
+struct x same: '{first:1, second:2}
+typedef array x: '{'{first:1, second:2}, '{first:x, second:x}}
+array 1: '{'{first:1, second:2}, '{first:3, second:4}}
+array x: '{'{first:1, second:2}, '{first:x, second:x}}
+queue x: '{'{first:1, second:2}, '{first:x, second:x}}
+queue x sizes: '{}
+mixed same: '{a:1, s:"a", r:1.5}
+mixed x: '{a:0, s:"", r:0}
+nested x: '{a:x, in:'{a:0, s:"", r:0}}
+nested same: '{a:1, in:'{a:1, s:"a", r:1.5}}
+string 2d 0: '{'{"a", "x"}, '{"c", "d"}}
+string 2d x: '{'{"a", ""}, '{"c", "d"}}

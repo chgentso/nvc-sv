@@ -6,16 +6,12 @@ with a small example.
 
 ## SystemVerilog
 
-- An automatic variable of an unpacked array type declared with a typedef (`automatic arr_t a = b;`) is initialised as
-  a single value, so its elements are wrong; a declaration with the dimensions written out is right.
-- `%p` of a conditional expression of unpacked arrays (`$display("%p", c ? a : b)`) prints the elements as one
-  number; assign the expression to a variable first.
-- The conditional operator with an x or z condition on multi-dimensional unpacked arrays of strings, or arrays of
-  unpacked structures, chooses the second operand instead of combining the elements (IEEE 1800-2017 11.4.11);
-  one-dimensional arrays and arrays of integral or real elements are combined.
 - A process killed (`disable fork`, `kill()`) while it waits in `get` of a semaphore keeps its place in the queue of
   waiting requests, so later requests of that semaphore wait for ever even when keys are put back.  A killed `get` of a
   mailbox gives its place back.
+- The conditional operator with an x or z condition on unpacked unions, or on unpacked structures with a member of a
+  class, dynamic array, queue or associative array type, chooses the second operand instead of giving the default
+  value when they differ (IEEE 1800-2017 11.4.11).
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or
   package that follows the class at compilation-unit scope: the class is stored when that description begins, so a later
   definition is rejected with a sorry.

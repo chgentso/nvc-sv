@@ -479,10 +479,17 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       // Fall-through
    case V_SEQ_BLOCK:
       {
-         // Ignore local variables
+         // Ignore local variables but not what their initial values read
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++)
             hset_insert(set, vlog_decl(v, i));
+
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            if (vlog_kind(d) == V_LOCAL_DECL && vlog_has_value(d)
+                && !(vlog_flags(d) & VLOG_F_STATIC))
+               build_sensitivity(ctrl, vlog_value(d), set, is_comb);
+         }
 
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
@@ -2259,10 +2266,68 @@ static bool pfmt_fixed_slice(vlog_node_t e)
    }
 }
 
+static vlog_node_t pfmt_cond_array(vlog_node_t e)
+{
+   // The declaration of an unpacked array operand of a conditional
+   // expression, which gives the type of its value
+
+   if (vlog_kind(e) != V_COND_EXPR)
+      return NULL;
+
+   vlog_node_t ops[2] = { vlog_left(e), vlog_right(e) };
+   for (int i = 0; i < 2; i++) {
+      vlog_node_t op = ops[i];
+      if (vlog_kind(op) == V_COND_EXPR) {
+         vlog_node_t decl = pfmt_cond_array(op);
+         if (decl != NULL)
+            return decl;
+         continue;
+      }
+      else if ((vlog_kind(op) != V_REF && vlog_kind(op) != V_HIER_REF)
+               || !vlog_has_ref(op))
+         continue;
+
+      vlog_node_t decl = vlog_ref(op);
+      switch (vlog_kind(decl)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_NET_DECL:
+      case V_PORT_DECL:
+         break;
+      default:
+         continue;
+      }
+
+      if (vlog_ranges(decl) > 0) {
+         const vlog_dimension_kind_t dk = vlog_subkind(vlog_range(decl, 0));
+         if (dk == V_DIM_UNPACKED || dk == V_DIM_UNSIZED)
+            return decl;
+         continue;
+      }
+
+      vlog_node_t type = vlog_get_type(op);
+      if (type != NULL && vlog_kind(type) == V_DATA_TYPE) {
+         switch (vlog_subkind(type)) {
+         case DT_DYNARRAY:
+         case DT_QUEUE:
+         case DT_ASSOC:
+            return decl;
+         default:
+            break;
+         }
+      }
+   }
+
+   return NULL;
+}
+
 static bool pfmt_hoistable(vlog_node_t e)
 {
    // A call returning an aggregate is evaluated once to a temporary as
    // %p shows it by element
+
+   if (pfmt_cond_array(e) != NULL)
+      return true;   // So is a conditional expression of arrays
 
    if (vlog_kind(e) != V_USER_FCALL && vlog_kind(e) != V_METHOD_CALL
        && vlog_kind(e) != V_PART_SELECT)
@@ -2351,8 +2416,14 @@ static void hoist_format_calls(vlog_node_t blk, vlog_node_t e)
 
       vlog_node_t tmp = vlog_new(V_LOCAL_DECL);
       vlog_set_ident(tmp, ident_sprintf("$pf%u", count_tmp++));
-      if (vlog_kind(p) != V_PART_SELECT && vlog_has_ref(p)
-          && vlog_kind(vlog_ref(p)) == V_FUNC_DECL)
+      vlog_node_t cdecl = pfmt_cond_array(p);
+      if (cdecl != NULL) {
+         vlog_set_type(tmp, vlog_type(cdecl));
+         for (int j = 0; j < vlog_ranges(cdecl); j++)
+            vlog_add_range(tmp, vlog_range(cdecl, j));
+      }
+      else if (vlog_kind(p) != V_PART_SELECT && vlog_has_ref(p)
+               && vlog_kind(vlog_ref(p)) == V_FUNC_DECL)
          vlog_set_type(tmp, vlog_type(vlog_ref(p)));
       else if (vlog_kind(p) == V_PART_SELECT && pfmt_fixed_slice(p)) {
          vlog_node_t decl = vlog_ref(vlog_value(p));
