@@ -14095,8 +14095,10 @@ static tree_t elab_iface_conn_target(const elab_iface_conn_t *c,
 
    if (c->value == NULL) {
       // Implicit connection to an instance or port with the same name, for
-      // an element of an array the name includes the index
-      name = tree_ident(c->wrap);
+      // an element of an array the name includes the index; the early
+      // lookup of a parameterised interface body has no wrapper yet
+      if (c->wrap != NULL)
+         name = tree_ident(c->wrap);
       const int nstmts = tree_stmts(c->parent);
       for (int i = 0; i < nstmts; i++) {
          tree_t s = tree_stmt(c->parent, i);

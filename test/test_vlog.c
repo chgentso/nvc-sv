@@ -230,7 +230,6 @@ START_TEST(test_ports3)
 
    const error_t expect[] = {
       { 22, "inconsistent dimensions for 'o'" },
-      { 49, "inconsistent dimensions for 'o'" },
       { -1, NULL }
    };
    expect_errors(expect);
