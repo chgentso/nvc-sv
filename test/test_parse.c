@@ -7950,6 +7950,25 @@ START_TEST(test_recover)
 }
 END_TEST
 
+START_TEST(test_pslbracket)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/parse/pslbracket.vhd");
+
+   const error_t expect[] = {
+      {  8, "unexpected [ while parsing PSL Repeated SERE" },
+      {  9, "unexpected [ while parsing PSL Repeated SERE" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_pslbool)
 {
    set_standard(STD_02);
@@ -8189,6 +8208,7 @@ Suite *get_parse_tests(void)
    tcase_add_test(tc_core, test_badsyn);
    tcase_add_test(tc_core, test_pslbool);
    tcase_add_test(tc_core, test_recover);
+   tcase_add_test(tc_core, test_pslbracket);
    suite_add_tcase(s, tc_core);
 
    return s;

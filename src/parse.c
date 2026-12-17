@@ -15154,6 +15154,7 @@ static psl_node_t p_psl_compound_sere(psl_node_t head)
       case tGOTORPT:
       case tEQRPT:
       case t2LSQUARE:
+      case tLSQUARE:   // Not a repetition: reported there
          head = p_psl_repeated_sere(head);
          break;
       case tAT:
@@ -15308,6 +15309,9 @@ static psl_node_t p_psl_repeated_sere(psl_node_t head)
       break;
 
    default:
+      // Skip the bracket that is not a repetition: the callers loop
+      // while the next token is a left bracket
+      drop_tokens_until(&state, tRSQUARE);
       return head;
    }
 
