@@ -4200,3 +4200,4 @@ genpack22       normal,2008
 config25        normal,2008
 ename20         normal,2008
 gensub9         normal,2008
+svdefaultarg2   verilog

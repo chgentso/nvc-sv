@@ -2188,8 +2188,13 @@ static void vlog_check_port_decl(vlog_node_t v)
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
 
-      // Only an input port can have a default value and only a variable
-      // output port an initial value (1800-2017 A.2.1.2 footnote 2)
+      // Only an input port of a module, interface or program can have a
+      // default value and only a variable output port an initial value
+      // (1800-2017 A.2.1.2 footnote 2) but an argument of a subroutine
+      // of any direction can have a default value (13.5.3)
+      if (vlog_kind(v) != V_PORT_DECL)
+         return;
+
       switch (vlog_subkind(v)) {
       case V_PORT_INOUT:
       case V_PORT_REF:
