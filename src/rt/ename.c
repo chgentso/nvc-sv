@@ -431,14 +431,19 @@ static void bind_verilog_constant(tree_t name, vlog_node_t vd,
       ? vlog_size(vtype) : 0;
    const uint32_t pwidth = decl_width > 0 ? decl_width : number_width(num);
 
-   LOCAL_TEXT_BUF vtb = tb_new();
+   // The description is copied to the stack as the errors below do not
+   // return and would leave a buffer on the heap unreachable
+   text_buf_t *vtb = tb_new();
    fmt_verilog_type(vd, pwidth, false, vtb);
+   char vdesc[tb_len(vtb) + 1];
+   memcpy(vdesc, tb_get(vtb), sizeof(vdesc));
+   tb_free(vtb);
 
    if (type_is_integer(expect)) {
       if (!has_int)
          jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog parameter %s is "
                  "%s but external name has type %pT",
-                 istr(pname), tb_get(vtb), expect);
+                 istr(pname), vdesc, expect);
 
       if (type_const_bounds(expect)) {
          tree_t r = range_of(expect, 0);
@@ -466,14 +471,14 @@ static void bind_verilog_constant(tree_t name, vlog_node_t vd,
    if ((!vhdl_is_bit && !vhdl_is_sl) || (is_arr && dimension_of(expect) != 1))
       jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog parameter %s is %s "
               "but external name has type %pT",
-              istr(pname), tb_get(vtb), expect);
+              istr(pname), vdesc, expect);
 
    if (!is_arr) {
       if (vhdl_is_bool) {
          if (!has_int || (ival != 0 && ival != 1))
             jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog parameter %s "
                     "is %s but external name has type %pT",
-                    istr(pname), tb_get(vtb), expect);
+                    istr(pname), vdesc, expect);
          uint8_t *slot = jit_mspace_alloc(8);
          *slot = ival ? 1 : 0;
          args[0].pointer = slot;
@@ -483,7 +488,7 @@ static void bind_verilog_constant(tree_t name, vlog_node_t vd,
       if (pwidth != 1)
          jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog parameter %s is "
                  "%s but external name has scalar type %pT",
-                 istr(pname), tb_get(vtb), expect);
+                 istr(pname), vdesc, expect);
 
       const vlog_logic_t b = number_bit(num, 0);
       static const uint8_t sl_map[4] = { 2, 3, 4, 1 };
@@ -505,7 +510,7 @@ static void bind_verilog_constant(tree_t name, vlog_node_t vd,
       if (elen != pwidth)
          jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog parameter %s is "
                  "%s (width %u) but external name has type %pT (length "
-                 "%"PRIi64")", istr(pname), tb_get(vtb), pwidth, expect, elen);
+                 "%"PRIi64")", istr(pname), vdesc, pwidth, expect, elen);
       len_dir = (dir == RANGE_TO) ? elen : ~elen;
    }
 
@@ -664,8 +669,13 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
       && ((vtype != NULL && vlog_is_real(vtype))
           || (sv_sig->nexus.size == 8 && sv_width == 1));
 
-   LOCAL_TEXT_BUF vtb = tb_new();
+   // The description is copied to the stack as the errors below do not
+   // return and would leave a buffer on the heap unreachable
+   text_buf_t *vtb = tb_new();
    fmt_verilog_type(vd, sv_width, sv_is_net, vtb);
+   char vdesc[tb_len(vtb) + 1];
+   memcpy(vdesc, tb_get(vtb), sizeof(vdesc));
+   tb_free(vtb);
 
    type_t expect = tree_type(name);
 
@@ -673,7 +683,7 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
       if (!sv_is_real || sv_sig->nexus.size != 8 || sv_width != 1)
          jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog signal %s is %s "
                  "but external name has type %pT",
-                 istr(var_name), tb_get(vtb), expect);
+                 istr(var_name), vdesc, expect);
 
       sig_shared_t *proxy = model_mixed_signal_proxy(get_model(), sv_sig,
                                                      sv_is_net,
@@ -690,13 +700,13 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
    if (sv_is_real || (!sv_is_packed && sv_sig->nexus.size != 1))
       jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog signal %s is %s "
               "but external name has type %pT",
-              istr(var_name), tb_get(vtb), expect);
+              istr(var_name), vdesc, expect);
 
    if (type_is_integer(expect)) {
       if (sv_width == 0 || sv_width > 64)
          jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog signal %s is %s "
                  "but external name has type %pT",
-                 istr(var_name), tb_get(vtb), expect);
+                 istr(var_name), vdesc, expect);
 
       const bool sv_signed = vtype != NULL && vlog_is_signed(vtype);
       const uint8_t vsize = vhdl_int_byte_size(expect);
@@ -719,13 +729,13 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
    if ((!vhdl_is_bit && !vhdl_is_sl) || (is_arr && dimension_of(expect) != 1))
       jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog signal %s is %s "
               "but external name has type %pT",
-              istr(var_name), tb_get(vtb), expect);
+              istr(var_name), vdesc, expect);
 
    if (!is_arr) {
       if (sv_width != 1)
          jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog signal %s is %s "
                  "but external name has scalar type %pT",
-                 istr(var_name), tb_get(vtb), expect);
+                 istr(var_name), vdesc, expect);
    }
    else if (type_const_bounds(expect)) {
       tree_t r = range_of(expect, 0);
@@ -737,7 +747,7 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
       if (length != sv_width)
          jit_msg(tree_loc(name), DIAG_FATAL, "type of Verilog signal %s is %s "
                  "(width %u) but external name has type %pT (length %"PRIi64")",
-                 istr(var_name), tb_get(vtb), sv_width, expect, length);
+                 istr(var_name), vdesc, sv_width, expect, length);
    }
 
    const mixed_bridge_kind_t kind =
