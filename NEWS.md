@@ -147,6 +147,7 @@ upstream releases up to 1.23.1.
 - VHDL: a configuration specification without a generic map no longer needs every entity generic to have a default value at analysis: the missing generics may be given by a configuration declaration (incremental binding, LRM 7.3.2.1); a generic left without a value is reported at elaboration.
 - VHDL: `T'BASE'LEFT` and the other bounds of `T'BASE` were folded to the bounds of the subtype T instead of those of its base type (also an upstream nvc bug).
 - VHDL: the architecture of a direct entity instantiation (`entity work.e(arch)`) is no longer looked up at analysis, only at elaboration (LRM 7.3.2.2): it may be analysed later in the file, and re-analysing a design with a recursive instance no longer fails with a checksum error.
+- VHDL: the error for a call with no matching operator or subprogram listed an argument twice when it had been tried before the others (`no matching operator "+" [universal_integer, universal_integer, universal_integer, universal_integer return TIME]` for `5 + 5`).
 
 ## nvc-sv 0.27.0 - 2026-12-15
 - SystemVerilog: `--sv-engine=core` evaluates a case selector and its items at their own width and sign and extends them to the common width afterwards (IEEE 1800 12.5); a signed selector expression such as `s - 4'sb0001` with a one bit signed `s` was zero-extended in the operands and a match was missed.

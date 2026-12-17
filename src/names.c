@@ -4647,6 +4647,18 @@ static tree_t overload_find_port(tree_t decl, tree_t param)
    return NULL;
 }
 
+static void overload_add_param(overload_t *o, tree_t p)
+{
+   // A parameter whose trial was cancelled is added again when it is
+   // solved later
+   for (unsigned i = 0; i < o->params.count; i++) {
+      if (o->params.items[i] == p)
+         return;
+   }
+
+   APUSH(o->params, p);
+}
+
 static void overload_next_argument(overload_t *o, tree_t p)
 {
    assert(tree_kind(p) == T_PARAM);
@@ -4746,7 +4758,7 @@ static void overload_next_argument(overload_t *o, tree_t p)
    if (type != NULL && type_is_none(type))
       o->error = true;  // Suppress further errors
 
-   APUSH(o->params, p);
+   overload_add_param(o, p);
 
    type_set_pop(o->nametab, &o->typeset);
 
@@ -4784,7 +4796,7 @@ static void overload_cancel_argument(overload_t *o, tree_t p)
       ATRIM(o->candidates, wptr);
    }
 
-   APUSH(o->params, p);
+   overload_add_param(o, p);
 
    type_set_pop(o->nametab, &o->typeset);
    o->state = O_IDLE;

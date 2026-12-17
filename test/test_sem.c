@@ -4888,6 +4888,25 @@ START_TEST(test_opchain)
 }
 END_TEST
 
+START_TEST(test_retryarg)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/retryarg.vhd");
+
+   const error_t expect[] = {
+      {  8, "no matching operator \"+\" [universal_integer, "
+         "universal_integer return TIME]" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -5117,6 +5136,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_genidx);
    tcase_add_test(tc_core, test_incbind);
    tcase_add_test(tc_core, test_opchain);
+   tcase_add_test(tc_core, test_retryarg);
    suite_add_tcase(s, tc_core);
 
    return s;
