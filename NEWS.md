@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a two-state member of a four-state packed structure or union (`union packed { logic [7:0] l; bit [7:0] b; }`) reads x and z bits as 0, and x and z bits written to it become 0 (IEEE 1800-2017 7.2.1, 7.3.1); both kept the x.
 - SystemVerilog: a `.*` connection of an unpacked array port to an array that the instantiating module drives only by element (`assign arr[0] = ...`) works with `--sv-engine=fast`, `core` and `auto`; elaboration stopped with "missing variable for V_VAR_DECL" (VeeR EL2).
 - SystemVerilog: the set membership operator `inside` is a constant expression (IEEE 1800-2017 11.2.1), so it can be used in a generate condition, a parameter value or a range (`if (Acc inside {RW, WO})`); it gave "expression is not a constant".
 - SystemVerilog: a conditional expression whose operands are unpacked arrays compared with another array in a `return` statement (`return (c ? a : b) === arr_t'{...};`) is no longer rejected with "invalid operands for binary expression".

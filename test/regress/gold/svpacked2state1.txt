@@ -1,0 +1,10 @@
+10001010
+10001010
+l=xxxxxxxx b=00000000
+s.l=xzxz s.b=0010 s=xzxzxz10
+s=xzxz0100
+u=xxxx0011
+u=0xxx0011
+uf=10001010 sf=1x0z0001 ua=10001010
+n=xxxxx00xxx n.in.b=0000 n.in.b[3]=0
+1 0

@@ -4205,3 +4205,4 @@ vlog_ifkey1     verilog
 vlog_rangechk2  verilog
 svinsideconst1  verilog,gold
 svwildarr1      shell
+svpacked2state1 verilog,gold

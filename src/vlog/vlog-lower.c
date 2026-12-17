@@ -3070,8 +3070,11 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
                ? mir_vec4_type(g->mu, ti->size, mir_get_signed(g->mu, ti->type))
                : ti->type,
             .size             = ti->size,
-            .two_state        = mir_get_class(g->mu, prefix.type) == MIR_TYPE_VEC2
-               && mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2,
+            // A two-state member of a four-state packed structure or
+            // union converts the X and Z bits written to it to zero (IEEE
+            // 1800-2017 7.2.1, 7.3.1; vlog_lvalue_two_state)
+            .two_state        = prefix.two_state
+               || mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2,
             .island_sig_plus1 = prefix.island_sig_plus1,
             .island_need_elem = prefix.island_need_elem,
             .island_two_state = prefix.island_two_state,
@@ -11795,9 +11798,53 @@ static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
    return vlog_lower_partial_select(g, &select);
 }
 
+static bool vlog_in_2state_member(vlog_node_t v)
+{
+   // A select of a two-state member of a four-state packed structure or
+   // union, whose X and Z bits read as zero (IEEE 1800-2017 7.2.1, 7.3.1)
+
+   for (;;) {
+      switch (vlog_kind(v)) {
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+         v = vlog_value(v);
+         break;
+      case V_MEMBER_REF:
+         {
+            vlog_node_t base = vlog_value(v);
+            vlog_node_t btype = vlog_get_type(base);
+            if (btype == NULL || !(vlog_flags(btype) & VLOG_F_PACKED)
+                || vlog_kind(btype) == V_CLASS_DECL)
+               return false;
+
+            vlog_node_t mtype = vlog_get_type(v);
+            if (mtype != NULL && vlog_is_two_state(mtype)
+                && !vlog_is_two_state(btype))
+               return true;
+
+            v = base;
+         }
+         break;
+      default:
+         return false;
+      }
+   }
+}
+
 static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
 {
    mir_value_t result = vlog_lower_rvalue_select_bits(g, v);
+
+   if (mir_is_vector(g->mu, result) && vlog_in_2state_member(v)) {
+      mir_type_t type = mir_get_type(g->mu, result);
+      if (mir_get_class(g->mu, type) == MIR_TYPE_VEC4) {
+         const unsigned size = mir_get_size(g->mu, type);
+         mir_type_t t_vec2 =
+            mir_vec2_type(g->mu, size, mir_get_signed(g->mu, type));
+         result = mir_build_cast(g->mu, type,
+                                 mir_build_cast(g->mu, t_vec2, result));
+      }
+   }
 
    // An element of an unpacked array of a signed type is signed
    if (vlog_kind(v) == V_BIT_SELECT && vlog_is_signed(v)
