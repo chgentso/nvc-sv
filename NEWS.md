@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: a based integer literal whose exponent makes it too large (`2#1#e992147483647`) is reported as outside the range of universal_integer; the scanner did not terminate.
 - PSL: a `[` that does not start a repetition after a SERE (`{true[- ] ; b}`) is reported as a syntax error; analysis did not terminate.
 - VHDL: the actuals of an incremental binding indication in a configuration (`for u : c port map (b => x); end for;`) are checked at analysis: a type or subtype name there is reported; elaboration stopped with "cannot lower reference".
 - VHDL: `open` as the actual of a generic subprogram with a default (`generic map (open)`) uses the default; elaboration stopped with a fatal error.

@@ -7969,6 +7969,27 @@ START_TEST(test_pslbracket)
 }
 END_TEST
 
+START_TEST(test_bigexp)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/parse/bigexp.vhd");
+
+   const error_t expect[] = {
+      {  6, "value 2#1#e992147483647 is outside implementation defined "
+         "range of universal_integer" },
+      {  7, "value 16#F#e20 is outside implementation defined range" },
+      {  8, "unexpected error while parsing primary" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_pslbool)
 {
    set_standard(STD_02);
@@ -8209,6 +8230,7 @@ Suite *get_parse_tests(void)
    tcase_add_test(tc_core, test_pslbool);
    tcase_add_test(tc_core, test_recover);
    tcase_add_test(tc_core, test_pslbracket);
+   tcase_add_test(tc_core, test_bigexp);
    suite_add_tcase(s, tc_core);
 
    return s;
