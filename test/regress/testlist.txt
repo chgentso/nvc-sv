@@ -4207,3 +4207,4 @@ svinsideconst1  verilog,gold
 svwildarr1      shell
 svpacked2state1 verilog,gold
 svcghier1       shell
+vlog_anacont1   shell

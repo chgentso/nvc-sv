@@ -629,10 +629,14 @@ static void analyse_file(const char *file, cmd_state_t *state)
 
          while (base_errors = error_count(), base_all = lint_error_count(),
                 (module = vlog_parse())) {
-            if (error_count() == 0) {
+            // Without --lint a unit after one with errors is still checked
+            // and kept for the units which follow it in this command, so a
+            // package they import is found; the library is not saved
+            const int clean_count = opt_get_int(OPT_LINT) ? 0 : base_errors;
+            if (error_count() == clean_count) {
                vlog_check(module);
 
-               if (error_count() == 0) {
+               if (error_count() == clean_count) {
                   if (opt_get_int(OPT_LINT))
                      vlog_lint(module);
 
