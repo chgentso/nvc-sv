@@ -6,10 +6,13 @@ with a small example.
 
 ## SystemVerilog
 
-- The conditional operator with unpacked array operands: an unknown condition selects the second operand. IEEE
-  1800-2017 11.4.11 combines the arrays element by element: equal elements are kept, differing ones become the
-  Table 7-1 default of the element type (x for 4-state, 0 for 2-state), not a bit-by-bit merge. An equality
-  comparison of such a conditional expression (`(c ? a : b) == a`) also compares the wrong values.
+- An automatic variable of an unpacked array type declared with a typedef (`automatic arr_t a = b;`) is initialised as
+  a single value, so its elements are wrong; a declaration with the dimensions written out is right.
+- `%p` of a conditional expression of unpacked arrays (`$display("%p", c ? a : b)`) prints the elements as one
+  number; assign the expression to a variable first.
+- The conditional operator with an x or z condition on multi-dimensional unpacked arrays of strings, or arrays of
+  unpacked structures, chooses the second operand instead of combining the elements (IEEE 1800-2017 11.4.11);
+  one-dimensional arrays and arrays of integral or real elements are combined.
 - Writing an unknown value to the 2-state member of a packed union that also has a 4-state member keeps the `x`
   instead of converting it to 0 (IEEE 1800-2023 7.3.1).
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or

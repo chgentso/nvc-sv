@@ -4211,3 +4211,10 @@ resolution4     normal,2008
 portelem1       normal,2008
 record41        fail,gold,2008
 bigobj1         shell
+vlog_widesign1  shell
+vlog_condpacked1 shell
+vlog_condarray1 verilog,gold
+vlog_condarray2 shell
+vlog_condchain1 verilog,gold
+vlog_condconstr1 verilog
+vlog_condhandle1 verilog

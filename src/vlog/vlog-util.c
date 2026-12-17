@@ -2590,7 +2590,9 @@ vlog_node_t vlog_get_type(vlog_node_t v)
                               || vlog_kind(type) == V_STRUCT_DECL
                               || vlog_kind(type) == V_UNION_DECL
                               || (vlog_kind(type) == V_DATA_TYPE
-                                  && vlog_subkind(type) == DT_STRING)))
+                                  && (vlog_subkind(type) == DT_STRING
+                                      || vlog_subkind(type) == DT_DYNARRAY
+                                      || vlog_subkind(type) == DT_QUEUE))))
             return type;
          return NULL;
       }
