@@ -13174,33 +13174,39 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
                         || g->in_island_ff || g->operand_2s
                         || !vlog_number_has_z(num))));
 
-         if (vlog_kind(v) == V_NUMBER && issigned && width <= 64
+         // A signed literal is only sign extended if the expression it
+         // is part of is signed (11.8.1, 11.8.2): in an unsigned context
+         // it is built at its own width and zero extended
+         bool own_width = false;
+         if (vlog_kind(v) == V_NUMBER && issigned
              && !(vlog_flags(v) & VLOG_F_FILL) && !mir_is_null(context)
              && mir_is_vector_type(g->mu, context)
              && !mir_get_signed(g->mu, context)) {
-            // A signed literal is only sign extended if the expression
-            // it is part of is signed (11.8.1)
+            const bool has_xz = !want_vec2 && !number_is_defined(num);
+            mir_class_t class = mir_get_class(g->mu, context);
+            // An unsized x or z number is marked signed so that its x or
+            // z extends to the width of the expression (5.7.1)
+            if ((class == MIR_TYPE_VEC4
+                 && (!has_xz || !(vlog_flags(v) & VLOG_F_UNSIZED)))
+                || (!has_xz && class == MIR_TYPE_VEC2))
+               own_width = true;
+         }
+
+         if (own_width && width <= 64) {
             uint64_t a, b;
             number_word(num, 0, &a, &b);
             if (want_vec2) {
                a &= ~b;
                b = 0;
             }
-            mir_class_t class = mir_get_class(g->mu, context);
-            // An unsized x or z number is marked signed so that its x or
-            // z extends to the width of the expression (5.7.1)
-            if ((class == MIR_TYPE_VEC4
-                 && (b == 0 || !(vlog_flags(v) & VLOG_F_UNSIZED)))
-                || (b == 0 && class == MIR_TYPE_VEC2)) {
-               mir_type_t t_own = want_vec2
-                  ? mir_vec2_type(g->mu, width, true)
-                  : mir_vec4_type(g->mu, width, true);
-               mir_value_t vec = mir_const_vec(g->mu, t_own, a, b);
-               return vlog_widen_vector(g, vec, context);
-            }
+            mir_type_t t_own = want_vec2
+               ? mir_vec2_type(g->mu, width, true)
+               : mir_vec4_type(g->mu, width, true);
+            mir_value_t vec = mir_const_vec(g->mu, t_own, a, b);
+            return vlog_widen_vector(g, vec, context);
          }
 
-         if (!mir_is_null(context)) {
+         if (!mir_is_null(context) && !own_width) {
             mir_class_t class = mir_get_class(g->mu, context);
             if (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4)
                width = MAX(width, mir_get_size(g->mu, context));
