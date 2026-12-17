@@ -1015,21 +1015,44 @@ static bool path_ends_with(const char *path, const char *suffix)
    return plen == slen || path[plen - slen - 1] == '.';
 }
 
+static bool same_source_decl(vlog_node_t a, vlog_node_t b)
+{
+   // The same declaration in two bodies of one module, such as two
+   // specialisations with different parameters
+   return a == b || (vlog_kind(a) == vlog_kind(b)
+                     && vlog_ident(a) == vlog_ident(b)
+                     && loc_eq(vlog_loc(a), vlog_loc(b)));
+}
+
+typedef struct {
+   vlog_node_t decl;
+   vlog_node_t body;
+} href_twin_t;
+
 static void resolve_hrefs(svsim_plan_t *p)
 {
    // A hierarchical reference makes its target visible in the instances
    // whose path ends with the names of its prefix, or if none does (a
    // name relative to an enclosing module, an interface port) in every
-   // instance of the body which declares it
+   // instance of the body which declares it.  The reference is bound to
+   // the declaration in one body of the module only: a body shared by
+   // instances whose children are different specialisations names the
+   // child of one of them.  So the same declaration in every other body
+   // of the module is a target too.
 
    if (p->hrefs.count == 0)
       return;
 
-   hset_t *targets = hset_new(p->hrefs.count * 2);
-   for (int i = 0; i < p->hrefs.count; i++)
-      hset_insert(targets, p->hrefs.items[i].decl);
+   const int ntargets = p->hrefs.count;
+   hash_t *by_name = hash_new(ntargets * 2);   // Name -> first href + 1
+   int *next = xcalloc_array(ntargets, sizeof(int));
+   for (int i = 0; i < ntargets; i++) {
+      ident_t name = vlog_ident(p->hrefs.items[i].decl);
+      next[i] = (intptr_t)hash_get(by_name, name);
+      hash_put(by_name, name, (void *)(intptr_t)(i + 1));
+   }
 
-   hash_t *decl_body = hash_new(p->hrefs.count * 2);
+   A(href_twin_t) *twins = xcalloc_array(ntargets, sizeof(*twins));
    for (int i = 0; i < p->blocks.count; i++) {
       const plan_block_t *pb = p->blocks.items[i];
       if (hash_get(p->body_first, pb->body) != pb)
@@ -1038,35 +1061,51 @@ static void resolve_hrefs(svsim_plan_t *p)
       const int ndecls = vlog_decls(pb->body);
       for (int j = 0; j < ndecls; j++) {
          vlog_node_t d = vlog_decl(pb->body, j);
-         if (hset_contains(targets, d))
-            hash_put(decl_body, d, pb->body);
+         if (plan_decl(d) != d)
+            continue;
+
+         intptr_t k = (intptr_t)hash_get(by_name, vlog_ident(d));
+         for (; k != 0; k = next[k - 1]) {
+            if (same_source_decl(d, p->hrefs.items[k - 1].decl)) {
+               href_twin_t t = { d, pb->body };
+               APUSH(twins[k - 1], t);
+            }
+         }
       }
    }
 
-   for (int i = 0; i < p->hrefs.count; i++) {
+   for (int i = 0; i < ntargets; i++) {
       href_t *h = &(p->hrefs.items[i]);
-      vlog_node_t body = hash_get(decl_body, h->decl);
 
       int matched = 0;
-      if (body != NULL && h->suffix != NULL) {
-         for (plan_block_t *pb = hash_get(p->body_first, body);
-              pb != NULL; pb = pb->next_same_body) {
-            if (!path_ends_with(pb->path, h->suffix))
-               continue;
+      if (h->suffix != NULL) {
+         for (int j = 0; j < twins[i].count; j++) {
+            const href_twin_t *t = &(twins[i].items[j]);
+            for (plan_block_t *pb = hash_get(p->body_first, t->body);
+                 pb != NULL; pb = pb->next_same_body) {
+               if (!path_ends_with(pb->path, h->suffix))
+                  continue;
 
-            if (pb->marks == NULL)
-               pb->marks = hash_new(16);
-            mark_in(p, pb->marks, h->decl, h->level, h->kind, &(h->loc));
-            matched++;
+               if (pb->marks == NULL)
+                  pb->marks = hash_new(16);
+               mark_in(p, pb->marks, t->decl, h->level, h->kind, &(h->loc));
+               matched++;
+            }
          }
       }
 
-      if (matched == 0)
+      if (matched == 0) {
          mark(p, h->decl, h->level, h->kind, &(h->loc));
+         for (int j = 0; j < twins[i].count; j++)
+            mark(p, twins[i].items[j].decl, h->level, h->kind, &(h->loc));
+      }
+
+      ACLEAR(twins[i]);
    }
 
-   hash_free(decl_body);
-   hset_free(targets);
+   free(twins);
+   free(next);
+   hash_free(by_name);
 }
 
 static void resolve_hdl_paths(svsim_plan_t *p)
