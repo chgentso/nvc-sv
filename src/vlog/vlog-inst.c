@@ -1486,9 +1486,29 @@ static bool key_append_value(text_buf_t *tb, vlog_node_t v)
       return true;
    }
 
+   // A value wider than 64 bits such as a packed structure has all its
+   // bits in the key: vlog_get_const cannot give it as an integer
+   vlog_node_t num = v;
+   for (;;) {
+      if (vlog_kind(num) == V_REF && vlog_has_ref(num))
+         num = vlog_ref(num);
+      else if ((vlog_kind(num) == V_LOCALPARAM
+                || vlog_kind(num) == V_PARAM_DECL) && vlog_has_value(num))
+         num = vlog_value(num);
+      else
+         break;
+   }
+
+   if (vlog_kind(num) == V_NUMBER && number_width(vlog_number(num)) > 64) {
+      number_print(vlog_number(num), tb);
+      return true;
+   }
+
    int64_t value;
    if (!vlog_get_const(v, &value))
       return false;
+   else if (value == INT64_MAX || value == INT64_MIN)
+      return false;   // May be a wider value which saturated
 
    tb_printf(tb, "%"PRIi64, value);
    return true;
