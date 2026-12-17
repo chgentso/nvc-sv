@@ -23028,61 +23028,162 @@ static void vlog_assoc_clear(vlog_gen_t *g, mir_value_t slot, mir_type_t type)
    mir_build_store(g->mu, slot, vlog_assoc_wrap(g, data, zero, has));
 }
 
+static mir_value_t vlog_assoc_capacity(vlog_gen_t *g, mir_value_t arr)
+{
+   // An array grown by appending keeps the number of entries allocated,
+   // including the default value, as the negated left bound.  Every other
+   // array has a left bound of zero or one less than its length, which
+   // gives a capacity too small to hold another entry.
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   return mir_build_neg(g->mu, t_offset, mir_build_uarray_left(g->mu, arr, 0));
+}
+
+static mir_value_t vlog_assoc_wrap_cap(vlog_gen_t *g, mir_value_t data,
+                                       mir_value_t count, mir_value_t has,
+                                       mir_value_t cap)
+{
+   // Like vlog_assoc_wrap but records the capacity of the allocation when
+   // it is not zero
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_bool = mir_bool_type(g->mu);
+
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+   mir_value_t last = mir_build_sub(g->mu, t_offset, count, one);
+
+   mir_value_t plain = mir_build_select(g->mu, t_offset, has, last, zero);
+   mir_value_t left = mir_build_select(
+      g->mu, t_offset, mir_build_cmp(g->mu, MIR_CMP_GT, cap, zero),
+      mir_build_neg(g->mu, t_offset, cap), plain);
+   mir_value_t right = mir_build_select(
+      g->mu, t_offset, has, mir_build_sub(g->mu, t_offset, left, last),
+      mir_build_add(g->mu, t_offset, left, last));
+   mir_value_t dir = mir_build_select(g->mu, t_bool, has,
+                                      mir_const(g->mu, t_bool, RANGE_DOWNTO),
+                                      mir_const(g->mu, t_bool, RANGE_TO));
+
+   mir_dim_t dims[1] = { { left, right, dir } };
+   return mir_build_wrap(g->mu, data, dims, 1);
+}
+
 static mir_value_t vlog_assoc_insert(vlog_gen_t *g, mir_value_t slot,
                                      const type_info_t *vti, mir_value_t pos,
                                      mir_value_t key)
 {
-   // Insert a new entry with the default value before position pos
+   // Insert a new entry with the default value before position pos.  A
+   // key above every other key is appended in place when the allocation
+   // has room, and an array which must grow for one is allocated with
+   // spare room, so loading keys in ascending order takes amortised
+   // constant time.  Any other insertion copies the array: an iteration
+   // with foreach holds the old array and must not see its entries move.
 
    mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
    mir_value_t one = mir_const(g->mu, t_offset, 1);
+
+   mir_value_t posvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                    ident_uniq("ipos"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, posvar, pos);
 
    mir_value_t arr = mir_build_load(g->mu, slot);
    mir_value_t len = mir_build_uarray_len(g->mu, arr, 0);
    mir_value_t src = mir_build_unwrap(g->mu, arr);
 
    mir_type_t t_pair = mir_get_elem(g->mu, mir_get_type(g->mu, arr));
+   mir_type_t t_ptr = mir_get_type(g->mu, src);
 
    mir_value_t has = vlog_assoc_has_default(g, arr);
+   mir_value_t extra = vlog_assoc_extra(g, has);
    mir_value_t newlen = mir_build_add(g->mu, t_offset, len, one);
-   mir_value_t data = vlog_alloc_array(
-      g, t_pair, mir_build_add(g->mu, t_offset, newlen,
-                               vlog_assoc_extra(g, has)));
+   mir_value_t total = mir_build_add(g->mu, t_offset, newlen, extra);
+   mir_value_t append = mir_build_cmp(g->mu, MIR_CMP_EQ, pos, len);
 
-   mir_value_t after = mir_build_add(g->mu, t_offset, pos, one);
-   mir_value_t rest = mir_build_sub(g->mu, t_offset, len, pos);
+   mir_value_t datavar = mir_add_var(g->mu, t_ptr, MIR_NULL_STAMP,
+                                     ident_uniq("idata"), MIR_VAR_TEMP);
+   mir_value_t capvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                    ident_uniq("icap"), MIR_VAR_TEMP);
 
-   mir_build_copy(g->mu, data, src, pos);
-   mir_build_copy(g->mu, mir_build_array_ref(g->mu, data, after),
-                  mir_build_array_ref(g->mu, src, pos), rest);
+   mir_value_t cap = vlog_assoc_capacity(g, arr);
+   mir_value_t fits = mir_build_and(
+      g->mu, append, mir_build_cmp(g->mu, MIR_CMP_GEQ, cap, total));
 
-   mir_value_t entry = mir_build_array_ref(g->mu, data, pos);
+   mir_block_t inplace_bb = mir_add_block(g->mu);
+   mir_block_t alloc_bb = mir_add_block(g->mu);
+   mir_block_t join_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, fits, inplace_bb, alloc_bb);
+
+   mir_set_cursor(g->mu, inplace_bb, MIR_APPEND);
+   {
+      // Move the default value up one place
+      mir_build_copy(g->mu, mir_build_array_ref(g->mu, src, newlen),
+                     mir_build_array_ref(g->mu, src, len), extra);
+      mir_build_store(g->mu, datavar, src);
+      mir_build_store(g->mu, capvar, cap);
+      mir_build_jump(g->mu, join_bb);
+   }
+
+   mir_set_cursor(g->mu, alloc_bb, MIR_APPEND);
+   {
+      // Half as much again when appending, at least eight entries
+      mir_value_t grown = mir_build_add(
+         g->mu, t_offset, total,
+         mir_build_add(g->mu, t_offset,
+                       mir_build_div(g->mu, t_offset, total,
+                                     mir_const(g->mu, t_offset, 2)),
+                       mir_const(g->mu, t_offset, 8)));
+      mir_value_t newcap = mir_build_select(g->mu, t_offset, append,
+                                            grown, zero);
+      mir_value_t count = mir_build_select(g->mu, t_offset, append,
+                                           grown, total);
+      mir_value_t data = vlog_alloc_array(g, t_pair, count);
+
+      mir_value_t p = mir_build_load(g->mu, posvar);
+      mir_value_t after = mir_build_add(g->mu, t_offset, p, one);
+      mir_value_t rest = mir_build_sub(g->mu, t_offset, len, p);
+
+      mir_build_copy(g->mu, data, src, p);
+      mir_build_copy(g->mu, mir_build_array_ref(g->mu, data, after),
+                     mir_build_array_ref(g->mu, src, p), rest);
+      mir_build_copy(g->mu, mir_build_array_ref(g->mu, data, newlen),
+                     mir_build_array_ref(g->mu, src, len), extra);
+
+      mir_build_store(g->mu, datavar, data);
+      mir_build_store(g->mu, capvar, newcap);
+      mir_build_jump(g->mu, join_bb);
+   }
+
+   mir_set_cursor(g->mu, join_bb, MIR_APPEND);
+
+   mir_value_t data = mir_build_load(g->mu, datavar);
+   mir_value_t entry = mir_build_array_ref(g->mu, data,
+                                           mir_build_load(g->mu, posvar));
    mir_build_store(g->mu, mir_build_record_ref(g->mu, entry, 0), key);
    mir_value_t vptr = mir_build_record_ref(g->mu, entry, 1);
 
-   // A new entry starts with the default value of the array
+   // A new entry starts with the default value of the array, which is
+   // now after the last entry
    mir_value_t hdr = mir_build_record_ref(
-      g->mu, mir_build_array_ref(g->mu, src, len), 1);
+      g->mu, mir_build_array_ref(g->mu, data, newlen), 1);
    mir_value_t init = mir_add_var(g->mu, vti->type, vti->stamp,
                                   ident_uniq("init"), MIR_VAR_TEMP);
    mir_build_store(g->mu, init, vlog_lower_default_value(g, vti));
 
    mir_block_t def_bb = mir_add_block(g->mu);
-   mir_block_t join_bb = mir_add_block(g->mu);
-   mir_build_cond(g->mu, has, def_bb, join_bb);
+   mir_block_t done_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, has, def_bb, done_bb);
 
    mir_set_cursor(g->mu, def_bb, MIR_APPEND);
    mir_build_store(g->mu, init, mir_build_load(g->mu, hdr));
-   mir_build_jump(g->mu, join_bb);
+   mir_build_jump(g->mu, done_bb);
 
-   mir_set_cursor(g->mu, join_bb, MIR_APPEND);
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
    mir_build_store(g->mu, vptr, mir_build_load(g->mu, init));
 
-   mir_build_copy(g->mu, mir_build_array_ref(g->mu, data, newlen),
-                  mir_build_array_ref(g->mu, src, len),
-                  vlog_assoc_extra(g, has));
-
-   mir_build_store(g->mu, slot, vlog_assoc_wrap(g, data, newlen, has));
+   mir_build_store(g->mu, slot,
+                   vlog_assoc_wrap_cap(g, data, newlen, has,
+                                       mir_build_load(g->mu, capvar)));
    return vptr;
 }
 
