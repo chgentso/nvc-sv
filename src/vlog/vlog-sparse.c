@@ -20,6 +20,7 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "lib.h"
 #include "option.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
@@ -53,7 +54,9 @@ struct _vlog_sparse_plan {
    A(tree_t)           blocks;     // Elaborated Verilog T_BLOCKs (for V_PORT_MAP)
    hset_t             *seen_bodies;
    hset_t             *seen_pkgs;
+   hset_t             *seen_ext;
    hset_t             *port_vars;
+   vlog_node_t         cur_ctor;
    uint64_t            threshold;
 };
 
@@ -192,6 +195,10 @@ static bool is_virtual_iface_expr(vlog_node_t v, ident_t *iface_name)
    if (v == NULL)
       return false;
 
+   if (vlog_kind(v) == V_MEMBER_REF && vlog_has_ref(v)
+       && vlog_kind(vlog_ref(v)) == V_MODPORT)
+      return is_virtual_iface_expr(vlog_value(v), iface_name);
+
    vlog_node_t t = unwrap_type(vlog_get_type(v));
    if (t != NULL && vlog_kind(t) == V_DATA_TYPE
        && vlog_subkind(t) == DT_VIRTUAL) {
@@ -226,8 +233,8 @@ static bool iface_name_matches(vlog_node_t body, ident_t iface_name)
    if (bid == iface_name)
       return true;
 
-   const char *bshort = istr(ident_rfrom(bid, '.'));
-   const char *ishort = istr(ident_rfrom(iface_name, '.'));
+   const char *bshort = istr(ident_until(ident_rfrom(bid, '.'), '#'));
+   const char *ishort = istr(ident_until(ident_rfrom(iface_name, '.'), '#'));
    return strcasecmp(bshort, ishort) == 0;
 }
 
@@ -406,13 +413,29 @@ static void collect_blocks(vlog_sparse_plan_t *p, tree_t b)
 
 static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx);
 
+static vlog_node_t find_class_ctor(vlog_node_t cls)
+{
+   for (vlog_node_t c = cls; c != NULL && vlog_kind(c) == V_CLASS_DECL; ) {
+      const int ndecls = vlog_decls(c);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(c, i);
+         if (vlog_kind(d) == V_CONSTRUCTOR)
+            return d;
+      }
+      c = vlog_has_ref(c) ? vlog_ref(c) : NULL;
+   }
+   return NULL;
+}
+
 static void walk_call_args(vlog_sparse_plan_t *p, vlog_node_t call,
                            vlog_node_t subr, use_ctx_t ctx)
 {
    const int nparams = vlog_params(call);
-   const bool has_ports = subr != NULL
-      && (vlog_kind(subr) == V_FUNC_DECL || vlog_kind(subr) == V_TASK_DECL);
-   const int nports = has_ports ? vlog_ports(subr) : 0;
+   const vlog_kind_t sk = subr != NULL ? vlog_kind(subr) : V_LAST_NODE_KIND;
+   const bool is_ctor = sk == V_CONSTRUCTOR;
+   const bool has_ports = is_ctor || sk == V_FUNC_DECL || sk == V_TASK_DECL;
+   const int nports = !has_ports ? 0
+      : (is_ctor ? vlog_params(subr) : vlog_ports(subr));
 
    for (int i = 0; i < nparams; i++) {
       vlog_node_t arg = vlog_param(call, i);
@@ -423,7 +446,7 @@ static void walk_call_args(vlog_sparse_plan_t *p, vlog_node_t call,
          expr = vlog_has_value(arg) ? vlog_value(arg) : NULL;
          if (has_ports) {
             for (int j = 0; j < nports; j++) {
-               vlog_node_t fp = vlog_port(subr, j);
+               vlog_node_t fp = is_ctor ? vlog_param(subr, j) : vlog_port(subr, j);
                if (vlog_ident(fp) == vlog_ident(arg)) {
                   formal = fp;
                   break;
@@ -432,7 +455,7 @@ static void walk_call_args(vlog_sparse_plan_t *p, vlog_node_t call,
          }
       }
       else if (has_ports && i < nports)
-         formal = vlog_port(subr, i);
+         formal = is_ctor ? vlog_param(subr, i) : vlog_port(subr, i);
 
       if (expr == NULL)
          continue;
@@ -457,6 +480,96 @@ static void walk_call_args(vlog_sparse_plan_t *p, vlog_node_t call,
    }
 }
 
+static void walk_class_new(vlog_sparse_plan_t *p, vlog_node_t v,
+                           vlog_node_t fallback_type, use_ctx_t ctx)
+{
+   if (vlog_has_value(v))
+      walk_node(p, vlog_value(v), ctx);
+
+   vlog_node_t cls = vlog_has_type(v) ? unwrap_type(vlog_type(v)) : NULL;
+   if (cls == NULL && fallback_type != NULL)
+      cls = unwrap_type(fallback_type);
+
+   if (cls != NULL && vlog_kind(cls) == V_CLASS_DECL) {
+      walk_node(p, cls, CTX_PROC);
+      walk_call_args(p, v, find_class_ctor(cls), ctx);
+   }
+   else if (cls != NULL) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++)
+         walk_node(p, vlog_param(v, i), ctx);
+   }
+   else {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++)
+         walk_node(p, vlog_param(v, i), CTX_OUT_ARG);
+   }
+}
+
+static void walk_package(vlog_sparse_plan_t *p, vlog_node_t pkg);
+
+static void walk_scope_by_name(vlog_sparse_plan_t *p, ident_t name)
+{
+   if (name == NULL || hset_contains(p->seen_ext, name))
+      return;
+   hset_insert(p->seen_ext, name);
+
+   for (ident_t prefix = name; prefix != NULL; ) {
+      lib_t lib = lib_find(ident_until(prefix, '.'));
+      if (lib != NULL) {
+         object_t *obj = lib_get_generic(lib, prefix, NULL);
+         vlog_node_t scope = obj != NULL ? vlog_from_object(obj) : NULL;
+         if (scope != NULL && (vlog_kind(scope) == V_PACKAGE
+                               || vlog_kind(scope) == V_NAMESPACE)) {
+            walk_package(p, scope);
+            return;
+         }
+      }
+
+      ident_t next = ident_runtil(prefix, '.');
+      if (next == prefix)
+         break;
+      prefix = next;
+   }
+}
+
+static void walk_type(vlog_sparse_plan_t *p, vlog_node_t t)
+{
+   if (t == NULL || hset_contains(p->seen_ext, t))
+      return;
+
+   switch (vlog_kind(t)) {
+   case V_TYPE_DECL:
+      hset_insert(p->seen_ext, t);
+      if (vlog_has_ident2(t))
+         walk_scope_by_name(p, vlog_ident2(t));
+      if (vlog_has_type(t))
+         walk_type(p, vlog_type(t));
+      break;
+   case V_CLASS_DECL:
+      walk_node(p, t, CTX_PROC);
+      break;
+   case V_DATA_TYPE:
+      hset_insert(p->seen_ext, t);
+      if (vlog_has_type(t))
+         walk_type(p, vlog_type(t));
+      if (vlog_has_ref(t) && vlog_kind(vlog_ref(t)) == V_CLASS_DECL)
+         walk_node(p, vlog_ref(t), CTX_PROC);
+      break;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      hset_insert(p->seen_ext, t);
+      {
+         const int ndecls = vlog_decls(t);
+         for (int i = 0; i < ndecls; i++)
+            walk_node(p, vlog_decl(t, i), CTX_PROC);
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 static void walk_package(vlog_sparse_plan_t *p, vlog_node_t pkg)
 {
    if (pkg == NULL || hset_contains(p->seen_pkgs, pkg))
@@ -476,6 +589,9 @@ static void walk_package(vlog_sparse_plan_t *p, vlog_node_t pkg)
       case V_CLASS_DECL:
       case V_VAR_DECL:
          walk_node(p, d, CTX_PROC);
+         break;
+      case V_TYPE_DECL:
+         walk_type(p, d);
          break;
       default:
          break;
@@ -501,7 +617,6 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
    case V_STRENGTH:
    case V_ATTR_INST:
    case V_DATA_TYPE:
-   case V_TYPE_DECL:
    case V_ENUM_DECL:
    case V_ENUM_NAME:
    case V_STRUCT_DECL:
@@ -524,6 +639,10 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
    case V_GEN_BLOCK:
       break;
 
+   case V_TYPE_DECL:
+      walk_type(p, v);
+      break;
+
    case V_IMPORT_DECL:
       if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_PACKAGE)
          walk_package(p, vlog_ref(v));
@@ -531,7 +650,13 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
 
    case V_REF:
       if (vlog_has_ref(v)) {
-         sparse_cand_t *cand = find_cand(p, vlog_ref(v));
+         vlog_node_t d = vlog_ref(v);
+         if (vlog_kind(d) == V_CLASS_DECL)
+            walk_node(p, d, CTX_PROC);
+         else if (vlog_kind(d) == V_VAR_DECL && vlog_has_ident2(d))
+            walk_scope_by_name(p, vlog_ident2(d));
+
+         sparse_cand_t *cand = find_cand(p, d);
          if (cand != NULL) {
             switch (ctx) {
             case CTX_QUERY:
@@ -780,7 +905,13 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
 
    case V_USER_FCALL:
    case V_USER_TCALL:
-      walk_call_args(p, v, vlog_has_ref(v) ? vlog_ref(v) : NULL, ctx);
+      {
+         vlog_node_t subr = vlog_has_ref(v) ? vlog_ref(v) : NULL;
+         walk_call_args(p, v, subr, ctx);
+         if (subr != NULL && (vlog_kind(subr) == V_FUNC_DECL
+                              || vlog_kind(subr) == V_TASK_DECL))
+            walk_node(p, subr, CTX_PROC);
+      }
       break;
 
    case V_METHOD_CALL:
@@ -801,6 +932,9 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
              && vlog_has_ref(v))
             subr = vlog_ref(v);
          walk_call_args(p, v, subr, ctx);
+         if (subr != NULL && (vlog_kind(subr) == V_FUNC_DECL
+                              || vlog_kind(subr) == V_TASK_DECL))
+            walk_node(p, subr, CTX_PROC);
 
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
@@ -912,7 +1046,12 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
          else
             walk_node(p, target, ctx);
 
-         walk_node(p, vlog_value(v), ctx);
+         vlog_node_t rhs = vlog_value(v);
+         if (vlog_kind(rhs) == V_CLASS_NEW)
+            walk_class_new(p, rhs, vlog_get_type(target), ctx);
+         else
+            walk_node(p, rhs, ctx);
+
          if (vlog_kind(v) != V_OP_ASSIGN && vlog_has_delay(v))
             walk_node(p, vlog_delay(v), CTX_PROC);
       }
@@ -1147,6 +1286,13 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
 
    case V_TASK_DECL:
    case V_FUNC_DECL:
+      if (hset_contains(p->seen_ext, v))
+         break;
+      hset_insert(p->seen_ext, v);
+      if (vlog_has_ident2(v))
+         walk_scope_by_name(p, vlog_ident2(v));
+      if (vlog_kind(v) == V_FUNC_DECL && vlog_has_type(v))
+         walk_type(p, vlog_type(v));
       {
          const int nports = vlog_ports(v);
          for (int i = 0; i < nports; i++)
@@ -1162,6 +1308,8 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
 
    case V_CONSTRUCTOR:
       {
+         vlog_node_t prev_ctor = p->cur_ctor;
+         p->cur_ctor = v;
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
             walk_node(p, vlog_param(v, i), CTX_PROC);
@@ -1171,10 +1319,22 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
             walk_node(p, vlog_stmt(v, i), CTX_PROC);
+         p->cur_ctor = prev_ctor;
       }
       break;
 
    case V_CLASS_DECL:
+      if (hset_contains(p->seen_ext, v))
+         break;
+      hset_insert(p->seen_ext, v);
+      if (vlog_has_ident2(v))
+         walk_scope_by_name(p, vlog_ident2(v));
+      if (vlog_has_ref(v)) {
+         vlog_node_t base = vlog_ref(v);
+         walk_node(p, base, CTX_PROC);
+         if (vlog_params(v) > 0 && vlog_kind(base) == V_CLASS_DECL)
+            walk_call_args(p, v, find_class_ctor(base), CTX_PROC);
+      }
       {
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++)
@@ -1185,6 +1345,18 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
    case V_VAR_DECL:
    case V_LOCAL_DECL:
    case V_TF_PORT_DECL:
+      if (vlog_has_type(v))
+         walk_type(p, vlog_type(v));
+      if (vlog_has_value(v)) {
+         vlog_node_t val = vlog_value(v);
+         if (vlog_kind(val) == V_CLASS_NEW)
+            walk_class_new(p, val, vlog_has_type(v) ? vlog_type(v) : NULL,
+                           CTX_PROC);
+         else
+            walk_node(p, val, CTX_PROC);
+      }
+      break;
+
    case V_PARAM_DECL:
    case V_LOCALPARAM:
    case V_PARAM_ASSIGN:
@@ -1314,7 +1486,6 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
    case V_CONCAT:
    case V_INSIDE:
    case V_DIST:
-   case V_CLASS_NEW:
       if (vlog_has_value(v))
          walk_node(p, vlog_value(v), ctx);
       {
@@ -1324,12 +1495,33 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
       }
       break;
 
+   case V_CLASS_NEW:
+      walk_class_new(p, v, NULL, ctx);
+      break;
+
    case V_PATTERN_EXPR:
-   case V_SUPER_CALL:
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
             walk_node(p, vlog_param(v, i), ctx);
+      }
+      break;
+
+   case V_SUPER_CALL:
+      {
+         vlog_node_t base_ctor = NULL;
+         if (p->cur_ctor != NULL && vlog_has_ref(p->cur_ctor)) {
+            vlog_node_t cls = vlog_ref(p->cur_ctor);
+            if (vlog_kind(cls) == V_CLASS_DECL && vlog_has_ref(cls))
+               base_ctor = find_class_ctor(vlog_ref(cls));
+         }
+         if (base_ctor != NULL)
+            walk_call_args(p, v, base_ctor, ctx);
+         else {
+            const int nparams = vlog_params(v);
+            for (int i = 0; i < nparams; i++)
+               walk_node(p, vlog_param(v, i), CTX_OUT_ARG);
+         }
       }
       break;
 
@@ -1350,6 +1542,8 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
       break;
 
    case V_CAST:
+      if (vlog_has_type(v))
+         walk_type(p, vlog_type(v));
       if (vlog_has_value(v))
          walk_node(p, vlog_value(v), ctx);
       if (vlog_has_left(v))
@@ -1408,6 +1602,7 @@ vlog_sparse_plan_t *vlog_sparse_plan_build(tree_t top)
    p->cands       = hash_new(64);
    p->seen_bodies = hset_new(64);
    p->seen_pkgs   = hset_new(16);
+   p->seen_ext    = hset_new(64);
    p->port_vars   = hset_new(64);
 
    // Threshold 0 disables sparse arrays completely (today's behaviour)
@@ -1487,6 +1682,7 @@ void vlog_sparse_plan_free(vlog_sparse_plan_t *p)
    hash_free(p->cands);
    hset_free(p->seen_bodies);
    hset_free(p->seen_pkgs);
+   hset_free(p->seen_ext);
    hset_free(p->port_vars);
    free(p);
 }
