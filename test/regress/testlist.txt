@@ -4204,3 +4204,4 @@ svdefaultarg2   verilog
 vlog_ifkey1     verilog
 resolution3     normal,2008
 resolution4     normal,2008
+portelem1       normal,2008

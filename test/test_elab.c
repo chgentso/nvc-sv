@@ -2676,6 +2676,26 @@ START_TEST(test_vlogparam1)
 }
 END_TEST
 
+START_TEST(test_partial1)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/elab/partial1.vhd");
+
+   const error_t expect[] = {
+      { 17, "sorry, individual association of a subelement of an array "
+        "element of port M whose subtype is not fully constrained is not "
+        "supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   (void)run_elab();
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_elab_tests(void)
 {
    Suite *s = suite_create("elab");
@@ -2790,6 +2810,7 @@ Suite *get_elab_tests(void)
    tcase_add_test(tc, test_mixed2);
    tcase_add_test(tc, test_mixed3);
    tcase_add_test(tc, test_vlogshim1);
+   tcase_add_test(tc, test_partial1);
    tcase_add_test(tc, test_shimentity);
    tcase_add_test(tc, test_clone2);
    tcase_add_test(tc, test_issue1333);

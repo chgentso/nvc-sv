@@ -14045,12 +14045,34 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
             return bounds_reg;
       }
 
-      switch (tree_kind(name)) {
+      // The constraint of the port comes from the selection applied
+      // directly to it: a deeper name such as X(I).F only adds the
+      // index I when the element subtype is fully constrained
+      tree_t outer = name;
+      for (;;) {
+         const tree_kind_t kind = tree_kind(outer);
+         if (kind != T_ARRAY_REF && kind != T_ARRAY_SLICE
+             && kind != T_RECORD_REF)
+            break;
+
+         tree_t prefix = tree_value(outer);
+         if (tree_kind(prefix) == T_REF)
+            break;
+
+         outer = prefix;
+      }
+
+      // Checked by elab_check_partial_formal
+      assert(outer == name
+             || !type_is_unconstrained(tree_kind(outer) == T_RECORD_REF
+                                       ? tree_type(tree_ref(outer)) : elem));
+
+      switch (tree_kind(outer)) {
       case T_ARRAY_REF:
          {
             // The name is of the form X(I) so use this to derive
             // the bounds of a single-element array
-            tree_t index = tree_value(tree_param(name, 0));
+            tree_t index = tree_value(tree_param(outer, 0));
 
             if (left_reg == VCODE_INVALID_REG)
                left_reg = right_reg = lower_rvalue(lu, index);
@@ -14065,9 +14087,18 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
                right_reg = emit_select(above_reg, value_reg, right_reg);
             }
 
-            if (nested_array && elem_reg == VCODE_INVALID_REG)
+            if (elem_reg != VCODE_INVALID_REG)
+               ;
+            else if (outer != name) {
+               // The element subtype is fully constrained
+               if (nested_array)
+                  elem_reg = lower_get_type_bounds(lu, elem);
+               else
+                  elem_reg = emit_null(vtype_pointer(lower_type(elem)));
+            }
+            else if (nested_array)
                elem_reg = lower_coerce_arrays(lu, value_type, elem, bounds_reg);
-            else if (elem_reg == VCODE_INVALID_REG)
+            else
                elem_reg = bounds_reg;
          }
          break;
@@ -14077,7 +14108,7 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
             assert(left_reg == VCODE_INVALID_REG);
             assert(right_reg == VCODE_INVALID_REG);
 
-            tree_t r = tree_range(name, 0);
+            tree_t r = tree_range(outer, 0);
             left_reg = lower_range_left(lu, r);
             right_reg = lower_range_right(lu, r);
             dir_reg = lower_range_dir(lu, r);
@@ -14088,12 +14119,15 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
 
       case T_RECORD_REF:
          {
-            tree_t f = tree_ref(name);
+            tree_t f = tree_ref(outer);
             assert(tree_kind(f) == T_FIELD_DECL);
 
             type_t ftype = tree_type(f);
             if (!type_is_unconstrained(ftype))
                continue;
+
+            assert(outer == name);
+            assert(rptr_reg != VCODE_INVALID_REG);
 
             vcode_reg_t field_reg = emit_record_ref(rptr_reg, tree_pos(f));
 
