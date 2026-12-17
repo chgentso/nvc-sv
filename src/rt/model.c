@@ -13353,6 +13353,7 @@ struct _sv_task {
    bool             done;
    unsigned         handle;        // Identifier given out by process::self
    void            *wait_event;    // Event or queue it is blocked on
+   int64_t         *wait_count;    // Blocked getters of a mailbox it is in
    bool             killed;
    int64_t          disabled;      // Label of block disabled by a child
    uint32_t         runs;          // Times resumed since it was created
@@ -13666,6 +13667,25 @@ void x_sv_queue_wait(void *event)
 void x_sv_event_wait(void *event)
 {
    x_sv_queue_wait(event);
+}
+
+void x_sv_mailbox_wait(void *event, int64_t *count)
+{
+   // A get of a mailbox counts itself among the waiting getters, which a
+   // message put meanwhile is kept for, until it takes a message: if the
+   // process is killed before that the count must be given back
+
+   x_sv_queue_wait(event);
+
+   rt_proc_t *proc = get_active_proc();
+   sv_task_for(proc)->wait_count = count;
+}
+
+void x_sv_mailbox_resumed(void)
+{
+   rt_proc_t *proc = get_active_proc();
+   if (proc != NULL && proc->task != NULL)
+      proc->task->wait_count = NULL;
 }
 
 static int sv_programs = 0;   // Program initial blocks that have started
@@ -16127,6 +16147,11 @@ static void sv_task_kill(rt_model_t *m, sv_task_t *t)
    if (t->wait_event != NULL) {
       sv_event_forget(t->proc, t->wait_event);
       t->wait_event = NULL;
+   }
+
+   if (t->wait_count != NULL) {
+      (*t->wait_count)--;   // No longer waiting for a message
+      t->wait_count = NULL;
    }
 
    while (t->nregs > 0) {

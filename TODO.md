@@ -13,6 +13,9 @@ with a small example.
 - The conditional operator with an x or z condition on multi-dimensional unpacked arrays of strings, or arrays of
   unpacked structures, chooses the second operand instead of combining the elements (IEEE 1800-2017 11.4.11);
   one-dimensional arrays and arrays of integral or real elements are combined.
+- A process killed (`disable fork`, `kill()`) while it waits in `get` of a semaphore keeps its place in the queue of
+  waiting requests, so later requests of that semaphore wait for ever even when keys are put back.  A killed `get` of a
+  mailbox gives its place back.
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or
   package that follows the class at compilation-unit scope: the class is stored when that description begins, so a later
   definition is rejected with a sorry.

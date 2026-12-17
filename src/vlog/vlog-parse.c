@@ -6403,6 +6403,28 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
             diag_hint(d, vlog_loc(func), "declared here");
             diag_emit(d);
          }
+         else {
+            // Calls the implementation in that class on this object, not
+            // the override in the class of the object, the same as a
+            // call through super
+            vlog_node_t this = vlog_new(V_THIS);
+            vlog_set_flags(this, VLOG_F_STATIC);
+            vlog_set_type(this, scope);
+            vlog_set_loc(this, vlog_loc(v));
+
+            vlog_node_t m = vlog_new(V_METHOD_CALL);
+            vlog_set_value(m, this);
+            vlog_set_ident(m, vlog_ident(v));
+            vlog_set_ref(m, func);
+            vlog_set_subkind(m, V_METHOD_CLASS);
+            vlog_set_loc(m, vlog_loc(v));
+
+            const int nparams = vlog_params(v);
+            for (int i = 0; i < nparams; i++)
+               vlog_add_param(m, vlog_param(v, i));
+
+            return m;
+         }
       }
    }
 

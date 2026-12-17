@@ -359,16 +359,18 @@ static bool node_list_contains(const node_list_t *list, vlog_node_t v)
 static bool is_deferred_prefix(vlog_scope_t *s, vlog_node_t prefix)
 {
    // The prefix is a call of a function not yet declared or a method
-   // call on the result of one, as in f().next().name()
+   // call on the result of one, as in f().next().name().  Any other
+   // prefix without a type, such as this outside a class, was an error.
 
-   if (vlog_has_ref(prefix))
+   switch (vlog_kind(prefix)) {
+   case V_USER_FCALL:
+      return !vlog_has_ref(prefix);
+   case V_METHOD_CALL:
+      return !vlog_has_ref(prefix)
+         && node_list_contains(&(s->deferred_methods), prefix);
+   default:
       return false;
-   else if (vlog_kind(prefix) == V_USER_FCALL)
-      return true;
-   else if (vlog_kind(prefix) == V_METHOD_CALL)
-      return node_list_contains(&(s->deferred_methods), prefix);
-   else
-      return false;
+   }
 }
 
 static void resolve_deferred_methods(vlog_symtab_t *st)
