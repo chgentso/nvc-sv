@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: writing a new key above every existing key of an associative array appends it in place; loading a program byte by byte into a memory model (`logic [7:0] mem[logic [31:0]]`) took time quadratic in its size (200,000 entries 21 s, now 0.02 s).
 - SystemVerilog: a parameter of a dynamic array or queue type whose value is an unpacked array concatenation (`parameter bit [11:0] P[] = {12'h0, 12'h4};`) holds those elements; reading an element or using the parameter as the set of `inside` crashed ("cannot convert value kind 0 to address") or gave wrong results.
 - SystemVerilog: an unbased unsized literal such as `'1` connected to an input net port of an instance that the fast engine runs sets every bit of the port; it was extended with zeros (`8'b00000001`).
 - SystemVerilog: in RTL islands and the fast engine, a select with a genvar index of a parameter with several packed dimensions in a loop generate block (`q[P[k]]` with `parameter logic [3:0][1:0] P`) picks the element of the parameter instead of one bit of it, and a genvar-indexed bit of a parameter counts from the declared range of the parameter; the generate blocks computed wrong values.
