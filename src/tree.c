@@ -495,6 +495,7 @@ static tree_kind_t expr_kinds[] = {
    T_TYPE_CONV, T_OPEN,          T_RECORD_REF, T_ALL,
    T_NEW,       T_PROT_FCALL,    T_CONV_FUNC,  T_TYPE_REF,
    T_BOX,       T_EXTERNAL_NAME, T_PROT_REF,   T_STRING,
+   T_COND_VALUE,
 };
 
 static tree_kind_t decl_kinds[] = {

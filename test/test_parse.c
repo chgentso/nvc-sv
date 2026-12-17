@@ -7892,6 +7892,122 @@ START_TEST(test_universal)
 }
 END_TEST
 
+START_TEST(test_badsyn)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/parse/badsyn.vhd");
+
+   const error_t expect[] = {
+      {  7, "invalid procedure call" },
+      {  8, "unexpected : while parsing external pathname, expecting one of "
+         "., ^, identifier or @" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_recover)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/parse/recover.vhd");
+
+   const error_t expect[] = {
+      {   5, "library MISSING_LIB not found" },
+      {  12, "block statement must have a label" },
+      {  14, "found at least 2 positional actuals" },
+      {  28, "port X in component COMP has no corresponding port" },
+      {  30, "component instantiation statement must have a label" },
+      {  28, "instance U1 not found" },
+      {  41, "design unit NOTHING not found in library WORK" },
+      {  50, "design unit MISSING5 not found in library WORK" },
+      {  56, "ambiguous use of enumeration literal '0'" },
+      {  69, "unexpected : while parsing component specification" },
+      {  74, "object S has no attribute FOO" },
+      {  99, "no visible subprogram F matches signature [T return NATURAL]" },
+      { 111, "unexpected : while parsing PSL property declaration" },
+      { 111, "sorry, unclocked properties are not supported" },
+      { 125, "design unit NONE not found in library WORK" },
+      { 127, "package G9 cannot be instantiated until its body" },
+      { 122, "missing package body for nested package G9" },
+      { 136, "unexpected : while parsing designator" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH, T_ENTITY, T_ARCH, T_ENTITY, T_ARCH,
+                   T_ARCH, T_ENTITY, T_ARCH, T_PACKAGE, T_PACK_BODY,
+                   T_ENTITY, T_ARCH, T_ENTITY, T_ARCH, T_ENTITY, T_ARCH,
+                   T_ENTITY);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_pslbracket)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/parse/pslbracket.vhd");
+
+   const error_t expect[] = {
+      {  8, "unexpected [ while parsing PSL Repeated SERE" },
+      {  9, "unexpected [ while parsing PSL Repeated SERE" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_bigexp)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/parse/bigexp.vhd");
+
+   const error_t expect[] = {
+      {  6, "value 2#1#e992147483647 is outside implementation defined "
+         "range of universal_integer" },
+      {  7, "value 16#F#e20 is outside implementation defined range" },
+      {  8, "unexpected error while parsing primary" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_pslbool)
+{
+   set_standard(STD_02);
+
+   input_from_file(TESTDIR "/parse/pslbool.vhd");
+
+   const error_t expect[] = {
+      {  9, "expression must be a PSL Boolean but have type INTEGER" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_parse_tests(void)
 {
    Suite *s = suite_create("parse");
@@ -8110,6 +8226,11 @@ Suite *get_parse_tests(void)
    tcase_add_test(tc_core, test_issue1718);
    tcase_add_test(tc_core, test_names10);
    tcase_add_test(tc_core, test_universal);
+   tcase_add_test(tc_core, test_badsyn);
+   tcase_add_test(tc_core, test_pslbool);
+   tcase_add_test(tc_core, test_recover);
+   tcase_add_test(tc_core, test_pslbracket);
+   tcase_add_test(tc_core, test_bigexp);
    suite_add_tcase(s, tc_core);
 
    return s;

@@ -867,7 +867,9 @@ static tree_t find_binding(tree_t inst)
          if (unit_i != NULL) {
             tree_t ldecl = NULL;
             query_name(nametab, lib_i, &ldecl);
-            if (ldecl != NULL && tree_kind(ldecl) == T_LIBRARY)
+            // A library that was not found has no second identifier
+            if (ldecl != NULL && tree_kind(ldecl) == T_LIBRARY
+                && tree_has_ident2(ldecl))
                lib = lib_require(tree_ident2(ldecl));
          }
          else {
@@ -3993,8 +3995,10 @@ static tree_t p_discrete_range(tree_t head)
             && tree_has_ref(expr1)
             && is_type_decl(tree_ref(expr1));
 
-         type_t constraint = tree_type(expr1);
-         if (!is_type && !type_is_none(constraint)) {
+         type_t constraint = get_type_or_null(expr1);
+         if (constraint == NULL)
+            constraint = type_new(T_NONE);   // Checker reports the name
+         else if (!is_type && !type_is_none(constraint)) {
             parse_error(tree_loc(expr1), "expected type mark while parsing "
                         "discrete range");
             constraint = type_new(T_NONE);
@@ -4022,11 +4026,13 @@ static tree_t p_discrete_range(tree_t head)
       {
          expr1 = solve_types(nametab, expr1, NULL);
 
-         type_t type = tree_type(expr1);
+         // The name may denote a design unit or label without a type
+         type_t type = get_type_or_null(expr1);
 
          if (tree_kind(expr1) == T_ATTR_REF)
             return p_range(expr1);   // Special attributes such as 'RANGE
-         else if (standard() >= STD_19 && type_is_range_record(type)) {
+         else if (standard() >= STD_19 && type != NULL
+                  && type_is_range_record(type)) {
             tree_t r = tree_new(T_RANGE);
             tree_set_loc(r, tree_loc(expr1));
             tree_set_subkind(r, RANGE_EXPR);
@@ -4050,7 +4056,7 @@ static tree_t p_discrete_range(tree_t head)
                parse_error(CURRENT_LOC, "name %pI in discrete range does not "
                            "refer to a type", tree_ident(expr1));
          }
-         else if (!type_is_none(type))
+         else if (type != NULL && !type_is_none(type))
             parse_error(CURRENT_LOC, "expecting a discrete range");
 
          // Not a valid discrete range
@@ -5354,7 +5360,17 @@ static void p_external_pathname(tree_t name)
       p_package_pathname(name);
       break;
    default:
-      one_of(tDOT, tCARET, tID, tAT);
+      {
+         one_of(tDOT, tCARET, tID, tAT);
+
+         // The checker expects an object simple name as the last part
+         tree_t pe = tree_new(T_PATH_ELT);
+         tree_set_subkind(pe, PE_SIMPLE);
+         tree_set_ident(pe, error_marker());
+         tree_set_loc(pe, CURRENT_LOC);
+
+         tree_add_part(name, pe);
+      }
    }
 }
 
@@ -6257,9 +6273,19 @@ static tree_t make_boolean_operand(tree_t expr)
    if (type_is_none(type) || type_eq(type, std_type(NULL, STD_BOOLEAN)))
       return expr;
 
-   const int pos = type_eq(type, std_type(NULL, STD_BIT)) ? 1 : 3;
+   int pos;
+   if (type_eq(type, std_type(NULL, STD_BIT)))
+      pos = 1;
+   else if (type_eq(type, ieee_type(IEEE_STD_ULOGIC)))
+      pos = 3;
+   else {
+      error_at(tree_loc(expr), "expression must be a PSL Boolean but have "
+               "type %pT", type);
+      tree_set_type(expr, type_new(T_NONE));
+      return expr;
+   }
 
-   tree_t one = make_ref(type_enum_literal(type, pos));
+   tree_t one = make_ref(type_enum_literal(type_base_recur(type), pos));
    tree_set_loc(one, tree_loc(expr));
 
    tree_t eq = tree_new(T_FCALL);
@@ -8525,6 +8551,12 @@ static type_t p_index_subtype_definition(tree_t head)
 
    type_t type = p_type_mark(head);
 
+   if (!type_is_none(type) && !type_is_discrete(type)) {
+      // Later phases expect the index of an array type to have a range
+      error_at(CURRENT_LOC, "index type %pT is not discrete", type);
+      type = type_new(T_NONE);
+   }
+
    consume(tRANGE);
    consume(tBOX);
 
@@ -9094,6 +9126,18 @@ static tree_t p_conditional_or_unaffected_expression(vhdl_standard_t minstd)
          tree_set_value(cond, p_condition());
          tree_set_loc(cond, CURRENT_LOC);
       }
+
+      tree_set_loc(value, CURRENT_LOC);
+      return value;
+   }
+   else if (expr0 == NULL) {
+      // A plain unaffected is a conditional expression with a single
+      // unconditional choice and no result
+      tree_t value = tree_new(T_COND_VALUE);
+
+      tree_t c0 = tree_new(T_COND_EXPR);
+      tree_set_loc(c0, CURRENT_LOC);
+      tree_add_cond(value, c0);
 
       tree_set_loc(value, CURRENT_LOC);
       return value;
@@ -12394,7 +12438,10 @@ static void p_selected_expressions(tree_t stmt, tree_t target)
 
    BEGIN("selected waveforms");
 
-   type_t with_type = tree_type(tree_value(stmt));
+   // The selector has no type if it names a design unit or label
+   tree_t selector = tree_value(stmt);
+   type_t with_type =
+      tree_has_type(selector) ? tree_type(selector) : type_new(T_NONE);
 
    do {
       tree_t expr = p_expression();
@@ -12577,8 +12624,9 @@ static tree_t p_simple_force_assignment(ident_t label, tree_t target)
       tree_set_type(target, (target_type = type_new(T_NONE)));
    }
    else {
+      // The target has no type if it does not denote an object
       target = solve_types(nametab, target, NULL);
-      target_type = tree_type(target);
+      target_type = get_type_or_null(target) ?: type_new(T_NONE);
    }
 
    tree_t t = tree_new(T_FORCE);
@@ -12613,7 +12661,7 @@ static tree_t p_simple_release_assignment(ident_t label, tree_t target)
    }
    else {
       target = solve_types(nametab, target, NULL);
-      target_type = tree_type(target);
+      target_type = get_type_or_null(target);
    }
 
    tree_t t = tree_new(T_RELEASE);
@@ -13768,7 +13816,10 @@ static void p_selected_waveforms(tree_t stmt, tree_t target, tree_t reject)
 
    BEGIN("selected waveforms");
 
-   type_t with_type = tree_type(tree_value(stmt));
+   // The selector has no type if it names a design unit or label
+   tree_t selector = tree_value(stmt);
+   type_t with_type =
+      tree_has_type(selector) ? tree_type(selector) : type_new(T_NONE);
 
    do {
       tree_t expr = NULL;
@@ -14007,7 +14058,7 @@ static tree_t p_block_statement(ident_t label)
    EXTEND("block statement");
 
    tree_t b = tree_new(T_BLOCK);
-   tree_set_ident(b, label);
+   tree_set_ident(b, label ?: error_marker());
 
    consume(tBLOCK);
 
@@ -15103,6 +15154,7 @@ static psl_node_t p_psl_compound_sere(psl_node_t head)
       case tGOTORPT:
       case tEQRPT:
       case t2LSQUARE:
+      case tLSQUARE:   // Not a repetition: reported there
          head = p_psl_repeated_sere(head);
          break;
       case tAT:
@@ -15257,6 +15309,9 @@ static psl_node_t p_psl_repeated_sere(psl_node_t head)
       break;
 
    default:
+      // Skip the bracket that is not a repetition: the callers loop
+      // while the next token is a left bracket
+      drop_tokens_until(&state, tRSQUARE);
       return head;
    }
 
@@ -16677,7 +16732,9 @@ static tree_t p_concurrent_statement(void)
             else
                conc = p_concurrent_procedure_call_statement(label, name);
 
-            tree_set_flag(conc, TREE_F_POSTPONED);
+            // After an invalid procedure call this is the bare call
+            if (tree_kind(conc) != T_PCALL)
+               tree_set_flag(conc, TREE_F_POSTPONED);
             return conc;
          }
          else
@@ -17349,7 +17406,9 @@ static tree_t instance_design_unit(tree_t inst)
       return ref;
    case T_CONFIGURATION:
       {
-         tree_t bcfg = tree_decl(ref, 0);
+         // The block configuration follows any use clauses and attribute
+         // specifications of the configuration declarative part
+         tree_t bcfg = tree_decl(ref, tree_decls(ref) - 1);
          if (tree_kind(bcfg) == T_BLOCK_CONFIG && tree_has_ref(bcfg))
             return tree_ref(bcfg);
          else
@@ -17370,7 +17429,9 @@ static tree_t instance_design_unit(tree_t inst)
             if (tree_kind(unit) == T_ARCH)
                return unit;
             else if (tree_kind(unit) == T_CONFIGURATION) {
-               tree_t bcfg = tree_decl(unit, 0);
+               // The block configuration follows any use clauses and attribute
+               // specifications of the configuration declarative part
+               tree_t bcfg = tree_decl(unit, tree_decls(unit) - 1);
                if (tree_kind(bcfg) == T_BLOCK_CONFIG && tree_has_ref(bcfg))
                   return tree_ref(bcfg);
                else

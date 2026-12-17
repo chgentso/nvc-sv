@@ -639,7 +639,11 @@ class_t class_of(tree_t t)
    case T_CONTEXT:
       return C_CONTEXT;
    case T_GROUP:
+   case T_GROUP_TEMPLATE:
       return C_GROUP;
+   case T_ATTR_SPEC:
+   case T_TYPE_CONV:
+      return C_DEFAULT;
    default:
       fatal_trace("missing class_of for %s", tree_kind_str(tree_kind(t)));
    }
@@ -931,12 +935,26 @@ tree_t add_param(tree_t call, tree_t value, param_kind_t kind, tree_t name)
    return p;
 }
 
+static bool has_index_constraint(type_t type)
+{
+   for (; type_kind(type) == T_SUBTYPE; type = type_base(type)) {
+      if (type_has_constraint(type))
+         return tree_subkind(type_constraint(type)) == C_INDEX;
+   }
+
+   return false;
+}
+
 type_t array_aggregate_type(type_t array, int from_dim)
 {
    if (type_is_none(array))
       return type_new(T_NONE);
 
-   if (type_is_unconstrained(array)) {
+   // A subtype with an index constraint is still unconstrained if its
+   // element subtype is (LRM 08 section 5.3.2.2) but has index ranges
+   if (type_is_unconstrained(array) && !has_index_constraint(array)) {
+      array = type_base_recur(array);
+
       const int nindex = type_indexes(array);
       assert(from_dim < nindex);
 
@@ -1198,15 +1216,16 @@ range_kind_t direction_of(type_t type, unsigned dim)
                return rkind;
             }
 
-            DEBUG_ONLY({
-                  const attr_kind_t attr = tree_subkind(value);
-                  assert(attr == ATTR_RANGE || attr == ATTR_REVERSE_RANGE);
-               });
+            const attr_kind_t attr = tree_subkind(value);
+            if (attr != ATTR_RANGE && attr != ATTR_REVERSE_RANGE)
+               return rkind;   // Reported as an error
 
             tree_t name = tree_name(value);
             if (tree_kind(name) == T_REF && tree_has_ref(name)) {
                tree_t decl = tree_ref(name);
-               if (is_type_decl(decl))
+               // An unconstrained array type has no range: an error
+               if (is_type_decl(decl)
+                   && !type_is_unconstrained(tree_type(decl)))
                   return direction_of(tree_type(decl), 0);
             }
          }
@@ -2406,6 +2425,7 @@ type_t get_type_or_null(tree_t t)
    case T_IF_GENERATE:
    case T_CASE_GENERATE:
    case T_USE:
+   case T_SPEC:
    case T_CONTEXT:
    case T_PSL_DECL:
    case T_PSL_DIRECT:
@@ -2432,6 +2452,15 @@ type_t subtype_for_string(tree_t str, type_t base)
    type_set_base(sub, base);
 
    type_t index_type = index_type_of(base, 0);
+   if (index_type != NULL && type_is_generic(index_type)
+       && type_is_discrete(index_type)) {
+      error_at(tree_loc(str), "sorry, string literals of an array type "
+               "with a generic index type are not supported yet");
+      return type_new(T_NONE);
+   }
+   else if (index_type == NULL || !type_is_discrete(index_type))
+      return type_new(T_NONE);   // Error in the array type declaration
+
    const bool is_enum = type_is_enum(index_type);
 
    // The direction is determined by the index type
@@ -3237,6 +3266,11 @@ bool calculate_aggregate_bounds(tree_t expr, range_kind_t *kind,
 
       case A_POS:
          {
+            // The index range may be an attribute or an earlier error
+            const range_kind_t bkind = tree_subkind(base_r);
+            if (bkind != RANGE_TO && bkind != RANGE_DOWNTO)
+               return false;
+
             int64_t ileft;
             if (!folded_int(tree_left(base_r), &ileft))
                return false;
@@ -3306,11 +3340,13 @@ type_t calculate_aggregate_subtype(tree_t expr)
    const int ndims = dimension_of(type);
    type_t a0_type = NULL;
    if (ndims > 1) {
-      a0_type = tree_type(tree_value(tree_assoc(expr, 0)));
-      if (type_is_unconstrained(a0_type))
+      // The element may not be an aggregate of the right shape: the
+      // checker reports that
+      a0_type = get_type_or_null(tree_value(tree_assoc(expr, 0)));
+      if (a0_type == NULL || !type_is_array(a0_type)
+          || type_is_unconstrained(a0_type)
+          || dimension_of(a0_type) != ndims - 1)
          return NULL;
-
-      assert(dimension_of(a0_type) == ndims - 1);
    }
 
    type_t index_type = index_type_of(type, 0);
@@ -3332,11 +3368,14 @@ type_t calculate_aggregate_subtype(tree_t expr)
          elem_src = type_elem(tree_type(tree_value(a0)));
          break;
       default:
-         elem_src = ndims > 1 ? type_elem(a0_type) : tree_type(tree_value(a0));
+         elem_src = ndims > 1
+            ? type_elem(a0_type) : get_type_or_null(tree_value(a0));
          break;
       }
 
-      if (!type_is_unconstrained(elem_src))
+      if (elem_src == NULL)
+         return NULL;   // The value names something without a type
+      else if (!type_is_unconstrained(elem_src))
          elem = elem_src;
    }
 
@@ -3391,6 +3430,10 @@ bool can_be_signal(type_t type)
 type_t merge_constraints(type_t to, type_t from)
 {
    assert(type_is_unconstrained(to));
+
+   if (type_is_none(from))
+      return to;   // Initial value with an error
+
    assert(type_eq(to, from));
 
    tree_t cto = NULL;

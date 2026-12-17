@@ -1425,9 +1425,25 @@ void object_copy_finish(object_copy_ctx_t *ctx)
    for (int i = 0; i < ctx->nroots; i++)
       (void)object_copy_mark(ctx->roots[i], ctx);
 
-   unsigned ncopied = 0;
    const void *key;
    void *value;
+
+   // An object marked for copying may not be reachable from the roots,
+   // for example a generic of a package that is itself the uninstantiated
+   // package of a package generic: nothing refers to it so do not copy it
+   A(object_t *) unreached = AINIT;
+   for (hash_iter_t it = HASH_BEGIN;
+        hash_iter(ctx->copy_map, &it, &key, &value); ) {
+      if (key == value)
+         APUSH(unreached, value);
+   }
+
+   for (int i = 0; i < unreached.count; i++)
+      hash_delete(ctx->copy_map, unreached.items[i]);
+
+   ACLEAR(unreached);
+
+   unsigned ncopied = 0;
    for (hash_iter_t it = HASH_BEGIN;
         hash_iter(ctx->copy_map, &it, &key, &value); ) {
       const object_t *object = key;

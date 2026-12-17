@@ -1160,6 +1160,43 @@ START_TEST(test_nullchoice)
 }
 END_TEST
 
+START_TEST(test_badrange)
+{
+   input_from_file(TESTDIR "/bounds/badrange.vhd");
+
+   const error_t expect[] = {
+      { 12, "cannot evaluate the bounds of this case choice range" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_check_and_simplify(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_shortagg)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/bounds/shortagg.vhd");
+
+   const error_t expect[] = {
+      {  4, "missing choices for elements 3 to 4 of COLOURS" },
+      {  5, "missing choices for elements 3 to 4 of COLOURS" },
+      {  6, "expected at most 4 positional associations in COLOURS" },
+      {  7, "expected at most 4 positional associations in COLOURS" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_check_and_simplify(T_PACKAGE);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_bounds_tests(void)
 {
    Suite *s = suite_create("bounds");
@@ -1218,6 +1255,8 @@ Suite *get_bounds_tests(void)
    tcase_add_test(tc_core, test_constcase);
    tcase_add_test(tc_core, test_recothers);
    tcase_add_test(tc_core, test_nullchoice);
+   tcase_add_test(tc_core, test_badrange);
+   tcase_add_test(tc_core, test_shortagg);
    suite_add_tcase(s, tc_core);
 
    return s;

@@ -4655,6 +4655,231 @@ START_TEST(test_vital2)
 }
 END_TEST
 
+START_TEST(test_nonobj)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/nonobj.vhd");
+
+   const error_t expect[] = {
+      {  7, "invalid use of entity NONOBJ" },
+      {  8, "invalid use of architecture TEST" },
+      { 13, "invalid use of architecture TEST" },
+      { 14, "invalid use of label P1" },
+      { 15, "invalid use of label P1" },
+      { 16, "invalid use of entity NONOBJ" },
+      { 17, "invalid use of architecture TEST" },
+      { 18, "invalid use of entity NONOBJ" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_stdname)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/stdname.vhd");
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   fail_if_errors();
+}
+END_TEST
+
+START_TEST(test_genfail)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/sem/genfail.vhd");
+
+   const error_t expect[] = {
+      {  7, "T is not a formal generic of INST" },
+      {  7, "missing actual for generic type G" },
+      { 11, "design unit MISSING_PKG not found in library WORK" },
+      { 12, "package P cannot be the prefix of a selected name" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_PACKAGE, T_PACKAGE, T_ENTITY);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_badkind)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/sem/badkind.vhd");
+
+   const error_t expect[] = {
+      {  2, "ambiguous use of enumeration literal STD.STANDARD.'1'" },
+      {  3, "signal name BADKIND_PKG in disconnection specification must "
+         "denote a guarded signal" },
+      { 13, "type mark GRP_T does not denote a type or a subtype" },
+      { 14, "no visible declaration for NODECL" },
+      { 16, "invalid object class type for port T" },
+      { 20, "signal name B in disconnection specification must denote a "
+         "guarded signal" },
+      { 24, "invalid use of group GRP_T" },
+      { 25, "NODECL cannot be indexed" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_PACKAGE, T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_fewcons)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/fewcons.vhd");
+
+   const error_t expect[] = {
+      {  6, "expected 2 constraints for type INT3D but found 1" },
+      {  9, "expected 2 constraints for type INT3D but found 1" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_nonvalue)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/nonvalue.vhd");
+
+   const error_t expect[] = {
+      { 11, "invalid use of architecture TEST" },
+      { 12, "prefix of 'HIGH attribute does not have a range" },
+      { 13, "range right bound does not have a type" },
+      { 13, "invalid use of package NONVALUE_PKG" },
+      { 14, "prefix of a selected name with suffix ALL must have access" },
+      { 15, "invalid use of package NONVALUE_PKG in subprogram actual" },
+      { 17, "name TEST in discrete range does not refer to a type" },
+      { 23, "prefix of attribute POS does not have a type" },
+      { 24, "invalid use of entity NONVALUE" },
+      { 25, "invalid use of architecture TEST in subprogram actual" },
+      { 47, "invalid use of package NONVALUE_PKG2" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_PACKAGE, T_ENTITY, T_ARCH, T_PACKAGE, T_PACK_BODY);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_ndindex)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/ndindex.vhd");
+
+   const error_t expect[] = {
+      {  5, "index type BIT_VECTOR is not discrete" },
+      {  8, "index type REAL is not discrete" },
+      { 10, "no visible declaration for MISSING" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_aftererr)
+{
+   set_standard(STD_02);
+
+   input_from_file(TESTDIR "/sem/aftererr.vhd");
+
+   const error_t expect[] = {
+      {  6, "array BVA cannot have unconstrained element type" },
+      {  8, "unexpected integer while parsing type mark" },
+      { 13, "cannot change constraints of constrained array type A2BASE" },
+      { 25, "cannot change constraints of constrained array type BIT_VECTOR" },
+      { 26, "subtype attribute is not supported in VHDL-2002" },
+      { 32, "cannot index non-array type PT" },
+      {  7, "missing body for function F [return BVA]" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_genidx)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/sem/genidx.vhd");
+
+   const error_t expect[] = {
+      {  8, "sorry, string literals of an array type with a generic index "
+         "type are not supported yet" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_incbind)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/incbind.vhd");
+
+   const error_t expect[] = {
+      { 21, "invalid use of subtype DELAY_LENGTH" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH, T_ENTITY, T_ARCH, T_CONFIGURATION);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_opchain)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/opchain.vhd");
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   fail_if_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -4873,6 +5098,17 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_garray);
    tcase_add_test(tc_core, test_nestedpkg);
    tcase_add_test(tc_core, test_vital2);
+   tcase_add_test(tc_core, test_nonobj);
+   tcase_add_test(tc_core, test_stdname);
+   tcase_add_test(tc_core, test_genfail);
+   tcase_add_test(tc_core, test_badkind);
+   tcase_add_test(tc_core, test_nonvalue);
+   tcase_add_test(tc_core, test_fewcons);
+   tcase_add_test(tc_core, test_ndindex);
+   tcase_add_test(tc_core, test_aftererr);
+   tcase_add_test(tc_core, test_genidx);
+   tcase_add_test(tc_core, test_incbind);
+   tcase_add_test(tc_core, test_opchain);
    suite_add_tcase(s, tc_core);
 
    return s;

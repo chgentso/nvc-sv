@@ -189,6 +189,23 @@ static bool lower_is_const(tree_t t)
             return false;
 
          const int nassocs = tree_assocs(t);
+
+         if (type_is_array(type) && type_const_bounds(type)) {
+            // A positional aggregate with the wrong number of elements
+            // is reported by the bounds checker but a package can be
+            // lowered for constant folding before that
+            int npos = 0;
+            for (int i = 0; i < nassocs; i++) {
+               if (tree_subkind(tree_assoc(t, i)) == A_POS)
+                  npos++;
+            }
+
+            int64_t length;
+            if (npos == nassocs && folded_length(range_of(type, 0), &length)
+                && length != npos)
+               return false;
+         }
+
          for (int i = 0; i < nassocs; i++) {
             tree_t a = tree_assoc(t, i);
             switch (tree_subkind(a)) {
@@ -14940,6 +14957,13 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
 
    if (gflags & TREE_GF_EXTERNAL_NAME)
       tree_visit_only(block, lower_external_name_cache, lu, T_EXTERNAL_NAME);
+   else {
+      // An external name in the port map comes from the parent unit
+      const int nparams = tree_params(block);
+      for (int i = 0; i < nparams; i++)
+         tree_visit_only(tree_value(tree_param(block, i)),
+                         lower_external_name_cache, lu, T_EXTERNAL_NAME);
+   }
 
    if (is_design_unit(unit))
       lower_dependencies(lu, unit);

@@ -1422,14 +1422,26 @@ static int parse_based_literal(const char *str)
    if ((2 <= atoi(base)) && (atoi(base) <= 16)) {
       if (dot == NULL) {
          char *eptr;
+         errno = 0;
          yylval.i64 = strtoll(val, &eptr, atoi(base));
+         bool overflow = (errno == ERANGE);
 
          long long int e = (exp ? atoll(exp) : 0);
 
          if (e >= 0) {  // Minus sign forbidden for an integer literal
-            for (; e > 0; e--) yylval.i64 *= atoi(base);
+            for (; e > 0 && yylval.i64 != 0; e--) {
+               if (__builtin_mul_overflow(yylval.i64, (int64_t)atoi(base),
+                                          &yylval.i64)) {
+                  overflow = true;
+                  break;
+               }
+            }
             tok = ((*eptr == '\0') && (sign == NULL)) ? tINT : tERROR;
          }
+
+         if (overflow)
+            error_at(&yylloc, "value %s is outside implementation defined "
+                     "range of universal_integer", str);
       }
       else {
          char *eptr_integer, *eptr_rational;

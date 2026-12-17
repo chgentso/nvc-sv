@@ -62,6 +62,7 @@ static bool sem_check_generic_map(tree_t t, tree_t unit, nametab_t *tab);
 static bool sem_check_port_map(tree_t t, tree_t unit, nametab_t *tab);
 static bool sem_check_subtype(tree_t decl, type_t type, nametab_t *tab);
 static bool sem_check_incomplete(tree_t t, type_t type);
+static bool sem_check_has_type(tree_t t);
 
 // An error which --relaxed would accept: see diag_hint_relaxable
 #define sem_relaxable_error(t, ...) do {              \
@@ -188,6 +189,9 @@ static bool sem_check_range(tree_t r, type_t expect, nametab_t *tab)
    case RANGE_EXPR:
       {
          tree_t expr = tree_value(r);
+
+         if (!sem_check_has_type(expr))
+            return false;
 
          type_t type = tree_type(expr);
          if (type_is_none(type))
@@ -399,10 +403,12 @@ static bool sem_check_subtype_helper(tree_t decl, type_t type, nametab_t *tab)
    type_t base = type_base(type);
    if (type_is_none(base))
       return false;
-   else if (type_is_access(base))
+   else if (type_is_access(base)) {
+      // The designated subtype may be anonymous and constrained already
       base = type_designated(base);
-
-   assert(!is_anonymous_subtype(base));
+   }
+   else
+      assert(!is_anonymous_subtype(base));
 
    if (type_is_protected(base)
        && (standard() < STD_08 || type_has_constraint(type)
@@ -436,9 +442,8 @@ static bool sem_check_subtype_helper(tree_t decl, type_t type, nametab_t *tab)
        && type_has_elem(type)) {
       type_t elem = type_elem(type);
       if (is_anonymous_subtype(elem)) {
-         // Anonymous subtype created for array element constraint
-         assert(standard() >= STD_08);
-
+         // Anonymous subtype created for array element constraint which
+         // may also come from 'SUBTYPE reported as an error before 2008
          if (!sem_check_subtype_helper(decl, elem, tab))
             return false;
       }
@@ -599,8 +604,29 @@ static bool sem_check_type(tree_t t, type_t expect, nametab_t *tab)
    return false;
 }
 
+static bool sem_check_has_type(tree_t t)
+{
+   // A name that denotes something other than an object or value such
+   // as a package or label has no type
+   if (get_type_or_null(t) != NULL)
+      return true;
+
+   tree_t ref = name_to_ref(t);
+   if (ref != NULL && tree_has_ref(ref))
+      error_at(tree_loc(t), "invalid use of %s %pI",
+               class_str(class_of(tree_ref(ref))), tree_ident(ref));
+   else
+      error_at(tree_loc(t), "expression does not have a type");
+
+   tree_set_type(t, type_new(T_NONE));
+   return false;
+}
+
 static bool sem_check_same_type(tree_t left, tree_t right)
 {
+   if (!sem_check_has_type(left) || !sem_check_has_type(right))
+      return true;   // Suppress cascading errors
+
    type_t left_type  = tree_type(left);
    type_t right_type = tree_type(right);
 
@@ -3562,7 +3588,8 @@ static bool sem_check_call_args(tree_t t, tree_t decl, nametab_t *tab)
                             "supported here");
 
                formal_conv = name;
-               conv_type = tree_type(name);
+               if ((conv_type = get_type_or_null(name)) == NULL)
+                  return false;   // Earlier error resolving the conversion
 
                if (name_kind == T_TYPE_CONV) {
                   type_t from_type = tree_type(tree_value(name));
@@ -3873,10 +3900,14 @@ static bool sem_check_fcall(tree_t t, nametab_t *tab)
    if (!sem_check_call_args(t, decl, tab))
       return false;
 
+   // The result is kept so that a long chain of operator calls is not
+   // checked again at each level of nesting
    if (sem_locally_static(t))
       tree_set_flag(t, TREE_F_LOCALLY_STATIC | TREE_F_GLOBALLY_STATIC);
    else if (sem_globally_static(t))
       tree_set_flag(t, TREE_F_GLOBALLY_STATIC);
+   else
+      tree_set_flag(t, TREE_F_NOT_STATIC);
 
    return true;
 }
@@ -4905,6 +4936,32 @@ static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
    if (!sem_check_attr_prefix(name, prefix_can_be_range, tab, &named_type))
       return false;
 
+   switch (predef) {
+   case ATTR_USER:
+   case ATTR_PATH_NAME:
+   case ATTR_INSTANCE_NAME:
+   case ATTR_SIMPLE_NAME:
+   case ATTR_LENGTH:
+   case ATTR_IMAGE:
+   case ATTR_REFLECT:
+      break;   // Any named entity or checked below
+   default:
+      if (tree_has_type(t) && type_is_none(tree_type(t)))
+         return false;   // Reported while resolving the attribute
+      else if (get_type_or_null(name) == NULL) {
+         // The prefix denotes a design unit, label or other named
+         // entity that is not an object or a type
+         diag_t *d = diag_new(DIAG_ERROR, tree_loc(name));
+         diag_printf(d, "prefix of attribute %pI does not have a type", attr);
+         tree_t ref = name_to_ref(name);
+         if (ref != NULL && tree_has_ref(ref))
+            diag_hint(d, tree_loc(name), "%pI is a %s name", tree_ident(ref),
+                      class_str(class_of(tree_ref(ref))));
+         diag_emit(d);
+         return false;
+      }
+   }
+
    if (predef == ATTR_INSTANCE_NAME)
       tree_set_global_flags(t, TREE_GF_INSTANCE_NAME);
    else if (predef == ATTR_PATH_NAME)
@@ -5186,7 +5243,7 @@ static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
             tree_t du = find_enclosing(tab, S_DESIGN_UNIT);
             const bool same_entity = du == decl
                || (du != NULL && tree_kind(du) == T_ARCH
-                   && tree_primary(du) == decl);
+                   && tree_has_primary(du) && tree_primary(du) == decl);
             if (!same_entity && !sem_locally_static(tree_value(t)))
                sem_error(t, "cannot read non-static attribute %pI of "
                          "entity %pI from outside its declarative region",
@@ -5389,6 +5446,9 @@ static bool sem_check_port_actual(formal_map_t *formals, int nformals,
    }
 
    assert(type != NULL);
+
+   if (decl != NULL && class_of(decl) == C_TYPE)
+      return false;   // Invalid port class was reported earlier
 
    if (!sem_check(value, tab))
       return false;
@@ -5662,8 +5722,11 @@ static bool sem_check_port_map(tree_t t, tree_t unit, nametab_t *tab)
                      "mode view indication %pT", tree_ident(formals[i].decl),
                      tree_type(tree_value(formals[i].decl)));
 
-         type_t ftype = tree_type(formals[i].decl);
-         if (mode != PORT_IN && type_is_unconstrained(ftype))
+         // The port has no type after a syntax error in its declaration
+         type_t ftype = get_type_or_null(formals[i].decl);
+         if (ftype == NULL)
+            continue;
+         else if (mode != PORT_IN && type_is_unconstrained(ftype))
             error_at(tree_loc(t), "missing actual for port %pI with "
                      "unconstrained array type", tree_ident(formals[i].decl));
          else if (mode == PORT_IN && tree_has_value(formals[i].decl)
@@ -6191,7 +6254,9 @@ static bool sem_static_subtype(type_t type, static_fn_t fn)
       {
          const int ndims = dimension_of(type);
          for (int i = 0; i < ndims; i++) {
-            if (!(*fn)(range_of(type, i)))
+            // The range is missing if the constraint had too few
+            tree_t r = range_of(type, i);
+            if (r == NULL || !(*fn)(r))
                return false;
          }
 
@@ -6206,10 +6271,10 @@ static bool sem_locally_static(tree_t t)
 {
    // Rules for locally static expressions are in LRM 93 7.4.1
 
-   type_t type = tree_type(t);
+   type_t type = get_type_or_null(t);
    tree_kind_t kind = tree_kind(t);
 
-   if (type_is_none(type))
+   if (type == NULL || type_is_none(type))
       return true;   // Prevents further cascading errors
 
    // Any literal other than of type time
@@ -6270,6 +6335,8 @@ static bool sem_locally_static(tree_t t)
          return true;  // Suppress further errors
       else if (tree_flags(t) & TREE_F_LOCALLY_STATIC)
          return true;
+      else if (tree_flags(t) & TREE_F_NOT_STATIC)
+         return false;
 
       tree_t decl = tree_ref(t);
       if (tree_kind(decl) == T_GENERIC_DECL)
@@ -6471,10 +6538,10 @@ static bool sem_globally_static(tree_t t)
 {
    // Rules for globally static expressions are in LRM 93 7.4.2
 
-   type_t type = tree_type(t);
+   type_t type = get_type_or_null(t);
    tree_kind_t kind = tree_kind(t);
 
-   if (type_is_none(type))
+   if (type == NULL || type_is_none(type))
       return true;   // Prevents further cascading errors
 
    // A literal of type TIME
@@ -6547,6 +6614,12 @@ static bool sem_globally_static(tree_t t)
 
    // A function call of a pure function with globally static actuals
    if (kind == T_FCALL) {
+      const tree_flags_t flags = tree_flags(t);
+      if (flags & TREE_F_GLOBALLY_STATIC)
+         return true;
+      else if (flags & TREE_F_NOT_STATIC)
+         return false;
+
       tree_t decl = tree_ref(t);
       if (tree_flags(decl) & TREE_F_IMPURE)
          return false;
@@ -7217,8 +7290,29 @@ static bool sem_check_all(tree_t t, nametab_t *tab)
 
 static bool sem_check_binding(tree_t t, nametab_t *tab)
 {
-   if (!tree_has_ref(t))
-      return false;
+   if (!tree_has_ref(t)) {
+      if (tree_class(t) != C_DEFAULT)
+         return false;   // Entity aspect with an error
+
+      // An incremental binding indication is matched with the bound
+      // entity at elaboration but its actuals can be checked here
+      bool ok = true;
+      const int ngenmaps = tree_genmaps(t);
+      for (int i = 0; i < ngenmaps; i++) {
+         tree_t value = tree_value(tree_genmap(t, i));
+         if (tree_kind(value) != T_OPEN)
+            ok &= sem_check(value, tab);
+      }
+
+      const int nparams = tree_params(t);
+      for (int i = 0; i < nparams; i++) {
+         tree_t value = tree_value(tree_param(t, i));
+         if (tree_kind(value) != T_OPEN)
+            ok &= sem_check(value, tab);
+      }
+
+      return ok;
+   }
 
    tree_t unit = primary_unit_of(tree_ref(t));
    if (tree_kind(unit) == T_ENTITY) {
@@ -7313,7 +7407,7 @@ static bool sem_check_spec(tree_t t, nametab_t *tab)
    assert(tree_kind(bind) == T_BINDING);
 
    if (!tree_has_ref(bind))
-      return true;   // Incremental binding checked when elaborated
+      return sem_check(bind, tab);   // Formals checked when elaborated
 
    if (!sem_check(bind, tab))
       return false;
@@ -7637,12 +7731,13 @@ static bool sem_check_disconnect(tree_t t, nametab_t *tab)
       decl = (base != NULL && tree_has_ref(base)) ? tree_ref(base) : NULL;
       sig_type = tree_type(ref);
    }
-   else
-      sig_type = tree_type(decl);
 
    if (decl == NULL || class_of(decl) != C_SIGNAL || !is_guarded_signal(decl))
       sem_error(t, "signal name %pI in disconnection specification must denote "
                 "a guarded signal", tree_ident(t));
+
+   if (sig_type == NULL)
+      sig_type = tree_type(decl);
 
    type_t type = tree_type(t);
    if (!type_eq(sig_type, type))

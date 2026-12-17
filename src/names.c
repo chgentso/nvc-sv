@@ -476,7 +476,11 @@ void defer_check(nametab_t *tab, defer_check_fn_t fn, tree_t t)
 
 void map_generic_type(nametab_t *tab, type_t generic, type_t actual)
 {
-   assert(type_kind(generic) == T_GENERIC);
+   // A named formal may resolve to a type that is not a generic type
+   // such as an ordinary type declaration in a non-generic package: the
+   // checker reports that against the generic map
+   if (type_kind(generic) != T_GENERIC)
+      return;
 
    if (tab->top_scope->gmap == NULL)
       tab->top_scope->gmap = hash_new(128);
@@ -1397,6 +1401,8 @@ static scope_t *private_scope_for(nametab_t *tab, tree_t unit)
          const tree_kind_t dkind = tree_kind(d);
          if (dkind == T_TYPE_DECL && (tree_flags(d) & TREE_F_HIDDEN))
             continue;   // Hidden types such as universal_integer
+         else if (dkind == T_SPEC && !tree_has_ident(d))
+            continue;   // Specification without a label after an error
          else if (dkind == T_ALIAS || dkind == T_TYPE_DECL
                   || dkind == T_PROT_DECL) {
             // Handle special cases: an alias may make the same
@@ -1429,18 +1435,22 @@ static scope_t *private_scope_for(nametab_t *tab, tree_t unit)
             for (int i = 0; i < ngenerics; i++) {
                tree_t g = tree_generic(unit, i), decl = g;
 
+               // An entity has no generic map: its generic subprograms
+               // are visible as the generic declarations (an entity
+               // name can be the prefix of an attribute name in its
+               // own header)
                const class_t class = tree_class(g);
-               if (class == C_FUNCTION || class == C_PROCEDURE) {
+               if (kind != T_ENTITY
+                   && (class == C_FUNCTION || class == C_PROCEDURE)) {
                   // A single subprogram could be visible both directly
                   // and as a actual generic subprogram
                   tree_t value = find_generic_map(unit, i, g);
                   if (value == NULL)
                      assert(error_count() > 0
                             || is_uninstantiated_package(unit));
-                  else if (tree_kind(value) == T_REF && tree_has_ref(value)) {
-                     decl = tree_ref(value);
-                     assert(is_subprogram(decl));
-                  }
+                  else if (tree_kind(value) == T_REF && tree_has_ref(value)
+                           && is_subprogram(tree_ref(value)))
+                     decl = tree_ref(value);   // Otherwise reported by sem
                }
 
                make_visible_fast(s, tree_ident(g), decl);
@@ -1809,7 +1819,7 @@ name_mask_t query_name(nametab_t *tab, ident_t name, tree_t *p_decl)
 
 tree_t query_spec(nametab_t *tab, tree_t object)
 {
-   if (!tree_has_ref(object))
+   if (!tree_has_ref(object) || !tree_has_ident(object))
       return NULL;   // Was earlier error
 
    spec_t *others = NULL;
@@ -1870,6 +1880,8 @@ static const symbol_t *iterate_symbol_for(nametab_t *tab, ident_t name)
          const decl_t *dd = get_decl(sym, i);
          if (dd->visibility == HIDDEN)
             continue;
+         else if (dd->kind == T_LIBRARY && !tree_has_ident2(dd->tree))
+            continue;   // Library clause naming a library that was not found
          else if (dd->kind == T_LIBRARY || is_container(dd->tree))
             ss = private_scope_for(tab, dd->tree);
          else if (dd->kind == T_GENERIC_DECL
@@ -2091,7 +2103,12 @@ static tree_t get_container_ref(tree_t t)
    case T_GENERIC_DECL:
       {
          if (tree_class(decl) == C_PACKAGE) {
-            tree_t pack = tree_ref(tree_value(decl));
+            // The uninstantiated package may not exist
+            tree_t value = tree_value(decl);
+            if (!tree_has_ref(value))
+               return NULL;
+
+            tree_t pack = tree_ref(value);
             assert(tree_kind(pack) == T_PACKAGE);
             return pack;
          }
@@ -2416,10 +2433,17 @@ tree_t resolve_name(nametab_t *tab, const loc_t *loc, ident_t name)
              || !(tree_flags(dd->origin->container) & TREE_F_SYNTHETIC_NAME));
 
       if (has_named_origin) {
-         tree_t primary = is_design_unit(dd->origin->container)
-            ? primary_unit_of(dd->origin->container) : dd->origin->container;
+         // A secondary unit of a primary unit that was not found has
+         // no primary unit
+         tree_t container = dd->origin->container, primary = container;
+         const tree_kind_t ckind = tree_kind(container);
+         const bool secondary = ckind == T_ARCH || ckind == T_PACK_BODY
+            || ckind == T_CONFIGURATION;
+         if (is_design_unit(container)
+             && (!secondary || tree_has_primary(container)))
+            primary = primary_unit_of(container);
          tb_printf(tb, " from %pI%s", tree_ident(primary),
-                   primary != dd->origin->container ? " body" : "");
+                   primary != container ? " body" : "");
       }
 
       diag_hint(d, tree_loc(dd->tree), "%s", tb_get(tb));
@@ -2696,8 +2720,17 @@ static tree_t resolve_selected_name(nametab_t *tab, tree_t t, bool allow_fcall)
       }
 
       tree_t sel = try_resolve_name(tab, sym);
-      if (sel == NULL)
-         should_not_reach_here();
+      if (sel == NULL) {
+         // Overloaded name such as an enumeration literal of several
+         // types: report the ambiguity
+         if ((sel = resolve_name(tab, tree_loc(t), qual)) == NULL) {
+            tree_t dummy = tree_new(T_REF);
+            tree_set_ident(dummy, qual);
+            tree_set_loc(dummy, tree_loc(t));
+            tree_set_type(dummy, type_new(T_NONE));
+            return dummy;
+         }
+      }
 
       bool is_fcall = false;
       if (is_subprogram(sel))
@@ -3328,9 +3361,12 @@ tree_t find_std(nametab_t *tab)
    else if (opt_get_int(OPT_BOOTSTRAP))
       return (tab->std = tab->top_scope->container);
    else {
-      tab->std = resolve_name(tab, NULL, ident_new("STD.STANDARD"));
+      // Load the package from library STD directly rather than by name
+      // as a declaration named STD such as the unit being analysed may
+      // hide the library name (LRM 08 section 12.3)
+      tab->std = lib_get_qualified(well_known(W_STD_STANDARD));
       if (tab->std == NULL)
-         fatal_trace("cannot continue without STD.STANDARD");
+         fatal("cannot continue without STD.STANDARD");
 
       return tab->std;
    }
@@ -5654,8 +5690,11 @@ static tree_t solve_array_ref(nametab_t *tab, tree_t t)
       return _solve_types(tab, conv);
 
    if (!tree_has_type(deref)) {
-      error_at(tree_loc(deref), "%pC %pI cannot be indexed", deref,
-               tree_ident(deref));
+      if (class_of(deref) == C_DEFAULT)
+         error_at(tree_loc(deref), "%pI cannot be indexed", tree_ident(deref));
+      else
+         error_at(tree_loc(deref), "%pC %pI cannot be indexed", deref,
+                  tree_ident(deref));
       tree_set_type(deref, type_new(T_NONE));
    }
 
@@ -5720,7 +5759,10 @@ static tree_t solve_array_ref(nametab_t *tab, tree_t t)
          tree_set_subkind(p, P_POS);
       }
 
-      type_t index_type = index_type_of(base_type, i);
+      type_t index_type = NULL;
+      if (type_is_array(base_type))
+         index_type = index_type_of(base_type, i);
+
       if (index_type == NULL)
          index_type = type_new(T_NONE);   // Out of bounds or earlier error
 
@@ -5902,7 +5944,7 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
       case ATTR_POS:
       case ATTR_PRED:
       case ATTR_SUCC:
-         type_set_add(tab, tree_type(prefix), NULL);
+         type_set_add(tab, get_type_or_null(prefix), NULL);
          break;
       case ATTR_VALUE:
          type_set_add(tab, std_type(NULL, STD_STRING), NULL);
@@ -5977,13 +6019,14 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
    case ATTR_LAST_VALUE:
    case ATTR_DRIVING_VALUE:
    case ATTR_CONVERSE:
-      assert(prefix_type != NULL);
-      type = prefix_type;
+      // The checker reports a prefix without a type such as a label
+      type = prefix_type ?: type_new(T_NONE);
       break;
 
    case ATTR_VALUE:
-      assert(prefix_type != NULL);
-      if (vhdl_is_range_attr(prefix) && !type_is_none(prefix_type)) {
+      if (prefix_type == NULL)
+         type = type_new(T_NONE);   // Reported by the checker
+      else if (vhdl_is_range_attr(prefix) && !type_is_none(prefix_type)) {
          type = find_range_record_type(tab, prefix_type);
          if (type == NULL) {
             error_at(tree_loc(t), "type %pT does not have a range record",
@@ -6409,7 +6452,9 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
                tree_set_value(a, (value = try));
          }
 
-         if (type_eq(tree_type(value), t1)) {
+         // The value has no type if it names a design unit or label
+         type_t vtype = get_type_or_null(value);
+         if (vtype != NULL && type_eq(vtype, t1)) {
             // VHDL-2008 slice in aggregate
             switch (kind) {
             case A_RANGE: tree_set_subkind(a, A_SLICE); break;
@@ -6575,8 +6620,24 @@ static tree_t solve_all(nametab_t *tab, tree_t t)
    tree_t prefix = solve_types(tab, tree_value(t), NULL);
    tree_set_value(t, prefix);   // May have been rewritten to a function call
 
-   type_t type = tree_type(prefix);
-   if (type_is_access(type)) {
+   type_t type = get_type_or_null(prefix);
+   if (type == NULL) {
+      // The prefix denotes something that is not an object such as a
+      // package or design unit
+      diag_t *d = diag_new(DIAG_ERROR, tree_loc(prefix));
+      diag_printf(d, "prefix of a selected name with suffix ALL must "
+                  "have access type");
+      tree_t ref = name_to_ref(prefix);
+      if (ref != NULL && tree_has_ref(ref))
+         diag_hint(d, tree_loc(prefix), "%pI is a %s", tree_ident(ref),
+                   class_str(class_of(tree_ref(ref))));
+      diag_lrm(d, STD_08, "8.3");
+      diag_emit(d);
+
+      type = type_new(T_NONE);
+      tree_set_type(prefix, type);
+   }
+   else if (type_is_access(type)) {
       type = type_designated(type);
       if (type_is_incomplete(type)
           && (type = resolve_type(tab, type)) == NULL) {
@@ -6782,7 +6843,8 @@ static tree_t solve_range(nametab_t *tab, tree_t r)
 
          tree_set_value(r, value);
 
-         type_t vtype = tree_type(value);
+         // The checker reports a name without a type such as a label
+         type_t vtype = get_type_or_null(value) ?: type_new(T_NONE);
          if (standard() >= STD_19 && type_is_range_record(vtype))
             tree_set_type(r, range_record_bound_type(vtype));
          else
@@ -7058,12 +7120,15 @@ tree_t solve_port_default(nametab_t *tab, tree_t expr, type_t type)
 
 tree_t solve_known_subtype(nametab_t *tab, tree_t expr, tree_t target)
 {
-   assert(tree_has_type(target));
+   // The target has no type when it names something that is not an
+   // object such as a design unit or label: the checker reports that
+   // and the error type suppresses cascading errors for the value
+   type_t type = get_type_or_null(target);
 
-   type_set_t ts = { .target = target };
+   type_set_t ts = { .target = type != NULL ? target : NULL };
    type_set_push(tab, &ts);
 
-   type_set_add(tab, tree_type(target), NULL);
+   type_set_add(tab, type ?: type_new(T_NONE), NULL);
 
    tree_t result = _solve_types(tab, expr);
 
@@ -7079,7 +7144,7 @@ tree_t solve_target(nametab_t *tab, tree_t target, tree_t value)
       type_set_push(tab, &ts);
 
       value = _solve_types(tab, value);
-      value_type = tree_type(value);
+      value_type = get_type_or_null(value);
 
       type_set_pop(tab, &ts);
    }
