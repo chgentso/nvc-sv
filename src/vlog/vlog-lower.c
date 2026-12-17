@@ -54721,16 +54721,25 @@ static bool vlog_port_link_const_ok(vlog_node_t value, v_port_kind_t pkind,
    if (!vlog_const_link_bits(value, &cw, &ca, &cb))
       return false;
 
+   const uint64_t pmask = port_width == 64
+      ? ~UINT64_C(0) : ((UINT64_C(1) << port_width) - 1);
+
    const vlog_kind_t vk = vlog_kind(value);
-   if (cw < port_width) {
+   if (vk == V_NUMBER && (vlog_flags(value) & VLOG_F_FILL)) {
+      // An unbased unsized literal such as '1 sets every bit of the port
+      // to its value (IEEE 1800-2017 5.7.1), it is not extended with zeros
+      *const_mask = pmask;
+      *const_a = (ca & 1) ? pmask : 0;
+      *const_b = (cb & 1) ? pmask : 0;
+      return true;
+   }
+   else if (cw < port_width) {
       if (vk == V_NUMBER && number_signed(vlog_number(value)))
          return false;
       if (cb & (UINT64_C(1) << (cw - 1)))
          return false;   // Leave X/Z-extending widths to kernel
    }
 
-   const uint64_t pmask = port_width == 64
-      ? ~UINT64_C(0) : ((UINT64_C(1) << port_width) - 1);
    *const_mask = pmask;
    *const_a = ca & pmask;
    *const_b = cb & pmask;
