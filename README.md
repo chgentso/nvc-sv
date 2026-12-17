@@ -84,26 +84,33 @@ RTLMeter (`--timing`) and the default compiler flags.  nvc-sv compiles
 the design to native code during the first run, here on up to four
 cores, and keeps the code for later runs.
 
-From an edit to the first result nvc-sv takes 43 s in two-state and 101
-s in four-state mode on the C906, and 50 s and 97 s on the C910;
-Verilator, built with four compiler jobs, takes 74 s and 165 s.  Over
-repeated runs of one build Verilator is 1.5 times as fast as two-state
-nvc-sv and 3.3 times as fast as four-state nvc-sv on the C906; on the
-C910 it is level with four-state nvc-sv (7% faster) and two-state nvc-sv
-is 1.7 times as fast.
+Once built, Verilator runs the C906 1.5 times as fast as nvc-sv in
+two-state mode; on the C910, two-state nvc-sv is 1.7 times as fast as
+Verilator.  Four-state simulation takes nvc-sv 2.3 times as long as
+two-state on the C906 and 1.8 times on the C910; what it buys is below.
 
 What nvc-sv simulates that Verilator, by its documentation, does not:
 
+- Constrained random with uniform sampling, as IEEE 1800 requires
+  (18.5.10): every legal combination of values is equally likely, so
+  random tests cover the whole legal space instead of crowding into the
+  solutions a solver finds first.  The solver is built in and samples
+  exactly uniformly in its rejection and BDD stages, which answered
+  99.96% of 674,133 randomize calls on 48 OpenTitan and UVM benches.
+  Verilator hands constraints to an external SMT solver (Z3, installed
+  separately) and does not document the distribution of its solutions.
+- Four-state values: `x` and `z` propagate as IEEE 1800 defines, so a
+  missing reset, a bus with two drivers or an undriven input shows up
+  as `x` in the waveforms and in `===` checks.  Verilator computes with
+  0 and 1: an `x` is replaced by a constant or random value, `===`
+  between two signals becomes `==`, and `z` is handled only in simple
+  tristate structures (its four-state option is experimental and off by
+  default).  nvc-sv runs four-state by default and two-state with
+  `--2state=all`, the second row of each table, when speed matters more.
 - VHDL, and VHDL mixed with SystemVerilog in one hierarchy; Verilator
   reads Verilog and SystemVerilog.
-- Four-state values (`x` and `z`) as the default; Verilator is "mostly a
-  two-state simulator".
 - Gate-level timing: `specify` path delays, timing checks and SDF
   back-annotation, which Verilator ignores.
-- Constrained random with a built-in solver that samples the solutions
-  uniformly; Verilator supports constraints, too, and solves them with
-  an external SMT solver (Z3) that has to be installed where the
-  simulation runs.
 
 ## Main features
 
