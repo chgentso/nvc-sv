@@ -5,6 +5,27 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a negated or inverted value assigned to a string (`string s = -1;`) no longer crashes.
+- SystemVerilog: an unsized dimension in the base type of an enumeration (`enum logic [] {A, B}`) is an error (crashed).
+- SystemVerilog: a number as the key of an assignment pattern for a structure is an error also in the value of a parameter and in the pattern for a member which is a structure (`'{in: '{a: 1, 5: 2}}`); these crashed.
+- SystemVerilog: an empty assignment pattern `'{}` for a vector, structure or fixed-size unpacked array (`bit b = '{};`) is an error; it is still the empty value of a dynamic array, queue or associative array.  This crashed.
+- SystemVerilog: a slice partly or wholly outside an unpacked parameter, automatic variable or class property (`A[3:2]` of `A[2:0]`) reads the default value for the missing elements and a write to them does nothing; it read outside the array (a stack overflow when folding a parameter).
+- SystemVerilog: elaborating a module with interface ports as the top-level unit gives an error at the port that says an interface port cannot be left unconnected (IEEE 1800-2017 23.3.3.4) and to elaborate the module which instantiates it.
+- SystemVerilog: an instance of a module whose library unit was replaced by a package of the same name, or `-e` of a package, is an error that says so (crashed).
+- SystemVerilog: an event port of a module connected to a net or variable which is not an event is an error (crashed).
+- SystemVerilog: an input port of the top-level module with a default value (`module top(input logic a = 1)`) takes that value; elaboration crashed.
+- SystemVerilog: two nested loop generate constructs with the same genvar are an error (IEEE 1800-2017 27.4; crashed at elaboration).
+- SystemVerilog: an `inout` or `ref` port with a default value (`inout logic a = 1`) is an error.
+- SystemVerilog: the initial value of a variable of a built-in type is checked as an assignment, so `chandle h = 0;` is an error (crashed at elaboration).
+- SystemVerilog: a select of a port declared with an empty range (`module m([] d)`) after the error for the range no longer crashes.
+- SystemVerilog: `$bits` or an array query function such as `$size` with the name of a module or instance as its argument is an error (crashed).
+- SystemVerilog: a task, function or module port declared again with a different type or number of dimensions (`input [65:0] x; real x;`, a typedef or a class) is an error (crashed).
+- SystemVerilog: a call in a program of a subroutine which the program does not declare is looked up in the enclosing scopes as in a module, and reported at elaboration if it is declared nowhere (crashed).
+- SystemVerilog: a method call on the result of a function declared later in the module (`pick().name()`) works, and one on an undeclared function is an error (crashed).
+- SystemVerilog: calling a parameter, enumeration name, net, port or variable as a task or function is an error in every place, including the expression of a `return` and the body of a `let` (these crashed).
+- SystemVerilog: a loop generate construct whose genvar takes the same value twice is an error (IEEE 1800-2017 27.4) instead of running until memory is exhausted.
+- SystemVerilog: a constant wider than 64 bits such as `65536'h0` can be a range bound, size or attribute value; one whose value does not fit in 64 bits gives the range size error.  Both crashed.
+- SystemVerilog: a range bound with x or z bits (`[(1/0):0]`, `arr['z]`) is an error, and a range, packed array, part-select or array of instances with more than 2^31-1 elements is a "sorry" error; both crashed or ran out of memory.
 - SystemVerilog: `--sv-engine=core` with `--wave` writes the nets which only the waveform reads (no hierarchical name, observer, force, VPI access or port connection uses them) straight from the state of the engine to the FST or VCD dump instead of publishing them to kernel signals first: the main thread runs 1.2-1.5x faster with `--wave` (RISC-V cores, a netlist and an FPGA netlist; instructions 1.36-1.49x fewer), and the dump is identical.  A net which gets a reader at run time (a VPI callback or read, a late hierarchical name) goes back to the kernel path with its current value.  Memories dumped with `--dump-arrays`, ports and designs run with `--threads` above one keep the kernel path.  `NVC_WAVE_DIRECT=0` turns the direct feed off when debugging.
 - `nvc-sv hello.vhd` (a file without a command) and `-r` of a unit that is not elaborated now say what to type instead of only "missing command" and "not elaborated".
 - A `` `include `` of a file that is not found in the include directories is also searched in `<prefix>/share/nvc-sv/uvm-src` of a binary package, so `nvc-sv -a tb.sv -e top -r +UVM_TESTNAME=test` finds `uvm_macros.svh` without `-I`.

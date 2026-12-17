@@ -2262,9 +2262,10 @@ static int elab_array_indices(vlog_node_t decl, int pos, int count,
 
 #define MAX_INST_DIMS 8
 
-static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t port,
-                                    vlog_node_t wildcard, bit_mask_t *used,
-                                    bool nocase, const elab_ctx_t *ctx)
+static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t body,
+                                    vlog_node_t port, vlog_node_t wildcard,
+                                    bit_mask_t *used, bool nocase,
+                                    const elab_ctx_t *ctx)
 {
    ident_t name = vlog_ident(port);
 
@@ -2287,8 +2288,24 @@ static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t port,
       }
    }
 
-   if ((conn == NULL && wildcard == NULL)
-       || (conn != NULL && !vlog_has_value(conn))) {
+   if (conn == NULL && wildcard == NULL && ctx->parent != NULL
+       && ctx->parent->parent == NULL) {
+      // A top-level module is instantiated implicitly with no port
+      // connections (23.3.1) but an interface port cannot be left
+      // unconnected (23.3.3.4)
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(port));
+      diag_printf(d, "top-level module %pQ has interface port %pQ which "
+                  "cannot be left unconnected", vlog_ident2(body),
+                  name);
+      diag_hint(d, NULL, "an interface port must be connected to an "
+                "instance of an interface (IEEE 1800-2017 section "
+                "23.3.3.4): elaborate the module which instantiates %pQ "
+                "and its interfaces instead", vlog_ident2(body));
+      diag_emit(d);
+      return;
+   }
+   else if ((conn == NULL && wildcard == NULL)
+            || (conn != NULL && !vlog_has_value(conn))) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst));
       diag_printf(d, "interface port %pQ must be connected", name);
       diag_hint(d, vlog_loc(port), "%pQ declared here", name);
@@ -2361,14 +2378,21 @@ static int elab_instance_array_count(vlog_node_t inst)
    // The number of elements in all the dimensions or zero if the bounds
    // are not constant
 
-   int count = 1;
+   uint64_t count = 1;
    const int ndims = vlog_ranges(inst);
    for (int i = 0; i < ndims; i++) {
       int64_t left, right;
       if (!elab_instance_array_dim(inst, i, &left, &right))
          return 0;
 
-      count *= llabs(left - right) + 1;
+      const uint64_t span =
+         left >= right ? (uint64_t)left - right : (uint64_t)right - left;
+      if (span >= INT32_MAX || (count *= span + 1) > INT32_MAX) {
+         error_at(vlog_loc(inst), "sorry, array of instances %pQ has more "
+                  "elements than the maximum supported %d", vlog_ident(inst),
+                  INT32_MAX);
+         return 0;
+      }
    }
 
    return count;
@@ -4213,7 +4237,8 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       if (vlog_kind(port) != V_IFACE_PORT)
          continue;
 
-      elab_verilog_iface_port(inst, port, wildcard, &used, nocase, ctx);
+      elab_verilog_iface_port(inst, ei->body, port, wildcard, &used, nocase,
+                              ctx);
    }
 
    // Index in the list of ports including those of interface type
@@ -4386,8 +4411,28 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
 
 
       // A checker argument can have a default value
-      if (value == NULL && vlog_has_value(port) && vlog_subkind(port) == V_PORT_INPUT)
+      if (value == NULL && vlog_has_value(port)
+          && vlog_subkind(port) == V_PORT_INPUT) {
          value = vlog_value(port);
+
+         if (ctx->parent != NULL && ctx->parent->parent == NULL) {
+            // A top-level instance has no parent scope to evaluate the
+            // default value in: drive the port from inside (23.2.2.4)
+            vlog_node_t target = vlog_new(V_REF);
+            vlog_set_ident(target, port_name);
+            vlog_set_ref(target, port);
+            vlog_set_loc(target, vlog_loc(port));
+
+            vlog_node_t a = vlog_new(V_ASSIGN);
+            vlog_set_ident(a, ident_sprintf("$default:%s", istr(port_name)));
+            vlog_set_target(a, target);
+            vlog_set_value(a, value);
+            vlog_set_loc(a, vlog_loc(value));
+
+            vlog_add_stmt(ei->body, a);
+            continue;
+         }
+      }
 
       if (value == NULL) {
          diag_t *d = diag_new(DIAG_WARN, vlog_loc(inst));
@@ -4396,6 +4441,22 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
          diag_hint(d, vlog_loc(inst), "instance %pQ", vlog_ident(inst));
          diag_emit(d);
          continue;
+      }
+
+      if (elab_is_event_formal(port) && vlog_kind(value) != V_EVENT
+          && !(vlog_flags(ei->body) & VLOG_F_CHECKER)) {
+         // An event port of a module names the event of its actual (15.5)
+         // which must have type event: only a checker takes an expression
+         vlog_node_t vt = vlog_get_type(value);
+         if (vt != NULL && (vlog_kind(vt) != V_DATA_TYPE
+                            || vlog_subkind(vt) != DT_EVENT)) {
+            diag_t *d = diag_new(DIAG_ERROR, where);
+            diag_printf(d, "event port %pQ must be connected to an event",
+                        port_name);
+            diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
+            diag_emit(d);
+            continue;
+         }
       }
 
       // System Verilog allows an output port to drive any variable
@@ -7763,6 +7824,20 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
                qual);
       return;
    }
+   else if (vlog_kind(mod) != V_MODULE && vlog_kind(mod) != V_PROGRAM
+            && vlog_kind(mod) != V_PRIMITIVE) {
+      // Modules and packages have separate name spaces (1800-2017 section
+      // 3.13) but one library unit name here
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "cannot instantiate %pQ as library unit %pI is not a "
+                  "module, interface, program or primitive", modname, qual);
+      diag_hint(d, vlog_loc(mod), "%pI declared here", qual);
+      if (vlog_kind(mod) == V_PACKAGE)
+         diag_hint(d, NULL, "a module and a package with the same name "
+                   "cannot be in the same library");
+      diag_emit(d);
+      return;
+   }
    else if (vlog_ident2(mod) != modname) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
       diag_printf(d, "name of Verilog module %pQ in library unit %pI "
@@ -9853,16 +9928,36 @@ static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
    else
       ctx->stats->for_copy++;
 
+   // It is an error if the genvar takes a value twice (1800-2017 section
+   // 27.4) which would otherwise be an endless loop
+   hset_t *seen = hset_new(64);
+
    while (jit_call_thunk2(ctx->jit, test, context,
                           elab_verilog_for_generate_test_cb, NULL)) {
       int32_t index;
       jit_call_thunk2(ctx->jit, get_var, context,
                       elab_verilog_for_generate_index_cb, &index);
 
+      const void *key = (void *)((uintptr_t)(uint32_t)index + 1);
+      if (hset_contains(seen, key)) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(vlog_value(v)));
+         diag_printf(d, "genvar %pQ takes the value %d more than once in "
+                     "this loop generate construct", vlog_ident(genvar),
+                     index);
+         diag_hint(d, NULL, "the loop would not terminate (IEEE 1800-2017 "
+                   "section 27.4)");
+         diag_emit(d);
+         break;
+      }
+
+      hset_insert(seen, key);
+
       elab_verilog_gen_block(s0, genvar, index, shared, ctx);
 
       jit_call_thunk2(ctx->jit, step, context, NULL, NULL);
    }
+
+   hset_free(seen);
 
    mir_unit_free(get_var);
    mir_unit_free(init);
@@ -12066,6 +12161,14 @@ static vlog_node_t elab_vlog_generic_value(vlog_node_t decl, const char *str)
 
 static void elab_verilog_root(vlog_node_t v, const elab_ctx_t *ctx)
 {
+   if (vlog_kind(v) != V_MODULE && vlog_kind(v) != V_PROGRAM
+       && vlog_kind(v) != V_PRIMITIVE) {
+      error_at(vlog_loc(v), "%s %pQ cannot be elaborated as a top-level "
+               "unit", vlog_kind(v) == V_PACKAGE ? "package" : "this unit",
+               vlog_ident2(v));
+      return;
+   }
+
    ident_t label = vlog_ident2(v);
 
    vlog_node_t stmt = vlog_new(V_MOD_INST);

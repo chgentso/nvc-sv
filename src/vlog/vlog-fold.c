@@ -862,6 +862,83 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static const loc_t *fold_bound_loc(vlog_node_t bound, vlog_node_t dim)
+{
+   // A bound folded from an expression may not have a location
+   if (!loc_invalid_p(vlog_loc(bound)))
+      return vlog_loc(bound);
+   else
+      return vlog_loc(dim);
+}
+
+static void fold_reset_dimension(vlog_node_t v)
+{
+   // Avoid further errors from a dimension already reported
+
+   vlog_node_t zero = vlog_new(V_NUMBER);
+   vlog_set_number(zero, number_from_int(0));
+   vlog_set_loc(zero, vlog_loc(v));
+
+   vlog_set_left(v, zero);
+   vlog_set_right(v, zero);
+}
+
+static void fold_check_dimension(vlog_node_t v)
+{
+   // The bounds of a range shall not contain x or z bits (1800-2017
+   // sections 6.9.1 and 7.4) and the number of elements is limited by the
+   // 32-bit counts and offsets of signals and variables
+
+   vlog_node_t left = vlog_left(v), right = vlog_right(v);
+   if (vlog_kind(left) != V_NUMBER || vlog_kind(right) != V_NUMBER)
+      return;
+
+   number_t ln = vlog_number(left), rn = vlog_number(right);
+   if (!number_is_defined(ln) || !number_is_defined(rn)) {
+      vlog_node_t bad = number_is_defined(ln) ? right : left;
+      error_at(fold_bound_loc(bad, v), "range bound must not contain "
+               "unknown (x) or high-impedance (z) bits");
+      fold_reset_dimension(v);
+      return;
+   }
+
+   const int64_t l = number_integer(ln), r = number_integer(rn);
+   const uint64_t span = l >= r ? (uint64_t)l - r : (uint64_t)r - l;
+   if (span >= INT32_MAX) {
+      error_at(fold_bound_loc(left, v), "sorry, range [%"PRIi64":%"PRIi64"] "
+               "has more elements than the maximum supported %d", l, r,
+               INT32_MAX);
+      fold_reset_dimension(v);
+   }
+}
+
+static void fold_check_packed_width(vlog_node_t v)
+{
+   // The width of a packed array is limited as for a range
+
+   const int nranges = vlog_ranges(v);
+   if (nranges == 0)
+      return;
+
+   uint64_t width = 1;
+   for (int i = 0; i < nranges && width <= INT32_MAX; i++) {
+      vlog_node_t r = vlog_range(v, i);
+      int64_t left, right;
+      if (vlog_subkind(r) == V_DIM_UNSIZED || !vlog_bounds(r, &left, &right))
+         return;
+
+      const uint64_t span =
+         left >= right ? (uint64_t)left - right : (uint64_t)right - left;
+      width *= span + 1;
+   }
+
+   if (width > INT32_MAX) {
+      error_at(vlog_loc(vlog_range(v, 0)), "sorry, packed array has more "
+               "than the maximum supported %d bits", INT32_MAX);
+      fold_reset_dimension(vlog_range(v, 0));
+   }
+}
+
 static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (vlog_subkind(v) == V_DIM_UNSIZED)
@@ -874,6 +951,9 @@ static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
    vlog_node_t right = fold_const_expr(vlog_right(v), ctx);
    if (right != NULL)
       vlog_set_right(v, right);
+
+   if (vlog_subkind(v) != V_DIM_ASSOC)
+      fold_check_dimension(v);
 
    return v;
 }
@@ -992,6 +1072,22 @@ static vlog_node_t fold_part_select(vlog_node_t v, fold_ctx_t *ctx)
        && vlog_get_const(vlog_right(v), &width) && width <= 0)
       error_at(vlog_loc(vlog_right(v)), "width of an indexed part-select must "
                "be positive");
+   else if (vlog_subkind(v) != V_RANGE_CONST && ctx->gen_depth == 0
+            && vlog_get_const(vlog_right(v), &width) && width > INT32_MAX)
+      error_at(vlog_loc(vlog_right(v)), "sorry, part-select has more than "
+               "the maximum supported %d bits", INT32_MAX);
+
+   int64_t lval, rval;
+   if (vlog_subkind(v) == V_RANGE_CONST && ctx->gen_depth == 0
+       && vlog_get_const(vlog_left(v), &lval)
+       && vlog_get_const(vlog_right(v), &rval)) {
+      const uint64_t span =
+         lval >= rval ? (uint64_t)lval - rval : (uint64_t)rval - lval;
+      if (span >= INT32_MAX)
+         error_at(vlog_loc(v), "sorry, part-select [%"PRIi64":%"PRIi64"] has "
+                  "more than the maximum supported %d bits", lval, rval,
+                  INT32_MAX);
+   }
 
    return v;
 }
@@ -1564,6 +1660,9 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_enum_decl(v, context);
    case V_DIMENSION:
       return fold_dimension(v, context);
+   case V_DATA_TYPE:
+      fold_check_packed_width(v);
+      return v;
    case V_SVA_OP:
       return fold_sva_op(v, context);
    case V_SYS_FCALL:

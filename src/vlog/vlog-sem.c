@@ -57,6 +57,7 @@ typedef uint32_t type_mask_t;
 static void vlog_check_decls(vlog_node_t v);
 static void vlog_check_stmts(vlog_node_t v);
 static void vlog_check_ranges(vlog_node_t v);
+static bool vlog_check_callee(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
 static void vlog_check_ref_ports(vlog_node_t v);
 static type_mask_t vlog_check_cast_call(vlog_node_t v);
@@ -145,6 +146,11 @@ static const char *type_mask_str(type_mask_t tm)
    case TM_REAL: return "real";
    case TM_CLASS: return "class";
    case TM(DT_PROCESS) | TM_CLASS: return "process";
+   case TM(DT_CHANDLE) | TM_CLASS: return "chandle";
+   case TM(DT_EVENT) | TM_CLASS: return "event";
+   case TM(DT_VIRTUAL) | TM_CLASS: return "virtual interface";
+   case TM(DT_MAILBOX) | TM_CLASS: return "mailbox";
+   case TM(DT_SEMAPHORE) | TM_CLASS: return "semaphore";
    case TM_STRUCT: return "struct";
    case TM_UNION: return "union";
    case TM_ENUM: return "enum";
@@ -1297,10 +1303,138 @@ static vlog_node_t vlog_target_outer_dim(vlog_node_t target)
    }
 }
 
+static void vlog_check_empty_pattern(vlog_node_t target, vlog_node_t pat)
+{
+   // An assignment pattern has at least one item (1800-2017 section
+   // 10.9 and A.6.7.1): '{} is accepted as the empty value of a dynamic
+   // array, queue or associative array only
+
+   if (vlog_kind(pat) != V_PATTERN_EXPR || vlog_params(pat) > 0)
+      return;
+
+   vlog_node_t decl = target;
+   if (vlog_kind(target) == V_REF || vlog_kind(target) == V_MEMBER_REF) {
+      if (!vlog_has_ref(target))
+         return;
+      decl = vlog_ref(target);
+   }
+
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      break;
+   default:
+      return;
+   }
+
+   if (vlog_ranges(decl) == 0) {
+      if (!vlog_has_type(decl) || vlog_uses_typeparam(vlog_type(decl)))
+         return;
+
+      vlog_node_t bt = vlog_get_type(vlog_type(decl));
+      if (bt == NULL)
+         return;
+
+      switch (vlog_kind(bt)) {
+      case V_DATA_TYPE:
+         switch (vlog_subkind(bt)) {
+         case DT_QUEUE:
+         case DT_DYNARRAY:
+         case DT_ASSOC:
+            return;
+         default:
+            break;
+         }
+         break;
+      case V_STRUCT_DECL:
+      case V_UNION_DECL:
+      case V_ENUM_DECL:
+         break;
+      default:
+         return;
+      }
+   }
+
+   diag_t *d = diag_new(DIAG_ERROR, vlog_loc(pat));
+   diag_printf(d, "empty assignment pattern cannot be assigned to %pQ",
+               vlog_ident(decl));
+   diag_hint(d, NULL, "an assignment pattern has at least one item and "
+             "'{} is only accepted as the empty value of a dynamic array, "
+             "queue or associative array");
+   diag_emit(d);
+}
+
+static void vlog_check_struct_pattern_keys(vlog_node_t bt, vlog_node_t pat,
+                                           bool nested_only)
+{
+   // A key in an assignment pattern for a structure is the name of a
+   // member, a type or default (1800-2017 section 10.9.2), also in the
+   // pattern for a member which is a structure
+
+   const int nparams = vlog_params(pat), ndecls = vlog_decls(bt);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(pat, i);
+      if (vlog_kind(item) != V_PATTERN_ITEM || vlog_subkind(item) != 0)
+         continue;
+
+      vlog_node_t member = NULL;
+      if (vlog_has_left(item)) {
+         vlog_node_t key = vlog_left(item);
+         if (vlog_kind(key) == V_REF && !vlog_has_ref(key))
+            continue;   // Unknown member already reported by parser
+
+         for (int j = 0; vlog_kind(key) == V_REF && j < ndecls; j++) {
+            if (vlog_decl(bt, j) == vlog_ref(key)) {
+               member = vlog_decl(bt, j);
+               break;
+            }
+         }
+
+         if (member == NULL) {
+            if (!nested_only)
+               error_at(vlog_loc(key), "struct assignment pattern key must "
+                        "be a member name");
+            continue;
+         }
+      }
+      else if (i < ndecls)
+         member = vlog_decl(bt, i);
+
+      if (member == NULL || !vlog_has_right(item)
+          || vlog_kind(vlog_right(item)) != V_PATTERN_EXPR
+          || vlog_ranges(member) > 0 || !vlog_has_type(member))
+         continue;
+
+      vlog_node_t mt = vlog_get_type(vlog_type(member));
+      if (mt != NULL && (vlog_kind(mt) == V_STRUCT_DECL
+                         || vlog_kind(mt) == V_UNION_DECL))
+         vlog_check_struct_pattern_keys(mt, vlog_right(item), false);
+   }
+}
+
+static void vlog_check_param_pattern(vlog_node_t v)
+{
+   // The value of a parameter of a structure type
+
+   vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) != V_PATTERN_EXPR || vlog_ranges(v) > 0
+       || !vlog_has_type(v) || vlog_uses_typeparam(vlog_type(v)))
+      return;
+
+   vlog_node_t bt = vlog_get_type(vlog_type(v));
+   if (bt != NULL && (vlog_kind(bt) == V_STRUCT_DECL
+                      || vlog_kind(bt) == V_UNION_DECL))
+      vlog_check_struct_pattern_keys(bt, value, false);
+}
+
 static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
 {
    if (vlog_kind(pat) != V_PATTERN_EXPR)
       return;
+
+   vlog_check_empty_pattern(target, pat);
    if (!vlog_has_type(pat) || vlog_uses_typeparam(vlog_type(pat)))
       return;
 
@@ -1465,6 +1599,10 @@ static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
          error_at(vlog_loc(pat), "keyed struct assignment pattern does not "
                   "specify all members and has no default");
    }
+
+   if (ttype != NULL && (vlog_kind(ttype) == V_STRUCT_DECL
+                         || vlog_kind(ttype) == V_UNION_DECL))
+      vlog_check_struct_pattern_keys(ttype, pat, true);
 }
 
 static bool vlog_is_packed_target(vlog_node_t target)
@@ -1947,6 +2085,15 @@ static bool vlog_has_name_ref(vlog_node_t v)
    return found;
 }
 
+static void vlog_inconsistent_dims(vlog_node_t a, vlog_node_t b,
+                                   const loc_t *loc)
+{
+   diag_t *d = diag_new(DIAG_ERROR, loc);
+   diag_printf(d, "inconsistent dimensions for '%s'", istr(vlog_ident(a)));
+   diag_hint(d, vlog_loc(a), "earlier declaration here");
+   diag_emit(d);
+}
+
 static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
 {
    vlog_node_t at = vlog_type(a);
@@ -1955,12 +2102,34 @@ static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
    if (at == bt)
       return;
 
+   // A port with a named type is completely declared and cannot be
+   // declared again, which the caller reports
+   if (vlog_kind(at) != V_DATA_TYPE)
+      return;
+
+   // The range of a port declared again as a vector must be identical
+   // (1800-2017 section 23.2.2.1): the second declaration may be of
+   // any type, including a type name
+   bt = vlog_get_type(bt);
+   if (bt == NULL)
+      return;   // Earlier error
+
    const int aranges = vlog_ranges(at);
-   assert(aranges == vlog_ranges(bt));
+   const int branges = vlog_kind(bt) == V_DATA_TYPE ? vlog_ranges(bt) : 0;
+   if (aranges != branges) {
+      vlog_inconsistent_dims(a, b, vlog_loc(b));
+      return;
+   }
 
    for (int i = 0; i < aranges; i++) {
       vlog_node_t ar = vlog_range(at, i);
       vlog_node_t br = vlog_range(bt, i);
+
+      if (vlog_subkind(ar) == V_DIM_UNSIZED
+          || vlog_subkind(br) == V_DIM_UNSIZED) {
+         vlog_inconsistent_dims(a, b, vlog_loc(b));
+         return;
+      }
 
       vlog_node_t aleft = vlog_left(ar);
       vlog_node_t bleft = vlog_left(br);
@@ -1981,10 +2150,7 @@ static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
           || vlog_has_name_ref(bleft) || vlog_has_name_ref(bright))
          continue;
 
-      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(br));
-      diag_printf(d, "inconsistent dimensions for '%s'", istr(vlog_ident(b)));
-      diag_hint(d, vlog_loc(a), "earlier declaration here");
-      diag_emit(d);
+      vlog_inconsistent_dims(a, b, vlog_loc(br));
    }
 }
 
@@ -2003,9 +2169,9 @@ static void vlog_check_port_decl(vlog_node_t v)
       if (is_implicit_data_type(type) && vlog_ranges(type) == 0)
          vlog_set_type(v, vlog_type(ref));
 
-      vlog_check_consistent(v, ref);
-
-      if (!is_implicit_data_type(type)) {
+      if (is_implicit_data_type(type))
+         vlog_check_consistent(v, ref);
+      else {
          diag_t *d = diag_new(DIAG_ERROR, vlog_loc(ref));
          diag_printf(d, "completely declared port '%s' cannot be declared "
                      "again in a data type declaration", istr(vlog_ident(v)));
@@ -2019,8 +2185,22 @@ static void vlog_check_port_decl(vlog_node_t v)
       vlog_check_ranges(v);
    }
 
-   if (vlog_has_value(v))
+   if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
+
+      // Only an input port can have a default value and only a variable
+      // output port an initial value (1800-2017 A.2.1.2 footnote 2)
+      switch (vlog_subkind(v)) {
+      case V_PORT_INOUT:
+      case V_PORT_REF:
+         error_at(vlog_loc(vlog_value(v)), "%s port %pQ cannot have a "
+                  "default or initial value", vlog_subkind(v) == V_PORT_REF
+                  ? "ref" : "inout", vlog_ident(v));
+         break;
+      default:
+         break;
+      }
+   }
 }
 
 static const char *vlog_bad_net_type(vlog_node_t type)
@@ -2149,6 +2329,10 @@ static void vlog_check_var_decl(vlog_node_t v)
 
    if (vlog_has_value(v)) {
       const type_mask_t rmask = vlog_check_expr(vlog_value(v));
+      // The initial value is assigned as by an assignment (10.5)
+      if (vlog_kind(v) == V_VAR_DECL && vlog_ranges(v) == 0
+          && vlog_kind(vlog_type(v)) == V_DATA_TYPE)
+         vlog_check_same_type(v, get_type_mask(v), vlog_value(v), rmask);
       vlog_check_enum_value(v, vlog_value(v));
       vlog_check_unpacked_scalar_assign(v, vlog_value(v), rmask);
       vlog_check_pattern_target(v, vlog_value(v));
@@ -2174,6 +2358,8 @@ static void vlog_check_param_decl(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
+      vlog_check_empty_pattern(v, vlog_value(v));
+      vlog_check_param_pattern(v);
       vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
    }
 }
@@ -2218,6 +2404,18 @@ static void vlog_check_enum_decl(vlog_node_t v)
    vlog_check_decls(v);
 
    vlog_node_t base = vlog_has_type(v) ? vlog_get_type(vlog_type(v)) : NULL;
+
+   // The base type has packed dimensions only (1800-2017 section 6.19)
+   const int nbase_ranges =
+      base != NULL && vlog_kind(base) == V_DATA_TYPE ? vlog_ranges(base) : 0;
+   for (int i = 0; i < nbase_ranges; i++) {
+      vlog_node_t r = vlog_range(base, i);
+      if (vlog_kind(r) == V_DIMENSION && vlog_subkind(r) == V_DIM_UNSIZED) {
+         error_at(vlog_loc(r), "the base type of an enumeration cannot have "
+                  "an unsized dimension");
+         return;
+      }
+   }
    const bool four_state = base != NULL && vlog_kind(base) == V_DATA_TYPE
       && vlog_subkind(base) != DT_BYTE && vlog_subkind(base) != DT_SHORTINT
       && vlog_subkind(base) != DT_INT && vlog_subkind(base) != DT_LONGINT
@@ -2521,7 +2719,9 @@ static void vlog_const_call_cb(vlog_node_t v, void *context)
 {
    const_call_ctx_t *ctx = context;
 
-   if (!vlog_has_ref(v) || !(vlog_flags(vlog_ref(v)) & VLOG_F_CONST)) {
+   // A call of a name which is not a function was reported
+   if (!vlog_has_ref(v) || vlog_kind(vlog_ref(v)) != V_FUNC_DECL
+       || !(vlog_flags(vlog_ref(v)) & VLOG_F_CONST)) {
       if (vlog_flags(ctx->func) & VLOG_F_CONST) {
          vlog_clear_flags(ctx->func, VLOG_F_CONST);
          ctx->changed = true;
@@ -2548,10 +2748,20 @@ static void vlog_resolve_const_funcs(void)
    ACLEAR(const_funcs);
 }
 
+static void vlog_let_call_cb(vlog_node_t v, void *context)
+{
+   if (vlog_has_ref(v))
+      (void)vlog_check_callee(v);
+}
+
 static void vlog_check_func_decl(vlog_node_t v)
 {
-   if (vlog_flags(v) & VLOG_F_LET)
-      return;   // The body is checked where it is expanded
+   if (vlog_flags(v) & VLOG_F_LET) {
+      // The body is checked where it is expanded but a name in it which
+      // is called must be a function wherever that is
+      vlog_visit_only(v, vlog_let_call_cb, NULL, V_USER_FCALL);
+      return;
+   }
 
    vlog_set_flags(v, VLOG_F_CONST);
 
@@ -2686,6 +2896,8 @@ static void vlog_check_localparam(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
+      vlog_check_empty_pattern(v, vlog_value(v));
+      vlog_check_param_pattern(v);
       if (!(vlog_flags(v) & VLOG_F_SPECPARAM))
          vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
    }
@@ -2733,6 +2945,28 @@ static void vlog_check_case(vlog_node_t v)
    }
 }
 
+static A(vlog_node_t) loop_genvars = AINIT;
+
+static vlog_node_t vlog_loop_genvar(vlog_node_t v)
+{
+   // The genvar assigned by the initialisation of a loop generate scheme
+
+   vlog_node_t init = vlog_left(v);
+   if (vlog_kind(v) != V_FOR_GENERATE || vlog_stmts(init) == 0)
+      return NULL;
+
+   vlog_node_t s0 = vlog_stmt(init, 0);
+   if (!vlog_has_target(s0))
+      return NULL;
+
+   vlog_node_t target = vlog_target(s0);
+   if (vlog_kind(target) != V_REF || !vlog_has_ref(target)
+       || vlog_kind(vlog_ref(target)) != V_GENVAR_DECL)
+      return NULL;
+
+   return vlog_ref(target);
+}
+
 static void vlog_check_for_loop(vlog_node_t v)
 {
    vlog_node_t init = vlog_left(v);
@@ -2746,7 +2980,25 @@ static void vlog_check_for_loop(vlog_node_t v)
    assert(vlog_kind(step) == V_FOR_STEP);
    vlog_check_stmts(step);
 
+   // Two nested loop generate constructs cannot use the same genvar as
+   // the inner one would see the localparam of the outer (27.4)
+   vlog_node_t genvar = vlog_loop_genvar(v);
+   for (int i = 0; genvar != NULL && i < loop_genvars.count; i++) {
+      if (loop_genvars.items[i] == genvar) {
+         error_at(vlog_loc(vlog_stmt(init, 0)), "genvar %pQ is already the "
+                  "index of an enclosing loop generate construct",
+                  vlog_ident(genvar));
+         return;
+      }
+   }
+
+   if (genvar != NULL)
+      APUSH(loop_genvars, genvar);
+
    vlog_check_stmts(v);
+
+   if (genvar != NULL)
+      loop_genvars.count--;
 }
 
 static void vlog_check_repeat(vlog_node_t v)
@@ -3104,6 +3356,10 @@ static void vlog_resolve_deferred_pattern(vlog_node_t expr, vlog_node_t dt,
       else if (is_struct && !vlog_has_left(item) && vlog_subkind(item) == 0
                && i < vlog_decls(bt))
          member = vlog_decl(bt, i);
+      else if (is_struct && vlog_has_left(item) && vlog_subkind(item) == 0
+               && vlog_kind(vlog_left(item)) != V_REF)
+         error_at(vlog_loc(vlog_left(item)), "struct assignment pattern key "
+                  "must be a member name");
 
       if (vlog_has_right(item)) {
          vlog_node_t right = vlog_right(item);
@@ -3314,10 +3570,12 @@ static void vlog_check_discarded(vlog_node_t v, vlog_node_t func)
 static void vlog_check_user_tcall(vlog_node_t v)
 {
    vlog_node_t func = vlog_ref(v);
-   if ((vlog_kind(func) != V_TASK_DECL && vlog_kind(func) != V_FUNC_DECL)
-       || (vlog_flags(func) & VLOG_F_LET)) {
+   const vlog_kind_t fkind = vlog_kind(func);
+   const bool is_let =
+      fkind == V_FUNC_DECL && (vlog_flags(func) & VLOG_F_LET);
+   if ((fkind != V_TASK_DECL && fkind != V_FUNC_DECL) || is_let) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
-      if (vlog_flags(func) & VLOG_F_LET)
+      if (is_let)
          diag_printf(d, "let '%s' cannot be called as a statement",
                      istr(vlog_ident(func)));
       else
@@ -3383,6 +3641,9 @@ static void vlog_check_deassign(vlog_node_t v)
 
 static void vlog_check_return(vlog_node_t v)
 {
+   if (vlog_has_value(v))
+      vlog_check_expr(vlog_value(v));
+
    if (!vlog_has_ref(v))
       return;   // Was earlier error
 
@@ -4666,7 +4927,7 @@ static type_mask_t vlog_check_part_select(vlog_node_t v)
    return mask;
 }
 
-static type_mask_t vlog_check_user_fcall(vlog_node_t v)
+static bool vlog_check_callee(vlog_node_t v)
 {
    vlog_node_t func = vlog_ref(v);
    if (vlog_kind(func) != V_FUNC_DECL) {
@@ -4675,8 +4936,18 @@ static type_mask_t vlog_check_user_fcall(vlog_node_t v)
       diag_hint(d, vlog_loc(func), "'%s' declared here",
                 istr(vlog_ident(func)));
       diag_emit(d);
-      return TM_ERROR;
+      return false;
    }
+
+   return true;
+}
+
+static type_mask_t vlog_check_user_fcall(vlog_node_t v)
+{
+   if (!vlog_check_callee(v))
+      return TM_ERROR;
+
+   vlog_node_t func = vlog_ref(v);
 
    if (in_sva_expr) {
       const int nports = vlog_ports(func);
@@ -5144,6 +5415,48 @@ static type_mask_t vlog_check_cast_call(vlog_node_t v)
    return TM(DT_INT);
 }
 
+static bool vlog_is_type_query(vlog_node_t v)
+{
+   // $bits and the array query functions
+
+   if (vlog_params(v) < 1)
+      return false;
+   else if (vlog_subkind(v) == V_SYSTF_BITS)
+      return true;
+   else if (vlog_subkind(v) != V_SYSTF_NONE)
+      return false;
+
+   static const char *const names[] = {
+      "$size", "$left", "$right", "$low", "$high", "$increment",
+      "$dimensions", "$unpacked_dimensions",
+   };
+
+   ident_t id = vlog_ident(v);
+   for (int i = 0; i < ARRAY_LEN(names); i++) {
+      if (id == ident_new(names[i]))
+         return true;
+   }
+
+   return false;
+}
+
+static bool vlog_is_scope_name(vlog_node_t d)
+{
+   switch (vlog_kind(d)) {
+   case V_MODULE:
+   case V_PROGRAM:
+   case V_PACKAGE:
+   case V_MOD_INST:
+   case V_INST_LIST:
+   case V_INST_BODY:
+   case V_GEN_BLOCK:
+   case V_PRIMITIVE:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
 {
    ident_t id = vlog_ident(v);
@@ -5168,6 +5481,18 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
          }
       }
       return TM_INTEGRAL;
+   }
+
+   if (vlog_is_type_query(v)) {
+      // The argument is an expression or a data type (20.6.2, 20.7)
+      vlog_node_t arg = vlog_param(v, 0);
+      if (vlog_kind(arg) == V_REF && vlog_has_ref(arg)
+          && vlog_is_scope_name(vlog_ref(arg))) {
+         error_at(vlog_loc(arg), "argument of %pQ must be an expression or a "
+                  "data type but %pQ is the name of a scope", id,
+                  vlog_ident(arg));
+         return TM_ERROR;
+      }
    }
 
    type_mask_t mask = vlog_check_params(v);
