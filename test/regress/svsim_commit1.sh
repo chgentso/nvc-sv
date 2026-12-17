@@ -23,7 +23,11 @@ nodebug < f1.raw > f1.txt
 diff -u $TESTDIR/regress/gold/svsim_commit1.txt off.txt
 # Lines inside a time step may come in another order where IEEE 1800
 # leaves the order of processes open: compared as sets
-diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f1.txt)
-diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f0.txt)
+(LC_ALL=C sort off.txt) > ps1.tmp || true
+(LC_ALL=C sort f1.txt) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
+(LC_ALL=C sort off.txt) > ps1.tmp || true
+(LC_ALL=C sort f0.txt) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 grep -q "^SVSIM: WF.COMMIT_DUT#0 svsim (" f1.raw

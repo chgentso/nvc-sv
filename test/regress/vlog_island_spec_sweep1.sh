@@ -76,7 +76,8 @@ nvc --work=w_s -e sweep1
 for mode in "" NVC_ISLAND_SPEC_FORCE=A NVC_ISLAND_SPEC_STRESS=2; do
     env $mode NVC_ISLAND_SPEC_STATS=1 nvc --work=w_s -r sweep1 2>&1 \
         | nodebug > s_raw.log
-    diff -u off.log <(grep -v '^ISLAND_SPEC' s_raw.log)
+    (grep -v '^ISLAND_SPEC' s_raw.log) > ps1.tmp || true
+    diff -u off.log ps1.tmp
     cp s_raw.log "s_${mode:-default}.log"
 done
 
@@ -93,5 +94,6 @@ sweeps=$(sed -n 's/^ISLAND_SPEC_RT: sweeps=\([0-9]*\) .*/\1/p' s_default.log)
 # Without NVC_ISLAND_SPEC_START nothing is promoted in so short a run
 env -u NVC_ISLAND_SPEC_START NVC_ISLAND_SPEC_STATS=1 nvc --work=w_s -r sweep1 \
     2>&1 | nodebug > s_raw.log
-diff -u off.log <(grep -v '^ISLAND_SPEC' s_raw.log)
+(grep -v '^ISLAND_SPEC' s_raw.log) > ps1.tmp || true
+diff -u off.log ps1.tmp
 grep -q '^ISLAND_SPEC_RT: ticks=[0-9]* variants=66 promoted=0 ' s_raw.log

@@ -19,6 +19,8 @@ grep -v '^SVSIM' f.raw > f.txt
 diff -u $TESTDIR/regress/gold/svsim_pubw1.txt off.txt
 # Lines inside a time step may come in another order where IEEE 1800
 # leaves the order of processes open: compared as sets
-diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f.txt)
+(LC_ALL=C sort off.txt) > ps1.tmp || true
+(LC_ALL=C sort f.txt) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 # The writers of s and the single-write always_comb writer of t are cones
 grep -q "^SVSIM-DESC: WF.PUBW1_DUT#0 procs=4/6 .* ejected:syscall=2$" f.raw

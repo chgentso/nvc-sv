@@ -184,8 +184,12 @@ nvc --std=2008 --work=w_b -a held.vhd
 nvc --std=2008 --work=w_b --rtl-islands=hier -e held_tb \
     -r --ieee-warnings=on --wave=b.vcd --format=vcd 2>&1 \
     | grep -v '^\*\* Debug' > b.log
-diff -u <(np off.log) <(np b.log)
-diff -u <(nd off.vcd) <(nd b.vcd)
+(np off.log) > ps1.tmp || true
+(np b.log) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
+(nd off.vcd) > ps1.tmp || true
+(nd b.vcd) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 export NVC_ISLAND_SPEC=1
 # Promote holding values at once, not after the default wait
@@ -198,11 +202,14 @@ for st in 0 1 2 5; do
         --format=vcd held_tb 2>&1 | grep -v '^\*\* Debug' > s${st}_raw.log
     grep -v '^ISLAND_SPEC' s${st}_raw.log > s$st.log
     diff -u b.log s$st.log
-    diff -u <(nd off.vcd) <(nd s$st.vcd)
+    (nd off.vcd) > ps1.tmp || true
+    (nd s$st.vcd) > ps2.tmp || true
+    diff -u ps1.tmp ps2.tmp
 done
 NVC_ISLAND_SPEC_STATS=1 nvc --std=2008 --work=w_s -r --no-island-fast \
     --ieee-warnings=on held_tb 2>&1 | grep -v '^\*\* Debug' > nf_raw.log
-diff -u b.log <(grep -v '^ISLAND_SPEC' nf_raw.log)
+(grep -v '^ISLAND_SPEC' nf_raw.log) > ps1.tmp || true
+diff -u b.log ps1.tmp
 
 cat s0_raw.log | grep ISLAND_SPEC
 # The 'U' register reaches the output, the next island and TO_INTEGER

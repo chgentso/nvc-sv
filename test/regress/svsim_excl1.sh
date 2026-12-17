@@ -20,5 +20,7 @@ NVC_SVSIM_EXCLUDE='nothing*,*.uniq1_dut#*' NVC_SVSIM_STATS=1 \
 
 grep -q '^SVSIM: WX.UNIQ1_DUT#0 islands (excluded)' x.raw
 grep -v '^SVSIM' x.raw > x.txt
-diff -u <(nodelta < $TESTDIR/regress/gold/svsim_uniq1.txt | LC_ALL=C sort) \
-     <(nodelta < x.txt | LC_ALL=C sort)
+(nodelta < $TESTDIR/regress/gold/svsim_uniq1.txt | LC_ALL=C sort) > ps1.tmp || true
+(nodelta < x.txt | LC_ALL=C sort) > ps2.tmp || true
+diff -u ps1.tmp \
+     ps2.tmp

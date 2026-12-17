@@ -56,7 +56,8 @@ nvc --work=w_s -e specflip1
 for mode in "" NVC_ISLAND_SPEC_FORCE=A NVC_ISLAND_SPEC_STRESS=2; do
     env $mode NVC_ISLAND_SPEC_STATS=1 nvc --work=w_s -r specflip1 2>&1 \
         | nodebug > s_raw.log
-    diff -u off.log <(grep -v '^ISLAND_SPEC' s_raw.log)
+    (grep -v '^ISLAND_SPEC' s_raw.log) > ps1.tmp || true
+    diff -u off.log ps1.tmp
     cp s_raw.log "s_${mode:-default}.log"
 done
 

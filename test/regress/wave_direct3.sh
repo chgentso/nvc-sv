@@ -80,7 +80,9 @@ check() {   # name, top, stdopt, runopts...
    name=$1; top=$2; std=$3; shift 3
    NVC_WAVE_DIRECT=0 nvc $std -r --wave=$name.off.fst "$@" $top >$name.off.txt 2>&1
    NVC_SV_CORE_STATS=1 nvc $std -r --wave=$name.on.fst "$@" $top >$name.on.txt 2>&1
-   diff <(grep -v '^SVCORE' $name.off.txt) <(grep -v '^SVCORE' $name.on.txt)
+   (grep -v '^SVCORE' $name.off.txt) > ps1.tmp || true
+   (grep -v '^SVCORE' $name.on.txt) > ps2.tmp || true
+   diff ps1.tmp ps2.tmp
    norm $name.off.fst >$name.off.dump
    norm $name.on.fst >$name.on.dump
    diff -u $name.off.dump $name.on.dump

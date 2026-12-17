@@ -72,7 +72,8 @@ nvc --std=2008 --work=w_d -a sdef1.vhd
 nvc --std=2008 --work=w_d --rtl-islands=hier -e sdef1_tb
 log=d.log run --work=w_d -r sdef1_tb
 grep -q '^ISLAND_SPEC_RT: ticks=[0-9]* variants=1 promoted=1 ' d.log
-diff -u off.log <(grep -v '^ISLAND_SPEC' d.log)
+(grep -v '^ISLAND_SPEC' d.log) > ps1.tmp || true
+diff -u off.log ps1.tmp
 
 # Turned off when running
 log=dr.log run --work=w_d -r --no-island-spec sdef1_tb
@@ -80,7 +81,8 @@ NVC_ISLAND_SPEC=0 log=de.log run --work=w_d -r sdef1_tb
 for f in dr de; do
     grep -q '^ISLAND_SPEC: islands=1 a_variant=0$' $f.log
     if grep -q '^ISLAND_SPEC_RT' $f.log; then exit 1; fi
-    diff -u off.log <(grep -v '^ISLAND_SPEC' $f.log)
+    (grep -v '^ISLAND_SPEC' $f.log) > ps1.tmp || true
+    diff -u off.log ps1.tmp
 done
 
 # Turned off when elaborating: the run cannot turn it on
@@ -89,7 +91,8 @@ nvc --std=2008 --work=w_n --rtl-islands=hier -e --no-island-spec sdef1_tb
 log=n.log run --work=w_n -r sdef1_tb
 grep -q '^ISLAND_SPEC: islands=1 a_variant=0$' n.log
 if grep -q '^ISLAND_SPEC_RT' n.log; then exit 1; fi
-diff -u off.log <(grep -v '^ISLAND_SPEC' n.log)
+(grep -v '^ISLAND_SPEC' n.log) > ps1.tmp || true
+diff -u off.log ps1.tmp
 
 # --island-spec overrides NVC_ISLAND_SPEC=0 when elaborating
 export NVC_ISLAND_SPEC=0
@@ -98,4 +101,5 @@ nvc --std=2008 --work=w_e --rtl-islands=hier -e --island-spec sdef1_tb
 unset NVC_ISLAND_SPEC
 log=e.log run --work=w_e -r sdef1_tb
 grep -q '^ISLAND_SPEC_RT: ticks=[0-9]* variants=1 promoted=1 ' e.log
-diff -u off.log <(grep -v '^ISLAND_SPEC' e.log)
+(grep -v '^ISLAND_SPEC' e.log) > ps1.tmp || true
+diff -u off.log ps1.tmp

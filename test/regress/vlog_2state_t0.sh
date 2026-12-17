@@ -12,7 +12,8 @@ set -xe
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_2STATE NVC_2STATE_TIME0
 
 run() {
-  nvc --work=w$1 "${@:2}" 2>&1 \
+  _w=$1; shift
+  nvc --work=w$_w "$@" 2>&1 \
     | grep -v -e '^\*\* Debug:' -e '\$finish called' -e '^SVSIM' \
          -e '^   Initial procedure' || true
 }

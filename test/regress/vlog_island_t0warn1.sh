@@ -34,5 +34,7 @@ nvc --work=won -r --no-island-fast t0warn1 >nofast.txt 2>&1
 NVC_ISLAND_SPEC=0 nvc --work=w0 -a t0warn1.sv -e t0warn1 -r >spec0.txt 2>&1
 grep -q '0ms+1: priority case violation' off.txt
 for t in def nofast spec0; do
-  diff -u <(nodelta off.txt) <(nodelta $t.txt)
+  (nodelta off.txt) > ps1.tmp || true
+  (nodelta $t.txt) > ps2.tmp || true
+  diff -u ps1.tmp ps2.tmp
 done

@@ -19,7 +19,9 @@ NVC_SVSIM_STATS=1 NVC_SVSIM_RTSTATS=1 nvc --work=wf -a $TESTDIR/regress/svsim_ho
 
 grep -v '^SVSIM' f.raw > f.txt
 diff -u $TESTDIR/regress/gold/svsim_hold1.txt off.txt
-diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f.txt)
+(LC_ALL=C sort off.txt) > ps1.tmp || true
+(LC_ALL=C sort f.txt) > ps2.tmp || true
+diff -u ps1.tmp ps2.tmp
 
 # The flip-flop and the continuous assignment are cones, and the held register
 # is not published to the kernel on every store

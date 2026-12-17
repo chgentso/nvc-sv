@@ -55,9 +55,11 @@ NVC_JIT_REOPT_THRESHOLD=5 NVC_JIT_LOG=1 nvc -r reopt1 >log1.txt 2>&1
 grep -i 'reopt1_big.*island.* O0\]' log1.txt
 grep -i 'reopt1_big.*island.*irs\] \[cache miss\]' log1.txt
 grep 'is hot: recompiling with optimisation' log1.txt
-grep '^q=' log1.txt | diff - <(grep '^q=' plain.txt)
+(grep '^q=' plain.txt) > ps1.tmp || true
+grep '^q=' log1.txt | diff - ps1.tmp
 
 NVC_JIT_REOPT_THRESHOLD=5 NVC_JIT_LOG=1 nvc -r reopt1 >log2.txt 2>&1
 grep -i 'reopt1_big.*island.*irs\] \[cache hit' log2.txt
 ! grep 'is hot: recompiling' log2.txt
-grep '^q=' log2.txt | diff - <(grep '^q=' plain.txt)
+(grep '^q=' plain.txt) > ps1.tmp || true
+grep '^q=' log2.txt | diff - ps1.tmp

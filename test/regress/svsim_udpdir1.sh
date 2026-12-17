@@ -12,6 +12,8 @@ NVC_SVSIM_STATS=1 nvc --work=wf -a $TESTDIR/regress/svsim_udpdir1.v \
     -e --sv-engine=fast svsim_udpdir1 -r > f.raw 2>&1
 
 grep -q '^z=0' off.txt
-diff <(grep '^z=' off.txt) <(grep '^z=' f.raw)
+(grep '^z=' off.txt) > ps1.tmp || true
+(grep '^z=' f.raw) > ps2.tmp || true
+diff ps1.tmp ps2.tmp
 grep -q '^SVSIM-DESC: WF.UDPD_LUT#0 procs=4/4 ' f.raw
 ! grep -q multi_driver_target f.raw

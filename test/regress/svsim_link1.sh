@@ -19,7 +19,8 @@ NVC_SVSIM_STATS=1 NVC_SVSIM_RTSTATS=1 nvc --work=wf -a $TESTDIR/regress/svsim_li
     -e --sv-engine=fast svsim_link1 -r 2>&1 | nodebug > f.raw
 
 grep -v '^SVSIM' f.raw > f.txt
-diff -u <(nodebug < $TESTDIR/regress/gold/svsim_link1.txt) off.txt
+(nodebug < $TESTDIR/regress/gold/svsim_link1.txt) > ps1.tmp || true
+diff -u ps1.tmp off.txt
 diff -u off.txt f.txt
 ! grep -q FAILED f.txt
 
