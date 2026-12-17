@@ -4907,6 +4907,32 @@ START_TEST(test_retryarg)
 }
 END_TEST
 
+START_TEST(test_opchain2)
+{
+   set_standard(STD_08);
+
+   // Without OBJECT_ARENA_RESERVE the arena cannot grow past this size
+   const size_t old_size = opt_get_size(OPT_ARENA_SIZE);
+   opt_set_size(OPT_ARENA_SIZE, 1 << 24);
+
+   input_from_file(TESTDIR "/sem/opchain2.vhd");
+
+   const error_t expect[] = {
+      {   7, "no matching operator \"+\" [universal_integer, "
+         "universal_integer return TIME]" },
+      { 160, "no applicable subprogram declaration for \"&\"" },
+      {  -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_PACKAGE);
+
+   check_expected_errors();
+
+   opt_set_size(OPT_ARENA_SIZE, old_size);
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -5137,6 +5163,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_incbind);
    tcase_add_test(tc_core, test_opchain);
    tcase_add_test(tc_core, test_retryarg);
+   tcase_add_test(tc_core, test_opchain2);
    suite_add_tcase(s, tc_core);
 
    return s;
