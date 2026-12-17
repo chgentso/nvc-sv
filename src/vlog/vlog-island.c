@@ -1175,6 +1175,108 @@ static bool specify_has_checks(vlog_node_t body, vlog_node_t s)
    return false;
 }
 
+static ref_scan_t inst_conn_scan(analyze_ctx_t *ctx, vlog_node_t mod,
+                                 vlog_node_t port, bool udp_inst,
+                                 bool seen_named, int pos)
+{
+   // How the actual of a port connection is accessed from the parent
+
+   bool is_in = false, is_out = false;
+   if (udp_inst && !seen_named) {
+      // The first port of a UDP is its output, the others inputs
+      is_out = pos == 0;
+      is_in = !is_out;
+   }
+   else if (port != NULL && vlog_kind(port) == V_PORT_DECL) {
+      switch (vlog_subkind(port)) {
+      case V_PORT_INPUT:
+         is_in = true;
+         if (mod != NULL && vlog_lower_port_drives_actual(mod, port))
+            is_out = true;
+         break;
+      case V_PORT_OUTPUT: is_out = true; break;
+      default:            is_in = is_out = true; break;
+      }
+   }
+   else {
+      // Direction not bound yet: mark shared read/written so boundary
+      // ports are promoted safely without inflating single-driver count
+      // on parent inputs
+      is_in = true;
+      is_out = true;
+   }
+
+   ref_scan_t rs = {
+      .ctx              = ctx,
+      .mark_ext_read    = is_in,
+      .mark_ext_written = is_out,
+      .add_driver       = ((port != NULL || udp_inst) && is_out),
+   };
+   return rs;
+}
+
+static void scan_wildcard_conns(analyze_ctx_t *ctx, vlog_node_t inst,
+                                vlog_node_t mod, vlog_node_t wildcard)
+{
+   // A wildcard connects each port not connected by name to the
+   // declaration with the same name in the scope of the instance (IEEE
+   // 1800-2017 23.3.2.4): the connection has no value until the instance
+   // is elaborated so look the actual up here like an explicit named
+   // connection
+
+   vlog_node_t wscope =
+      vlog_has_ref(wildcard) ? vlog_ref(wildcard) : ctx->body;
+
+   const int nconns = vlog_params(inst);
+   const int nports = vlog_ports(mod);
+   for (int k = 0; k < nports; k++) {
+      vlog_node_t pr = vlog_port(mod, k);
+      vlog_node_t port = vlog_kind(pr) == V_REF && vlog_has_ref(pr)
+         ? vlog_ref(pr) : pr;
+      if (port == NULL || vlog_kind(port) != V_PORT_DECL)
+         continue;
+
+      ident_t pname = vlog_ident(port);
+
+      bool named = false;
+      for (int p = 0; p < nconns && !named; p++) {
+         vlog_node_t conn = vlog_param(inst, p);
+         named = vlog_kind(conn) == V_PORT_CONN && vlog_has_ident(conn)
+            && vlog_ident(conn) == pname;
+      }
+      if (named)
+         continue;
+
+      vlog_node_t actual = NULL;
+      vlog_node_t scopes[] = { wscope, ctx->body };
+      for (int i = 0; i < 2 && actual == NULL; i++) {
+         if (i == 1 && wscope == ctx->body)
+            break;
+         const int ndecls = vlog_decls(scopes[i]);
+         for (int j = 0; j < ndecls; j++) {
+            vlog_node_t d = vlog_decl(scopes[i], j);
+            const vlog_kind_t dk = vlog_kind(d);
+            if ((dk == V_NET_DECL || dk == V_VAR_DECL || dk == V_PORT_DECL)
+                && vlog_ident(d) == pname) {
+               actual = d;
+               break;
+            }
+         }
+      }
+
+      if (actual == NULL)
+         continue;
+
+      const int idx = find_sig_idx(ctx, actual);
+      if (idx < 0)
+         continue;
+
+      ref_scan_t rs = inst_conn_scan(ctx, mod, port, false, true, k);
+      scan_apply_ref(&ctx->sigs[idx], rs.force_reason, rs.mark_ext_read,
+                     rs.mark_ext_written, rs.add_driver, rs.seen_once);
+   }
+}
+
 static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                                  bool in_generate)
 {
@@ -1379,6 +1481,10 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                vlog_node_t conn = vlog_param(inst, p);
                if (vlog_kind(conn) != V_PORT_CONN)
                   continue;
+               if ((vlog_flags(conn) & VLOG_F_WILDCARD) && mod != NULL) {
+                  scan_wildcard_conns(ctx, inst, mod, conn);
+                  continue;
+               }
                if (vlog_has_ident(conn))
                   seen_named = true;
                if (!vlog_has_value(conn))
@@ -1407,36 +1513,8 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                   }
                }
 
-               bool is_in = false, is_out = false;
-               if (udp_inst && !seen_named) {
-                  is_out = p == 0;
-                  is_in = !is_out;
-               }
-               else if (port != NULL && vlog_kind(port) == V_PORT_DECL) {
-                  switch (vlog_subkind(port)) {
-                  case V_PORT_INPUT:
-                     is_in = true;
-                     if (mod != NULL && vlog_lower_port_drives_actual(mod, port))
-                        is_out = true;
-                     break;
-                  case V_PORT_OUTPUT: is_out = true; break;
-                  default:            is_in = is_out = true; break;
-                  }
-               }
-               else {
-                  // Direction not bound yet: mark shared read/written so
-                  // boundary ports are promoted safely without inflating
-                  // single-driver count on parent inputs
-                  is_in = true;
-                  is_out = true;
-               }
-
-               ref_scan_t rs = {
-                  .ctx              = ctx,
-                  .mark_ext_read    = is_in,
-                  .mark_ext_written = is_out,
-                  .add_driver       = ((port != NULL || udp_inst) && is_out),
-               };
+               ref_scan_t rs = inst_conn_scan(ctx, mod, port, udp_inst,
+                                              seen_named, p);
                vlog_visit(vlog_value(conn), scan_refs_cb, &rs);
             }
          }

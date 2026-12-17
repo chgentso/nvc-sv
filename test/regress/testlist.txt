@@ -4218,3 +4218,10 @@ vlog_condarray2 shell
 vlog_condchain1 verilog,gold
 vlog_condconstr1 verilog
 vlog_condhandle1 verilog
+svinsideconst1  verilog,gold
+svwildarr1      shell
+svpacked2state1 verilog,gold
+svcghier1       shell
+vlog_anacont1   shell
+svclkarr1       verilog,gold
+svpacked2state2 shell

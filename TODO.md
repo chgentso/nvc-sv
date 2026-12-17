@@ -13,11 +13,13 @@ with a small example.
 - The conditional operator with an x or z condition on multi-dimensional unpacked arrays of strings, or arrays of
   unpacked structures, chooses the second operand instead of combining the elements (IEEE 1800-2017 11.4.11);
   one-dimensional arrays and arrays of integral or real elements are combined.
-- Writing an unknown value to the 2-state member of a packed union that also has a 4-state member keeps the `x`
-  instead of converting it to 0 (IEEE 1800-2023 7.3.1).
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or
   package that follows the class at compilation-unit scope: the class is stored when that description begins, so a later
   definition is rejected with a sorry.
+- The initial value of a variable that calls a function which reads a hierarchical name in an instance created
+  later (`int x = get();` with `get` returning `u.cnt`) stops with "u has not yet been elaborated": only a
+  hierarchical name in the initialiser itself or in the class it constructs (a covergroup) delays the
+  initialisation until the instances exist.
 - A covergroup with a clocking event declared at compilation-unit scope (outside any module, interface or
   package) is rejected with a sorry, as in a package: its sampling process has no scope to go in.
 - A concatenation as the output terminal of a single gate instance (`not ({y}, a);`) is rejected with a sorry:

@@ -458,6 +458,23 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          fold_state_t state = MAX(value, MAX(left, right));
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
+   case V_INSIDE:
+      {
+         // A set membership operator is a constant expression when the
+         // value and every item of the set are (IEEE 1800-2017 11.2.1)
+         fold_state_t state = get_fold_state(vlog_value(v), ctx);
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            state = MAX(state, get_fold_state(vlog_param(v, i), ctx));
+         return state == FOLD_CONST ? FOLD_POSSIBLE : state;
+      }
+   case V_INSIDE_RANGE:
+      {
+         // A $ bound is a constant
+         fold_state_t left = get_fold_state(vlog_left(v), ctx);
+         fold_state_t right = get_fold_state(vlog_right(v), ctx);
+         return MAX(left, right);
+      }
    case V_PATTERN_EXPR:
       {
          fold_state_t state = FOLD_CONST;

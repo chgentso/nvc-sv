@@ -25292,7 +25292,7 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
             // clockvar only after those waiting for the clocking event
             vlog_node_t taken = clocking_var(
                parent, ident_sprintf("%s$%s$s", istr(name), istr(cv->sig)),
-               sigtype, NULL, loc);
+               sigtype, cv->expr ? NULL : sig, loc);
             vlog_add_stmt(samples, clocking_assign(
                              clocking_ref(taken, loc), clocking_ref(src, loc),
                              NULL, false, loc));

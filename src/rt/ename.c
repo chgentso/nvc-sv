@@ -1444,10 +1444,10 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
    tree_t h = tree_decl(b, 0);
    assert(tree_kind(h) == T_HIER);
 
+   // The scope of the instance does not exist yet when the name is used
+   // while an earlier declaration is elaborated
    rt_scope_t *rts = find_scope(get_model(), b);
-   assert(rts != NULL);
-
-   void *ctx = *mptr_get(rts->privdata);
+   void *ctx = rts != NULL ? *mptr_get(rts->privdata) : NULL;
    if (ctx == NULL)
       jit_msg(vlog_loc(v), DIAG_FATAL, "%pi has not yet been elaborated",
               tree_ident(b));

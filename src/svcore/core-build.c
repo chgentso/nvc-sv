@@ -1935,6 +1935,35 @@ static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
    }
 }
 
+static void scan_class_hrefs(build_index_t *idx, blk_node_t *bn,
+                             vlog_node_t class)
+{
+   // A class declared in a module, such as a covergroup, can read a
+   // hierarchical name in its methods and property initialisers
+
+   const unsigned ndecls = vlog_decls(class);
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(class, i);
+      switch (vlog_kind(d)) {
+      case V_VAR_DECL:
+         if (vlog_has_value(d))
+            scan_hrefs_node(idx, bn, vlog_value(d), false);
+         break;
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+      case V_CONSTRUCTOR:
+         for (unsigned k = 0; k < vlog_stmts(d); k++)
+            scan_hrefs_node(idx, bn, vlog_stmt(d, k), false);
+         break;
+      case V_CLASS_DECL:
+         scan_class_hrefs(idx, bn, d);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 static void scan_all_hrefs(build_index_t *idx)
 {
    for (unsigned i = 0; i < idx->all_blocks.count; i++) {
@@ -1954,6 +1983,8 @@ static void scan_all_hrefs(build_index_t *idx)
             for (unsigned k = 0; k < vlog_stmts(d); k++)
                scan_hrefs_node(idx, bn, vlog_stmt(d, k), false);
          }
+         else if (vlog_kind(d) == V_CLASS_DECL)
+            scan_class_hrefs(idx, bn, d);
       }
 
       const unsigned nstmts = vlog_stmts(bn->body);
@@ -6654,6 +6685,10 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
          base_v = emit_extract(fc, base_v, moff_lsb, mw);
          cur_w = mw;
          cur_type = vlog_type(md);
+         // A two-state member of a four-state packed structure or union
+         // reads X and Z bits as zero (IEEE 1800-2017 7.2.1, 7.3.1)
+         if (vlog_is_two_state(cur_type))
+            base_v = emit_coerce_2s(fc, base_v);
          base_2s = fc->r->two_state_mode || vlog_is_two_state(cur_type);
          packed_dim = 0;
       }
@@ -7815,6 +7850,7 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
 
    // Compute packed bit slice offset/width from remaining steps
    bool is_static = true;
+   bool to_2s = false;
    int64_t static_lo = 0;
    int32_t dyn_lo_v = -1;
    uint32_t slice_w = cur_w;
@@ -7998,8 +8034,17 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          slice_w = mw;
          cur_type = vlog_type(md);
          packed_dim = 0;
+
+         // A two-state member of a four-state packed structure or union
+         // converts the X and Z bits written to it to zero (IEEE 1800-2017
+         // 7.2.1, 7.3.1)
+         if (vlog_is_two_state(cur_type))
+            to_2s = true;
       }
    }
+
+   if (to_2s)
+      rhs_v = emit_coerce_2s(fc, rhs_v);
 
    if (is_static) {
       if (static_lo >= (int64_t)cur_w || static_lo + (int64_t)slice_w <= 0)
