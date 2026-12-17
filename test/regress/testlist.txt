@@ -4205,3 +4205,7 @@ vlog_ifkey1     verilog
 vlog_rangechk2  verilog
 vlog_widesign1  shell
 vlog_condpacked1 shell
+vlog_condarray1 verilog,gold
+vlog_condarray2 shell
+vlog_condchain1 verilog,gold
+vlog_condconstr1 verilog

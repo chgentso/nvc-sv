@@ -3324,6 +3324,308 @@ static mir_value_t vlog_lower_array_arm(vlog_gen_t *g, vlog_node_t v,
    return vlog_lower_cast(g, t_total, value);
 }
 
+static mir_value_t vlog_cond_split(vlog_gen_t *g, mir_value_t value,
+                                   bool merge, mir_block_t left_bb,
+                                   mir_block_t right_bb)
+{
+   // Branch to left_bb when the condition is true and to right_bb when
+   // it is false.  With merge set a four-state condition with no bit
+   // known to be one which is not zero either is x or z: it goes to
+   // left_bb as well and the result, true then, says that the right
+   // operand must also be evaluated to combine the two (11.4.11).  Each
+   // operand is lowered once so nested conditions stay linear in size.
+
+   if (!merge || !mir_is(g->mu, value, MIR_TYPE_VEC4)) {
+      mir_build_cond(g->mu, vlog_lower_test(g, value), left_bb, right_bb);
+      return MIR_NULL_VALUE;
+   }
+
+   mir_type_t t_test = mir_get_type(g->mu, value);
+   mir_type_t t_bit = mir_vec4_type(g->mu, 1, false);
+   mir_value_t cmp = mir_build_binary(g->mu, MIR_VEC_LOG_NEQ, t_test, value,
+                                      vlog_lower_zero(g, t_test));
+   mir_value_t zero = mir_const_vec(g->mu, t_bit, 0, 0);
+   mir_value_t is_true = mir_build_test(g->mu, cmp);
+   mir_value_t is_false = mir_build_test(
+      g->mu, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_bit, cmp, zero));
+   mir_value_t is_x =
+      mir_build_not(g->mu, mir_build_or(g->mu, is_true, is_false));
+
+   mir_build_cond(g->mu, is_false, right_bb, left_bb);
+   return is_x;
+}
+
+static void vlog_cond_left_done(vlog_gen_t *g, mir_value_t is_x,
+                                mir_block_t right_bb, mir_block_t merge_bb)
+{
+   // After the left operand is stored in the result: done unless the
+   // condition is x or z
+
+   if (mir_is_null(is_x))
+      mir_build_jump(g->mu, merge_bb);
+   else
+      mir_build_cond(g->mu, is_x, right_bb, merge_bb);
+}
+
+static mir_block_t vlog_cond_right_x(vlog_gen_t *g, mir_value_t is_x,
+                                     mir_value_t result, mir_value_t right,
+                                     mir_block_t merge_bb)
+{
+   // After the right operand is lowered: store it in the result for a
+   // false condition, or return the block which combines it with the
+   // left operand held in the result for an x or z condition
+
+   if (mir_is_null(is_x)) {
+      mir_build_store(g->mu, result, right);
+      mir_build_jump(g->mu, merge_bb);
+      return MIR_NULL_BLOCK;
+   }
+
+   mir_block_t x_bb = mir_add_block(g->mu);
+   mir_block_t known_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, is_x, x_bb, known_bb);
+
+   mir_set_cursor(g->mu, known_bb, MIR_APPEND);
+   mir_build_store(g->mu, result, right);
+   mir_build_jump(g->mu, merge_bb);
+
+   mir_set_cursor(g->mu, x_bb, MIR_APPEND);
+   return x_bb;
+}
+
+static vlog_node_t vlog_cond_array_operand(vlog_node_t v)
+{
+   // An operand of a conditional expression, or of one nested in it,
+   // which is a fixed-size unpacked array
+
+   if (vlog_kind(v) == V_COND_EXPR) {
+      vlog_node_t arr = vlog_cond_array_operand(vlog_left(v));
+      return arr != NULL ? arr : vlog_cond_array_operand(vlog_right(v));
+   }
+
+   vlog_node_t dims[MAX_UNPACKED_DIMS];
+   return vlog_unpacked_dims(v, dims) > 0 ? v : NULL;
+}
+
+static bool vlog_cond_mergeable(vlog_gen_t *g, mir_type_t type)
+{
+   // Values of these types are compared when the condition is x or z
+
+   switch (mir_get_class(g->mu, type)) {
+   case MIR_TYPE_VEC2:
+   case MIR_TYPE_VEC4:
+   case MIR_TYPE_REAL:
+   case MIR_TYPE_CONTEXT:
+      return true;
+   case MIR_TYPE_UARRAY:
+      // A string
+      return mir_get_class(g->mu, mir_get_elem(g->mu, type)) == MIR_TYPE_INT;
+   default:
+      return false;
+   }
+}
+
+static mir_value_t vlog_cond_same(vlog_gen_t *g, mir_value_t l, mir_value_t r)
+{
+   // The values are logically equivalent (11.4.5)
+
+   mir_type_t type = mir_get_type(g->mu, l);
+   switch (mir_get_class(g->mu, type)) {
+   case MIR_TYPE_VEC2:
+   case MIR_TYPE_VEC4:
+      return mir_build_test(
+         g->mu, mir_build_binary(g->mu, MIR_VEC_LOG_EQ, type, l,
+                                 vlog_lower_cast(g, type, r)));
+   case MIR_TYPE_CONTEXT:
+      return mir_build_cmp(g->mu, MIR_CMP_EQ, l, mir_build_cast(g->mu, type, r));
+   case MIR_TYPE_UARRAY:
+      {
+         mir_type_t t_offset = mir_offset_type(g->mu);
+         mir_value_t args[] = { l, r };
+         mir_value_t eq = mir_build_fcall(g->mu, ident_new("__sv_str_eq"),
+                                          t_offset, MIR_NULL_STAMP, args, 2);
+         return mir_build_cmp(g->mu, MIR_CMP_NEQ, eq,
+                              mir_const(g->mu, t_offset, 0));
+      }
+   default:
+      return mir_build_cmp(g->mu, MIR_CMP_EQ, l, r);   // NaN differs
+   }
+}
+
+static void vlog_store_choice(vlog_gen_t *g, mir_value_t ptr, mir_value_t test,
+                              mir_value_t vtrue, mir_value_t vfalse)
+{
+   mir_block_t true_bb = mir_add_block(g->mu);
+   mir_block_t false_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+
+   mir_build_cond(g->mu, test, true_bb, false_bb);
+
+   mir_set_cursor(g->mu, true_bb, MIR_APPEND);
+   mir_build_store(g->mu, ptr, vtrue);
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, false_bb, MIR_APPEND);
+   mir_build_store(g->mu, ptr, vfalse);
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+}
+
+static void vlog_lower_cond_merge(vlog_gen_t *g, mir_value_t result,
+                                  mir_value_t l, mir_value_t r,
+                                  const type_info_t *ti,
+                                  const type_info_t *eti)
+{
+   // Combine the operands of a conditional expression whose condition is
+   // x or z: a value which is the same in both is kept, otherwise the
+   // result is the default of its type (Table 7-1).  Arrays with the
+   // same number of elements are combined element by element (11.4.11).
+
+   mir_type_t type = mir_get_type(g->mu, l);
+
+   if (eti == NULL) {
+      vlog_store_choice(g, result, vlog_cond_same(g, l, r), l,
+                        vlog_lower_default_value(g, ti));
+      return;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   mir_value_t len = mir_build_uarray_len(g->mu, l, 0);
+   mir_value_t same_len =
+      mir_build_cmp(g->mu, MIR_CMP_EQ, len, mir_build_uarray_len(g->mu, r, 0));
+
+   mir_block_t elems_bb = mir_add_block(g->mu);
+   mir_block_t empty_bb = mir_add_block(g->mu);
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t wrap_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+
+   mir_build_cond(g->mu, same_len, elems_bb, empty_bb);
+
+   mir_set_cursor(g->mu, empty_bb, MIR_APPEND);
+   mir_build_store(g->mu, result, vlog_empty_array(g, type));
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, elems_bb, MIR_APPEND);
+   mir_value_t data = vlog_alloc_array(g, eti->type, len);
+   mir_value_t index = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                   ident_uniq("i"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, index, mir_const(g->mu, t_offset, 0));
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+   mir_value_t i = mir_build_load(g->mu, index);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, i, len), body_bb,
+                  wrap_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+   mir_value_t lelem = mir_build_load(
+      g->mu, mir_build_array_ref(g->mu, mir_build_unwrap(g->mu, l), i));
+   mir_value_t relem = mir_build_load(
+      g->mu, mir_build_array_ref(g->mu, mir_build_unwrap(g->mu, r), i));
+   vlog_store_choice(g, mir_build_array_ref(g->mu, data, i),
+                     vlog_cond_same(g, lelem, relem), lelem,
+                     vlog_lower_default_value(g, eti));
+   mir_build_store(g->mu, index,
+                   mir_build_add(g->mu, t_offset, i,
+                                 mir_const(g->mu, t_offset, 1)));
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, wrap_bb, MIR_APPEND);
+   mir_build_store(g->mu, result, vlog_wrap_array(g, data, len));
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+}
+
+static mir_value_t vlog_lower_cond_flat(vlog_gen_t *g, vlog_node_t v,
+                                        mir_value_t value, vlog_node_t *dims,
+                                        int ndims, const type_info_t *eti)
+{
+   // A conditional expression whose operands are fixed-size unpacked
+   // arrays of an integral type held as flat vectors.  A known condition
+   // evaluates only the operand it chooses.  With an x or z condition
+   // both are evaluated and combined element by element: an element
+   // equal in both is kept and the others are the default value of the
+   // element type, x for four-state and 0 for two-state (11.4.11)
+
+   const unsigned count = vlog_unpacked_count(dims, ndims);
+   mir_type_t t_flat = mir_vec4_type(g->mu, count * eti->size, false);
+   mir_type_t t_elem = mir_vec4_type(g->mu, eti->size, false);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   mir_value_t result = mir_add_var(g->mu, t_flat, MIR_NULL_STAMP,
+                                    ident_uniq("cond"), MIR_VAR_TEMP);
+
+   mir_block_t left_bb = mir_add_block(g->mu);
+   mir_block_t right_bb = mir_add_block(g->mu);
+   mir_block_t merge_bb = mir_add_block(g->mu);
+
+   mir_value_t is_x = vlog_cond_split(g, value, true, left_bb, right_bb);
+
+   mir_set_cursor(g->mu, left_bb, MIR_APPEND);
+   mir_build_store(g->mu, result,
+                   vlog_lower_array_arm(g, vlog_left(v), dims, ndims, eti,
+                                        t_flat));
+   vlog_cond_left_done(g, is_x, right_bb, merge_bb);
+
+   mir_set_cursor(g->mu, right_bb, MIR_APPEND);
+   mir_value_t right = vlog_lower_array_arm(g, vlog_right(v), dims, ndims,
+                                            eti, t_flat);
+   mir_block_t x_bb = vlog_cond_right_x(g, is_x, result, right, merge_bb);
+
+   if (!mir_is_null(x_bb)) {
+      mir_value_t left = mir_build_load(g->mu, result);
+
+      mir_value_t def = mir_get_class(g->mu, eti->type) == MIR_TYPE_VEC2
+         ? vlog_lower_zero(g, t_elem) : vlog_lower_x(g, t_elem);
+
+      mir_value_t index = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                      ident_uniq("i"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, index, mir_const(g->mu, t_offset, 0));
+
+      mir_block_t test_bb = mir_add_block(g->mu);
+      mir_block_t body_bb = mir_add_block(g->mu);
+      mir_block_t differ_bb = mir_add_block(g->mu);
+      mir_block_t next_bb = mir_add_block(g->mu);
+
+      mir_build_jump(g->mu, test_bb);
+
+      mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+      mir_value_t i = mir_build_load(g->mu, index);
+      mir_value_t n = mir_const(g->mu, t_offset, count);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, i, n), body_bb,
+                     merge_bb);
+
+      mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+      mir_value_t pos = mir_build_mul(g->mu, t_offset, i,
+                                      mir_const(g->mu, t_offset, eti->size));
+      mir_value_t lelem = mir_build_extract(g->mu, t_elem, left, pos);
+      mir_value_t relem = mir_build_extract(g->mu, t_elem, right, pos);
+      mir_value_t same = mir_build_test(
+         g->mu, mir_build_binary(g->mu, MIR_VEC_LOG_EQ, t_elem, lelem, relem));
+      mir_build_cond(g->mu, same, next_bb, differ_bb);
+
+      mir_set_cursor(g->mu, differ_bb, MIR_APPEND);
+      mir_build_store(g->mu, result,
+                      mir_build_insert(g->mu, def,
+                                       mir_build_load(g->mu, result), pos));
+      mir_build_jump(g->mu, next_bb);
+
+      mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+      mir_build_store(g->mu, index,
+                      mir_build_add(g->mu, t_offset, i,
+                                    mir_const(g->mu, t_offset, 1)));
+      mir_build_jump(g->mu, test_bb);
+   }
+
+   mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
+   return mir_build_load(g->mu, result);
+}
+
 static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
                                             vlog_node_t *dims, int ndims,
                                             const type_info_t *eti)
@@ -3332,37 +3634,9 @@ static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
    // array held as a flat vector with the first element most significant
 
    if (vlog_kind(v) == V_COND_EXPR) {
-      // The arms are patterns for the same array: only one is evaluated
-      unsigned count = eti->size;
-      for (int i = 0; i < ndims; i++)
-         count *= vlog_size(dims[i]);
-
-      mir_type_t t_flat = mir_vec4_type(g->mu, count, false);
-      mir_value_t cmp = vlog_lower_test(g, vlog_lower_rvalue(g, vlog_value(v)));
-
-      mir_value_t result = mir_add_var(g->mu, t_flat, MIR_NULL_STAMP,
-                                       ident_uniq("cond"), MIR_VAR_TEMP);
-
-      mir_block_t true_bb = mir_add_block(g->mu);
-      mir_block_t false_bb = mir_add_block(g->mu);
-      mir_block_t merge_bb = mir_add_block(g->mu);
-
-      mir_build_cond(g->mu, cmp, true_bb, false_bb);
-
-      mir_set_cursor(g->mu, true_bb, MIR_APPEND);
-      mir_build_store(g->mu, result,
-                      vlog_lower_array_arm(g, vlog_left(v), dims, ndims, eti,
-                                           t_flat));
-      mir_build_jump(g->mu, merge_bb);
-
-      mir_set_cursor(g->mu, false_bb, MIR_APPEND);
-      mir_build_store(g->mu, result,
-                      vlog_lower_array_arm(g, vlog_right(v), dims, ndims, eti,
-                                           t_flat));
-      mir_build_jump(g->mu, merge_bb);
-
-      mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
-      return mir_build_load(g->mu, result);
+      // The arms are patterns or other values of the same array
+      mir_value_t value = vlog_lower_rvalue(g, vlog_value(v));
+      return vlog_lower_cond_flat(g, v, value, dims, ndims, eti);
    }
 
    assert(vlog_kind(v) == V_PATTERN_EXPR);
@@ -3697,6 +3971,90 @@ static mir_value_t vlog_real_typedef_ptr(vlog_gen_t *g, vlog_node_t expr)
    mir_value_t ua = vlog_lower_rvalue(g, expr);
    return mir_build_array_ref(g->mu, mir_build_unwrap(g->mu, ua),
                               mir_const(g->mu, mir_offset_type(g->mu), 0));
+}
+
+static mir_value_t vlog_real_array_ptr(vlog_gen_t *g, vlog_node_t expr,
+                                       vlog_node_t *dims, int ndims,
+                                       const type_info_t *eti)
+{
+   // Address of the first element of the unpacked array of reals which is
+   // the value of expr, each real held as one element
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   if (vlog_kind(expr) == V_PATTERN_EXPR) {
+      mir_value_t tmp = vlog_real_array_pattern(g, expr, dims, ndims, eti);
+      return mir_build_array_ref(g->mu, tmp, zero);
+   }
+   else if (vlog_kind(expr) == V_COND_EXPR) {
+      // A known condition copies one operand; with an x or z condition
+      // differing elements are 0.0 (11.4.11)
+      const unsigned count = vlog_unpacked_count(dims, ndims);
+      mir_type_t t_array = mir_carray_type(g->mu, count, eti->type);
+      mir_value_t tmp = mir_add_var(g->mu, t_array, MIR_NULL_STAMP,
+                                    ident_uniq("cond"), MIR_VAR_TEMP);
+      mir_value_t base = mir_build_array_ref(g->mu, tmp, zero);
+      mir_value_t n = mir_const(g->mu, t_offset, count);
+
+      mir_value_t value = vlog_lower_rvalue(g, vlog_value(expr));
+
+      mir_block_t left_bb = mir_add_block(g->mu);
+      mir_block_t right_bb = mir_add_block(g->mu);
+      mir_block_t done_bb = mir_add_block(g->mu);
+
+      mir_value_t is_x = vlog_cond_split(g, value, true, left_bb, right_bb);
+
+      mir_set_cursor(g->mu, left_bb, MIR_APPEND);
+      mir_build_copy(g->mu, base, vlog_real_array_ptr(g, vlog_left(expr), dims,
+                                                      ndims, eti), n);
+      vlog_cond_left_done(g, is_x, right_bb, done_bb);
+
+      mir_set_cursor(g->mu, right_bb, MIR_APPEND);
+      mir_value_t r = vlog_real_array_ptr(g, vlog_right(expr), dims, ndims,
+                                          eti);
+
+      if (mir_is_null(is_x)) {
+         mir_build_copy(g->mu, base, r, n);
+         mir_build_jump(g->mu, done_bb);
+         mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+         return base;
+      }
+
+      mir_block_t x_bb = mir_add_block(g->mu);
+      mir_block_t known_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, is_x, x_bb, known_bb);
+
+      mir_set_cursor(g->mu, known_bb, MIR_APPEND);
+      mir_build_copy(g->mu, base, r, n);
+      mir_build_jump(g->mu, done_bb);
+
+      // The left operand is already in the result
+      mir_set_cursor(g->mu, x_bb, MIR_APPEND);
+      mir_value_t def = mir_const_real(g->mu, eti->type, 0.0);
+      for (unsigned i = 0; i < count; i++) {
+         mir_value_t idx = mir_const(g->mu, t_offset, i);
+         mir_value_t lptr = mir_build_array_ref(g->mu, base, idx);
+         mir_value_t le = mir_build_load(g->mu, lptr);
+         mir_value_t re =
+            mir_build_load(g->mu, mir_build_array_ref(g->mu, r, idx));
+         vlog_store_choice(g, lptr, vlog_cond_same(g, le, re), le, def);
+      }
+      mir_build_jump(g->mu, done_bb);
+
+      mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+      return base;
+   }
+
+   vlog_node_t sdims[MAX_UNPACKED_DIMS];
+   if (vlog_unpacked_dims(expr, sdims) == 0)
+      return vlog_real_typedef_ptr(g, expr);
+
+   vlog_select_t sel = vlog_lower_select(g, expr);
+   mir_value_t obj = sel.obj;
+   if (mir_is_signal(g->mu, obj))
+      obj = mir_build_resolved(g->mu, obj);
+   return mir_build_array_ref(g->mu, obj, sel.dst_offset);
 }
 
 static void vlog_store_flat_array(vlog_gen_t *g, mir_value_t obj,
@@ -6233,28 +6591,14 @@ static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
          vlog_node_t sdims[MAX_UNPACKED_DIMS];
          int sn = 0;
          if (mir_get_class(g->mu, eti->type) == MIR_TYPE_REAL
-             && (vlog_kind(rhs) == V_PATTERN_EXPR
+             && (vlog_is_array_pattern(rhs)
+                 || vlog_unpacked_count_of(rhs) == count
                  || ((sn = vlog_unpacked_dims(rhs, sdims)) > 0
                      && vlog_unpacked_count(sdims, sn) == count)
                  || (sn == 0 && vlog_sized_count(rhs) == count))) {
             // Each real is held as one element
             mir_type_t t_offset = mir_offset_type(g->mu);
-            mir_value_t src;
-            if (vlog_kind(rhs) == V_PATTERN_EXPR) {
-               mir_value_t tmp =
-                  vlog_real_array_pattern(g, rhs, dims, ndims, eti);
-               src = mir_build_array_ref(g->mu, tmp,
-                                         mir_const(g->mu, t_offset, 0));
-            }
-            else if (sn == 0)
-               src = vlog_real_typedef_ptr(g, rhs);
-            else {
-               vlog_select_t sel = vlog_lower_select(g, rhs);
-               src = sel.obj;
-               if (mir_is_signal(g->mu, src))
-                  src = mir_build_resolved(g->mu, src);
-               src = mir_build_array_ref(g->mu, src, sel.dst_offset);
-            }
+            mir_value_t src = vlog_real_array_ptr(g, rhs, dims, ndims, eti);
             mir_value_t dst = mir_build_array_ref(g->mu, lvalue1.obj,
                                                   lvalue1.dst_offset);
             mir_value_t n = mir_const(g->mu, t_offset, count);
@@ -13466,6 +13810,22 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
 
          vlog_cover_ternary(g, v, value);
 
+         // An unpacked array with an integral element type is held as a
+         // flat vector; one of strings and a dynamic array or queue as
+         // an array of its elements
+         const type_info_t *eti = NULL;
+         vlog_node_t arr = vlog_cond_array_operand(v);
+         if (arr != NULL) {
+            vlog_node_t adims[MAX_UNPACKED_DIMS];
+            const int andims = vlog_unpacked_dims(arr, adims);
+            const type_info_t *aeti = vlog_array_elem_info(g, arr);
+            if (mir_is_vector_type(g->mu, aeti->type))
+               return vlog_lower_cond_flat(g, v, value, adims, andims, aeti);
+            else if (andims == 1 && vlog_cond_mergeable(g, aeti->type)
+                     && mir_get_class(g->mu, aeti->type) != MIR_TYPE_REAL)
+               eti = aeti;
+         }
+
          bool is_signed =
             vlog_is_signed(left_expr) && vlog_is_signed(right_expr);
 
@@ -13488,11 +13848,21 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
          if (optype == NULL || packed_optype)
             size = MAX(vlog_width(left_expr), vlog_width(right_expr));
 
+         if (eti == NULL && optype != NULL && vlog_kind(optype) == V_DATA_TYPE
+             && (vlog_subkind(optype) == DT_DYNARRAY
+                 || vlog_subkind(optype) == DT_QUEUE)) {
+            const type_info_t *dti = vlog_type_info(g, vlog_type(optype));
+            if (vlog_cond_mergeable(g, dti->type))
+               eti = dti;
+         }
+
          mir_type_t type;
          const bool ctx_vec4 = !mir_is_null(context)
             && mir_get_class(g->mu, context) == MIR_TYPE_VEC4
             && !vlog_compiled_two_state(g);
-         if (optype == NULL
+         if (eti != NULL)
+            type = mir_uarray_type(g->mu, 1, eti->type);
+         else if (optype == NULL
              && (vlog_is_real(left_expr) || vlog_is_real(right_expr))
              && (mir_is_null(context) || mir_is_vector_type(g->mu, context))) {
             // The result is real whatever the context (11.4.11)
@@ -13523,30 +13893,53 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
          vlog_visit(right_expr, vlog_cond_branch_cb, &branch);
 
          if (branch) {
-            mir_value_t cmp = vlog_lower_test(g, value);
-
             mir_value_t result = mir_add_var(g->mu, type, MIR_NULL_STAMP,
                                              ident_uniq("cond"), MIR_VAR_TEMP);
 
-            mir_block_t true_bb = mir_add_block(g->mu);
-            mir_block_t false_bb = mir_add_block(g->mu);
+            mir_block_t left_bb = mir_add_block(g->mu);
+            mir_block_t right_bb = mir_add_block(g->mu);
             mir_block_t merge_bb = mir_add_block(g->mu);
 
-            mir_build_cond(g->mu, cmp, true_bb, false_bb);
+            // With an x or z condition both operands of a type other
+            // than integral are evaluated and give the default value of
+            // the type if they differ (11.4.11)
+            const bool merge = !mir_is_vector_type(g->mu, type)
+               && (eti != NULL || vlog_cond_mergeable(g, type));
 
-            mir_set_cursor(g->mu, true_bb, MIR_APPEND);
+            mir_value_t is_x =
+               vlog_cond_split(g, value, merge, left_bb, right_bb);
+
+            mir_set_cursor(g->mu, left_bb, MIR_APPEND);
             mir_build_store(g->mu, result,
                             vlog_lower_cast(
                                g, type,
                                vlog_lower_with_context(g, left_expr, type)));
-            mir_build_jump(g->mu, merge_bb);
+            vlog_cond_left_done(g, is_x, right_bb, merge_bb);
 
-            mir_set_cursor(g->mu, false_bb, MIR_APPEND);
-            mir_build_store(g->mu, result,
-                            vlog_lower_cast(
-                               g, type,
-                               vlog_lower_with_context(g, right_expr, type)));
-            mir_build_jump(g->mu, merge_bb);
+            mir_set_cursor(g->mu, right_bb, MIR_APPEND);
+            mir_value_t r = vlog_lower_cast(
+               g, type, vlog_lower_with_context(g, right_expr, type));
+            mir_block_t x_bb = vlog_cond_right_x(g, is_x, result, r, merge_bb);
+
+            if (!mir_is_null(x_bb)) {
+               mir_value_t l = mir_build_load(g->mu, result);
+               const type_info_t *ti = NULL;
+               if (eti == NULL)
+                  ti = optype != NULL ? vlog_type_info(g, optype) : NULL;
+               if (eti != NULL || ti != NULL
+                   || mir_get_class(g->mu, type) == MIR_TYPE_REAL) {
+                  if (ti == NULL && eti == NULL) {
+                     mir_value_t zero = mir_const_real(g->mu, type, 0.0);
+                     vlog_store_choice(g, result, vlog_cond_same(g, l, r),
+                                       l, zero);
+                  }
+                  else
+                     vlog_lower_cond_merge(g, result, l, r, ti, eti);
+               }
+               else
+                  mir_build_store(g->mu, result, r);
+               mir_build_jump(g->mu, merge_bb);
+            }
 
             mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
             return mir_build_load(g->mu, result);
@@ -42507,18 +42900,14 @@ static mir_value_t vlog_lower_var_init_value(vlog_gen_t *g, vlog_node_t v,
    }
    else if (total_size > 1 && vlog_is_fixed_unpacked(v)
             && mir_get_class(g->mu, ti->type) == MIR_TYPE_REAL
-            && vlog_unpacked_count_of(vlog_value(v)) == vlog_size(v)) {
+            && (vlog_unpacked_count_of(vlog_value(v)) == vlog_size(v)
+                || vlog_is_array_pattern(vlog_value(v)))) {
       // Each real is held as one element
-      vlog_node_t sdims[MAX_UNPACKED_DIMS];
-      if (vlog_unpacked_dims(vlog_value(v), sdims) == 0)
-         cast = vlog_real_typedef_ptr(g, vlog_value(v));
-      else {
-         vlog_select_t src = vlog_lower_select(g, vlog_value(v));
-         mir_value_t obj = src.obj;
-         if (mir_is_signal(g->mu, obj))
-            obj = mir_build_resolved(g->mu, obj);
-         cast = mir_build_array_ref(g->mu, obj, src.dst_offset);
-      }
+      vlog_node_t dims[MAX_UNPACKED_DIMS];
+      const int ndims = MIN(vlog_ranges(v), MAX_UNPACKED_DIMS);
+      for (int i = 0; i < ndims; i++)
+         dims[i] = vlog_range(v, i);
+      cast = vlog_real_array_ptr(g, vlog_value(v), dims, ndims, ti);
    }
    else if (total_size > 1 && vlog_is_fixed_unpacked(v)
             && mir_get_class(g->mu, ti->type) != MIR_TYPE_REAL
@@ -48243,6 +48632,12 @@ static unsigned vlog_unpacked_count_of(vlog_node_t v)
    // Number of elements in the unpacked array an expression denotes or
    // zero if it is not such an array
 
+   if (vlog_kind(v) == V_COND_EXPR) {
+      // The operands are arrays of the same number of elements
+      vlog_node_t arr = vlog_cond_array_operand(v);
+      return arr != NULL ? vlog_unpacked_count_of(arr) : 0;
+   }
+
    vlog_node_t dims[MAX_UNPACKED_DIMS];
    const int n = vlog_unpacked_dims(v, dims);
    if (n > 0)
@@ -48607,23 +49002,17 @@ static void vlog_store_local_init(vlog_gen_t *g, vlog_node_t d, mir_value_t var)
 
       if (vlog_kind(vlog_value(d)) != V_PATTERN_EXPR) {
          // Every element is copied from the array on the right hand side
-         if (vlog_unpacked_count_of(vlog_value(d)) != nelems)
+         // or from the patterns a conditional expression chooses between
+         if (vlog_unpacked_count_of(vlog_value(d)) != nelems
+             && !(eclass == MIR_TYPE_REAL
+                  && vlog_is_array_pattern(vlog_value(d))))
             fatal_at(vlog_loc(d), "sorry, this unpacked array initialiser is "
                      "not supported");
 
          if (eclass == MIR_TYPE_REAL) {
             mir_type_t t_offset = mir_offset_type(g->mu);
-            mir_value_t srcp;
-            vlog_node_t sdims[MAX_UNPACKED_DIMS];
-            if (vlog_unpacked_dims(vlog_value(d), sdims) == 0)
-               srcp = vlog_real_typedef_ptr(g, vlog_value(d));
-            else {
-               vlog_select_t src = vlog_lower_select(g, vlog_value(d));
-               mir_value_t obj = src.obj;
-               if (mir_is_signal(g->mu, obj))
-                  obj = mir_build_resolved(g->mu, obj);
-               srcp = mir_build_array_ref(g->mu, obj, src.dst_offset);
-            }
+            mir_value_t srcp =
+               vlog_real_array_ptr(g, vlog_value(d), dims, ndims, ti);
             mir_value_t dst = mir_build_array_ref(
                g->mu, var, mir_const(g->mu, t_offset, 0));
             mir_build_copy(g->mu, dst, srcp,

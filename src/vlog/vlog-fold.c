@@ -1578,6 +1578,83 @@ static vlog_node_t fixed_real_array(vlog_node_t v, int64_t *left,
    return vlog_bounds(vlog_range(decl, 0), left, right) ? decl : NULL;
 }
 
+static bool simple_condition(vlog_node_t v)
+{
+   // An expression of references, numbers and operators which has no
+   // effect and can be evaluated again.  This does not use vlog_visit as
+   // a visit during the fold rewrite would clear its marks.
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_NUMBER:
+      return true;
+   case V_BINARY:
+      return simple_condition(vlog_left(v)) && simple_condition(vlog_right(v));
+   case V_UNARY:
+      return simple_condition(vlog_value(v));
+   case V_COND_EXPR:
+      return simple_condition(vlog_value(v)) && simple_condition(vlog_left(v))
+         && simple_condition(vlog_right(v));
+   case V_BIT_SELECT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (!simple_condition(vlog_param(v, i)))
+               return false;
+         }
+         return simple_condition(vlog_value(v));
+      }
+   default:
+      return false;
+   }
+}
+
+static vlog_node_t real_array_operand(vlog_node_t v, int64_t *left,
+                                      int64_t *right)
+{
+   // A fixed size array of reals or a conditional expression choosing
+   // between two such arrays of the same size whose condition can be
+   // evaluated once for each element
+
+   if (vlog_kind(v) != V_COND_EXPR)
+      return fixed_real_array(v, left, right);
+
+   int64_t ll, lr, rl, rr;
+   if (real_array_operand(vlog_left(v), &ll, &lr) == NULL
+       || real_array_operand(vlog_right(v), &rl, &rr) == NULL
+       || llabs(lr - ll) != llabs(rr - rl)
+       || !simple_condition(vlog_value(v)))
+      return NULL;
+
+   // Elements are numbered from zero in the operands
+   *left = 0;
+   *right = llabs(lr - ll);
+   return v;
+}
+
+static vlog_node_t array_element(vlog_node_t ref, int64_t index);
+
+static vlog_node_t real_array_element(vlog_node_t v, int64_t pos)
+{
+   // Element pos counted from the left bound; an element of a
+   // conditional expression of arrays is the conditional expression of
+   // the elements, which gives 0.0 for an x or z condition if they
+   // differ as the array does (11.4.11)
+
+   if (vlog_kind(v) == V_COND_EXPR) {
+      vlog_node_t cond = vlog_new(V_COND_EXPR);
+      vlog_set_loc(cond, vlog_loc(v));
+      vlog_set_value(cond, vlog_value(v));
+      vlog_set_left(cond, real_array_element(vlog_left(v), pos));
+      vlog_set_right(cond, real_array_element(vlog_right(v), pos));
+      return cond;
+   }
+
+   int64_t l, r;
+   fixed_real_array(v, &l, &r);
+   return array_element(v, l + (r >= l ? pos : -pos));
+}
+
 static vlog_node_t array_element(vlog_node_t ref, int64_t index)
 {
    vlog_node_t sel = vlog_new(V_BIT_SELECT);
@@ -1601,8 +1678,8 @@ static vlog_node_t fold_binary(vlog_node_t v)
       return v;
 
    int64_t ll, lr, rl, rr;
-   if (fixed_real_array(vlog_left(v), &ll, &lr) == NULL
-       || fixed_real_array(vlog_right(v), &rl, &rr) == NULL)
+   if (real_array_operand(vlog_left(v), &ll, &lr) == NULL
+       || real_array_operand(vlog_right(v), &rl, &rr) == NULL)
       return v;
 
    const bool ne = op == V_BINARY_LOG_NEQ || op == V_BINARY_CASE_NEQ;
@@ -1615,10 +1692,8 @@ static vlog_node_t fold_binary(vlog_node_t v)
       vlog_node_t cmp = vlog_new(V_BINARY);
       vlog_set_subkind(cmp, ne ? V_BINARY_LOG_NEQ : V_BINARY_LOG_EQ);
       vlog_set_loc(cmp, vlog_loc(v));
-      vlog_set_left(cmp, array_element(vlog_left(v),
-                                       ll + (lr >= ll ? i : -i)));
-      vlog_set_right(cmp, array_element(vlog_right(v),
-                                        rl + (rr >= rl ? i : -i)));
+      vlog_set_left(cmp, real_array_element(vlog_left(v), i));
+      vlog_set_right(cmp, real_array_element(vlog_right(v), i));
 
       if (chain == NULL)
          chain = cmp;
