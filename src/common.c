@@ -2452,6 +2452,15 @@ type_t subtype_for_string(tree_t str, type_t base)
    type_set_base(sub, base);
 
    type_t index_type = index_type_of(base, 0);
+   if (index_type != NULL && type_is_generic(index_type)
+       && type_is_discrete(index_type)) {
+      error_at(tree_loc(str), "sorry, string literals of an array type "
+               "with a generic index type are not supported yet");
+      return type_new(T_NONE);
+   }
+   else if (index_type == NULL || !type_is_discrete(index_type))
+      return type_new(T_NONE);   // Error in the array type declaration
+
    const bool is_enum = type_is_enum(index_type);
 
    // The direction is determined by the index type

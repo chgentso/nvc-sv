@@ -8551,6 +8551,12 @@ static type_t p_index_subtype_definition(tree_t head)
 
    type_t type = p_type_mark(head);
 
+   if (!type_is_none(type) && !type_is_discrete(type)) {
+      // Later phases expect the index of an array type to have a range
+      error_at(CURRENT_LOC, "index type %pT is not discrete", type);
+      type = type_new(T_NONE);
+   }
+
    consume(tRANGE);
    consume(tBOX);
 

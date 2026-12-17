@@ -4787,6 +4787,26 @@ START_TEST(test_nonvalue)
 }
 END_TEST
 
+START_TEST(test_ndindex)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/ndindex.vhd");
+
+   const error_t expect[] = {
+      {  5, "index type BIT_VECTOR is not discrete" },
+      {  8, "index type REAL is not discrete" },
+      { 10, "no visible declaration for MISSING" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_aftererr)
 {
    set_standard(STD_02);
@@ -4801,6 +4821,25 @@ START_TEST(test_aftererr)
       { 26, "subtype attribute is not supported in VHDL-2002" },
       { 32, "cannot index non-array type PT" },
       {  7, "missing body for function F [return BVA]" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_genidx)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/sem/genidx.vhd");
+
+   const error_t expect[] = {
+      {  8, "sorry, string literals of an array type with a generic index "
+         "type are not supported yet" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -5035,7 +5074,9 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_badkind);
    tcase_add_test(tc_core, test_nonvalue);
    tcase_add_test(tc_core, test_fewcons);
+   tcase_add_test(tc_core, test_ndindex);
    tcase_add_test(tc_core, test_aftererr);
+   tcase_add_test(tc_core, test_genidx);
    suite_add_tcase(s, tc_core);
 
    return s;
