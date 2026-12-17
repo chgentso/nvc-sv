@@ -330,7 +330,8 @@ static uint32_t elab_hash_vhdl_generic(tree_t g, tree_t value)
    case C_FUNCTION:
    case C_PROCEDURE:
    case C_PACKAGE:
-      h ^= (uintptr_t)tree_ref(value);
+      if (tree_kind(value) == T_REF && tree_has_ref(value))
+         h ^= (uintptr_t)tree_ref(value);
       break;
    case C_CONSTANT:
       // Only literal values are folded so instances with different
@@ -2064,7 +2065,16 @@ static void elab_fold_generics(tree_t b, const elab_ctx_t *ctx)
 
       case C_FUNCTION:
       case C_PROCEDURE:
-         hash_put(fixup, g, tree_ref(value));
+         // An open actual takes the default subprogram
+         if (tree_kind(value) == T_OPEN && tree_has_value(g))
+            value = tree_value(g);
+
+         if ((tree_kind(value) == T_REF || tree_kind(value) == T_BOX)
+             && tree_has_ref(value))
+            hash_put(fixup, g, tree_ref(value));
+         else
+            error_at(tree_loc(m), "sorry, this actual for generic "
+                     "subprogram %pI is not supported", tree_ident(g));
          break;
 
       default:
