@@ -6,8 +6,6 @@ with a small example.
 
 ## SystemVerilog
 
-- `%p` of a conditional expression of unpacked arrays (`$display("%p", c ? a : b)`) prints the elements as one
-  number; assign the expression to a variable first.
 - The conditional operator with an x or z condition on unpacked unions, or on unpacked structures with a member of a
   class, dynamic array, queue or associative array type, chooses the second operand instead of giving the default
   value when they differ (IEEE 1800-2017 11.4.11).

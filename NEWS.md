@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `%p` of a conditional expression of unpacked arrays (`$display("%p", c ? a : b)`) shows the elements; it printed them as one number.
 - SystemVerilog: a member of an unpacked structure set by an assignment pattern (`s = '{1, inner};`) holds a copy of a structure, string, queue or array value; it referred to the variable it was read from, so a later change of either changed both.
 - SystemVerilog: an automatic variable of an unpacked array type declared with a typedef and initialised from a module array (`automatic arr_t a = b;`) gets the elements of that array; they were garbage, and an array of reals stopped with "unhandled cast".  The same holds when the value is a conditional expression of arrays, also in an assignment.
 - SystemVerilog: an `always_comb` or `always_latch` block wakes up when a value read by the initial value of an automatic array variable declared in it changes (`automatic logic [3:0] t [2] = a;`); such reads were left out of its implicit sensitivity list.

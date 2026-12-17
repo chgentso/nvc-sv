@@ -4215,3 +4215,4 @@ vlog_condstruct3 shell
 vlog_combinit1 shell
 vlog_tdlocal1 shell
 vlog_patcopy1 shell
+vlog_condfmt1 shell
