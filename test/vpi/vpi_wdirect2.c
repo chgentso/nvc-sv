@@ -154,6 +154,7 @@ void vpi_wdirect2_startup(void)
          op_t *o = &ops[nops++];
          sscanf(s, "%15[^:]:%ld:%127[^:]:%63s", o->op, &o->t, o->name, o->val);
       }
+      free(copy);   // The operations keep their own copies
    }
 
    vpi_test_cb(cbStartOfSimulation, start_of_sim, 0, NULL);
