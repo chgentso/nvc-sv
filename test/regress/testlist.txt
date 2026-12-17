@@ -4230,3 +4230,4 @@ vlog_sparse1 shell,verilog
 vlog_sparse2 shell,verilog
 vlog_sparse3 shell,verilog,gold
 vlog_sparse4 shell,verilog
+vlog_sparse_vpi1 verilog,vpi

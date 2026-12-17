@@ -208,10 +208,14 @@ typedef struct {
 
 DEF_CLASS(operation, vpiOperation, expr.object);
 
+typedef struct _c_regArray c_regArray;
+
 typedef struct {
    c_refcounted   refcounted;
    vpiObjectList *list;
    uint32_t       pos;
+   c_regArray    *sparse_arr;
+   int64_t        sparse_pos;
 } c_iterator;
 
 DEF_CLASS(iterator, vpiIterator, refcounted.object);
@@ -274,7 +278,7 @@ typedef struct {
    c_abstractDecl decl;
 } c_reg;
 
-typedef struct {
+struct _c_regArray {
    c_abstractDecl  decl;
    c_vpiObject    *left;
    c_vpiObject    *right;
@@ -289,7 +293,7 @@ typedef struct {
    int64_t         left64;   // Full 64-bit left bound (STORE_SPARSE)
    int64_t         right64;  // Full 64-bit right bound (STORE_SPARSE)
    sv_sparse_t    *sparse;   // Sparse storage handle when STORE_SPARSE
-} c_regArray;
+};
 
 typedef struct {
    c_abstractDecl  decl;
@@ -2814,6 +2818,9 @@ static void vpi_lazy_elems(c_vpiObject *obj)
 
    c_regArray *arr = is_regArray(obj);
    if (arr != NULL) {
+      if (decl->storage == STORE_SPARSE)
+         return;   // Never materialise all elements of a sparse array
+
       int64_t left, right;
       vpi_array_bounds(arr, &left, &right);
 
@@ -5458,6 +5465,13 @@ static bool vpi_put_decl(c_abstractDecl *d, p_vpi_value value_p,
        || mode == vpiPureTransportDelay)
       delay = vpi_time_to_fs(&(d->object), time_p);
 
+   if (d->storage == STORE_SPARSE
+       && (mode == vpiForceFlag || mode == vpiReleaseFlag)) {
+      vpi_error(vpiError, &(d->object.loc),
+                "sorry, force/release on a sparse array is not supported");
+      return false;
+   }
+
    if (mode == vpiReleaseFlag) {
       if (!is_signal)
          goto unsupported;
@@ -7131,6 +7145,12 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p)
          obj = p->low;
 
       c_abstractDecl *d = is_abstractDecl(obj);
+      if (d != NULL && d->storage == STORE_SPARSE) {
+         vpi_error(vpiError, &(obj->loc),
+                   "sorry, value-change callback on a sparse array is not supported");
+         return NULL;
+      }
+
       if (d != NULL && !vpi_check_access(d, false))
          return NULL;
    }
@@ -7934,6 +7954,41 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
                                 &(build_int_constant(right)->expr.object)));
          }
       }
+      else if (d->storage == STORE_SPARSE && is_regArray(obj) != NULL) {
+         c_regArray *arr = is_regArray(obj);
+         if (arr->count64 <= 0 || arr->sparse == NULL)
+            return false;
+
+         bool match = false;
+         switch (type) {
+         case vpiMember:
+            match = false;
+            break;
+         case vpiBit:
+         case vpiNetBit:
+         case vpiRegBit:
+         case vpiVarSelect:
+         case vpiElement:
+         case vpiMemoryWord:
+         case vpiReg:
+         case vpiNet:
+         case vpiRegArray:
+         case vpiNetArray:
+            match = true;
+            break;
+         default:
+            match = (type == vpi_data_type(arr->decl.dtype));
+            break;
+         }
+
+         if (!match)
+            return false;
+
+         it->list       = NULL;
+         it->sparse_arr = arr;
+         it->sparse_pos = 0;
+         return true;
+      }
       else {
          vpiObjectList *elems = expand_lazy_list(obj, &(d->elems));
          for (int i = 0; i < elems->count; i++) {
@@ -8023,6 +8078,21 @@ vpiHandle vpi_scan(vpiHandle iterator)
    if (it == NULL)
       return NULL;
 
+   if (it->sparse_arr != NULL) {
+      c_regArray *arr = it->sparse_arr;
+      while (it->sparse_pos < arr->count64) {
+         const int64_t pos = it->sparse_pos++;
+         const int64_t idx = arr->left64 > arr->right64
+            ? arr->left64 - pos : arr->left64 + pos;
+         c_abstractDecl *e = build_select(&(arr->decl), idx);
+         if (e != NULL)
+            return user_handle_for(&(e->object));
+      }
+
+      drop_handle(vpi_context(), iterator);
+      return NULL;
+   }
+
    if (it->pos < it->list->count)
       return user_handle_for(it->list->items[it->pos++]);
 
@@ -8054,6 +8124,15 @@ static PLI_INT32 vpi_get_decl(PLI_INT32 property, c_abstractDecl *d)
    case vpiSize:
       if (arr != NULL && arr->dyn != 0)
          return vpi_dyn_count(arr);
+      else if (arr != NULL && arr->decl.storage == STORE_SPARSE) {
+         if (arr->count64 > INT32_MAX) {
+            vpi_error(vpiError, &(d->object.loc),
+                      "sparse array size %"PRId64" exceeds PLI_INT32",
+                      arr->count64);
+            return vpiUndefined;
+         }
+         return (PLI_INT32)arr->count64;
+      }
       else if (arr != NULL)
          return arr->count;
       else if (d->storage == STORE_REAL || d->storage == STORE_PREAL)
@@ -8770,6 +8849,18 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
       else if (vpi_put_decl(decl, value_p, time_p, flags)
           && (flags & 0xff) == vpiReleaseFlag && value_p != NULL)
          vpi_value_decl(decl, value_p);
+      return NULL;
+   }
+
+   c_regArray *arr = is_regArray(obj);
+   if (arr != NULL && arr->decl.storage == STORE_SPARSE) {
+      const PLI_INT32 mode = flags & 0xff;
+      if (mode == vpiForceFlag || mode == vpiReleaseFlag)
+         vpi_error(vpiError, &(obj->loc),
+                   "sorry, force/release on a sparse array is not supported");
+      else
+         vpi_error(vpiError, &(obj->loc), "cannot change value of %s",
+                   handle_pp(handle));
       return NULL;
    }
 
