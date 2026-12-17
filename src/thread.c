@@ -447,6 +447,11 @@ bool thread_abandon(nvc_thread_t *thread)
 #endif
 }
 
+bool thread_has_abandoned(void)
+{
+   return atomic_load(&abandoned_threads) > 0;
+}
+
 int thread_get_id(const nvc_thread_t *thread)
 {
    return thread->id;

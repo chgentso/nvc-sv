@@ -288,12 +288,12 @@ static void jit_free_func(jit_func_t *f)
 
 static void jit_pool_drain(jit_pool_t *pool);
 
-void jit_free(jit_t *j)
+bool jit_free(jit_t *j)
 {
    jit_pool_drain(load_acquire(&j->pool));
    store_release(&j->shutdown, true);
    if (jit_pool_destroy(j))
-      return;   // A worker is still compiling: leave the state to it
+      return false;   // A worker is still compiling: leave the state to it
 
    async_barrier();
 
@@ -320,6 +320,7 @@ void jit_free(jit_t *j)
    jit_mutex_destroy(&j->mir_lock);
    mir_eval_scratch_free(&j->mir_eval);
    free(j);
+   return true;
 }
 
 bool jit_is_shutdown(jit_t *j)
@@ -579,10 +580,15 @@ static bool jit_func_stored_mir_hash(jit_func_t *f)
 
    if (f->mir_hash_state != 0)
       return f->mir_hash_state == 1;
-   if (f->name == NULL || f->jit->mir == NULL || !opt_get_int(OPT_JIT_CACHE))
+   if (f->name == NULL || f->jit->mir == NULL || !opt_get_int(OPT_JIT_CACHE)
+       || jit_is_shutdown(f->jit))
       return false;
 
    jit_mutex_lock(&f->jit->mir_lock);
+   if (jit_is_shutdown(f->jit)) {
+      jit_mutex_unlock(&f->jit->mir_lock);
+      return false;
+   }
 
    if (f->mir_hash_state == 0) {
       uint8_t digest[32];
@@ -613,8 +619,14 @@ bool jit_func_mir_hash(jit_func_t *f)
       f->mir_hash_state = 2;
       return false;
    }
+   if (jit_is_shutdown(f->jit))
+      return false;
 
    jit_mutex_lock(&f->jit->mir_lock);
+   if (jit_is_shutdown(f->jit)) {
+      jit_mutex_unlock(&f->jit->mir_lock);
+      return false;
+   }
 
    if (f->mir_hash_state != 0) {
       const bool ok = (f->mir_hash_state == 1);
@@ -660,10 +672,14 @@ bool jit_func_mir_hash(jit_func_t *f)
 bool jit_func_lookup_locus(jit_func_t *f, uint32_t node_id, object_t **out)
 {
    *out = NULL;
-   if (f->name == NULL || f->jit->mir == NULL)
+   if (f->name == NULL || f->jit->mir == NULL || jit_is_shutdown(f->jit))
       return false;
 
    jit_mutex_lock(&f->jit->mir_lock);
+   if (jit_is_shutdown(f->jit)) {
+      jit_mutex_unlock(&f->jit->mir_lock);
+      return false;
+   }
 
    mir_unit_t *mu = jit_resolve_mir_unit_locked(f->jit, f->name);
 
@@ -784,6 +800,8 @@ bool jit_interp_svcore_mir(jit_func_t *f, jit_scalar_t *args)
 
 void jit_fill_irbuf(jit_func_t *f)
 {
+   func_state_t prev_state = JIT_FUNC_PLACEHOLDER;
+
  again:
    {
       const func_state_t state = load_acquire(&(f->state));
@@ -796,12 +814,18 @@ void jit_fill_irbuf(jit_func_t *f)
                         istr(f->name));
          // Fall-through
       case JIT_FUNC_PLACEHOLDER:
-         if (atomic_cas(&(f->state), state, JIT_FUNC_COMPILING))
+         if (jit_is_shutdown(f->jit))
+            return;
+         if (atomic_cas(&(f->state), state, JIT_FUNC_COMPILING)) {
+            prev_state = state;
             break;
+         }
          // Fall-through
       case JIT_FUNC_COMPILING:
          // Another thread is compiling or loading this function
          for (int timeout = 0; load_acquire(&(f->state)) == JIT_FUNC_COMPILING; ) {
+            if (jit_is_shutdown(f->jit))
+               return;
             if (++timeout % COMPILE_TIMEOUT == 0)
                warnf("waiting for %s to finish compiling", istr(f->name));
             thread_sleep(100);
@@ -827,6 +851,12 @@ void jit_fill_irbuf(jit_func_t *f)
       // recursive mutex because lazy MIR lowering may fold constants via
       // jit_call_thunk2 -> jit_lazy_compile (j->lock) or nested mir_get_unit.
       jit_mutex_lock(&f->jit->mir_lock);
+      if (jit_is_shutdown(f->jit)) {
+         jit_mutex_unlock(&f->jit->mir_lock);
+         store_release(&(f->state), prev_state);
+         jit_transition(thread, f->jit, JIT_COMPILING, oldstate);
+         return;
+      }
       if (opt_get_int(OPT_JIT_CACHE) && f->mir_hash_state == 0) {
          uint8_t digest[32];
          object_t *pre_obj = NULL;
@@ -862,8 +892,19 @@ void jit_fill_irbuf(jit_func_t *f)
    }
 
    if (mu == NULL) {
+      if (jit_is_shutdown(f->jit)) {
+         store_release(&(f->state), prev_state);
+         jit_transition(thread, f->jit, JIT_COMPILING, oldstate);
+         return;
+      }
       store_release(&(f->state), JIT_FUNC_ERROR);
       jit_missing_unit(f);
+   }
+
+   if (jit_is_shutdown(f->jit)) {
+      store_release(&(f->state), prev_state);
+      jit_transition(thread, f->jit, JIT_COMPILING, oldstate);
+      return;
    }
 
    jit_irgen(f, mu);
@@ -872,14 +913,16 @@ void jit_fill_irbuf(jit_func_t *f)
       // A process is compiled once and its code is no longer needed:
       // only the shape is kept for units nested inside it
       jit_mutex_lock(&f->jit->mir_lock);
-      mir_unit_free(mu);
+      if (!jit_is_shutdown(f->jit))
+         mir_unit_free(mu);
       jit_mutex_unlock(&f->jit->mir_lock);
    }
    else if (f->is_svcore && mir_get_kind(mu) == MIR_UNIT_FUNCTION) {
       // Release the materialized MIR body back to its persisted lazy stub
       // (a no-op during elaboration before mir_persist_write).
       jit_mutex_lock(&f->jit->mir_lock);
-      mir_persist_evict_unit(f->jit->mir, f->name);
+      if (!jit_is_shutdown(f->jit))
+         mir_persist_evict_unit(f->jit->mir, f->name);
       jit_mutex_unlock(&f->jit->mir_lock);
    }
 
@@ -1382,7 +1425,8 @@ static void jit_diag_cb(diag_t *d, void *arg)
 
    last_island_proc = NULL;
 
-   if (jit_thread_local()->state != JIT_RUNNING)
+   if (j == NULL || jit_is_shutdown(j)
+       || jit_thread_local()->state != JIT_RUNNING)
       return;
    else if (j->silent) {
       diag_suppress(d, true);
@@ -2164,8 +2208,10 @@ static void *jit_pool_worker(void *arg)
             f->hotness = 0;
             relaxed_add(&job.tier->precompile_hits, 1);
          }
-         else {
+         else if (!jit_is_shutdown(f->jit)) {
             jit_fill_irbuf(f);
+            if (jit_is_shutdown(f->jit) || f->irbuf == NULL)
+               goto done;
             // Cold code counts the calls that were left before the
             // function would have been hot
             if (job.prep != 3)

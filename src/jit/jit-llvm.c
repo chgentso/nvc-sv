@@ -5145,6 +5145,9 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    if (cache_on && !ENABLE_DWARF && f->mir_hash_state == 0)
       (void)jit_func_mir_hash(f);
 
+   if (jit_is_shutdown(j))
+      return;
+
    // Recompiling a hot huge island function with optimisation
    const unsigned longest_block = (cache_on || (huge && is_island))
       ? jit_longest_block(f) : 0;
