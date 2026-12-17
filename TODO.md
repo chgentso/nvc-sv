@@ -6,6 +6,7 @@ with a small example.
 
 ## SystemVerilog
 
+- Sparse unpacked arrays (`--sparse-threshold` / `NVC_SPARSE_THRESHOLD`) currently support one-dimensional fixed-size unpacked arrays of integral elements up to 64 bits accessed from procedural code, `$readmem*`/`$writemem*`, and VPI by-index/lazy-iterator access; other uses (hierarchical element access from another module, continuous assignments, `@(mem[i])`, multi-dimensional/wide/real elements, whole-array operations) fall back to dense storage below 2^31 bits or stop with a "sorry" above it. Sparse arrays are not dumped to waveforms (`--wave` prints a warning), and VPI `cbValueChange` callbacks and `vpiForceFlag`/`vpiReleaseFlag` on sparse arrays return a "sorry" error.
 - An automatic variable of an unpacked array type declared with a typedef (`automatic arr_t a = b;`) is initialised as
   a single value, so its elements are wrong; a declaration with the dimensions written out is right.
 - `%p` of a conditional expression of unpacked arrays (`$display("%p", c ? a : b)`) prints the elements as one

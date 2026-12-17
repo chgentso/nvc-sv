@@ -26,6 +26,7 @@
 #include "rt/defs.h"
 #include "rt/model.h"
 #include "rt/mtprof.h"
+#include "rt/sparse.h"
 #include "rt/structs.h"
 #include "rt/wave.h"
 #include "svcore/core-rt.h"
@@ -2505,6 +2506,13 @@ static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
    // elements, dumped within the limits of --dump-arrays.  This is decided
    // from the declaration so the notes are the same whichever engine
    // holds the memory.
+
+   if (rt_sparse_find(scope, v) != NULL) {
+      LOCAL_TEXT_BUF path = tb_new();
+      wave_object_path(scope, vlog_ident(v), path);
+      warnf("sparse array '%s' is not dumped to waveforms", tb_get(path));
+      return;
+   }
 
    uint64_t length, bits;
    if (!vlog_unpacked_size(v, &length, &bits))
