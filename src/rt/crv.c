@@ -5270,9 +5270,16 @@ static bool propagate(prob_t *P)
       P->curc = -1;
 
       if (!ok) {
-         if (debug_level())
-            fprintf(stderr, "crv: constraint %d of %d (line %d) failed "
-                    "(oob=%d)\n", ci, P->ncons, P->cons[ci].loc.first_line, P->oob);
+         if (debug_level()) {
+            const loc_t *loc = &(P->cons[ci].loc);
+            if (loc->file_ref != FILE_INVALID && loc->first_line > 0)
+               fprintf(stderr, "crv: constraint %d of %d (%s:%u) failed "
+                       "(oob=%d)\n", ci, P->ncons, loc_file_str(loc),
+                       loc->first_line, P->oob);
+            else
+               fprintf(stderr, "crv: constraint %d of %d (line %d) failed "
+                       "(oob=%d)\n", ci, P->ncons, loc->first_line, P->oob);
+         }
          break;
       }
       else if (P->work > P->budget) {
@@ -9317,7 +9324,13 @@ static crv_result_t solve_all(crv_t *c)
 {
    if (debug_level() == 2) {
       for (unsigned i = 0; i < c->ncons; i++) {
-         fprintf(stderr, "crv: constraint %u line %d: ", i, c->cons[i].loc.first_line);
+         const loc_t *loc = &(c->cons[i].loc);
+         if (loc->file_ref != FILE_INVALID && loc->first_line > 0)
+            fprintf(stderr, "crv: constraint %u at %s:%u: ", i,
+                    loc_file_str(loc), loc->first_line);
+         else
+            fprintf(stderr, "crv: constraint %u line %d: ", i,
+                    loc->first_line);
          debug_node(c, c->cons[i].root, 0);
          fprintf(stderr, "\n");
       }
@@ -9365,8 +9378,14 @@ static crv_result_t solve_all(crv_t *c)
 
       for (unsigned i = 0; i < c->ncons; i++) {
          if (keep[i]) {
-            fprintf(stderr, "crv: unsatisfiable core includes the constraint "
-                    "on line %d: ", c->cons[i].loc.first_line);
+            const loc_t *loc = &(c->cons[i].loc);
+            if (loc->file_ref != FILE_INVALID && loc->first_line > 0)
+               fprintf(stderr, "crv: unsatisfiable core includes the "
+                       "constraint at %s:%u: ", loc_file_str(loc),
+                       loc->first_line);
+            else
+               fprintf(stderr, "crv: unsatisfiable core includes the "
+                       "constraint on line %d: ", loc->first_line);
             debug_node(c, c->cons[i].root, 0);
             fprintf(stderr, "\n");
          }
