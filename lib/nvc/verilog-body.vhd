@@ -82,7 +82,16 @@ package body verilog is
                     data := elem;
                     strength := elem_st;
                 elsif elem_st = strength and elem /= data and elem /= 'Z' then
-                    data := conflict;
+                    if data = 'X' or elem = 'X' then
+                        if (conflict = '0' and (data = '0' or elem = '0'))
+                            or (conflict = '1' and (data = '1' or elem = '1')) then
+                            data := conflict;
+                        else
+                            data := 'X';
+                        end if;
+                    else
+                        data := conflict;
+                    end if;
                 end if;
 
                 case data is

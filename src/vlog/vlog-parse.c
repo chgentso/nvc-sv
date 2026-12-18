@@ -3362,7 +3362,28 @@ static vlog_node_t p_variable_port_type(void)
    return p_var_data_type();
 }
 
+static void bind_port_net_type(vlog_node_t mod, vlog_node_t port,
+                               vlog_net_kind_t net_kind)
+{
+   if (net_kind == V_NET_WIRE)
+      return;
+
+   vlog_node_t nd = vlog_new(V_NET_DECL);
+   vlog_set_subkind(nd, net_kind);
+   vlog_set_ident(nd, vlog_ident(port));
+   vlog_set_type(nd, vlog_type(port));
+   vlog_set_loc(nd, vlog_loc(port));
+
+   const int nranges = vlog_ranges(port);
+   for (int i = 0; i < nranges; i++)
+      vlog_add_range(nd, vlog_range(port, i));
+
+   vlog_add_decl(mod, nd);
+   vlog_set_ref(port, nd);
+}
+
 static void p_list_of_port_identifiers(vlog_node_t mod, v_port_kind_t kind,
+                                       vlog_net_kind_t net_kind,
                                        vlog_node_t datatype)
 {
    // port_identifier { unpacked_dimension }
@@ -3383,6 +3404,8 @@ static void p_list_of_port_identifiers(vlog_node_t mod, v_port_kind_t kind,
 
       while (peek() == tLSQUARE)
          vlog_add_range(v, p_unpacked_dimension());
+
+      bind_port_net_type(mod, v, net_kind);
 
       vlog_add_decl(mod, v);
       vlog_symtab_put(symtab, v);
@@ -3436,7 +3459,7 @@ static void p_inout_declaration(vlog_node_t mod)
    vlog_net_kind_t kind;
    p_net_port_type(&kind, &dt);
 
-   p_list_of_port_identifiers(mod, V_PORT_INOUT, dt);
+   p_list_of_port_identifiers(mod, V_PORT_INOUT, kind, dt);
 }
 
 static void p_input_declaration(vlog_node_t mod)
@@ -3457,7 +3480,7 @@ static void p_input_declaration(vlog_node_t mod)
       break;
    default:
       p_net_port_type(&kind, &dt);
-      p_list_of_port_identifiers(mod, V_PORT_INPUT, dt);
+      p_list_of_port_identifiers(mod, V_PORT_INPUT, kind, dt);
       break;
    }
 }
@@ -3483,7 +3506,7 @@ static void p_output_declaration(vlog_node_t mod)
          vlog_node_t dt;
          vlog_net_kind_t kind;
          p_net_port_type(&kind, &dt);
-         p_list_of_port_identifiers(mod, V_PORT_OUTPUT, dt);
+         p_list_of_port_identifiers(mod, V_PORT_OUTPUT, kind, dt);
       }
       break;
    }
@@ -3507,7 +3530,8 @@ static void p_port_declaration(vlog_node_t mod)
    }
 }
 
-static void p_net_port_header(v_port_kind_t *dir, vlog_node_t *dt)
+static void p_net_port_header(v_port_kind_t *dir, vlog_net_kind_t *net_kind,
+                              vlog_node_t *dt)
 {
    // [ port_direction ] net_port_type
 
@@ -3522,8 +3546,7 @@ static void p_net_port_header(v_port_kind_t *dir, vlog_node_t *dt)
    else if (optional(tREF))
       *dir = V_PORT_REF;
 
-   vlog_net_kind_t kind;
-   p_net_port_type(&kind, dt);
+   p_net_port_type(net_kind, dt);
 }
 
 static void p_part_select_range(vlog_node_t ps)
@@ -29790,6 +29813,7 @@ static void p_interface_port_declaration(vlog_node_t mod, ident_t iface)
 }
 
 static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
+                                    vlog_net_kind_t *net_kind,
                                     vlog_node_t *dt, ident_t *iface)
 {
    // [ net_port_header | interface_port_header ] port_identifier
@@ -29822,9 +29846,11 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    if (peek() != tID || peek_nth(2) == tID || peek_nth(2) == tSCOPE
        || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())
            && dims_precede_name()))
-      p_net_port_header(kind, dt);
-   else if (*dt == NULL)
+      p_net_port_header(kind, net_kind, dt);
+   else if (*dt == NULL) {
       *dt = implicit_type();
+      *net_kind = V_NET_WIRE;
+   }
 
    ident_t id, ext;
    p_external_identifier(&id, &ext);
@@ -29855,6 +29881,8 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    if (optional(tEQ))
       vlog_set_value(v, p_constant_expression());
 
+   bind_port_net_type(mod, v, *net_kind);
+
    vlog_add_decl(mod, v);
    vlog_symtab_put(symtab, v);
 
@@ -29877,6 +29905,7 @@ static void p_list_of_port_declarations(vlog_node_t mod)
 
    if (peek() != tRPAREN) {
       v_port_kind_t kind = V_PORT_INPUT;
+      vlog_net_kind_t net_kind = V_NET_WIRE;
       vlog_node_t dt = NULL;
       ident_t iface = NULL;
       bool first_port = true;
@@ -29889,7 +29918,7 @@ static void p_list_of_port_declarations(vlog_node_t mod)
                                 tWOR))
             kind = V_PORT_INOUT;   // Direction omitted on the first port
          first_port = false;
-         p_ansi_port_declaration(mod, &kind, &dt, &iface);
+         p_ansi_port_declaration(mod, &kind, &net_kind, &dt, &iface);
 
          if (pending_attrs.count > 0) {
             const int ndecls = vlog_decls(mod);

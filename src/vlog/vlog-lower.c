@@ -43966,11 +43966,15 @@ static bool vlog_lower_net_port_copy(vlog_gen_t *g, vlog_node_t v,
        || (!g->two_state && mir_get_class(g->mu, ti->type) != MIR_TYPE_VEC4))
       return false;
 
-   if (!is_input && !(vlog_subkind(v) & VLOG_PM_FROM_VHDL))
-      return false;
-
    if (vlog_kind(vlog_ref(vlog_ref(v))) != V_NET_DECL)
       return false;
+
+   if (!is_input && !(vlog_subkind(v) & VLOG_PM_FROM_VHDL)) {
+      const vlog_net_kind_t nk = vlog_subkind(vlog_ref(vlog_ref(v)));
+      if (nk != V_NET_TRI0 && nk != V_NET_TRI1
+          && nk != V_NET_SUPPLY0 && nk != V_NET_SUPPLY1)
+         return false;
+   }
 
    mir_type_t t_net_value = mir_int_type(g->mu, 0, 255);
    mir_type_t t_offset = mir_offset_type(g->mu);
