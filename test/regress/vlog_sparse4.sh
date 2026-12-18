@@ -17,13 +17,13 @@ nvc -a $TESTDIR/regress/vlog_sparse4.sv
 
 # Dense run
 NVC_SPARSE_THRESHOLD=0 nvc -e vlog_sparse4 -r vlog_sparse4 2>&1 \
-  | grep -v -E '^\*\* Note:|^SVSIM-AUTO:' > dense.out
+  | grep -v -E '^\*\* Note:|^\*\* Debug:|^SVSIM-AUTO:' > dense.out
 cp s4_out.hex dense_dump.hex
 
 # Forced-sparse run
 NVC_SPARSE_THRESHOLD=1 nvc -e vlog_sparse4 -r --stats vlog_sparse4 > sparse_raw.out 2>&1
 grep -q "sparse:3/" sparse_raw.out
-grep -v -E '^\*\* Note:|^SVSIM-AUTO:' sparse_raw.out > sparse.out
+grep -v -E '^\*\* Note:|^\*\* Debug:|^SVSIM-AUTO:' sparse_raw.out > sparse.out
 cp s4_out.hex sparse_dump.hex
 
 diff -u dense.out sparse.out
