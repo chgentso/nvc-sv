@@ -6,6 +6,7 @@ with a small example.
 
 ## SystemVerilog
 
+- Sparse unpacked arrays (`--sparse-threshold` / `NVC_SPARSE_THRESHOLD`) currently support one-dimensional fixed-size unpacked arrays of integral elements up to 64 bits accessed from procedural code, `$readmem*`/`$writemem*`, VPI by-index/lazy-iterator access, and UVM HDL backdoor check/read/deposit; other uses (hierarchical element access from another module, continuous assignments, `@(mem[i])`, multi-dimensional/wide/real elements, whole-array operations) fall back to dense storage below 2^31 bits or stop with a "sorry" above it. Sparse arrays are not dumped to waveforms (`--wave` prints a warning), and VPI `cbValueChange` callbacks and force/release (`vpiForceFlag`/`vpiReleaseFlag`, `uvm_hdl_force`/`uvm_hdl_release`) on sparse arrays return a "sorry" error.
 - A process killed (`disable fork`, `kill()`) while it waits in `get` of a semaphore keeps its place in the queue of
   waiting requests, so later requests of that semaphore wait for ever even when keys are put back.  A killed `get` of a
   mailbox gives its place back.

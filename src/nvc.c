@@ -58,6 +58,7 @@
 #include "vhdl/vhdl-phase.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sparse.h"
 #include "vpi/vpi-model.h"
 
 #include <getopt.h>
@@ -349,7 +350,9 @@ static bool run_args_override_elab(int start, int argc, char **argv,
           || strcmp(a, "--load") == 0 || strncmp(a, "--load=", 7) == 0
           || strncmp(a, "-l", 2) == 0
           || strcmp(a, "--access-file") == 0
-          || strncmp(a, "--access-file=", 14) == 0)
+          || strncmp(a, "--access-file=", 14) == 0
+          || strcmp(a, "--sparse-threshold") == 0
+          || strncmp(a, "--sparse-threshold=", 19) == 0)
          return true;
 
       if ((opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE
@@ -460,7 +463,16 @@ enum {
    OPT_CLI_SDF_LOG,
    OPT_CLI_SDF_STRICT,
    OPT_CLI_NO_SDF,
+   OPT_CLI_SPARSE_THRESHOLD,
 };
+
+static void parse_sparse_threshold_option(const char *arg)
+{
+   const size_t val = strcmp(arg, "0") == 0 ? 0 : parse_size(arg);
+   const char *env = getenv("NVC_SPARSE_THRESHOLD");
+   if (env == NULL || *env == '\0')
+      opt_set_size(OPT_SPARSE_THRESHOLD, val);
+}
 
 static void parse_rtl_islands_option(const char *arg)
 {
@@ -1277,6 +1289,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "sdf-log",         required_argument, 0, OPT_CLI_SDF_LOG },
       { "sdf-strict",      no_argument,       0, OPT_CLI_SDF_STRICT },
       { "no-sdf",          no_argument,       0, OPT_CLI_NO_SDF },
+      { "sparse-threshold", required_argument, 0, OPT_CLI_SPARSE_THRESHOLD },
       { 0, 0, 0, 0 }
    };
 
@@ -1426,6 +1439,9 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_DUMP_ISLANDS:
          opt_set_int(OPT_DUMP_ISLANDS, 1);
+         break;
+      case OPT_CLI_SPARSE_THRESHOLD:
+         parse_sparse_threshold_option(optarg);
          break;
       case 0:
          // Set a flag
@@ -1940,6 +1956,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "access",        required_argument, 0, OPT_CLI_ACCESS },
       { "access-file",   required_argument, 0, OPT_CLI_ACCESS_FILE },
       { "access-report", optional_argument, 0, OPT_CLI_ACCESS_REPORT },
+      { "sparse-threshold", required_argument, 0, OPT_CLI_SPARSE_THRESHOLD },
       { 0, 0, 0, 0 }
    };
 
@@ -2133,6 +2150,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
                       strcmp(optarg, "0") == 0 ? 0 : parse_size(optarg));
          dump_arrays_bits_set = true;
          break;
+      case OPT_CLI_SPARSE_THRESHOLD:
+         parse_sparse_threshold_option(optarg);
+         break;
       case OPT_CLI_STATUS_FILE:
          if (*optarg == '\0')
             fatal("invalid $bold$--status-file$$: path cannot be empty");
@@ -2284,6 +2304,13 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    prepare_run_variant(state, top, state->cover);
 
+   vlog_sparse_plan_t *sparse_plan = NULL;
+   vlog_sparse_plan_t *saved_sparse = vlog_sparse_plan_current();
+   if (saved_sparse == NULL) {
+      sparse_plan = vlog_sparse_plan_build(top);
+      vlog_sparse_plan_set_current(sparse_plan);
+   }
+
    svsim_plan_t *access_plan = access_plan_new(top);
 
    ensure_model_for_run(state, top, state->cover, access_plan);
@@ -2355,6 +2382,11 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    state->model = NULL;
 
    svsim_plan_free(access_plan);
+
+   if (sparse_plan != NULL) {
+      vlog_sparse_plan_set_current(saved_sparse);
+      vlog_sparse_plan_free(sparse_plan);
+   }
 
    argc -= next_cmd - 1;
    argv += next_cmd - 1;
@@ -3744,6 +3776,10 @@ static void usage(void)
            { "--island-spec, --no-island-spec",
              "Enable/disable speculative two-state variants of RTL islands "
              "(default on; override with NVC_ISLAND_SPEC=0)" },
+           { "--sparse-threshold=BITS",
+             "Store qualifying SystemVerilog unpacked arrays of at least BITS "
+             "bits sparsely (default 64M; 0 to disable; override with "
+             "NVC_SPARSE_THRESHOLD)" },
            { "--stats", "Print statistics about instantiated design units" },
            { "-V, --verbose", "Print resource usage at each step" },
         }
@@ -3786,6 +3822,10 @@ static void usage(void)
              "order they start, or as it happens (default stable; "
              "override with NVC_REPORT_ORDER)" },
            { "--shuffle", "Run processes in random order" },
+           { "--sparse-threshold=BITS",
+             "Store qualifying SystemVerilog unpacked arrays of at least BITS "
+             "bits sparsely (default 64M; 0 to disable; override with "
+             "NVC_SPARSE_THRESHOLD)" },
            { "--stats", "Print time and memory usage at end of run" },
            { "--stop-delta=N", "Stop after N delta cycles (default 10000)" },
            { "--stop-time=T", "Stop after simulation time T (e.g. 5ns)" },

@@ -24,6 +24,7 @@
 #include "thread.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -697,8 +698,11 @@ static void vlog_cover_toggle_decl(vlog_cover_t *g, vlog_node_t d,
    if (vlog_cover_has_nettype(type))
       return;
 
+   if (vlog_sparse_is(d))
+      return;
+
    // An array of elements is a memory
-   unsigned nelems = 1;
+   uint64_t nelems = 1;
    int64_t mem_left = 0, mem_step = 1;
    if (vlog_ranges(d) > 0) {
       int64_t mem_right;
@@ -707,7 +711,7 @@ static void vlog_cover_toggle_decl(vlog_cover_t *g, vlog_node_t d,
           || !vlog_bounds(vlog_range(d, 0), &mem_left, &mem_right))
          return;
       mem_step = mem_left > mem_right ? -1 : 1;
-      nelems = vlog_size(d);
+      nelems = vlog_size64(d);
    }
 
    bit_names_t bits = AINIT;
@@ -717,11 +721,19 @@ static void vlog_cover_toggle_decl(vlog_cover_t *g, vlog_node_t d,
       return;
    }
 
-   const unsigned width = bits.count * nelems;
-   if (!cover_should_emit_array_toggle(g->db, width)) {
+   if (nelems > UINT64_MAX / bits.count) {
       ACLEAR(bits);
       return;
    }
+
+   const uint64_t width64 = (uint64_t)bits.count * nelems;
+   if (width64 > INT32_MAX / 2
+       || !cover_should_emit_array_toggle(g->db, (int)width64)) {
+      ACLEAR(bits);
+      return;
+   }
+
+   const unsigned width = (unsigned)width64;
 
    lazy_cscope_t lcs = lazy_cover_scope(d, root, vlog_ident(d));
 

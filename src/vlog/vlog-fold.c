@@ -947,7 +947,13 @@ static void fold_check_dimension(vlog_node_t v)
 
    const int64_t l = number_integer(ln), r = number_integer(rn);
    const uint64_t span = l >= r ? (uint64_t)l - r : (uint64_t)r - l;
-   if (span >= INT32_MAX)
+   if (vlog_subkind(v) == V_DIM_UNPACKED) {
+      if (span >= (uint64_t)INT64_MAX)
+         fold_range_error(v, fold_bound_loc(left, v), "sorry, range [%"PRIi64
+                          ":%"PRIi64"] has more elements than the maximum "
+                          "supported %"PRIi64, l, r, INT64_MAX);
+   }
+   else if (span >= INT32_MAX)
       fold_range_error(v, fold_bound_loc(left, v), "sorry, range [%"PRIi64
                        ":%"PRIi64"] has more elements than the maximum "
                        "supported %d", l, r, INT32_MAX);

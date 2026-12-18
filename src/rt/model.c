@@ -45,6 +45,7 @@
 #include "rt/tcheckstage.h"
 #include "rt/random.h"
 #include "rt/rorder.h"
+#include "rt/sparse.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
 #include "svcore/core-rt.h"
@@ -371,6 +372,7 @@ typedef struct _rt_model {
    rt_island_mgr_t   *islands;
    rt_svsim_mgr_t    *svsim;
    rt_svcore_mgr_t   *svcore;
+   rt_sparse_mgr_t   *sparse;
    rt_nexus_t        *wake_nexus;  // Nexus whose event is being notified
    hash_t            *sig_fills;   // Large signals: see model_signal_init_fill
    bool               has_fused;
@@ -1341,12 +1343,25 @@ void model_free(rt_model_t *m)
       mir_persist_stats_t pstats;
       mir_persist_get_stats(jit_get_mir(m->jit), &pstats);
 
-      notef("setup:%ums run:%ums user:%ums sys:%ums maxrss:%ukB static:%zukB "
-            "funcs:%u compiled:%u ir:%zukB elab_mir:%s recovered:%u",
-            m->ready_rusage.ms, ru.ms, ru.user, ru.sys, ru.rss, mem / 1024,
-            nfuncs, nirfuncs, irbytes / 1024,
-            pstats.variant ? "variant" : pstats.loaded ? "yes" : "no",
-            pstats.recovered_units);
+      uint64_t sp_arrays = 0, sp_pages = 0, sp_bytes = 0;
+      rt_sparse_stats(m, &sp_arrays, &sp_pages, &sp_bytes);
+
+      if (sp_arrays > 0)
+         notef("setup:%ums run:%ums user:%ums sys:%ums maxrss:%ukB static:%zukB "
+               "funcs:%u compiled:%u ir:%zukB elab_mir:%s recovered:%u "
+               "sparse:%"PRIu64"/%"PRIu64"p/%"PRIu64"MB",
+               m->ready_rusage.ms, ru.ms, ru.user, ru.sys, ru.rss, mem / 1024,
+               nfuncs, nirfuncs, irbytes / 1024,
+               pstats.variant ? "variant" : pstats.loaded ? "yes" : "no",
+               pstats.recovered_units,
+               sp_arrays, sp_pages, sp_bytes / (1024 * 1024));
+      else
+         notef("setup:%ums run:%ums user:%ums sys:%ums maxrss:%ukB static:%zukB "
+               "funcs:%u compiled:%u ir:%zukB elab_mir:%s recovered:%u",
+               m->ready_rusage.ms, ru.ms, ru.user, ru.sys, ru.rss, mem / 1024,
+               nfuncs, nirfuncs, irbytes / 1024,
+               pstats.variant ? "variant" : pstats.loaded ? "yes" : "no",
+               pstats.recovered_units);
    }
 
    mtp_report(m->root);
@@ -1385,6 +1400,7 @@ void model_free(rt_model_t *m)
    m->svsim = NULL;
    rt_svcore_mgr_free(m->svcore);
    m->svcore = NULL;
+   rt_sparse_free(m);
 
    if (m->checker_verify) {
       rt_checker_verify_step_end(m);
@@ -14706,6 +14722,11 @@ rt_svsim_mgr_t **rt_svsim_model_ref(rt_model_t *m)
 rt_svcore_mgr_t **rt_svcore_model_ref(rt_model_t *m)
 {
    return &(m->svcore);
+}
+
+rt_sparse_mgr_t **rt_sparse_model_ref(rt_model_t *m)
+{
+   return &(m->sparse);
 }
 
 rt_island_mgr_t *rt_island_model_mgr(rt_model_t *m)

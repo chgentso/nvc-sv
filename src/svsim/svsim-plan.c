@@ -26,6 +26,7 @@
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -886,7 +887,8 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
       case V_VAR_DECL:
          if (vlog_flags(d) & VLOG_F_USERNET)
             mark(p, d, ACCESS_RW, OBS_RESOLVED, vlog_loc(d));
-         if (vlog_is_real(d) || vlog_is_dynamic_type(vlog_get_type(d)))
+         if (vlog_is_real(d) || vlog_is_dynamic_type(vlog_get_type(d))
+             || vlog_sparse_is(d))
             mark(p, d, ACCESS_RW, OBS_KERNEL_TYPE, vlog_loc(d));
          // The initial value is evaluated by the kernel when the instance
          // is created, so the signals it reads must exist

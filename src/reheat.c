@@ -44,6 +44,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 #include "vhdl/vhdl-island.h"
 #include "vhdl/vhdl-island-lower.h"
@@ -483,6 +484,14 @@ static void reheat_retained_arena_free(void *arg)
    object_arena_discard(arena);
 }
 
+static void reheat_sparse_plan_free(void *arg)
+{
+   vlog_sparse_plan_t *p = arg;
+   if (vlog_sparse_plan_current() == p)
+      vlog_sparse_plan_set_current(NULL);
+   vlog_sparse_plan_free(p);
+}
+
 static void reheat_par_run(reheat_par_state_t *st, unsigned id)
 {
    if (id > 0)
@@ -916,6 +925,15 @@ static void reheat_lower_eager(tree_t top, unit_registry_t *ur,
    // of a run is lowered with the visibility of that run.
    if (!run_variant)
       access_defer_env(true);
+   // Keep the sparse plan alive for the lifetime of mc so deferred units
+   // lowered during mir_persist_write or a chained -r run see the same plan.
+   vlog_sparse_plan_t *cur_sparse = vlog_sparse_plan_current();
+   if (cur_sparse == NULL || vlog_sparse_plan_top(cur_sparse) != top) {
+      vlog_sparse_plan_t *elab_sparse = vlog_sparse_plan_build(top);
+      vlog_sparse_plan_set_current(elab_sparse);
+      mir_context_on_free(mc, reheat_sparse_plan_free, elab_sparse);
+   }
+
    svsim_plan_t *saved_plan = svsim_plan_current();
    svsim_plan_t *elab_plan = NULL;
    if (!access_is_full(NULL)) {
@@ -1459,6 +1477,12 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
 
    object_arena_t *saved_arena = detach_global_arena();
    make_scratch_arena();
+
+   if (vlog_sparse_plan_current() == NULL) {
+      vlog_sparse_plan_t *local_sparse = vlog_sparse_plan_build(top);
+      vlog_sparse_plan_set_current(local_sparse);
+      mir_context_on_free(mc, reheat_sparse_plan_free, local_sparse);
+   }
 
    vlog_island_lower_lazy_gen(true);
    vlog_island_lower_reset_thread_kept_arena();

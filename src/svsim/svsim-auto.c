@@ -25,6 +25,7 @@
 #include "svsim/svsim-auto.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -272,8 +273,11 @@ static bool cell_scan(tree_t b, const auto_limits_t *lim, uint32_t *stmts,
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
       const vlog_kind_t k = vlog_kind(d);
-      if ((k == V_NET_DECL || k == V_VAR_DECL) && vlog_has_type(d))
+      if ((k == V_NET_DECL || k == V_VAR_DECL) && vlog_has_type(d)) {
+         if (vlog_sparse_is(d))
+            return false;
          *bits += (uint64_t)vlog_size(vlog_type(d)) * MAX(vlog_size(d), 1);
+      }
    }
 
    if (*stmts > lim->cell_stmts || *bits > lim->cell_bits)
@@ -332,8 +336,11 @@ static bool flat_cell_scan(tree_t b, const auto_limits_t *lim, uint32_t *stmts,
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
       const vlog_kind_t k = vlog_kind(d);
-      if ((k == V_NET_DECL || k == V_VAR_DECL) && vlog_has_type(d))
+      if ((k == V_NET_DECL || k == V_VAR_DECL) && vlog_has_type(d)) {
+         if (vlog_sparse_is(d))
+            return false;
          *bits += (uint64_t)vlog_size(vlog_type(d)) * MAX(vlog_size(d), 1);
+      }
    }
 
    if (*stmts > lim->med_cell_stmts || *bits > lim->med_cell_bits)

@@ -343,6 +343,7 @@ typedef struct _rt_scope {
    jit_handle_t     body_handle;
    rt_scope_t      *parent;
    scope_list_t     children;
+   sv_sparse_t     *sparse;
 } rt_scope_t;
 
 typedef struct _rt_watch {

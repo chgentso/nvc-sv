@@ -267,6 +267,44 @@ static int get_lower_threads_env(void)
    return (int)MIN(val, (long)budget);
 }
 
+static size_t get_sparse_threshold_env(void)
+{
+   const char *env = getenv("NVC_SPARSE_THRESHOLD");
+   if (env == NULL || *env == '\0')
+      return (size_t)1 << 26;   // 64 Mbit default
+
+   if (*env == '-')
+      fatal("invalid value '%s' for NVC_SPARSE_THRESHOLD "
+            "(expected 0 or a positive size with optional k, m, or g suffix)",
+            env);
+
+   char *eptr = NULL;
+   const unsigned long long val = strtoull(env, &eptr, 0);
+   if (eptr == env)
+      fatal("invalid value '%s' for NVC_SPARSE_THRESHOLD "
+            "(expected 0 or a positive size with optional k, m, or g suffix)",
+            env);
+
+   unsigned long long mult = 1;
+   if (*eptr == '\0')
+      mult = 1;
+   else if (strcasecmp(eptr, "k") == 0)
+      mult = 1024ULL;
+   else if (strcasecmp(eptr, "m") == 0)
+      mult = 1024ULL * 1024ULL;
+   else if (strcasecmp(eptr, "g") == 0)
+      mult = 1024ULL * 1024ULL * 1024ULL;
+   else
+      fatal("invalid value '%s' for NVC_SPARSE_THRESHOLD "
+            "(expected 0 or a positive size with optional k, m, or g suffix)",
+            env);
+
+   if (val > 0 && val > (unsigned long long)SIZE_MAX / mult)
+      fatal("value '%s' for NVC_SPARSE_THRESHOLD is too large", env);
+
+   return (size_t)(val * mult);
+}
+
 void set_default_options(void)
 {
    opt_set_int(OPT_RT_STATS, 0);
@@ -287,6 +325,7 @@ void set_default_options(void)
    opt_set_size(OPT_ARENA_SIZE, 1 << 24);
    opt_set_int(OPT_DUMP_ARRAYS, INT_MAX);
    opt_set_size(OPT_DUMP_ARRAYS_BITS, 1 << 20);
+   opt_set_size(OPT_SPARSE_THRESHOLD, get_sparse_threshold_env());
    opt_set_str(OPT_OBJECT_VERBOSE, getenv("NVC_OBJECT_VERBOSE"));
    opt_set_str(OPT_GC_VERBOSE, getenv("NVC_GC_VERBOSE") DEBUG_ONLY(?: "1"));
    opt_set_str(OPT_EVAL_VERBOSE, getenv("NVC_EVAL_VERBOSE"));

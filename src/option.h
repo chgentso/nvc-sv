@@ -109,6 +109,7 @@ typedef enum {
    OPT_DELAY_SELECT,
    OPT_SDF_CLI,
    OPT_DUMP_ARRAYS_BITS,
+   OPT_SPARSE_THRESHOLD,
 
    OPT_LAST_NAME
 } opt_name_t;

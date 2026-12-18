@@ -709,7 +709,23 @@ bool vlog_has_static_shape(vlog_node_t v)
    }
 }
 
-unsigned vlog_size(vlog_node_t v)
+static inline uint64_t sat_mul_u64(uint64_t a, uint64_t b)
+{
+   if (a == 0 || b == 0)
+      return 0;
+   if (a > UINT64_MAX / b)
+      return UINT64_MAX;
+   return a * b;
+}
+
+static inline uint64_t sat_add_u64(uint64_t a, uint64_t b)
+{
+   if (a > UINT64_MAX - b)
+      return UINT64_MAX;
+   return a + b;
+}
+
+uint64_t vlog_size64(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
    case V_DATA_TYPE:
@@ -725,16 +741,14 @@ unsigned vlog_size(vlog_node_t v)
 
          const int nranges = vlog_ranges(v);
          for (int i = 0; i < nranges; i++)
-            size *= vlog_size(vlog_range(v, i));
+            size = sat_mul_u64(size, vlog_size64(vlog_range(v, i)));
 
          // Packed array of structures
          if (vlog_kind(v) == V_DATA_TYPE && vlog_has_type(v)
              && !vlog_is_dynamic_type(v))
-            size *= vlog_size(vlog_type(v));
+            size = sat_mul_u64(size, vlog_size64(vlog_type(v)));
 
-         // Saturate so that a huge declaration is rejected by the caller
-         // rather than wrapping around
-         return MIN(size, UINT32_MAX);
+         return size;
       }
    case V_FUNC_DECL:
    case V_ENUM_NAME:
@@ -742,39 +756,40 @@ unsigned vlog_size(vlog_node_t v)
    case V_PART_SELECT:
       if (vlog_subkind(v) != V_RANGE_CONST) {
          int64_t width;
-         if (vlog_get_const(vlog_right(v), &width))
-            return width;
+         if (vlog_get_const(vlog_right(v), &width) && width > 0)
+            return (uint64_t)width;
          else
             return 0;  // Undefined
       }
       // Fall-through
    case V_DIMENSION:
       {
-         if (vlog_subkind(v) == V_DIM_UNSIZED)
+         if (vlog_subkind(v) == V_DIM_UNSIZED
+             || vlog_subkind(v) == V_DIM_ASSOC)
             return 0;   // Unknown
 
          int64_t left, right;
          if (!vlog_bounds(v, &left, &right))
             return 0;  // Undefined
 
-         if (left < right)
-            return right - left + 1;
-         else
-            return left - right + 1;
+         const uint64_t span = left < right
+            ? (uint64_t)right - (uint64_t)left
+            : (uint64_t)left - (uint64_t)right;
+         return span == UINT64_MAX ? UINT64_MAX : span + 1;
       }
    case V_TYPE_DECL:
    case V_ENUM_DECL:
-      return vlog_size(vlog_type(v));
+      return vlog_size64(vlog_type(v));
    case V_UNION_DECL:
       if (vlog_flags(v) & VLOG_F_PACKED) {
-         unsigned width = 0;
+         uint64_t width = 0;
 
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++)
-            width = MAX(width, vlog_size(vlog_type(vlog_decl(v, i))));
+            width = MAX(width, vlog_size64(vlog_type(vlog_decl(v, i))));
 
          if (vlog_flags(v) & VLOG_F_TAGGED)
-            width += vlog_tag_bits(v);
+            width = sat_add_u64(width, vlog_tag_bits(v));
 
          return width;
       }
@@ -782,11 +797,11 @@ unsigned vlog_size(vlog_node_t v)
          return 0;  // Undefined
    case V_STRUCT_DECL:
       if (vlog_flags(v) & VLOG_F_PACKED) {
-         unsigned width = 0;
+         uint64_t width = 0;
 
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++)
-            width += vlog_size(vlog_type(vlog_decl(v, i)));
+            width = sat_add_u64(width, vlog_size64(vlog_type(vlog_decl(v, i))));
 
          return width;
       }
@@ -797,6 +812,14 @@ unsigned vlog_size(vlog_node_t v)
    default:
       CANNOT_HANDLE(v);
    }
+}
+
+unsigned vlog_size(vlog_node_t v)
+{
+   // Saturate so that a huge declaration is rejected by the caller
+   // rather than wrapping around
+   const uint64_t size = vlog_size64(v);
+   return MIN(size, UINT32_MAX);
 }
 
 static bool accept_interface(object_t *obj)
@@ -3722,6 +3745,40 @@ bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path)
    return false;
 }
 
+bool vlog_unpacked_count64(vlog_node_t decl, uint64_t *count,
+                           uint64_t *elem_bits)
+{
+   // Total element count and element bit width of a fixed-size unpacked
+   // array, computed in 64 bits (saturating on overflow)
+
+   if (decl == NULL || !vlog_is_fixed_unpacked(decl) || !vlog_has_type(decl))
+      return false;
+
+   const uint64_t ebits = vlog_size64(vlog_type(decl));
+   if (ebits == 0)
+      return false;
+
+   uint64_t nelems = 1;
+   const int nranges = vlog_ranges(decl);
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(decl, i);
+      if (vlog_subkind(r) != V_DIM_UNPACKED)
+         return false;
+
+      const uint64_t dlen = vlog_size64(r);
+      if (dlen == 0)
+         return false;
+
+      nelems = sat_mul_u64(nelems, dlen);
+   }
+
+   if (count != NULL)
+      *count = nelems;
+   if (elem_bits != NULL)
+      *elem_bits = ebits;
+   return true;
+}
+
 bool vlog_unpacked_size(vlog_node_t decl, uint64_t *length, uint64_t *bits)
 {
    // The number of elements of the first dimension and of bits in all of
@@ -3731,20 +3788,23 @@ bool vlog_unpacked_size(vlog_node_t decl, uint64_t *length, uint64_t *bits)
    if (nranges == 0 || !vlog_has_type(decl))
       return false;
 
-   uint64_t count = vlog_size(vlog_type(decl));
-   if (count == 0)
+   uint64_t count = vlog_size64(vlog_type(decl));
+   if (count == 0 || count > UINT32_MAX)
       return false;
 
    for (int i = 0; i < nranges; i++) {
       vlog_node_t r = vlog_range(decl, i);
-      int64_t left, right;
-      if (vlog_subkind(r) != V_DIM_UNPACKED || !vlog_bounds(r, &left, &right))
+      if (vlog_subkind(r) != V_DIM_UNPACKED)
          return false;
 
-      const uint64_t dlen = llabs(left - right) + 1;
+      const uint64_t dlen = vlog_size64(r);
+      if (dlen == 0)
+         return false;
+
       if (i == 0)
          *length = dlen;
-      if ((count *= dlen) > UINT32_MAX)
+      count = sat_mul_u64(count, dlen);
+      if (count > UINT32_MAX)
          return false;
    }
 

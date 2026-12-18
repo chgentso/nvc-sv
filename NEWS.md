@@ -4,6 +4,9 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
+## Unreleased
+- SystemVerilog: large fixed-size unpacked arrays of integral elements (up to 64 bits per element) can now use sparse page-table storage (`--sparse-threshold=BITS` / `NVC_SPARSE_THRESHOLD`, default 64 Mbit; `0` disables) instead of dense signals, allocating 1024-element pages on first write so multi-gigabit testbench memories run in a few megabytes, including `$readmemh`/`$readmemb`, `$writememh`/`$writememb`, VPI by-index / lazy-iterator access, and UVM HDL backdoor (`uvm_hdl_check_path`/`uvm_hdl_read`/`uvm_hdl_deposit`); `--wave` skips sparse arrays with a warning and `--stats` reports `sparse:<arrays>/<pages>p/<MB>`.
+
 ## nvc-sv 0.28.0 - 2026-12-18
 - Runtime: copying or splitting an inline waveform value smaller than 8 bytes no longer reads past the source buffer or leaves stale bytes in the upper bytes of `rt_value_t`, which could make inertial pulse rejection (`insert_transaction`) miscompare equal values (observed as time shifts in SDF `PATHPULSE` schedules and sliced VHDL inertial drivers in non-ASan builds).
 - JIT: exiting a simulation while an async LLVM JIT worker is still compiling no longer frees the MIR context and unit registry underneath the worker or lets `exit()` run `fbuf_cleanup` and libLLVM C++ static destructors before `_Exit()`; this fixed intermittent segmentation faults (and rare LLVM code-selection errors) after `$finish` on designs with slow background compiles.

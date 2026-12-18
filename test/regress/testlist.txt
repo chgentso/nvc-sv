@@ -4251,3 +4251,12 @@ vlog_island_portinit1 shell
 svportarrhier1  verilog,gold
 inertial2       normal,2008
 vlog_pathpulse1 verilog
+vlog_sparse_disqual1 shell,verilog,gold
+vlog_sparse1 shell,verilog
+vlog_sparse2 shell,verilog
+vlog_sparse3 shell,verilog,gold
+vlog_sparse4 shell,verilog
+vlog_sparse_vpi1 verilog,vpi
+vlog_sparse_wave1 shell,verilog
+vlog_sparse_disqual2 shell,verilog
+vlog_sparse_hdl1 shell,verilog

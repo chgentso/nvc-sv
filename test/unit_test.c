@@ -132,6 +132,7 @@ int main(int argc, char **argv)
    nfail += RUN_TESTS(lint);
    nfail += RUN_TESTS(crv);
    nfail += RUN_TESTS(blast);
+   nfail += RUN_TESTS(sparse);
 
    return nfail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
