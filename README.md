@@ -20,37 +20,6 @@ the same tools, are on the
 *The [nvc-sv IDE](https://gitlab.com/cgentsos/nvc-sv-ide) for VS Code
 after a run of a UVM test: its benches and tests, coverage and waves.*
 
-## Quick start
-
-The simulator archive for Linux x64 needs glibc 2.34 or newer and
-nothing else.  It carries small examples in `share/nvc-sv/examples`.
-Run them in an empty folder (nvc-sv writes its library `work` there):
-
-    V=0.27.0
-    curl -LO https://github.com/chgentso/nvc-sv/releases/download/$V/nvc-sv-sim-$V-linux-x64.tar.gz
-    tar xzf nvc-sv-sim-$V-linux-x64.tar.gz
-    P=$PWD/nvc-sv-sim-$V-linux-x64        # the unpacked package
-    export PATH=$P/bin:$PATH
-    E=$P/share/nvc-sv/examples
-
-    # VHDL: a counter that stops itself after 1 us
-    nvc-sv -a $E/cnt.vhd -e cnt -r
-
-    # VHDL, Verilog and SystemVerilog in one hierarchy
-    nvc-sv -a $E/mixed/logic9.vhd $E/mixed/counter.v $E/mixed/fsm.v $E/mixed/top.sv -e top -r
-
-    # UVM: a UVM test bench on a VHDL ALU, with the precompiled UVM library
-    nvc-sv -a -I$P/share/nvc-sv/uvm-src $E/uvm/alu_fifo.vhd $E/uvm/alu_tb.sv -e tb_top -r +UVM_TESTNAME=demo_test
-
-    # the same test again, writing its waveforms to tb_top.fst
-    nvc-sv -r --wave tb_top +UVM_TESTNAME=demo_test
-
-Each of these runs takes well under a second.  `$E/uvm/README.md`
-describes the UVM bench; `+UVM_TESTNAME=demo_err_test` runs the same
-test with one injected error.  The Windows zip has the same layout
-(`bin\nvc-sv.exe`).  With the complete package, `surfer tb_top.fst` shows
-the waves and `nvc-sv -r --surfer tb_top` runs the bench live in Surfer.
-
 ## Main features
 
 - Mixed VHDL and SystemVerilog in one hierarchy, instantiated in either
@@ -167,6 +136,37 @@ C++ or SystemC.  Both lists are in [COMPARISON.md](COMPARISON.md).
 SystemVerilog and VHDL-2019 support is still evolving; the known limits are
 listed in [TODO.md](TODO.md).
 
+## Quick start
+
+The simulator archive for Linux x64 needs glibc 2.34 or newer and
+nothing else.  It carries small examples in `share/nvc-sv/examples`.
+Run them in an empty folder (nvc-sv writes its library `work` there):
+
+    V=0.28.0
+    curl -LO https://github.com/chgentso/nvc-sv/releases/download/$V/nvc-sv-sim-$V-linux-x64.tar.gz
+    tar xzf nvc-sv-sim-$V-linux-x64.tar.gz
+    P=$PWD/nvc-sv-sim-$V-linux-x64        # the unpacked package
+    export PATH=$P/bin:$PATH
+    E=$P/share/nvc-sv/examples
+
+    # VHDL: a counter that stops itself after 1 us
+    nvc-sv -a $E/cnt.vhd -e cnt -r
+
+    # VHDL, Verilog and SystemVerilog in one hierarchy
+    nvc-sv -a $E/mixed/logic9.vhd $E/mixed/counter.v $E/mixed/fsm.v $E/mixed/top.sv -e top -r
+
+    # UVM: a UVM test bench on a VHDL ALU, with the precompiled UVM library
+    nvc-sv -a $E/uvm/alu_fifo.vhd $E/uvm/alu_tb.sv -e tb_top -r +UVM_TESTNAME=demo_test
+
+    # the same test again, writing its waveforms to tb_top.fst
+    nvc-sv -r --wave tb_top +UVM_TESTNAME=demo_test
+
+Each of these runs takes well under a second.  `$E/uvm/README.md`
+describes the UVM bench; `+UVM_TESTNAME=demo_err_test` runs the same
+test with one injected error.  The Windows zip has the same layout
+(`bin\nvc-sv.exe`).  With the complete package, `surfer tb_top.fst` shows
+the waves and `nvc-sv -r --surfer tb_top` runs the bench live in Surfer.
+
 ## Installing
 
 Binary releases of the complete package (simulator, precompiled UVM,
@@ -179,7 +179,7 @@ on the [releases page of this repository](https://github.com/chgentso/nvc-sv/rel
 A container image is published as `ghcr.io/chgentso/nvc-sv` (tags
 `latest` and the version); podman and nerdctl take the same arguments:
 
-    docker run --rm -v "$PWD":/work ghcr.io/chgentso/nvc-sv:0.27.0 nvc-sv -a tb.vhd -e tb -r
+    docker run --rm -v "$PWD":/work ghcr.io/chgentso/nvc-sv:0.28.0 nvc-sv -a tb.vhd -e tb -r
 
 ### Building from source
 
@@ -240,14 +240,15 @@ SystemVerilog and mixed designs work the same way; files ending in `.v`,
 The default VHDL standard is VHDL-2008; `--std=2019` (or `1993`, `2000`,
 `2002`) selects another.
 
-A UVM test bench imports `uvm_pkg` from the precompiled library and only
-needs the include path of the UVM macros, which is
-`share/nvc-sv/uvm-src` in the release packages (`$P` is the unpacked
-package, as in the quick start):
+In the release packages, a UVM test bench finds both the precompiled
+`uvm_pkg` library and the UVM macro include directory
+(`share/nvc-sv/uvm-src`) automatically:
 
-    nvc-sv -a -I$P/share/nvc-sv/uvm-src tb.sv -e top -r +UVM_TESTNAME=my_test
+    nvc-sv -a tb.sv -e top -r +UVM_TESTNAME=my_test
 
-No other option or define is needed.  UVM prints its errors as text, so
+No `-I` option or define is needed (custom or source builds that keep
+the UVM sources elsewhere still pass `-I/path/to/uvm-src`).  UVM prints
+its errors as text, so
 the exit status of a plain run is 0 even after a `UVM_ERROR` or
 `UVM_FATAL`; in CI check the UVM report summary, or use
 `nvc-sv-project test` (below), which gives every test a verdict and
@@ -269,10 +270,8 @@ simulation libraries of FPGA vendors into `~/.nvc-sv/lib`: `osvvm`,
 `vivado` and `xpm_vhdl` (Xilinx Vivado), `ise` (Xilinx ISE), `quartus`,
 `icecube2` and `libero`.  The frameworks are fetched with `git`, and
 `osvvm` also needs `tclsh` with Tcllib's `fileutil` package.  The release
-packages carry those Tcl modules in `share/nvc-sv/tcllib`; in 0.27.0,
-without a Tcllib installed, point Tcl at them:
-
-    TCLLIBPATH=$P/share/nvc-sv/tcllib nvc-sv --install osvvm
+packages bundle those Tcllib modules in `share/nvc-sv/tcllib` and add
+them to `TCLLIBPATH` automatically.
 
 ### cocotb
 
