@@ -880,8 +880,10 @@ static vlog_node_t fix_bind_ref_cb(vlog_node_t v, void *ctx)
    vlog_node_t copy = bc->copy;
 
    if (vlog_kind(v) == V_PORT_CONN && (vlog_flags(v) & VLOG_F_WILDCARD)) {
-      // Implicit connections are to the module the instance is bound to
+      // Implicit connections are to the module the instance is bound to;
+      // its declarations are in scope regardless of file order (23.11)
       vlog_set_ref(v, copy);
+      vlog_set_flags(v, vlog_flags(v) | VLOG_F_BIND_WILDCARD);
       return v;
    }
 

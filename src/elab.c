@@ -4401,7 +4401,8 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
             case V_PORT_DECL:
                if (vlog_ident(d) == port_name) {
                   const loc_t *dloc = vlog_loc(d);
-                  if (dloc->file_ref == wloc->file_ref
+                  if (!(vlog_flags(wildcard) & VLOG_F_BIND_WILDCARD)
+                      && dloc->file_ref == wloc->file_ref
                       && (dloc->first_line > wloc->first_line
                           || (dloc->first_line == wloc->first_line
                               && dloc->first_column > wloc->first_column)))

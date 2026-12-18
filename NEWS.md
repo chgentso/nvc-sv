@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a `.*` wildcard port connection in a `bind` directive now connects to ports and declarations of the target module even when the target module is declared later in the same file (IEEE 1800-2017 23.11); previously those declarations were skipped by the same-file declaration-order check used for normal module instantiations.
 - Constrained random: `NVC_CRV_DEBUG=1` and `NVC_CRV_DEBUG=2` now print `<file>:<line>` (instead of bare line numbers) for failing constraints and unsatisfiable-core entries when source locations are available, matching the default `conflicting constraint at <file>:<line>:` diagnostics.
 - SystemVerilog: `rand_mode()` now supports classes with more than 64 `rand`/`randc` properties (including inherited properties across 64-bit word boundaries) instead of stopping with a sorry after the first 64.
 - SystemVerilog: a process killed while it waits in `get` of a semaphore (by `disable fork` or `kill()`) gives up its place in the queue of waiting requests: the requests behind it are served when keys are put back, and `try_get` succeeds again once no request waits.  The requests behind it waited for ever, also when the killed process had already been woken by a `put` but had not yet run.

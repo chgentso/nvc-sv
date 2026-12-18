@@ -631,6 +631,7 @@ typedef enum {
    VLOG_F_VOID = VLOG_F_PURE,        // On a void member of a tagged union
    VLOG_F_TIMEEXPR = VLOG_F_SOFT,    // On a time literal in an expression
    VLOG_F_TYPEPARAM = VLOG_F_CONST,  // On a type declaration which is a parameter
+   VLOG_F_BIND_WILDCARD = VLOG_F_GLOBAL, // On a wildcard port connection from a bind directive
    VLOG_F_RESTRICT_ENUM = VLOG_F_SIGNED,
    VLOG_F_RESTRICT_STRUCT = VLOG_F_PACKED,
    VLOG_F_RESTRICT_UNION = VLOG_F_VIRTUAL,
