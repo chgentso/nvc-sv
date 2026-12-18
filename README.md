@@ -129,6 +129,44 @@ designs, and gate-level timing with SDF.  Verilator in turn has features
 nvc-sv lacks, such as multithreaded simulation and models exported as
 C++ or SystemC.  Both lists are in [COMPARISON.md](COMPARISON.md).
 
+## Language support
+
+- **VHDL** (`--std=1993`, `2000`, `2002`, `2008`; default `2008`): IEEE
+  1076-1993 through 2008 (VHDL-1987 is not supported).
+- **VHDL-2019** (`--std=2019`)
+  - **Structure & packages:** interfaces with mode views, nested packages,
+    generic-mapped package headers, sequential block statements, and
+    conditional analysis.
+  - **Types & environment:** generic and composite protected types,
+    extended ranges, 64-bit `integer`, and `STD.ENV` additions (directories,
+    date/time, call paths, assertion and PSL queries).
+- **SystemVerilog & Verilog** (IEEE 1800-2017, Verilog-2001)
+  - **Design & hierarchy:** modules, interfaces and modports, programs,
+    packages, generate, `bind`, `config`, clocking blocks.
+  - **Verification & types:** parameterized classes and virtual methods,
+    `fork`/`join` variants, queues, dynamic and associative arrays, structs,
+    unions, enums, constrained random, and precompiled UVM 1.2.
+  - **Gate-level:** user-defined primitives, `specify` blocks, timing
+    checks, and SDF back-annotation ([GATE-LEVEL.md](GATE-LEVEL.md)).
+- **Assertions**
+  - **SVA:** concurrent and immediate assertions (sequences, properties,
+    `assert`, `assume`, `cover`, `expect`).
+  - **PSL (VHDL):** inline, `vunit`/`vprop`/`vmode` verification units, and
+    `-- psl` comments (`--psl`), with clocked temporal operators (`always`,
+    `never`, `eventually!`, `next`, `until`, `before`, `abort`, `|->`,
+    `|=>`), SEREs, built-ins (`rose`, `fell`, `prev`, `stable`), and
+    `assert`, `assume`, `cover`.
+- **Coverage (`--cover`):** statement, branch, toggle, and other code
+  coverage for VHDL, Verilog, and mixed designs, plus assertion and
+  functional coverage (`covergroup`, PSL and SVA `cover`). Databases can be
+  merged, reported as HTML, or exported as XML, JSON, or Cobertura.
+- **Foreign interfaces:** DPI-C (`--sv-lib`), a subset of VPI (including the
+  SystemVerilog class model), and a subset of VHPI; plugins are loaded with
+  `--load`.
+
+SystemVerilog and VHDL-2019 support is still evolving; the known limits are
+listed in [TODO.md](TODO.md).
+
 ## Installing
 
 Binary releases of the complete package (simulator, precompiled UVM,
@@ -294,43 +332,6 @@ and schematics inside VS Code.  Its `.vsix` packages are on the
 [releases page](https://gitlab.com/cgentsos/nvc-sv-packaging/-/releases).
 
 Any other FST or VCD viewer can read the files written by `--wave`.
-
-## Language support
-
-**VHDL.**  The 1993, 2000, 2002, 2008 and 2019 revisions are supported
-(`--std`; VHDL-2008 is the default).  VHDL-2019 support includes
-interfaces with mode views, conditional analysis, generic and composite
-protected types, nested packages, generic-mapped package headers,
-sequential block statements, extended ranges, 64-bit `integer`, and the
-`STD.ENV` additions (directories, date and time, call paths, assertion
-and PSL queries).  PSL is supported in VHDL-2008 and VHDL-2019, as
-verification units and as comments with `--psl`.
-
-**SystemVerilog.**  The front end follows IEEE 1800-2017: modules,
-interfaces and modports, programs, packages, classes with parameters and
-virtual methods, generate, `bind`, `config`, clocking blocks, `fork` and
-`join` variants, queues, dynamic and associative arrays, structures and
-unions, enumerations and constrained random.  Verilog-2001 sources,
-user-defined primitives, `specify` blocks and SDF annotation of
-gate-level netlists are supported ([GATE-LEVEL.md](GATE-LEVEL.md)).  UVM
-1.2 compiles and runs, and is shipped precompiled in the release
-packages.
-
-**Assertions.**  SystemVerilog concurrent and immediate assertions
-(sequences, properties, `assert`, `assume`, `cover`, `expect`) and PSL
-in VHDL.
-
-**Coverage.**  `--cover` collects statement, branch, toggle and other
-code coverage for VHDL, Verilog and mixed designs, plus assertion and
-functional coverage (`covergroup`, PSL and SVA `cover`).  Databases can
-be merged, reported as HTML or exported as XML, JSON or Cobertura.
-
-**Foreign interfaces.**  DPI-C (`--sv-lib`), a subset of VPI including
-the SystemVerilog class model, and a subset of VHPI.  Plugins are loaded
-with `--load`.
-
-SystemVerilog support is large but still evolving.  The known limits are
-listed in [TODO.md](TODO.md).
 
 ## Reporting bugs
 
