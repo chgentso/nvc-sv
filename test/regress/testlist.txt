@@ -4261,3 +4261,4 @@ vlog_sparse_wave1 shell,verilog
 vlog_sparse_disqual2 shell,verilog
 vlog_sparse_hdl1 shell,verilog
 vlog_sem_kill1  verilog,gold
+vlog_bufif1     verilog,gold

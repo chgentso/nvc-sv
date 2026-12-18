@@ -232,8 +232,7 @@ See GATE-LEVEL.md.
   arrives strong; a module that drives bits of an `inout` vector port from other bits of the same port never leaves
   the time step (delta-cycle limit) when a VHDL entity above it passes the vector through an `inout` port.
   In pure Verilog, a vector port bit seen from inside a module loses the weak strength of its net (`%v` shows
-  `St1` where the parent sees `We1`), and `bufif0`/`bufif1` with a `z` data input and an active control drive
-  nothing instead of `x` (IEEE 1800-2017 28.5).
+  `St1` where the parent sees `We1`).
 - Through VPI with a Verilog top level, a VHDL entity instantiated by a Verilog module is not a VPI object: VPI
   does not list it as a module and its ports and signals are not found, although Verilog objects below it are
   found by full name.
