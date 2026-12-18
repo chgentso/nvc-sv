@@ -1,5 +1,6 @@
 //
-//  Copyright (C) 2020-2025  Nick Gasson
+//  Copyright (C) 2020-2026  Nick Gasson
+//  Copyright (C) 2026  Christos Gentsos
 //
 //  This program is free software: you can redistribute it and/or modify
 //  it under the terms of the GNU General Public License as published by

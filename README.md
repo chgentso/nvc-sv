@@ -342,9 +342,11 @@ shows the problem.
 ## Contributing
 
 Issues and pull requests on this repository are welcome.  Code follows
-[contrib/STYLE.md](contrib/STYLE.md).  The copyright headers of files
-under `src/` stay with Nick Gasson, so that upstream nvc can take any
-patch it may choose; contributors are listed in [THANKS.md](THANKS.md).
+[contrib/STYLE.md](contrib/STYLE.md).  Upstream NVC files retain Nick
+Gasson's copyright notice (with an additional notice for Christos Gentsos
+where substantially modified in the fork), and new `nvc-sv` files carry
+Christos Gentsos's copyright notice; all `src/` files remain under the GNU
+GPL version 3 or later.  Contributors are listed in [THANKS.md](THANKS.md).
 
 ## Licence
 

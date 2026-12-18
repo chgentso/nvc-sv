@@ -1,5 +1,6 @@
 //
 //  Copyright (C) 2011-2026  Nick Gasson
+//  Copyright (C) 2026  Christos Gentsos
 //
 //  This program is free software: you can redistribute it and/or modify
 //  it under the terms of the GNU General Public License as published by
@@ -108,6 +109,7 @@ static void fatal_not_elaborated(cmd_state_t *state)
 
 const char copy_string[] =
    "Copyright (C) 2011-2026  Nick Gasson\n"
+   "Copyright (C) 2026  Christos Gentsos (nvc-sv)\n"
    "This program comes with ABSOLUTELY NO WARRANTY. This is free software, "
    "and\nyou are welcome to redistribute it under certain conditions. See "
    "the GNU\nGeneral Public Licence for details.";

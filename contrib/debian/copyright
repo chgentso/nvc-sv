@@ -3,7 +3,8 @@ Upstream-Name: NVC
 Source: https://www.nickg.me.uk/nvc/
 
 Files: *
-Copyright: 2011-2023  Nick Gasson
+Copyright: 2011-2026  Nick Gasson
+           2026  Christos Gentsos
 License: GPL-3+
  This program is free software: you can redistribute it and/or modify
  it under the terms of the GNU General Public License as published by
