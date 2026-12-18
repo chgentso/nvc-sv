@@ -7901,6 +7901,8 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
       case vpiModuleArray:
       case vpiInterfaceArray:
       case vpiGenScopeArray:
+      case vpiForeignInst:
+      case vpiInstance:
          {
             vpiObjectList *scopes = expand_lazy_list(obj, &(s->scopes));
             for (int i = 0; i < scopes->count; i++) {
@@ -7912,11 +7914,17 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
 
                   for (int j = 0; j < sa->elems.count; j++) {
                      c_vpiObject *e = sa->elems.items[j];
-                     if (type == vpiInternalScope || e->type == type)
+                     if (type == vpiInternalScope
+                         || (type == vpiInstance && is_instance(e) != NULL)
+                         || e->type == type)
                         vpi_list_push(&filtered, e);
                   }
                }
-               else if (type == vpiInternalScope || child->type == type)
+               else if (type == vpiInternalScope
+                        || (type == vpiInstance
+                            && (is_instance(child) != NULL
+                                || child->type == vpiForeignInst))
+                        || child->type == type)
                   vpi_list_push(&filtered, child);
             }
          }

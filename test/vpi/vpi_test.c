@@ -41,6 +41,7 @@ static const vpi_test_t tests[] = {
    { "vpi27", vpi27_startup },
    { "vpi28", vpi28_startup },
    { "vpi29", vpi29_startup },
+   { "vpi30", vpi30_startup },
    { "vpicls1", vpicls1_startup },
    { "vpicls2", vpicls2_startup },
    { "vpicls3", vpicls3_startup },

@@ -202,9 +202,10 @@ See GATE-LEVEL.md.
   unpacked array of vectors or reals is only read and put through its elements, only the propagating put modes
   (deposit, force, release) are supported, and a cocotb write to a Verilog string cannot be longer than the
   string was when the handle was made (cocotb sees a VHDL `string`, which has a fixed length).
-- Through VPI with a Verilog top level, a VHDL entity instantiated by a Verilog module is not a VPI object: VPI
-  does not list it as a module and its ports and signals are not found, although Verilog objects below it are
-  found by full name.
+- Through VPI with a Verilog top level, a VHDL entity instantiated by a Verilog module is a `vpiForeignInst`
+  (not a `vpiModule`): it is returned by `vpi_iterate()` with `vpiForeignInst`, `vpiInstance` or
+  `vpiInternalScope` and by `vpi_handle_by_name()`, and Verilog instances below it are visible, while its
+  VHDL ports and signals are only visible through VHPI.
 
 ## VHDL
 - A signal parameter of array type given by individual association of several elements is not supported (reported at analysis).
