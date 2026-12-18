@@ -2698,7 +2698,7 @@ svparambit1 verilog
 svparamport1 verilog
 svclkdrive1 verilog
 svwideidx1 verilog
-svstructcast1 verilog,fail,gold
+svstructcast1 verilog
 svrealfeedback1 verilog
 svfgetseof1 verilog
 svtypecast1 verilog
@@ -4269,3 +4269,4 @@ vlog_bind_wildcard1 verilog
 vlog_tri_resolve1 verilog
 vlog_clocking_fixes1 verilog
 vlog_fork_lifetime1 verilog
+vlog_stream_struct verilog

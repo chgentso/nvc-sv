@@ -2020,6 +2020,7 @@ vlog_node_t vlog_longest_static_prefix(vlog_node_t v)
    case V_UNARY:
    case V_COND_EXPR:
    case V_CONCAT:
+   case V_STREAM:
    case V_CAST:
    case V_USER_FCALL:
    case V_SYS_FCALL:

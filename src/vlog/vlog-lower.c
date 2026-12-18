@@ -4720,10 +4720,17 @@ static void vlog_stream_with_range(vlog_gen_t *g, vlog_node_t p,
 
 static int vlog_stream_type_bits(vlog_gen_t *g, mir_type_t type)
 {
+   // The number of bits in the bit-stream of a value of fixed size: an
+   // integral value, an unpacked structure held on the heap or a fixed
+   // size array member of one (6.24.3), or zero when it has none
+
    switch (mir_get_class(g->mu, type)) {
    case MIR_TYPE_VEC2:
    case MIR_TYPE_VEC4:
       return mir_get_size(g->mu, type);
+   case MIR_TYPE_CARRAY:
+      return mir_get_size(g->mu, type)
+         * vlog_stream_type_bits(g, mir_get_elem(g->mu, type));
    case MIR_TYPE_ACCESS:
       {
          mir_type_t elem = mir_get_elem(g->mu, type);
@@ -4744,6 +4751,145 @@ static int vlog_stream_type_bits(vlog_gen_t *g, mir_type_t type)
    default:
       return 0;
    }
+}
+
+static mir_value_t vlog_bitstream_pack(vlog_gen_t *g, mir_value_t value);
+
+static mir_value_t vlog_bitstream_pack_mem(vlog_gen_t *g, mir_value_t ptr,
+                                           mir_type_t type)
+{
+   // The bit-stream of a value held in memory, such as a member of an
+   // unpacked structure which can be a fixed size array
+
+   if (mir_get_class(g->mu, type) != MIR_TYPE_CARRAY)
+      return vlog_bitstream_pack(g, mir_build_load(g->mu, ptr));
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_elem = mir_get_elem(g->mu, type);
+   const int count = mir_get_size(g->mu, type);
+   const int ebits = vlog_stream_type_bits(g, t_elem);
+
+   mir_type_t t_vec = mir_vec4_type(g->mu, count * ebits, false);
+   mir_value_t tmp = mir_add_var(g->mu, t_vec, MIR_NULL_STAMP,
+                                 ident_uniq("bits"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, tmp, vlog_lower_x(g, t_vec));
+
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t data = mir_build_array_ref(g->mu, ptr, zero);
+
+   // The first element is the most significant
+   vlog_loop_t l;
+   vlog_loop_begin(g, &l, zero, mir_const(g->mu, t_offset, count));
+   mir_value_t elem = vlog_bitstream_pack_mem(
+      g, mir_build_array_ref(g->mu, data, l.i), t_elem);
+   mir_value_t pos = mir_build_mul(g->mu, t_offset, l.i,
+                                   mir_const(g->mu, t_offset, ebits));
+   mir_build_store(g->mu, tmp, mir_build_insert(g->mu, elem,
+                                                mir_build_load(g->mu, tmp),
+                                                pos));
+   vlog_loop_end(g, &l);
+
+   return mir_build_load(g->mu, tmp);
+}
+
+static mir_value_t vlog_bitstream_pack(vlog_gen_t *g, mir_value_t value)
+{
+   // The bits of an integral value or an unpacked structure as a four-state
+   // vector with the first member in the most significant bits (6.24.3)
+
+   mir_type_t type = mir_get_type(g->mu, value);
+   const int width = vlog_stream_type_bits(g, type);
+   assert(width > 0);
+
+   mir_type_t t_vec = mir_vec4_type(g->mu, width, false);
+
+   if (!mir_is(g->mu, value, MIR_TYPE_ACCESS))
+      return mir_build_cast(g->mu, t_vec, value);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   size_t nfields;
+   const mir_type_t *fields =
+      mir_get_fields(g->mu, mir_get_elem(g->mu, type), &nfields);
+
+   mir_value_t rec = mir_build_all(g->mu, value);
+   mir_value_t result = vlog_lower_x(g, t_vec);
+   for (size_t i = 0, pos = 0; i < nfields; i++) {
+      mir_value_t part = vlog_bitstream_pack_mem(
+         g, mir_build_record_ref(g->mu, rec, i), fields[i]);
+      result = mir_build_insert(g->mu, part, result,
+                                mir_const(g->mu, t_offset, pos));
+      pos += vlog_stream_type_bits(g, fields[i]);
+   }
+
+   return result;
+}
+
+static mir_value_t vlog_bitstream_unpack(vlog_gen_t *g, mir_type_t type,
+                                         mir_value_t bits, mir_value_t pos);
+
+static void vlog_bitstream_unpack_mem(vlog_gen_t *g, mir_value_t ptr,
+                                      mir_type_t type, mir_value_t bits,
+                                      mir_value_t pos)
+{
+   // Store the bits starting at a position counted from the most
+   // significant end into a value held in memory
+
+   if (mir_get_class(g->mu, type) != MIR_TYPE_CARRAY) {
+      mir_build_store(g->mu, ptr, vlog_bitstream_unpack(g, type, bits, pos));
+      return;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_elem = mir_get_elem(g->mu, type);
+   const int count = mir_get_size(g->mu, type);
+   const int ebits = vlog_stream_type_bits(g, t_elem);
+
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t data = mir_build_array_ref(g->mu, ptr, zero);
+
+   vlog_loop_t l;
+   vlog_loop_begin(g, &l, zero, mir_const(g->mu, t_offset, count));
+   mir_value_t at = mir_build_add(
+      g->mu, t_offset, pos,
+      mir_build_mul(g->mu, t_offset, l.i, mir_const(g->mu, t_offset, ebits)));
+   vlog_bitstream_unpack_mem(g, mir_build_array_ref(g->mu, data, l.i), t_elem,
+                             bits, at);
+   vlog_loop_end(g, &l);
+}
+
+static mir_value_t vlog_bitstream_unpack(vlog_gen_t *g, mir_type_t type,
+                                         mir_value_t bits, mir_value_t pos)
+{
+   // A value of an integral type or an unpacked structure made from the
+   // bits of a vector starting at a position counted from the most
+   // significant end (6.24.3)
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const int width = vlog_stream_type_bits(g, type);
+   assert(width > 0);
+
+   if (mir_get_class(g->mu, type) != MIR_TYPE_ACCESS) {
+      mir_type_t t_vec = mir_vec4_type(g->mu, width, false);
+      mir_value_t part = mir_build_extract(g->mu, t_vec, bits, pos);
+      return mir_build_cast(g->mu, type, part);
+   }
+
+   mir_type_t t_rec = mir_get_elem(g->mu, type);
+   size_t nfields;
+   const mir_type_t *fields = mir_get_fields(g->mu, t_rec, &nfields);
+
+   mir_value_t acc = mir_build_new(g->mu, t_rec, MIR_NULL_STAMP,
+                                   MIR_NULL_VALUE);
+   mir_value_t rec = mir_build_all(g->mu, acc);
+   for (size_t i = 0, off = 0; i < nfields; i++) {
+      mir_value_t at = mir_build_add(g->mu, t_offset, pos,
+                                     mir_const(g->mu, t_offset, off));
+      vlog_bitstream_unpack_mem(g, mir_build_record_ref(g->mu, rec, i),
+                                fields[i], bits, at);
+      off += vlog_stream_type_bits(g, fields[i]);
+   }
+
+   return acc;
 }
 
 static bool vlog_stream_is_dynamic(vlog_node_t v)
@@ -4855,6 +5001,36 @@ static void vlog_stream_store_bytes(vlog_gen_t *g, mir_value_t vec,
 
 static void vlog_stream_store_value(vlog_gen_t *g, mir_value_t val,
                                     mir_value_t out, mir_value_t base,
+                                    const loc_t *loc);
+
+static void vlog_stream_store_mem(vlog_gen_t *g, mir_value_t ptr,
+                                  mir_type_t type, mir_value_t out,
+                                  mir_value_t base, const loc_t *loc)
+{
+   if (mir_get_class(g->mu, type) != MIR_TYPE_CARRAY) {
+      vlog_stream_store_value(g, mir_build_load(g->mu, ptr), out, base, loc);
+      return;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_elem = mir_get_elem(g->mu, type);
+   const int count = mir_get_size(g->mu, type);
+   const int ebits = vlog_stream_type_bits(g, t_elem);
+   mir_value_t step = mir_const(g->mu, t_offset, ebits / g->stream_ubits);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t data = mir_build_array_ref(g->mu, ptr, zero);
+
+   vlog_loop_t l;
+   vlog_loop_begin(g, &l, zero, mir_const(g->mu, t_offset, count));
+   mir_value_t at = mir_build_add(g->mu, t_offset, base,
+                                  mir_build_mul(g->mu, t_offset, l.i, step));
+   vlog_stream_store_mem(g, mir_build_array_ref(g->mu, data, l.i), t_elem,
+                         out, at, loc);
+   vlog_loop_end(g, &l);
+}
+
+static void vlog_stream_store_value(vlog_gen_t *g, mir_value_t val,
+                                    mir_value_t out, mir_value_t base,
                                     const loc_t *loc)
 {
    mir_type_t type = mir_get_type(g->mu, val);
@@ -4865,9 +5041,8 @@ static void vlog_stream_store_value(vlog_gen_t *g, mir_value_t val,
       const mir_type_t *fields = mir_get_fields(g->mu, t_rec, &nfields);
       mir_value_t rec = mir_build_all(g->mu, val);
       for (size_t i = 0; i < nfields; i++) {
-         mir_value_t fv = mir_build_load(g->mu,
-                                         mir_build_record_ref(g->mu, rec, i));
-         vlog_stream_store_value(g, fv, out, base, loc);
+         vlog_stream_store_mem(g, mir_build_record_ref(g->mu, rec, i),
+                               fields[i], out, base, loc);
          const int fb = vlog_stream_type_bits(g, fields[i]);
          base = mir_build_add(g->mu, t_offset, base,
                               mir_const(g->mu, t_offset, fb / g->stream_ubits));
@@ -5049,6 +5224,36 @@ static mir_value_t vlog_stream_compose(vlog_gen_t *g, mir_value_t data,
 }
 
 static mir_value_t vlog_stream_load_value(vlog_gen_t *g, mir_type_t type,
+                                          mir_value_t data, mir_value_t base);
+
+static void vlog_stream_load_mem(vlog_gen_t *g, mir_value_t ptr,
+                                 mir_type_t type, mir_value_t data,
+                                 mir_value_t base)
+{
+   if (mir_get_class(g->mu, type) != MIR_TYPE_CARRAY) {
+      mir_build_store(g->mu, ptr,
+                      vlog_stream_load_value(g, type, data, base));
+      return;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_elem = mir_get_elem(g->mu, type);
+   const int count = mir_get_size(g->mu, type);
+   const int ebits = vlog_stream_type_bits(g, t_elem);
+   mir_value_t step = mir_const(g->mu, t_offset, ebits / g->stream_ubits);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t arr = mir_build_array_ref(g->mu, ptr, zero);
+
+   vlog_loop_t l;
+   vlog_loop_begin(g, &l, zero, mir_const(g->mu, t_offset, count));
+   mir_value_t at = mir_build_add(g->mu, t_offset, base,
+                                  mir_build_mul(g->mu, t_offset, l.i, step));
+   vlog_stream_load_mem(g, mir_build_array_ref(g->mu, arr, l.i), t_elem,
+                        data, at);
+   vlog_loop_end(g, &l);
+}
+
+static mir_value_t vlog_stream_load_value(vlog_gen_t *g, mir_type_t type,
                                           mir_value_t data, mir_value_t base)
 {
    mir_type_t t_offset = mir_offset_type(g->mu);
@@ -5061,8 +5266,8 @@ static mir_value_t vlog_stream_load_value(vlog_gen_t *g, mir_type_t type,
                                       MIR_NULL_VALUE);
       mir_value_t rec = mir_build_all(g->mu, acc);
       for (size_t i = 0; i < nfields; i++) {
-         mir_value_t fv = vlog_stream_load_value(g, fields[i], data, base);
-         mir_build_store(g->mu, mir_build_record_ref(g->mu, rec, i), fv);
+         vlog_stream_load_mem(g, mir_build_record_ref(g->mu, rec, i),
+                              fields[i], data, base);
          const int fb = vlog_stream_type_bits(g, fields[i]);
          base = mir_build_add(g->mu, t_offset, base,
                               mir_const(g->mu, t_offset, fb / g->stream_ubits));
@@ -5147,7 +5352,8 @@ static mir_value_t vlog_lower_stream_inner(vlog_gen_t *g, vlog_node_t v,
    if (vlog_params(v) == 1 && vlog_subkind(v) == V_STREAM_RIGHT) {
       vlog_node_t qt = vlog_get_type(vlog_param(v, 0));
       if (qt != NULL && vlog_kind(qt) == V_DATA_TYPE
-          && vlog_subkind(qt) == DT_QUEUE) {
+          && (vlog_subkind(qt) == DT_QUEUE
+              || vlog_subkind(qt) == DT_DYNARRAY)) {
          vlog_node_t et = vlog_get_type(vlog_type(qt));
          if (et != NULL && vlog_kind(et) == V_DATA_TYPE
              && vlog_subkind(et) == DT_STRING)
@@ -5189,6 +5395,27 @@ static mir_value_t vlog_lower_stream_inner(vlog_gen_t *g, vlog_node_t v,
 
          mir_value_t vec = vlog_stream_compose(g, buf, zero, size / ubits);
          return mir_build_cast(g->mu, context, vec);
+      }
+
+      if (!mir_is_null(context)
+          && mir_get_class(g->mu, context) == MIR_TYPE_ACCESS
+          && vlog_stream_type_bits(g, context) > 0) {
+         const int ubits = g->stream_ubits;
+         const int size = vlog_stream_type_bits(g, context);
+         assert(size % ubits == 0);
+
+         mir_value_t zero = mir_const(g->mu, t_offset, 0);
+         mir_value_t nb = mir_const(g->mu, t_offset, size / ubits);
+         mir_value_t len = mir_build_uarray_len(g->mu, bytes, 0);
+         mir_value_t take = mir_build_select(
+            g->mu, t_offset, mir_build_cmp(g->mu, MIR_CMP_LT, len, nb), len, nb);
+
+         mir_type_t t_char = mir_char_type(g->mu);
+         mir_value_t buf = vlog_alloc_array(g, t_char, nb);
+         mir_build_set(g->mu, buf, mir_const(g->mu, t_char, 0), nb);
+         mir_build_copy(g->mu, buf, mir_build_unwrap(g->mu, bytes), take);
+
+         return vlog_stream_load_value(g, context, buf, zero);
       }
 
       return bytes;
@@ -5270,6 +5497,23 @@ static mir_value_t vlog_lower_stream_inner(vlog_gen_t *g, vlog_node_t v,
             result = mir_build_insert(g->mu, result, zero,
                                       mir_const(g->mu, t_offset, 0));
          }
+      }
+      else if (class == MIR_TYPE_ACCESS
+               && vlog_stream_type_bits(g, context) > 0) {
+         const int tsize = vlog_stream_type_bits(g, context);
+         if (tsize < width)
+            fatal_at(vlog_loc(v), "streaming concatenation of %d bits is "
+                     "wider than its %d bit target", width, tsize);
+         else if (tsize > width) {
+            mir_type_t t_wide = mir_vec4_type(g->mu, tsize, false);
+            mir_value_t zero = mir_build_cast(
+               g->mu, t_wide, mir_const_vec(g->mu, mir_vec4_type(g->mu, 1, false),
+                                            0, 0));
+            result = mir_build_insert(g->mu, result, zero,
+                                      mir_const(g->mu, t_offset, 0));
+         }
+         return vlog_bitstream_unpack(g, context, result,
+                                      mir_const(g->mu, t_offset, 0));
       }
    }
 
@@ -5455,7 +5699,16 @@ static void vlog_assign_stream_dyn(vlog_gen_t *g, vlog_node_t target,
 
 static int vlog_stream_bits(vlog_node_t operand)
 {
-   // An unpacked array is streamed element by element
+   // A nested streaming concatenation sums its operands; an unpacked array
+   // is streamed element by element
+
+   if (vlog_kind(operand) == V_STREAM) {
+      int total = 0;
+      const int nparams = vlog_params(operand);
+      for (int i = 0; i < nparams; i++)
+         total += vlog_stream_bits(vlog_param(operand, i));
+      return total;
+   }
 
    vlog_node_t dims[MAX_UNPACKED_DIMS];
    const int ndims = vlog_unpacked_dims(operand, dims);
@@ -5496,7 +5749,10 @@ static void vlog_assign_stream(vlog_gen_t *g, vlog_node_t target,
       mir_type_t t_part = mir_vec4_type(g->mu, size, false);
       mir_value_t part = mir_build_extract(g->mu, t_part, reordered,
                                            mir_const(g->mu, t_offset, pos));
-      vlog_assign_variable(g, operand, part, NULL);
+      if (vlog_kind(operand) == V_STREAM)
+         vlog_assign_stream(g, operand, part);
+      else
+         vlog_assign_variable(g, operand, part, NULL);
       pos += size;
    }
 }
@@ -14448,9 +14704,55 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
             // The members of an unpacked structure are not a bit vector
             const bool d_unpacked = vlog_is_unpacked_struct(dtype);
             const bool s_unpacked = vlog_is_unpacked_struct(stype);
-            if ((d_unpacked || s_unpacked) && dtype != stype)
+            if ((d_unpacked || s_unpacked) && dtype != stype) {
+               mir_value_t src = vlog_lower_rvalue(g, arg);
+               mir_type_t t_src = mir_get_type(g->mu, src);
+               const int dbits = vlog_stream_type_bits(g, ti->type);
+               const int sbits = vlog_stream_type_bits(g, t_src);
+               if (dbits > 0 && sbits > 0 && dbits == sbits) {
+                  mir_value_t bits = vlog_bitstream_pack(g, src);
+                  return vlog_widen_vector(
+                     g, vlog_bitstream_unpack(
+                        g, ti->type, bits,
+                        mir_const(g->mu, mir_offset_type(g->mu), 0)),
+                     context);
+               }
+               else if (mir_get_class(g->mu, t_src) == MIR_TYPE_UARRAY
+                        && d_unpacked && dbits > 0) {
+                  mir_type_t t_offset = mir_offset_type(g->mu);
+                  const int saved = g->stream_ubits;
+                  const int ebits = vlog_stream_type_bits(
+                     g, mir_get_elem(g->mu, t_src));
+                  g->stream_ubits = (dbits % 8 == 0 && ebits > 0
+                                     && ebits % 8 == 0) ? 8 : 1;
+                  mir_value_t bytes = vlog_stream_value_bytes(
+                     g, src, vlog_loc(v));
+                  mir_value_t res = vlog_stream_load_value(
+                     g, ti->type, mir_build_unwrap(g->mu, bytes),
+                     mir_const(g->mu, t_offset, 0));
+                  g->stream_ubits = saved;
+                  return res;
+               }
+               else if (s_unpacked && sbits > 0
+                        && mir_get_class(g->mu, ti->type) == MIR_TYPE_UARRAY) {
+                  mir_type_t t_offset = mir_offset_type(g->mu);
+                  const int saved = g->stream_ubits;
+                  mir_type_t t_elem = mir_get_elem(g->mu, ti->type);
+                  const int ebits = vlog_stream_type_bits(g, t_elem);
+                  g->stream_ubits = (sbits % 8 == 0 && ebits > 0
+                                     && ebits % 8 == 0) ? 8 : 1;
+                  mir_value_t bytes = vlog_stream_value_bytes(
+                     g, src, vlog_loc(v));
+                  mir_value_t res = vlog_stream_to_array(
+                     g, mir_build_unwrap(g->mu, bytes),
+                     mir_const(g->mu, t_offset, 0),
+                     mir_build_uarray_len(g->mu, bytes, 0), t_elem);
+                  g->stream_ubits = saved;
+                  return res;
+               }
                fatal_at(vlog_loc(v), "sorry, a cast between an unpacked "
                         "structure and another type is not supported");
+            }
 
             return vlog_widen_vector(
                g, vlog_lower_cast(g, ti->type, vlog_lower_rvalue(g, arg)),

@@ -499,6 +499,13 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
            || vlog_subkind(ltype) == DT_DYNARRAY))
       return;   // The elements are the items of the concatenation
 
+   if (vlog_kind(right) == V_STREAM && ltype != NULL
+       && (vlog_kind(ltype) == V_STRUCT_DECL
+           || (vlog_kind(ltype) == V_DATA_TYPE
+               && (vlog_subkind(ltype) == DT_QUEUE
+                   || vlog_subkind(ltype) == DT_DYNARRAY))))
+      return;   // Streaming concatenation unpacked into bit-stream target (11.4.14)
+
    if (vlog_is_assoc_type(ltype) || vlog_is_assoc_type(rtype)) {
       if (vlog_kind(right) == V_PATTERN_EXPR
           || lmask == ~TM_CONST || rmask == ~TM_CONST)
