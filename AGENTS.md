@@ -83,11 +83,11 @@ Everything above is upstream nvc's own guidance and still applies. This section 
   commit, and a body that says what was wrong and why the fix is right. Release commits are `Version X.Y.Z`.
 - Fix the root cause the way nvc is designed. A construct that is erroneous gets a proper diagnostic; a large
   missing feature gets a clean "sorry, ... is not supported" message, never a crash.
-- Copyright headers: new files in `src/` and headered files in `test/` use `Copyright (C) 2026  Christos Gentsos`
-  with the GPL-3.0-or-later header. When substantially modifying upstream files (`>= 100` added lines and
-  `>= 10%` of the file), preserve Nick Gasson's copyright line (updating his end-year only to his last upstream
-  commit if stale) and add `Copyright (C) 2026  Christos Gentsos` underneath. Other contributors are credited in
-  `THANKS.md`.
+- Copyright headers: new files in `src/` and headered files in `test/` carry their author's copyright notice
+  (for Christos's commits: `Copyright (C) 2026  Christos Gentsos`) with the GPL-3.0-or-later header. When
+  substantially modifying existing files (`>= 100` added lines and `>= 10%` of the file), preserve existing
+  copyright lines (updating an upstream author's end-year only to their last upstream commit if stale) and add
+  the author's copyright line underneath. Contributors are also listed in `THANKS.md`.
 - Tests are your own and minimal. Do not copy test cases from suites with licences that forbid it; reduce cases
   from open suites to the smallest self-checking test.
 - `NEWS.md` gets a line per user-visible change, under the section of the next release (`## nvc-sv X.Y.Z`).
