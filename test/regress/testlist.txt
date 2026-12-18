@@ -4266,3 +4266,4 @@ crv_randmode_many1 verilog
 vlog_bind_wildcard1 verilog
 vlog_tri_resolve1 verilog
 vlog_clocking_fixes1 verilog
+vlog_fork_lifetime1 verilog

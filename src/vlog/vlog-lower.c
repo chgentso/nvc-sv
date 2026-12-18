@@ -27392,7 +27392,10 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
             }
             caps->is_sigref[caps->count] =
                mir_points_to(g->mu, var, MIR_TYPE_SIGNAL);
-            caps->by_ref[caps->count] = caps->shared
+            const bool boxed = g->fork_escape != NULL
+               && hash_get(g->fork_escape, d) != NULL
+               && mir_points_to(g->mu, var, MIR_TYPE_POINTER);
+            caps->by_ref[caps->count] = caps->shared || boxed
                || ((hash_get(written, d) != NULL
                     || hash_get(all_written, d) != NULL)
                    && mir_get_kind(g->mu) != MIR_UNIT_FUNCTION);
@@ -46066,10 +46069,20 @@ static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)
 
    switch (vlog_kind(v)) {
    case V_ALWAYS:
-      vlog_lower_always(&g, v);
+      {
+         fork_escape_t fe = { .subr = NULL };
+         vlog_visit(v, vlog_collect_fork_escapes_cb, &fe);
+         g.fork_escape = fe.set;
+         vlog_lower_always(&g, v);
+      }
       break;
    case V_INITIAL:
-      vlog_lower_initial(&g, v);
+      {
+         fork_escape_t fe = { .subr = NULL };
+         vlog_visit(v, vlog_collect_fork_escapes_cb, &fe);
+         g.fork_escape = fe.set;
+         vlog_lower_initial(&g, v);
+      }
       break;
    case V_FINAL:
       vlog_lower_final(&g, v);

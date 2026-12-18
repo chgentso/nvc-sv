@@ -39,19 +39,6 @@ with a small example.
 - always_comb event deferral: an `@(posedge v)` or `@(negedge v)` waiter misses a pulse (0 -> 1 -> 0) that an
   always_comb/always_latch process makes within one activation, because the edge trigger is evaluated against
   the final value.  Plain `@(v)` waiters do resume (IEEE 1800-2017 9.4.2).  Pinned by test svcombposedge1.
-- fork ... join_none capture is a heuristic, not the shared-lifetime model of IEEE 1800-2017 6.21/9.3.2 (an
-  automatic variable referenced by a forked process is shared and lives while referenced).  A subroutine local
-  is shared with the children only if some fork in the subroutine assigns it (by name, element, slice or
-  field) or the subroutine assigns it in the text after the fork; otherwise the child gets a copy made at spawn
-  and does not see later changes.  Still wrong (the child sees the old value):
-  - a loop variable the children use directly (`for (int i ...) fork ... i ... join_none` gives each child
-    its own i instead of the final value), and a variable the parent assigns in a later loop iteration but
-    before the fork in the text;
-  - a variable the parent assigns on the same source line as the fork;
-  - a variable written through a task `output`/`ref` argument or by a method call (queue `push_back`,
-    associative `delete`) after the fork;
-  - in a fork directly in an `initial` or `always` block (no enclosing subroutine), a variable the parent
-    assigns after the fork (a write by a sibling forked process is shared).
 - A Verilog module whose ports alias each other (jumper, port expression or alias) cannot be connected to an inout
   port of a VHDL entity instantiated from Verilog: it stops with "sorry, aliasing two ports together is not
   supported when ...".  The value of such a port is the effective value of the Verilog net, which includes what
