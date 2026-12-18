@@ -9171,16 +9171,45 @@ static int32_t compose_ff_state(flat_ctx_t *fc, int32_t expr_v,
    }
 }
 
-static int32_t net_init_const(flat_ctx_t *fc, const core_net_t *net,
-                              bool for_sens)
+static int32_t net_init_const_depth(flat_ctx_t *fc, const core_net_t *net,
+                                    bool for_sens, unsigned depth)
 {
    if (fc->r->two_state_mode || net->is_two_state)
       return emit_const_fill(fc, net->width, 0, 0);
    if (net->init_v >= 0 && fc->r->verts.items[net->init_v].op == CORE_OP_CONST)
       return net->init_v;
+   if (for_sens && depth < 16 && (net->flags & CORE_NET_DIRECT_SLICE)
+       && net->driver_v >= 0) {
+      const int32_t my_id = net->id;
+      const uint32_t my_w = net->width;
+      const core_vert_t dv = fc->r->verts.items[net->driver_v];
+      int32_t src_nid = -1;
+      bool is_ext = false;
+      uint32_t lo = 0;
+      if (dv.op == CORE_OP_NET_RD && dv.a >= 0)
+         src_nid = core_net_find(fc->r, dv.a);
+      else if (dv.op == CORE_OP_EXTRACT && dv.a >= 0
+               && fc->r->verts.items[dv.a].op == CORE_OP_NET_RD
+               && fc->r->verts.items[dv.a].a >= 0) {
+         src_nid = core_net_find(fc->r, fc->r->verts.items[dv.a].a);
+         is_ext = true;
+         lo = dv.bit_lo;
+      }
+      if (src_nid >= 0 && src_nid != my_id) {
+         const int32_t si = net_init_const_depth(
+            fc, &(fc->r->nets.items[src_nid]), true, depth + 1);
+         return is_ext ? emit_extract(fc, si, lo, my_w) : si;
+      }
+   }
    if (for_sens && net->decl != NULL && vlog_kind(net->decl) == V_NET_DECL)
       return emit_const_fill(fc, net->width, 0, UINT64_MAX);
    return emit_const_fill(fc, net->width, UINT64_MAX, UINT64_MAX);
+}
+
+static int32_t net_init_const(flat_ctx_t *fc, const core_net_t *net,
+                              bool for_sens)
+{
+   return net_init_const_depth(fc, net, for_sens, 0);
 }
 
 static bool slice_write_bounds(const core_region_t *r, int32_t rd_v,
