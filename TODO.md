@@ -84,9 +84,7 @@ with a small example.
     cells (see Gate level and SDF below);
   - waveform dumping of ports connected to expression actuals (such as concatenations or slices): core regions
     currently dump extra expression-port names compared with the common dumper path.
-- An associative array is a sorted array of its entries.  A key above every other key is appended in place
-  (amortised constant time), but inserting any other key or deleting a key copies the whole array, so building
-  a large array in descending or random key order takes time quadratic in its size.
+- An associative array with a struct or wide (>64-bit) key is still a sorted array; inserting a non-ascending key or deleting copies the array (integral, class, wildcard and string keys use a pool-indexed AVL tree with O(log n) insert/delete/lookup).
 - randsequence: a recursive production and `rand join` of more than three productions are a sorry.
 - VPI: an element of an array of interface ports with more than one unpacked dimension (`sv_if p[2][3]`)
   cannot be selected through the port (`vpi_handle_by_index`, `p[1][2]` in `vpi_handle_by_name`); the

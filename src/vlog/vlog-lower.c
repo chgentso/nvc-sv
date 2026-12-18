@@ -598,6 +598,14 @@ static void vlog_defer_scope(mir_context_t *mc, ident_t name);
 static mir_value_t vlog_empty_array(vlog_gen_t *g, mir_type_t type);
 static mir_value_t vlog_wrap_array(vlog_gen_t *g, mir_value_t data,
                                    mir_value_t count);
+static bool vlog_assoc_is_tree_pair(vlog_gen_t *g, mir_type_t t_pair);
+static mir_value_t vlog_assoc_meta_ptr(vlog_gen_t *g, mir_value_t data,
+                                       mir_value_t idx);
+static mir_value_t vlog_assoc_flatten_if_tree(vlog_gen_t *g, mir_value_t arr);
+static mir_value_t vlog_assoc_wrap_cap(vlog_gen_t *g, mir_value_t data,
+                                       mir_value_t count, mir_value_t has,
+                                       mir_value_t cap);
+static mir_value_t vlog_assoc_capacity(vlog_gen_t *g, mir_value_t arr);
 static mir_value_t vlog_assoc_has_default(vlog_gen_t *g, mir_value_t arr);
 static mir_value_t vlog_assoc_extra(vlog_gen_t *g, mir_value_t has_default);
 static mir_value_t vlog_assoc_wrap(vlog_gen_t *g, mir_value_t data,
@@ -1178,18 +1186,25 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
          }
       case DT_ASSOC:
          {
-            // Sorted array of key and value pairs
+            // Pool-indexed AVL tree (for int/string keys) or sorted array
+            // (for struct/wide keys) of key and value pairs
             const type_info_t *elem = vlog_type_info(g, vlog_type(v));
             bool is_string;
+            vlog_node_t kt = vlog_assoc_key(v);
+            const bool tree = !vlog_assoc_key_is_struct(kt)
+               && !vlog_assoc_key_is_wide(kt);
+            mir_type_t t_meta = mir_carray_type(
+               g->mu, 4, mir_int_type(g->mu, INT32_MIN, INT32_MAX));
             mir_type_t fields[] = {
                vlog_assoc_key_type(g, v, &is_string),
                elem->type,
+               t_meta,
             };
             LOCAL_TEXT_BUF tb = tb_new();
             tb_cat(tb, "assoc$");
             vlog_type_sig(tb, v);
             mir_type_t t_rec = mir_record_type(g->mu, ident_new(tb_get(tb)),
-                                               fields, ARRAY_LEN(fields));
+                                               fields, tree ? 3 : 2);
             ti->size = 1;
             ti->type = mir_uarray_type(g->mu, 1, t_rec);
             return ti;
@@ -8153,6 +8168,8 @@ static mir_value_t vlog_lower_assoc_compare(vlog_gen_t *g, vlog_node_t v,
 
    mir_value_t l = vlog_lower_with_context(g, vlog_left(v), ti->type);
    mir_value_t r = vlog_lower_with_context(g, vlog_right(v), ti->type);
+   l = vlog_assoc_flatten_if_tree(g, l);
+   r = vlog_assoc_flatten_if_tree(g, r);
    mir_value_t len = mir_build_uarray_len(g->mu, l, 0);
 
    mir_value_t result = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
@@ -11604,7 +11621,8 @@ static mir_value_t vlog_lower_pfmt(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t pairs_arr = MIR_NULL_VALUE, count;
    if (assoc) {
-      mir_value_t av = vlog_lower_rvalue(g, vlog_param(v, 6));
+      mir_value_t av = vlog_assoc_flatten_if_tree(
+         g, vlog_lower_rvalue(g, vlog_param(v, 6)));
       count = mir_build_uarray_len(g->mu, av, 0);
       pairs_arr = mir_build_unwrap(g->mu, av);
    }
@@ -22293,6 +22311,73 @@ static mir_value_t vlog_copy_value(vlog_gen_t *g, mir_value_t value,
    // An associative array holds pairs of the key and element
    mir_type_t t_pair = assoc ? mir_get_elem(g->mu, ti->type) : eti->type;
 
+   if (assoc && vlog_assoc_is_tree_pair(g, t_pair)) {
+      mir_value_t len = mir_build_uarray_len(g->mu, value, 0);
+      mir_value_t src = mir_build_unwrap(g->mu, value);
+      mir_value_t has = vlog_assoc_has_default(g, value);
+      mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t one = mir_const(g->mu, t_offset, 1);
+      mir_value_t cap = vlog_assoc_capacity(g, value);
+
+      mir_block_t empty_bb = mir_add_block(g->mu);
+      mir_block_t copy_bb = mir_add_block(g->mu);
+      mir_block_t join_bb = mir_add_block(g->mu);
+      mir_value_t resvar = mir_add_var(g->mu, ti->type, MIR_NULL_STAMP,
+                                       ident_uniq("acopy"), MIR_VAR_TEMP);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LEQ, cap, zero),
+                     empty_bb, copy_bb);
+
+      mir_set_cursor(g->mu, empty_bb, MIR_APPEND);
+      mir_build_store(g->mu, resvar, vlog_empty_array(g, ti->type));
+      mir_build_jump(g->mu, join_bb);
+
+      mir_set_cursor(g->mu, copy_bb, MIR_APPEND);
+      mir_value_t m0 = vlog_assoc_meta_ptr(g, src, zero);
+      mir_value_t hi = vlog_str_call(g, "__sv_assoc_high", t_offset, &m0, 1);
+      mir_value_t nslots = mir_build_add(g->mu, t_offset, hi, one);
+      mir_value_t alloc_n = mir_build_select(
+         g->mu, t_offset,
+         mir_build_cmp(g->mu, MIR_CMP_LT, nslots, mir_const(g->mu, t_offset, 2)),
+         mir_const(g->mu, t_offset, 2), nslots);
+      mir_value_t dst = vlog_alloc_array(g, t_pair, alloc_n);
+      mir_build_copy(g->mu, dst, src, nslots);
+      mir_value_t dm0 = vlog_assoc_meta_ptr(g, dst, zero);
+      mir_value_t sc_args[] = { dm0, alloc_n };
+      (void)vlog_str_call(g, "__sv_assoc_set_cap", t_offset, sc_args, 2);
+
+      if (vlog_needs_copy(vlog_type(t))) {
+         vlog_loop_t l;
+         vlog_loop_begin(g, &l, one, nslots);
+         mir_value_t sp = mir_build_record_ref(
+            g->mu, mir_build_array_ref(g->mu, src, l.i), 1);
+         mir_value_t dp = mir_build_record_ref(
+            g->mu, mir_build_array_ref(g->mu, dst, l.i), 1);
+         mir_build_store(g->mu, dp,
+                         vlog_copy_value(g, mir_build_load(g->mu, sp),
+                                         vlog_type(t)));
+         vlog_loop_end(g, &l);
+
+         mir_block_t d_bb = mir_add_block(g->mu);
+         mir_block_t nd_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, has, d_bb, nd_bb);
+         mir_set_cursor(g->mu, d_bb, MIR_APPEND);
+         mir_value_t dsp = mir_build_record_ref(g->mu, src, 1);
+         mir_value_t ddp = mir_build_record_ref(g->mu, dst, 1);
+         mir_build_store(g->mu, ddp,
+                         vlog_copy_value(g, mir_build_load(g->mu, dsp),
+                                         vlog_type(t)));
+         mir_build_jump(g->mu, nd_bb);
+         mir_set_cursor(g->mu, nd_bb, MIR_APPEND);
+      }
+
+      mir_build_store(g->mu, resvar,
+                      vlog_assoc_wrap_cap(g, dst, len, has, alloc_n));
+      mir_build_jump(g->mu, join_bb);
+
+      mir_set_cursor(g->mu, join_bb, MIR_APPEND);
+      return mir_build_load(g->mu, resvar);
+   }
+
    mir_value_t len = mir_build_uarray_len(g->mu, value, 0);
    mir_value_t src = mir_build_unwrap(g->mu, value);
 
@@ -23444,6 +23529,109 @@ static mir_value_t vlog_assoc_key_equal(vlog_gen_t *g, vlog_node_t kt,
       return mir_build_cmp(g->mu, MIR_CMP_EQ, a, b);
 }
 
+static bool vlog_assoc_is_tree_pair(vlog_gen_t *g, mir_type_t t_pair)
+{
+   if (mir_get_class(g->mu, t_pair) != MIR_TYPE_RECORD)
+      return false;
+   size_t nfields;
+   (void)mir_get_fields(g->mu, t_pair, &nfields);
+   return nfields == 3;
+}
+
+static mir_value_t vlog_assoc_meta_ptr(vlog_gen_t *g, mir_value_t data,
+                                       mir_value_t idx)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t entry = mir_build_array_ref(g->mu, data, idx);
+   mir_value_t arr = mir_build_record_ref(g->mu, entry, 2);
+   return mir_build_array_ref(g->mu, arr, zero);
+}
+
+static mir_value_t vlog_assoc_flatten_if_tree(vlog_gen_t *g, mir_value_t arr)
+{
+   mir_type_t t_pair = mir_get_elem(g->mu, mir_get_type(g->mu, arr));
+   if (!vlog_assoc_is_tree_pair(g, t_pair))
+      return arr;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+
+   mir_value_t len = mir_build_uarray_len(g->mu, arr, 0);
+   mir_value_t src = mir_build_unwrap(g->mu, arr);
+   mir_value_t dst = vlog_alloc_array(g, t_pair, len);
+
+   mir_block_t walk_bb = mir_add_block(g->mu);
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, len, zero),
+                  walk_bb, done_bb);
+
+   mir_set_cursor(g->mu, walk_bb, MIR_APPEND);
+   mir_value_t m0 = vlog_assoc_meta_ptr(g, src, zero);
+   mir_value_t m1 = vlog_assoc_meta_ptr(g, src, one);
+   mir_value_t fargs[] = { m0, m1 };
+   mir_value_t first = vlog_str_call(g, "__sv_assoc_first", t_offset, fargs, 2);
+   mir_value_t curvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                    ident_uniq("acur"), MIR_VAR_TEMP);
+   mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                  ident_uniq("ai"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, curvar, first);
+   mir_build_store(g->mu, ivar, zero);
+
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_build_jump(g->mu, test_bb);
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+   mir_value_t cur = mir_build_load(g->mu, curvar);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, cur, zero),
+                  body_bb, done_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+   mir_value_t c = mir_build_load(g->mu, curvar);
+   mir_value_t i = mir_build_load(g->mu, ivar);
+   mir_build_copy(g->mu, mir_build_array_ref(g->mu, dst, i),
+                  mir_build_array_ref(g->mu, src, c), one);
+   mir_value_t nargs[] = { m0, m1, c };
+   mir_build_store(g->mu, curvar,
+                   vlog_str_call(g, "__sv_assoc_next", t_offset, nargs, 3));
+   mir_build_store(g->mu, ivar, mir_build_add(g->mu, t_offset, i, one));
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   return vlog_wrap_array(g, dst, len);
+}
+
+static mir_value_t vlog_assoc_tree_find(vlog_gen_t *g, mir_value_t data,
+                                        vlog_node_t kt, mir_value_t key,
+                                        mir_value_t *parent, mir_value_t *dir)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+   mir_value_t two = mir_const(g->mu, t_offset, 2);
+
+   mir_value_t m0 = vlog_assoc_meta_ptr(g, data, zero);
+   mir_value_t m1 = vlog_assoc_meta_ptr(g, data, one);
+   mir_value_t k0 = mir_build_record_ref(g->mu, data, 0);
+
+   mir_type_t t_out = mir_carray_type(g->mu, 3, t_offset);
+   mir_value_t out = mir_add_var(g->mu, t_out, MIR_NULL_STAMP,
+                                 ident_uniq("aout"), MIR_VAR_TEMP);
+   mir_value_t op = mir_build_array_ref(g->mu, out, zero);
+
+   mir_value_t args[] = { m0, m1, k0, key, op };
+   const char *fn = vlog_assoc_key_is_string(kt)
+      ? "__sv_assoc_find_str" : "__sv_assoc_find_int";
+   mir_value_t found = vlog_str_call(g, fn, t_offset, args, 5);
+
+   if (parent != NULL)
+      *parent = mir_build_load(g->mu, mir_build_array_ref(g->mu, out, one));
+   if (dir != NULL)
+      *dir = mir_build_load(g->mu, mir_build_array_ref(g->mu, out, two));
+   return found;
+}
+
 static void vlog_assoc_search(vlog_gen_t *g, mir_value_t arr, vlog_node_t kt,
                               mir_value_t key, mir_value_t *pos,
                               mir_value_t *found)
@@ -23577,8 +23765,45 @@ static void vlog_assoc_set_default(vlog_gen_t *g, mir_value_t slot,
    mir_value_t src = mir_build_unwrap(g->mu, arr);
 
    mir_type_t t_pair = mir_get_elem(g->mu, mir_get_type(g->mu, arr));
-
    mir_value_t has = mir_const(g->mu, t_bool, 1);
+
+   if (vlog_assoc_is_tree_pair(g, t_pair)) {
+      mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t cap = vlog_assoc_capacity(g, arr);
+      mir_value_t datavar = mir_add_var(g->mu, mir_get_type(g->mu, src),
+                                        MIR_NULL_STAMP, ident_uniq("ddata"),
+                                        MIR_VAR_TEMP);
+      mir_value_t capvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                       ident_uniq("dcap"), MIR_VAR_TEMP);
+      mir_block_t alloc_bb = mir_add_block(g->mu);
+      mir_block_t reuse_bb = mir_add_block(g->mu);
+      mir_block_t join_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LEQ, cap, zero),
+                     alloc_bb, reuse_bb);
+
+      mir_set_cursor(g->mu, alloc_bb, MIR_APPEND);
+      mir_value_t init_cap = mir_const(g->mu, t_offset, 8);
+      mir_value_t nd = vlog_alloc_array(g, t_pair, init_cap);
+      mir_value_t iargs[] = { vlog_assoc_meta_ptr(g, nd, zero), init_cap };
+      (void)vlog_str_call(g, "__sv_assoc_init", t_offset, iargs, 2);
+      mir_build_store(g->mu, datavar, nd);
+      mir_build_store(g->mu, capvar, init_cap);
+      mir_build_jump(g->mu, join_bb);
+
+      mir_set_cursor(g->mu, reuse_bb, MIR_APPEND);
+      mir_build_store(g->mu, datavar, src);
+      mir_build_store(g->mu, capvar, cap);
+      mir_build_jump(g->mu, join_bb);
+
+      mir_set_cursor(g->mu, join_bb, MIR_APPEND);
+      mir_value_t data = mir_build_load(g->mu, datavar);
+      mir_build_store(g->mu, mir_build_record_ref(g->mu, data, 1), value);
+      mir_build_store(g->mu, slot,
+                      vlog_assoc_wrap_cap(g, data, len, has,
+                                          mir_build_load(g->mu, capvar)));
+      return;
+   }
+
    mir_value_t newlen = mir_build_add(g->mu, t_offset, len,
                                       mir_const(g->mu, t_offset, 1));
    mir_value_t data = vlog_alloc_array(g, t_pair, newlen);
@@ -23624,6 +23849,31 @@ static void vlog_assoc_clear(vlog_gen_t *g, mir_value_t slot, mir_type_t type)
 
    mir_type_t t_pair = mir_get_elem(g->mu, type);
    mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   if (vlog_assoc_is_tree_pair(g, t_pair)) {
+      mir_value_t cap = vlog_assoc_capacity(g, arr);
+      mir_block_t keep_bb = mir_add_block(g->mu);
+      mir_block_t drop_bb = mir_add_block(g->mu);
+      mir_block_t done_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu,
+                     mir_build_and(g->mu, has,
+                                   mir_build_cmp(g->mu, MIR_CMP_GT, cap, zero)),
+                     keep_bb, drop_bb);
+
+      mir_set_cursor(g->mu, keep_bb, MIR_APPEND);
+      mir_value_t iargs[] = { vlog_assoc_meta_ptr(g, src, zero), cap };
+      (void)vlog_str_call(g, "__sv_assoc_init", t_offset, iargs, 2);
+      mir_build_store(g->mu, slot, vlog_assoc_wrap_cap(g, src, zero, has, cap));
+      mir_build_jump(g->mu, done_bb);
+
+      mir_set_cursor(g->mu, drop_bb, MIR_APPEND);
+      mir_build_store(g->mu, slot, vlog_empty_array(g, type));
+      mir_build_jump(g->mu, done_bb);
+
+      mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+      return;
+   }
+
    mir_value_t data = vlog_alloc_array(g, t_pair, vlog_assoc_extra(g, has));
    mir_build_copy(g->mu, data, mir_build_array_ref(g->mu, src, len),
                   vlog_assoc_extra(g, has));
@@ -23841,6 +24091,191 @@ static mir_value_t vlog_assoc_element(vlog_gen_t *g, mir_value_t slot,
                                     ident_uniq("key"), MIR_VAR_TEMP);
    mir_build_store(g->mu, keyvar, key);
 
+   mir_value_t arr0 = mir_build_load(g->mu, slot);
+   mir_type_t t_pair = mir_get_elem(g->mu, mir_get_type(g->mu, arr0));
+   if (vlog_assoc_is_tree_pair(g, t_pair)) {
+      mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t one = mir_const(g->mu, t_offset, 1);
+      mir_value_t cap = vlog_assoc_capacity(g, arr0);
+      mir_value_t has = vlog_assoc_has_default(g, arr0);
+      mir_value_t len = mir_build_uarray_len(g->mu, arr0, 0);
+      mir_value_t src = mir_build_unwrap(g->mu, arr0);
+
+      mir_value_t foundvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                         ident_uniq("afnd"), MIR_VAR_TEMP);
+      mir_value_t pvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                     ident_uniq("apar"), MIR_VAR_TEMP);
+      mir_value_t dvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                     ident_uniq("adir"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, foundvar, zero);
+      mir_build_store(g->mu, pvar, zero);
+      mir_build_store(g->mu, dvar, zero);
+
+      mir_block_t srch_bb = mir_add_block(g->mu);
+      mir_block_t disp_bb = mir_add_block(g->mu);
+      mir_block_t hit_bb = mir_add_block(g->mu);
+      mir_block_t miss_bb = mir_add_block(g->mu);
+      mir_block_t join_bb = mir_add_block(g->mu);
+
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, cap, zero),
+                     srch_bb, disp_bb);
+
+      mir_set_cursor(g->mu, srch_bb, MIR_APPEND);
+      mir_value_t par, dir;
+      mir_value_t fslot = vlog_assoc_tree_find(
+         g, src, vlog_assoc_key(aty), mir_build_load(g->mu, keyvar), &par, &dir);
+      mir_build_store(g->mu, foundvar, fslot);
+      mir_build_store(g->mu, pvar, par);
+      mir_build_store(g->mu, dvar, dir);
+      mir_build_jump(g->mu, disp_bb);
+
+      mir_set_cursor(g->mu, disp_bb, MIR_APPEND);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT,
+                                          mir_build_load(g->mu, foundvar), zero),
+                     hit_bb, miss_bb);
+
+      mir_set_cursor(g->mu, hit_bb, MIR_APPEND);
+      mir_value_t hentry = mir_build_array_ref(
+         g->mu, src, mir_build_load(g->mu, foundvar));
+      mir_build_store(g->mu, ptrvar, mir_build_record_ref(g->mu, hentry, 1));
+      mir_build_jump(g->mu, join_bb);
+
+      mir_set_cursor(g->mu, miss_bb, MIR_APPEND);
+      if (for_write) {
+         mir_value_t datavar = mir_add_var(g->mu, mir_get_type(g->mu, src),
+                                           MIR_NULL_STAMP, ident_uniq("idata"),
+                                           MIR_VAR_TEMP);
+         mir_value_t capvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                          ident_uniq("icap"), MIR_VAR_TEMP);
+         mir_value_t slotvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                           ident_uniq("islot"), MIR_VAR_TEMP);
+         mir_build_store(g->mu, datavar, src);
+         mir_build_store(g->mu, capvar, cap);
+         mir_build_store(g->mu, slotvar, zero);
+
+         mir_block_t need_init = mir_add_block(g->mu);
+         mir_block_t try_alloc = mir_add_block(g->mu);
+         mir_block_t grow_bb = mir_add_block(g->mu);
+         mir_block_t ins_bb = mir_add_block(g->mu);
+
+         mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LEQ, cap, zero),
+                        need_init, try_alloc);
+
+         mir_set_cursor(g->mu, need_init, MIR_APPEND);
+         mir_value_t init_cap = mir_const(g->mu, t_offset, 8);
+         mir_value_t nd = vlog_alloc_array(g, t_pair, init_cap);
+         mir_value_t iargs[] = { vlog_assoc_meta_ptr(g, nd, zero), init_cap };
+         (void)vlog_str_call(g, "__sv_assoc_init", t_offset, iargs, 2);
+         mir_build_store(g->mu, datavar, nd);
+         mir_build_store(g->mu, capvar, init_cap);
+         mir_build_jump(g->mu, try_alloc);
+
+         mir_set_cursor(g->mu, try_alloc, MIR_APPEND);
+         mir_value_t cd = mir_build_load(g->mu, datavar);
+         mir_value_t aargs[] = {
+            vlog_assoc_meta_ptr(g, cd, zero),
+            vlog_assoc_meta_ptr(g, cd, one),
+         };
+         mir_value_t ns = vlog_str_call(g, "__sv_assoc_alloc", t_offset,
+                                        aargs, 2);
+         mir_build_store(g->mu, slotvar, ns);
+         mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, ns, zero),
+                        ins_bb, grow_bb);
+
+         mir_set_cursor(g->mu, grow_bb, MIR_APPEND);
+         mir_value_t oc = mir_build_load(g->mu, capvar);
+         mir_value_t od = mir_build_load(g->mu, datavar);
+         mir_value_t nc = mir_build_add(
+            g->mu, t_offset, oc,
+            mir_build_add(g->mu, t_offset,
+                          mir_build_div(g->mu, t_offset, oc,
+                                        mir_const(g->mu, t_offset, 2)),
+                          mir_const(g->mu, t_offset, 8)));
+         mir_value_t gd = vlog_alloc_array(g, t_pair, nc);
+         mir_build_copy(g->mu, gd, od, oc);
+         mir_value_t gm0 = vlog_assoc_meta_ptr(g, gd, zero);
+         mir_value_t gm1 = vlog_assoc_meta_ptr(g, gd, one);
+         mir_value_t scargs[] = { gm0, nc };
+         (void)vlog_str_call(g, "__sv_assoc_set_cap", t_offset, scargs, 2);
+         mir_value_t gaargs[] = { gm0, gm1 };
+         mir_build_store(g->mu, slotvar,
+                         vlog_str_call(g, "__sv_assoc_alloc", t_offset,
+                                       gaargs, 2));
+         mir_build_store(g->mu, datavar, gd);
+         mir_build_store(g->mu, capvar, nc);
+         mir_build_jump(g->mu, ins_bb);
+
+         mir_set_cursor(g->mu, ins_bb, MIR_APPEND);
+         mir_value_t fd = mir_build_load(g->mu, datavar);
+         mir_value_t fs = mir_build_load(g->mu, slotvar);
+         mir_value_t fentry = mir_build_array_ref(g->mu, fd, fs);
+         mir_build_store(g->mu, mir_build_record_ref(g->mu, fentry, 0),
+                         mir_build_load(g->mu, keyvar));
+         mir_value_t vptr = mir_build_record_ref(g->mu, fentry, 1);
+
+         mir_value_t init = mir_add_var(g->mu, vti->type, vti->stamp,
+                                        ident_uniq("init"), MIR_VAR_TEMP);
+         mir_build_store(g->mu, init, vlog_lower_default_value(g, vti));
+         mir_block_t def_bb = mir_add_block(g->mu);
+         mir_block_t ndef_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, has, def_bb, ndef_bb);
+         mir_set_cursor(g->mu, def_bb, MIR_APPEND);
+         mir_build_store(g->mu, init,
+                         mir_build_load(g->mu,
+                                        mir_build_record_ref(g->mu, fd, 1)));
+         mir_build_jump(g->mu, ndef_bb);
+         mir_set_cursor(g->mu, ndef_bb, MIR_APPEND);
+         mir_build_store(g->mu, vptr, mir_build_load(g->mu, init));
+
+         mir_value_t largs[] = {
+            vlog_assoc_meta_ptr(g, fd, zero),
+            vlog_assoc_meta_ptr(g, fd, one),
+            fs,
+            mir_build_load(g->mu, pvar),
+            mir_build_load(g->mu, dvar),
+         };
+         (void)vlog_str_call(g, "__sv_assoc_link", t_offset, largs, 5);
+         mir_build_store(g->mu, slot,
+                         vlog_assoc_wrap_cap(g, fd,
+                                             mir_build_add(g->mu, t_offset,
+                                                           len, one),
+                                             has,
+                                             mir_build_load(g->mu, capvar)));
+         mir_build_store(g->mu, ptrvar, vptr);
+      }
+      else {
+         mir_value_t dummy = mir_add_var(g->mu, vti->type, vti->stamp,
+                                         ident_uniq("missing"), 0);
+         mir_build_store(g->mu, dummy, vlog_lower_default_value(g, vti));
+         mir_block_t def_bb = mir_add_block(g->mu);
+         mir_block_t none_bb = mir_add_block(g->mu);
+         if (where != NULL && (where == g->update_key || g->quiet_assoc))
+            where = NULL;
+         mir_block_t warn_bb = where != NULL ? mir_add_block(g->mu) : none_bb;
+         mir_build_cond(g->mu, has, def_bb, warn_bb);
+
+         if (where != NULL) {
+            mir_set_cursor(g->mu, warn_bb, MIR_APPEND);
+            vlog_report_warning(g, where, "associative array has no entry for "
+                                "this index so its default value is read");
+            mir_build_jump(g->mu, none_bb);
+         }
+
+         mir_set_cursor(g->mu, def_bb, MIR_APPEND);
+         mir_build_store(g->mu, dummy,
+                         mir_build_load(g->mu,
+                                        mir_build_record_ref(g->mu, src, 1)));
+         mir_build_jump(g->mu, none_bb);
+
+         mir_set_cursor(g->mu, none_bb, MIR_APPEND);
+         mir_build_store(g->mu, ptrvar, dummy);
+      }
+      mir_build_jump(g->mu, join_bb);
+
+      mir_set_cursor(g->mu, join_bb, MIR_APPEND);
+      return mir_build_load(g->mu, ptrvar);
+   }
+
    mir_value_t pos, found;
    vlog_assoc_search(g, mir_build_load(g->mu, slot), vlog_assoc_key(aty),
                      mir_build_load(g->mu, keyvar), &pos, &found);
@@ -23997,9 +24432,49 @@ static mir_value_t vlog_lower_assoc_method(vlog_gen_t *g, vlog_node_t v)
       {
          // delete(key) is not an error if there is no such entry
          mir_value_t key = vlog_assoc_key_value(g, aty, vlog_param(v, 0));
+         mir_value_t arr = mir_build_load(g->mu, slot);
+         mir_type_t t_pair = mir_get_elem(g->mu, mir_get_type(g->mu, arr));
+         if (vlog_assoc_is_tree_pair(g, t_pair)) {
+            mir_value_t cap = vlog_assoc_capacity(g, arr);
+            mir_value_t len = mir_build_uarray_len(g->mu, arr, 0);
+            mir_value_t data = mir_build_unwrap(g->mu, arr);
+            mir_value_t has = vlog_assoc_has_default(g, arr);
+
+            mir_block_t srch_bb = mir_add_block(g->mu);
+            mir_block_t del_bb = mir_add_block(g->mu);
+            mir_block_t done_bb = mir_add_block(g->mu);
+            mir_value_t fvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                           ident_uniq("dslot"), MIR_VAR_TEMP);
+            mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, cap, zero),
+                           srch_bb, done_bb);
+
+            mir_set_cursor(g->mu, srch_bb, MIR_APPEND);
+            mir_value_t fslot = vlog_assoc_tree_find(
+               g, data, vlog_assoc_key(aty), key, NULL, NULL);
+            mir_build_store(g->mu, fvar, fslot);
+            mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, fslot, zero),
+                           del_bb, done_bb);
+
+            mir_set_cursor(g->mu, del_bb, MIR_APPEND);
+            mir_value_t uargs[] = {
+               vlog_assoc_meta_ptr(g, data, zero),
+               vlog_assoc_meta_ptr(g, data, one),
+               mir_build_load(g->mu, fvar),
+            };
+            (void)vlog_str_call(g, "__sv_assoc_unlink", t_offset, uargs, 3);
+            mir_build_store(g->mu, slot,
+                            vlog_assoc_wrap_cap(g, data,
+                                                mir_build_sub(g->mu, t_offset,
+                                                              len, one),
+                                                has, cap));
+            mir_build_jump(g->mu, done_bb);
+
+            mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+            return MIR_NULL_VALUE;
+         }
 
          mir_value_t pos, found;
-         vlog_assoc_search(g, mir_build_load(g->mu, slot), vlog_assoc_key(aty),
+         vlog_assoc_search(g, arr, vlog_assoc_key(aty),
                            key, &pos, &found);
 
          mir_block_t del_bb = mir_add_block(g->mu);
@@ -24027,9 +24502,35 @@ static mir_value_t vlog_lower_assoc_method(vlog_gen_t *g, vlog_node_t v)
          else
             key = vlog_assoc_key_value(g, aty, vlog_param(v, 0));
 
-         mir_value_t pos, found;
-         vlog_assoc_search(g, mir_build_load(g->mu, slot), vlog_assoc_key(aty),
-                           key, &pos, &found);
+         mir_value_t arr_e = mir_build_load(g->mu, slot);
+         mir_type_t t_pair_e = mir_get_elem(g->mu, mir_get_type(g->mu, arr_e));
+         mir_value_t found;
+         if (vlog_assoc_is_tree_pair(g, t_pair_e)) {
+            mir_value_t cap = vlog_assoc_capacity(g, arr_e);
+            mir_value_t fvar = mir_add_var(g->mu, mir_bool_type(g->mu),
+                                           MIR_NULL_STAMP, ident_uniq("ex"),
+                                           MIR_VAR_TEMP);
+            mir_build_store(g->mu, fvar,
+                            mir_const(g->mu, mir_bool_type(g->mu), 0));
+            mir_block_t s_bb = mir_add_block(g->mu);
+            mir_block_t d_bb = mir_add_block(g->mu);
+            mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, cap, zero),
+                           s_bb, d_bb);
+            mir_set_cursor(g->mu, s_bb, MIR_APPEND);
+            mir_value_t fs = vlog_assoc_tree_find(
+               g, mir_build_unwrap(g->mu, arr_e), vlog_assoc_key(aty), key,
+               NULL, NULL);
+            mir_build_store(g->mu, fvar,
+                            mir_build_cmp(g->mu, MIR_CMP_GT, fs, zero));
+            mir_build_jump(g->mu, d_bb);
+            mir_set_cursor(g->mu, d_bb, MIR_APPEND);
+            found = mir_build_load(g->mu, fvar);
+         }
+         else {
+            mir_value_t pos;
+            vlog_assoc_search(g, arr_e, vlog_assoc_key(aty),
+                              key, &pos, &found);
+         }
 
          if (!mir_is_null(known)) {
             mir_block_t bad_bb = mir_add_block(g->mu);
@@ -24062,48 +24563,135 @@ static mir_value_t vlog_lower_assoc_method(vlog_gen_t *g, vlog_node_t v)
 
          mir_value_t arr = mir_build_load(g->mu, slot);
          mir_value_t len = mir_build_uarray_len(g->mu, arr, 0);
-
-         mir_value_t idx;
-         switch (method) {
-         case V_METHOD_ASSOC_FIRST:
-            idx = zero;
-            break;
-         case V_METHOD_ASSOC_LAST:
-            idx = mir_build_sub(g->mu, t_offset, len, one);
-            break;
-         default:
-            {
-               mir_value_t key;
-               if (is_string)
-                  key = vlog_str_arg(g, arg);
-               else
-                  key = vlog_assoc_key_cast(g, aty, vlog_lower_rvalue(g, arg));
-
-               mir_value_t pos, found;
-               vlog_assoc_search(g, arr, vlog_assoc_key(aty), key, &pos, &found);
-
-               if (method == V_METHOD_ASSOC_NEXT) {
-                  // Entry after this one or the first one which is greater
-                  mir_value_t after = mir_build_add(g->mu, t_offset, pos, one);
-                  idx = mir_build_select(g->mu, t_offset, found, after, pos);
-               }
-               else
-                  idx = mir_build_sub(g->mu, t_offset, pos, one);
-            }
-            break;
-         }
+         mir_type_t t_pair_t = mir_get_elem(g->mu, mir_get_type(g->mu, arr));
+         const bool is_tree = vlog_assoc_is_tree_pair(g, t_pair_t);
 
          mir_value_t idxvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
                                           ident_uniq("idx"), MIR_VAR_TEMP);
-         mir_build_store(g->mu, idxvar, idx);
+         mir_build_store(g->mu, idxvar, mir_const(g->mu, t_offset, -1));
+
+         if (is_tree) {
+            mir_value_t data0 = mir_build_unwrap(g->mu, arr);
+            mir_value_t cap = vlog_assoc_capacity(g, arr);
+            mir_block_t go_bb = mir_add_block(g->mu);
+            mir_block_t skip_bb = mir_add_block(g->mu);
+            mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, cap, zero),
+                           go_bb, skip_bb);
+            mir_set_cursor(g->mu, go_bb, MIR_APPEND);
+            mir_value_t m0 = vlog_assoc_meta_ptr(g, data0, zero);
+            mir_value_t m1 = vlog_assoc_meta_ptr(g, data0, one);
+            mir_value_t fargs[] = { m0, m1 };
+            mir_value_t target_slot;
+            if (method == V_METHOD_ASSOC_FIRST)
+               target_slot = vlog_str_call(g, "__sv_assoc_first", t_offset,
+                                           fargs, 2);
+            else if (method == V_METHOD_ASSOC_LAST)
+               target_slot = vlog_str_call(g, "__sv_assoc_last", t_offset,
+                                           fargs, 2);
+            else {
+               mir_value_t key = is_string
+                  ? vlog_str_arg(g, arg)
+                  : vlog_assoc_key_cast(g, aty, vlog_lower_rvalue(g, arg));
+               mir_value_t par, dir;
+               mir_value_t fs = vlog_assoc_tree_find(
+                  g, data0, vlog_assoc_key(aty), key, &par, &dir);
+               mir_value_t tsv = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                             ident_uniq("tslot"), MIR_VAR_TEMP);
+               mir_block_t found_bb = mir_add_block(g->mu);
+               mir_block_t miss_bb = mir_add_block(g->mu);
+               mir_block_t adj_bb = mir_add_block(g->mu);
+               mir_block_t end_bb = mir_add_block(g->mu);
+               mir_build_store(g->mu, tsv, zero);
+               mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, fs, zero),
+                              found_bb, miss_bb);
+
+               mir_set_cursor(g->mu, found_bb, MIR_APPEND);
+               mir_value_t npargs[] = { m0, m1, fs };
+               mir_build_store(
+                  g->mu, tsv,
+                  vlog_str_call(g, method == V_METHOD_ASSOC_NEXT
+                                ? "__sv_assoc_next" : "__sv_assoc_prev",
+                                t_offset, npargs, 3));
+               mir_build_jump(g->mu, end_bb);
+
+               mir_set_cursor(g->mu, miss_bb, MIR_APPEND);
+               mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, par, zero),
+                              adj_bb, end_bb);
+
+               mir_set_cursor(g->mu, adj_bb, MIR_APPEND);
+               mir_block_t use_par = mir_add_block(g->mu);
+               mir_block_t step_par = mir_add_block(g->mu);
+               mir_value_t take_par = method == V_METHOD_ASSOC_NEXT
+                  ? mir_build_cmp(g->mu, MIR_CMP_LT, dir, zero)
+                  : mir_build_cmp(g->mu, MIR_CMP_GT, dir, zero);
+               mir_build_cond(g->mu, take_par, use_par, step_par);
+
+               mir_set_cursor(g->mu, use_par, MIR_APPEND);
+               mir_build_store(g->mu, tsv, par);
+               mir_build_jump(g->mu, end_bb);
+
+               mir_set_cursor(g->mu, step_par, MIR_APPEND);
+               mir_value_t spargs[] = { m0, m1, par };
+               mir_build_store(
+                  g->mu, tsv,
+                  vlog_str_call(g, method == V_METHOD_ASSOC_NEXT
+                                ? "__sv_assoc_next" : "__sv_assoc_prev",
+                                t_offset, spargs, 3));
+               mir_build_jump(g->mu, end_bb);
+
+               mir_set_cursor(g->mu, end_bb, MIR_APPEND);
+               target_slot = mir_build_load(g->mu, tsv);
+            }
+            mir_build_store(
+               g->mu, idxvar,
+               mir_build_select(g->mu, t_offset,
+                                mir_build_cmp(g->mu, MIR_CMP_GT,
+                                              target_slot, zero),
+                                target_slot, mir_const(g->mu, t_offset, -1)));
+            mir_build_jump(g->mu, skip_bb);
+            mir_set_cursor(g->mu, skip_bb, MIR_APPEND);
+         }
+         else {
+            mir_value_t idx;
+            switch (method) {
+            case V_METHOD_ASSOC_FIRST:
+               idx = zero;
+               break;
+            case V_METHOD_ASSOC_LAST:
+               idx = mir_build_sub(g->mu, t_offset, len, one);
+               break;
+            default:
+               {
+                  mir_value_t key;
+                  if (is_string)
+                     key = vlog_str_arg(g, arg);
+                  else
+                     key = vlog_assoc_key_cast(g, aty, vlog_lower_rvalue(g, arg));
+
+                  mir_value_t pos, found;
+                  vlog_assoc_search(g, arr, vlog_assoc_key(aty), key, &pos, &found);
+
+                  if (method == V_METHOD_ASSOC_NEXT) {
+                     // Entry after this one or the first one which is greater
+                     mir_value_t after = mir_build_add(g->mu, t_offset, pos, one);
+                     idx = mir_build_select(g->mu, t_offset, found, after, pos);
+                  }
+                  else
+                     idx = mir_build_sub(g->mu, t_offset, pos, one);
+               }
+               break;
+            }
+            mir_build_store(g->mu, idxvar, idx);
+         }
 
          mir_block_t chk_bb = mir_add_block(g->mu);
          mir_block_t get_bb = mir_add_block(g->mu);
          mir_block_t done_bb = mir_add_block(g->mu);
 
-         // The index is negative when there is no previous entry
+         // The index is negative when there is no entry
+         mir_value_t idx = mir_build_load(g->mu, idxvar);
          mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GEQ, idx, zero),
-                        chk_bb, done_bb);
+                        is_tree ? get_bb : chk_bb, done_bb);
 
          mir_set_cursor(g->mu, chk_bb, MIR_APPEND);
          mir_value_t len2 = mir_build_uarray_len(
@@ -24904,10 +25492,13 @@ static mir_value_t vlog_lower_array_method(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t arr = vlog_arr_to_uarray(g, prefix, a.eti, fixed,
                                         outer_count, inner_count);
+   if (assoc)
+      arr = vlog_assoc_flatten_if_tree(g, arr);
    mir_value_t len = mir_build_uarray_len(g->mu, arr, 0);
    mir_value_t src = mir_build_unwrap(g->mu, arr);
 
-   if (assoc) {
+   if (assoc && !vlog_assoc_is_tree_pair(
+          g, mir_get_elem(g->mu, mir_get_type(g->mu, arr)))) {
       // The entries are pairs of the key and element, followed by the
       // default value if there is one
       len = mir_build_sub(g->mu, t_offset, len,
@@ -30339,9 +30930,32 @@ static void vlog_crv_array_load(vlog_gen_t *g, mir_value_t ctx,
    // Current elements of an array which the solver may change
 
    mir_type_t t_offset = mir_offset_type(g->mu);
+   const bool tree = pairs && vlog_assoc_is_tree_pair(
+      g, mir_get_pointer(g->mu, mir_get_type(g->mu, data)));
    mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
                                   ident_uniq("crv_i"), MIR_VAR_TEMP);
    mir_build_store(g->mu, ivar, vlog_crv_int(g, 0));
+
+   mir_value_t curvar = MIR_NULL_VALUE;
+   mir_value_t m0 = MIR_NULL_VALUE, m1 = MIR_NULL_VALUE;
+   if (tree) {
+      curvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                           ident_uniq("crv_cur"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, curvar, vlog_crv_int(g, 0));
+      mir_block_t init_bb = mir_add_block(g->mu);
+      mir_block_t cont_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, len,
+                                          vlog_crv_int(g, 0)),
+                     init_bb, cont_bb);
+      mir_set_cursor(g->mu, init_bb, MIR_APPEND);
+      m0 = vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 0));
+      m1 = vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 1));
+      mir_value_t fargs[] = { m0, m1 };
+      mir_build_store(g->mu, curvar,
+                      vlog_str_call(g, "__sv_assoc_first", t_offset, fargs, 2));
+      mir_build_jump(g->mu, cont_bb);
+      mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+   }
 
    mir_block_t test_bb = mir_add_block(g->mu);
    mir_block_t body_bb = mir_add_block(g->mu);
@@ -30356,10 +30970,18 @@ static void vlog_crv_array_load(vlog_gen_t *g, mir_value_t ctx,
 
    mir_set_cursor(g->mu, body_bb, MIR_APPEND);
 
+   mir_value_t slot = tree ? mir_build_load(g->mu, curvar) : i;
    mir_value_t elem = mir_build_load(g->mu,
-                                     vlog_crv_elem_ptr(g, data, i, pairs));
+                                     vlog_crv_elem_ptr(g, data, slot, pairs));
    CRV4(g, CRV_OP_ARRAY_INIT, ctx, array, i, vlog_crv_to_offset(g, elem));
 
+   if (tree) {
+      mir_value_t tm0 = vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 0));
+      mir_value_t tm1 = vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 1));
+      mir_value_t nargs[] = { tm0, tm1, slot };
+      mir_build_store(g->mu, curvar,
+                      vlog_str_call(g, "__sv_assoc_next", t_offset, nargs, 3));
+   }
    mir_build_store(g->mu, ivar, mir_build_add(g->mu, t_offset, i,
                                               vlog_crv_int(g, 1)));
    mir_build_jump(g->mu, test_bb);
@@ -30640,6 +31262,7 @@ static mir_value_t vlog_crv_value_array(vlog_gen_t *g, vlog_node_t v)
    const type_info_t *eti = vlog_type_info(g, vlog_type(type));
 
    mir_value_t ua = vlog_lower_rvalue(g, v);
+   ua = vlog_assoc_flatten_if_tree(g, ua);
    mir_value_t data = mir_build_unwrap(g->mu, ua);
    mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
 
@@ -31219,6 +31842,7 @@ static mir_value_t vlog_crv_assoc_keys(vlog_gen_t *g, vlog_node_t arr)
    const type_info_t *kti = vlog_type_info(g, vlog_assoc_key(aty));
 
    mir_value_t ua = vlog_lower_rvalue(g, arr);
+   ua = vlog_assoc_flatten_if_tree(g, ua);
    mir_value_t data = mir_build_unwrap(g->mu, ua);
    mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
 
@@ -31268,11 +31892,11 @@ static mir_value_t vlog_crv_assoc_lookup(vlog_gen_t *g, vlog_node_t iter,
    const type_info_t *eti =
       vlog_type_info(g, vlog_crv_elem_type(vlog_ref(base)));
 
-   mir_value_t uit = vlog_lower_rvalue(g, iter);
+   mir_value_t uit = vlog_assoc_flatten_if_tree(g, vlog_lower_rvalue(g, iter));
    mir_value_t dit = mir_build_unwrap(g->mu, uit);
    mir_value_t len = mir_build_uarray_len(g->mu, uit, 0);
 
-   mir_value_t ub = vlog_lower_rvalue(g, base);
+   mir_value_t ub = vlog_assoc_flatten_if_tree(g, vlog_lower_rvalue(g, base));
    mir_value_t db = mir_build_unwrap(g->mu, ub);
 
    mir_value_t flags = vlog_crv_flags(g, eti->size,
@@ -31383,6 +32007,7 @@ static mir_value_t vlog_crv_assoc_elem(vlog_gen_t *g, vlog_node_t base,
    mir_value_t ua = vlog_lower_rvalue(g, base);
 
    mir_value_t pos, found;
+   ua = vlog_assoc_flatten_if_tree(g, ua);
    vlog_assoc_search(g, ua, vlog_assoc_key(aty), kv, &pos, &found);
 
    // An element which does not exist reads as zero
@@ -34635,6 +35260,7 @@ static void vlog_crv_foreach_unroll(vlog_gen_t *g, vlog_node_t v,
    vlog_node_t decl = vlog_ref(arr);
 
    mir_value_t ua = vlog_lower_rvalue(g, arr);
+   ua = vlog_assoc_flatten_if_tree(g, ua);
    mir_value_t data = mir_build_unwrap(g->mu, ua);
    mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
 
@@ -34707,6 +35333,7 @@ static void vlog_crv_foreach_assoc_objects_level(vlog_gen_t *g, vlog_node_t v,
    bool is_string;
    (void)vlog_assoc_key_type(g, aty, &is_string);
 
+   ua = vlog_assoc_flatten_if_tree(g, ua);
    mir_value_t data = mir_build_unwrap(g->mu, ua);
    mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
 
@@ -36462,9 +37089,32 @@ static void vlog_crv_array_store(vlog_gen_t *g, mir_value_t ctx,
    // Elements chosen by the solver
 
    mir_type_t t_offset = mir_offset_type(g->mu);
+   const bool tree = pairs && vlog_assoc_is_tree_pair(
+      g, mir_get_pointer(g->mu, mir_get_type(g->mu, data)));
    mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
                                   ident_uniq("crv_i"), MIR_VAR_TEMP);
    mir_build_store(g->mu, ivar, vlog_crv_int(g, 0));
+
+   mir_value_t curvar = MIR_NULL_VALUE;
+   if (tree) {
+      curvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                           ident_uniq("crv_cur"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, curvar, vlog_crv_int(g, 0));
+      mir_block_t init_bb = mir_add_block(g->mu);
+      mir_block_t cont_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, len,
+                                          vlog_crv_int(g, 0)),
+                     init_bb, cont_bb);
+      mir_set_cursor(g->mu, init_bb, MIR_APPEND);
+      mir_value_t fargs[] = {
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 0)),
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 1)),
+      };
+      mir_build_store(g->mu, curvar,
+                      vlog_str_call(g, "__sv_assoc_first", t_offset, fargs, 2));
+      mir_build_jump(g->mu, cont_bb);
+      mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+   }
 
    mir_block_t test_bb = mir_add_block(g->mu);
    mir_block_t body_bb = mir_add_block(g->mu);
@@ -36485,8 +37135,18 @@ static void vlog_crv_array_store(vlog_gen_t *g, mir_value_t ctx,
    else
       elem = vlog_crv_from_offset(
          g, CRV3(g, CRV_OP_ARRAY_VALUE, ctx, array, i), eti->type);
-   mir_build_store(g->mu, vlog_crv_elem_ptr(g, data, i, pairs), elem);
+   mir_value_t slot = tree ? mir_build_load(g->mu, curvar) : i;
+   mir_build_store(g->mu, vlog_crv_elem_ptr(g, data, slot, pairs), elem);
 
+   if (tree) {
+      mir_value_t nargs[] = {
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 0)),
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 1)),
+         slot,
+      };
+      mir_build_store(g->mu, curvar,
+                      vlog_str_call(g, "__sv_assoc_next", t_offset, nargs, 3));
+   }
    mir_build_store(g->mu, ivar, mir_build_add(g->mu, t_offset, i,
                                               vlog_crv_int(g, 1)));
    mir_build_jump(g->mu, test_bb);
@@ -37298,14 +37958,48 @@ static void vlog_crv_tree_walk_dyn(crv_mwalk_t *w, const crv_cursor_t *c,
    }
 
    mir_value_t data = mir_build_unwrap(g->mu, ua);
+   mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
+   const bool tree = pairs && vlog_assoc_is_tree_pair(
+      g, mir_get_pointer(g->mu, mir_get_type(g->mu, data)));
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t curvar = MIR_NULL_VALUE;
+   if (tree) {
+      curvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                           ident_uniq("tw_cur"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, curvar, vlog_crv_int(g, 0));
+      mir_block_t init_bb = mir_add_block(g->mu);
+      mir_block_t cont_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, len,
+                                          vlog_crv_int(g, 0)),
+                     init_bb, cont_bb);
+      mir_set_cursor(g->mu, init_bb, MIR_APPEND);
+      mir_value_t fargs[] = {
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 0)),
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 1)),
+      };
+      mir_build_store(g->mu, curvar,
+                      vlog_str_call(g, "__sv_assoc_first", t_offset, fargs, 2));
+      mir_build_jump(g->mu, cont_bb);
+      mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+   }
 
    vlog_loop_t l;
-   vlog_loop_begin(g, &l, vlog_crv_int(g, 0),
-                   mir_build_uarray_len(g->mu, ua, 0));
+   vlog_loop_begin(g, &l, vlog_crv_int(g, 0), len);
 
-   vlog_crv_tree_walk(w, &ec, vlog_crv_elem_ptr(g, data, l.i, pairs),
-                      vlog_crv_tree_mix(g, acc, l.i, CRV_TREE_ELEM),
+   mir_value_t slot = tree ? mir_build_load(g->mu, curvar) : l.i;
+   vlog_crv_tree_walk(w, &ec, vlog_crv_elem_ptr(g, data, slot, pairs),
+                      vlog_crv_tree_mix(g, acc, slot, CRV_TREE_ELEM),
                       depth + 1);
+
+   if (tree) {
+      mir_value_t nargs[] = {
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 0)),
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 1)),
+         slot,
+      };
+      mir_build_store(g->mu, curvar,
+                      vlog_str_call(g, "__sv_assoc_next", t_offset, nargs, 3));
+   }
 
    vlog_loop_end(g, &l);
 }
@@ -37496,7 +38190,37 @@ static int vlog_crv_tree_find(vlog_gen_t *g, vlog_node_t where,
             mir_value_t pos, ok;
             if (vlog_subkind(type) == DT_ASSOC) {
                mir_value_t key = vlog_assoc_key_value(g, type, steps[k].node);
-               vlog_assoc_search(g, arr, vlog_assoc_key(type), key, &pos, &ok);
+               mir_value_t adata = mir_build_unwrap(g->mu, arr);
+               if (vlog_assoc_is_tree_pair(
+                      g, mir_get_pointer(g->mu, mir_get_type(g->mu, adata)))) {
+                  mir_value_t cap = vlog_assoc_capacity(g, arr);
+                  mir_value_t pvar = mir_add_var(g->mu, t_offset,
+                                                 MIR_NULL_STAMP,
+                                                 ident_uniq("tp"), MIR_VAR_TEMP);
+                  mir_value_t ovar = mir_add_var(g->mu, mir_bool_type(g->mu),
+                                                 MIR_NULL_STAMP,
+                                                 ident_uniq("to"), MIR_VAR_TEMP);
+                  mir_build_store(g->mu, pvar, zero);
+                  mir_build_store(g->mu, ovar,
+                                  mir_const(g->mu, mir_bool_type(g->mu), 0));
+                  mir_block_t s_bb = mir_add_block(g->mu);
+                  mir_block_t d_bb = mir_add_block(g->mu);
+                  mir_build_cond(g->mu,
+                                 mir_build_cmp(g->mu, MIR_CMP_GT, cap, zero),
+                                 s_bb, d_bb);
+                  mir_set_cursor(g->mu, s_bb, MIR_APPEND);
+                  mir_value_t fs = vlog_assoc_tree_find(
+                     g, adata, vlog_assoc_key(type), key, NULL, NULL);
+                  mir_build_store(g->mu, pvar, fs);
+                  mir_build_store(g->mu, ovar,
+                                  mir_build_cmp(g->mu, MIR_CMP_GT, fs, zero));
+                  mir_build_jump(g->mu, d_bb);
+                  mir_set_cursor(g->mu, d_bb, MIR_APPEND);
+                  pos = mir_build_load(g->mu, pvar);
+                  ok = mir_build_load(g->mu, ovar);
+               }
+               else
+                  vlog_assoc_search(g, arr, vlog_assoc_key(type), key, &pos, &ok);
             }
             else {
                pos = vlog_lower_cast(g, t_offset,
@@ -37896,13 +38620,37 @@ static void vlog_crv_tree_foreach(vlog_gen_t *g, vlog_node_t v,
       len = vlog_crv_int(g, vlog_size(dim));
    }
 
+   const bool tree = pairs && vlog_assoc_is_tree_pair(
+      g, mir_get_pointer(g->mu, mir_get_type(g->mu, data)));
+   mir_value_t curvar = MIR_NULL_VALUE;
+   if (tree) {
+      curvar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                           ident_uniq("tf_cur"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, curvar, vlog_crv_int(g, 0));
+      mir_block_t init_bb = mir_add_block(g->mu);
+      mir_block_t cont_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, len,
+                                          vlog_crv_int(g, 0)),
+                     init_bb, cont_bb);
+      mir_set_cursor(g->mu, init_bb, MIR_APPEND);
+      mir_value_t fargs[] = {
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 0)),
+         vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 1)),
+      };
+      mir_build_store(g->mu, curvar,
+                      vlog_str_call(g, "__sv_assoc_first", t_offset, fargs, 2));
+      mir_build_jump(g->mu, cont_bb);
+      mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+   }
+
    vlog_loop_t l;
    vlog_loop_begin(g, &l, vlog_crv_int(g, 0), len);
 
+   mir_value_t slot = tree ? mir_build_load(g->mu, curvar) : l.i;
    mir_value_t value;
    if (pairs) {
       value = mir_build_load(g->mu, mir_build_record_ref(
-                                g->mu, mir_build_array_ref(g->mu, data, l.i),
+                                g->mu, mir_build_array_ref(g->mu, data, slot),
                                 0));
       if (mir_is_integral(g->mu, value) || mir_is_vector(g->mu, value))
          value = vlog_lower_cast(g, iti->type, value);
@@ -37948,8 +38696,18 @@ static void vlog_crv_tree_foreach(vlog_gen_t *g, vlog_node_t v,
    else {
       const crv_cursor_t ec = vlog_crv_cur_elem(c);
       vlog_crv_tree_foreach(g, v, guard, &ec,
-                            vlog_crv_elem_ptr(g, data, l.i, pairs),
+                            vlog_crv_elem_ptr(g, data, slot, pairs),
                             MIR_NULL_VALUE, decl + 1, 0);
+      if (tree) {
+         mir_value_t nargs[] = {
+            vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 0)),
+            vlog_assoc_meta_ptr(g, data, vlog_crv_int(g, 1)),
+            slot,
+         };
+         mir_build_store(g->mu, curvar,
+                         vlog_str_call(g, "__sv_assoc_next", t_offset,
+                                       nargs, 3));
+      }
    }
 
    g->crv_nindex = saved_nindex;
@@ -38620,6 +39378,7 @@ static void vlog_crv_nested_level(vlog_gen_t *g, vlog_node_t d,
                                   int phase, vlog_node_t sub, mir_value_t ua,
                                   int depth, mir_type_t t_handle)
 {
+   ua = vlog_assoc_flatten_if_tree(g, ua);
    mir_value_t data = mir_build_unwrap(g->mu, ua);
    mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
 
@@ -38640,6 +39399,7 @@ static void vlog_crv_nested_assoc_level(vlog_gen_t *g, vlog_node_t d,
                                         int phase, vlog_node_t type,
                                         mir_value_t ua)
 {
+   ua = vlog_assoc_flatten_if_tree(g, ua);
    mir_value_t data = mir_build_unwrap(g->mu, ua);
    mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
    const bool is_assoc = vlog_subkind(type) == DT_ASSOC;
@@ -41691,6 +42451,7 @@ static void vlog_lower_foreach_level(vlog_gen_t *g, vlog_node_t v,
                                     vlog_ident(idecl), 0);
       mir_put_object(g->mu, idecl, var);
 
+      cur = vlog_assoc_flatten_if_tree(g, cur);
       mir_value_t len = mir_build_uarray_len(g->mu, cur, 0);
       mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
                                      ident_uniq("fe_i"), MIR_VAR_TEMP);
@@ -41759,6 +42520,7 @@ static void vlog_lower_foreach_level(vlog_gen_t *g, vlog_node_t v,
    mir_put_object(g->mu, idecl, var);
 
    if (dim->kind == LFD_DYN || dim->kind == LFD_STRING) {
+      cur = vlog_assoc_flatten_if_tree(g, cur);
       mir_value_t len = mir_build_uarray_len(g->mu, cur, 0);
       mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
                                      ident_uniq("fe_i"), MIR_VAR_TEMP);

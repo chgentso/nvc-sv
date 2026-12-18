@@ -6291,6 +6291,418 @@ static void sv_str_eq(jit_func_t *func, jit_anchor_t *caller,
       && (llen == 0 || memcmp(args[0].pointer, args[3].pointer, llen) == 0);
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// SystemVerilog pool-indexed AVL tree for associative arrays
+///////////////////////////////////////////////////////////////////////////////
+
+typedef struct {
+   int32_t left;
+   int32_t right;
+   int32_t parent;
+   int32_t height;
+} sv_assoc_node_t;
+
+static inline sv_assoc_node_t *sv_assoc_meta(char *base, ptrdiff_t stride,
+                                             int32_t idx)
+{
+   return (sv_assoc_node_t *)(base + (ptrdiff_t)idx * stride);
+}
+
+static inline int32_t sv_assoc_h(char *base, ptrdiff_t stride, int32_t idx)
+{
+   return idx == 0 ? 0 : sv_assoc_meta(base, stride, idx)->height;
+}
+
+static inline void sv_assoc_upd_h(char *base, ptrdiff_t stride, int32_t idx)
+{
+   sv_assoc_node_t *n = sv_assoc_meta(base, stride, idx);
+   const int32_t hl = sv_assoc_h(base, stride, n->left);
+   const int32_t hr = sv_assoc_h(base, stride, n->right);
+   n->height = 1 + (hl > hr ? hl : hr);
+}
+
+static inline void sv_assoc_set_child(char *base, ptrdiff_t stride,
+                                      int32_t parent, int32_t old_c,
+                                      int32_t new_c)
+{
+   if (parent == 0)
+      sv_assoc_meta(base, stride, 0)->left = new_c;
+   else {
+      sv_assoc_node_t *p = sv_assoc_meta(base, stride, parent);
+      if (p->left == old_c)
+         p->left = new_c;
+      else
+         p->right = new_c;
+   }
+}
+
+static int32_t sv_assoc_rot_left(char *base, ptrdiff_t stride, int32_t x)
+{
+   sv_assoc_node_t *nx = sv_assoc_meta(base, stride, x);
+   const int32_t y = nx->right;
+   sv_assoc_node_t *ny = sv_assoc_meta(base, stride, y);
+   const int32_t b = ny->left;
+   const int32_t p = nx->parent;
+
+   ny->left = x;
+   nx->right = b;
+   if (b != 0)
+      sv_assoc_meta(base, stride, b)->parent = x;
+
+   ny->parent = p;
+   nx->parent = y;
+   sv_assoc_set_child(base, stride, p, x, y);
+
+   sv_assoc_upd_h(base, stride, x);
+   sv_assoc_upd_h(base, stride, y);
+   return y;
+}
+
+static int32_t sv_assoc_rot_right(char *base, ptrdiff_t stride, int32_t y)
+{
+   sv_assoc_node_t *ny = sv_assoc_meta(base, stride, y);
+   const int32_t x = ny->left;
+   sv_assoc_node_t *nx = sv_assoc_meta(base, stride, x);
+   const int32_t b = nx->right;
+   const int32_t p = ny->parent;
+
+   nx->right = y;
+   ny->left = b;
+   if (b != 0)
+      sv_assoc_meta(base, stride, b)->parent = y;
+
+   nx->parent = p;
+   ny->parent = x;
+   sv_assoc_set_child(base, stride, p, y, x);
+
+   sv_assoc_upd_h(base, stride, y);
+   sv_assoc_upd_h(base, stride, x);
+   return x;
+}
+
+static void sv_assoc_rebalance(char *base, ptrdiff_t stride, int32_t cur)
+{
+   while (cur != 0) {
+      sv_assoc_node_t *n = sv_assoc_meta(base, stride, cur);
+      const int32_t hl = sv_assoc_h(base, stride, n->left);
+      const int32_t hr = sv_assoc_h(base, stride, n->right);
+      const int32_t bf = hl - hr;
+
+      if (bf > 1) {
+         sv_assoc_node_t *nl = sv_assoc_meta(base, stride, n->left);
+         if (sv_assoc_h(base, stride, nl->right)
+             > sv_assoc_h(base, stride, nl->left))
+            sv_assoc_rot_left(base, stride, n->left);
+         cur = sv_assoc_rot_right(base, stride, cur);
+      }
+      else if (bf < -1) {
+         sv_assoc_node_t *nr = sv_assoc_meta(base, stride, n->right);
+         if (sv_assoc_h(base, stride, nr->left)
+             > sv_assoc_h(base, stride, nr->right))
+            sv_assoc_rot_right(base, stride, n->right);
+         cur = sv_assoc_rot_left(base, stride, cur);
+      }
+      else {
+         n->height = 1 + (hl > hr ? hl : hr);
+      }
+      cur = sv_assoc_meta(base, stride, cur)->parent;
+   }
+}
+
+static int sv_assoc_cmp_bytes(const uint8_t *lp, int64_t llen,
+                              const uint8_t *rp, int64_t rlen)
+{
+   const int64_t n = MIN(llen, rlen);
+   if (lp != rp && n > 0) {
+      const int c = memcmp(lp, rp, (size_t)n);
+      if (c != 0)
+         return c;
+   }
+   return (llen < rlen) ? -1 : (llen > rlen ? 1 : 0);
+}
+
+static void sv_assoc_init(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   sv_assoc_node_t *hdr = args[0].pointer;
+   hdr->left = 0;                         // root
+   hdr->right = 0;                        // free_head
+   hdr->parent = 0;                       // high_water
+   hdr->height = (int32_t)args[1].integer; // cap
+}
+
+static void sv_assoc_alloc(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   sv_assoc_node_t *hdr = args[0].pointer;
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+
+   if (hdr->right != 0) {
+      const int32_t slot = hdr->right;
+      hdr->right = sv_assoc_meta(base, stride, slot)->left;
+      args[0].integer = slot;
+      return;
+   }
+   if (hdr->parent + 1 < hdr->height) {
+      args[0].integer = ++hdr->parent;
+      return;
+   }
+   args[0].integer = 0;
+}
+
+static void sv_assoc_high(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   sv_assoc_node_t *hdr = args[0].pointer;
+   args[0].integer = hdr->parent;
+}
+
+static void sv_assoc_set_cap(jit_func_t *func, jit_anchor_t *caller,
+                             jit_scalar_t *args, tlab_t *tlab)
+{
+   sv_assoc_node_t *hdr = args[0].pointer;
+   hdr->height = (int32_t)args[1].integer;
+}
+
+static void sv_assoc_find_int(jit_func_t *func, jit_anchor_t *caller,
+                              jit_scalar_t *args, tlab_t *tlab)
+{
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+   const ptrdiff_t key_off = (char *)args[2].pointer - base;
+   const int64_t key = args[3].integer;
+   int64_t *out = args[4].pointer;
+
+   int32_t cur = sv_assoc_meta(base, stride, 0)->left;
+   int32_t parent = 0, dir = 0;
+   while (cur != 0) {
+      int64_t ck;
+      memcpy(&ck, base + key_off + (ptrdiff_t)cur * stride, sizeof(ck));
+      if (key == ck) {
+         out[0] = cur;
+         out[1] = parent;
+         out[2] = dir;
+         args[0].integer = cur;
+         return;
+      }
+      parent = cur;
+      if (key < ck) {
+         dir = -1;
+         cur = sv_assoc_meta(base, stride, cur)->left;
+      }
+      else {
+         dir = 1;
+         cur = sv_assoc_meta(base, stride, cur)->right;
+      }
+   }
+   out[0] = 0;
+   out[1] = parent;
+   out[2] = dir;
+   args[0].integer = 0;
+}
+
+static void sv_assoc_find_str(jit_func_t *func, jit_anchor_t *caller,
+                              jit_scalar_t *args, tlab_t *tlab)
+{
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+   const ptrdiff_t key_off = (char *)args[2].pointer - base;
+   const uint8_t *kp = args[3].pointer;
+   const int64_t klen = ffi_array_length(args[5].integer);
+   int64_t *out = args[6].pointer;
+
+   int32_t cur = sv_assoc_meta(base, stride, 0)->left;
+   int32_t parent = 0, dir = 0;
+   while (cur != 0) {
+      const ffi_uarray_t *ua =
+         (const ffi_uarray_t *)(base + key_off + (ptrdiff_t)cur * stride);
+      const int c = sv_assoc_cmp_bytes(kp, klen, ua->ptr,
+                                       ffi_array_length(ua->dims[0].length));
+      if (c == 0) {
+         out[0] = cur;
+         out[1] = parent;
+         out[2] = dir;
+         args[0].integer = cur;
+         return;
+      }
+      parent = cur;
+      if (c < 0) {
+         dir = -1;
+         cur = sv_assoc_meta(base, stride, cur)->left;
+      }
+      else {
+         dir = 1;
+         cur = sv_assoc_meta(base, stride, cur)->right;
+      }
+   }
+   out[0] = 0;
+   out[1] = parent;
+   out[2] = dir;
+   args[0].integer = 0;
+}
+
+static void sv_assoc_link(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+   const int32_t slot = (int32_t)args[2].integer;
+   const int32_t parent = (int32_t)args[3].integer;
+   const int32_t dir = (int32_t)args[4].integer;
+
+   sv_assoc_node_t *n = sv_assoc_meta(base, stride, slot);
+   n->left = 0;
+   n->right = 0;
+   n->parent = parent;
+   n->height = 1;
+
+   if (parent == 0)
+      sv_assoc_meta(base, stride, 0)->left = slot;
+   else if (dir < 0)
+      sv_assoc_meta(base, stride, parent)->left = slot;
+   else
+      sv_assoc_meta(base, stride, parent)->right = slot;
+
+   sv_assoc_rebalance(base, stride, parent);
+}
+
+static void sv_assoc_unlink(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+   const int32_t slot = (int32_t)args[2].integer;
+
+   sv_assoc_node_t *hdr = sv_assoc_meta(base, stride, 0);
+   sv_assoc_node_t *n = sv_assoc_meta(base, stride, slot);
+
+   if (n->left != 0 && n->right != 0) {
+      int32_t succ = n->right;
+      while (sv_assoc_meta(base, stride, succ)->left != 0)
+         succ = sv_assoc_meta(base, stride, succ)->left;
+
+      sv_assoc_node_t *s = sv_assoc_meta(base, stride, succ);
+      const int32_t np = n->parent, nl = n->left, nr = n->right, nh = n->height;
+      const int32_t sp = s->parent, sr = s->right, sh = s->height;
+
+      sv_assoc_set_child(base, stride, np, slot, succ);
+      sv_assoc_meta(base, stride, nl)->parent = succ;
+      s->parent = np;
+      s->left = nl;
+      s->height = nh;
+
+      if (succ == nr) {
+         s->right = slot;
+         n->parent = succ;
+      }
+      else {
+         sv_assoc_meta(base, stride, sp)->left = slot;
+         sv_assoc_meta(base, stride, nr)->parent = succ;
+         s->right = nr;
+         n->parent = sp;
+      }
+
+      n->left = 0;
+      n->right = sr;
+      n->height = sh;
+      if (sr != 0)
+         sv_assoc_meta(base, stride, sr)->parent = slot;
+   }
+
+   const int32_t parent = n->parent;
+   const int32_t child = n->left != 0 ? n->left : n->right;
+   sv_assoc_set_child(base, stride, parent, slot, child);
+   if (child != 0)
+      sv_assoc_meta(base, stride, child)->parent = parent;
+
+   n->left = hdr->right;
+   n->right = 0;
+   n->parent = 0;
+   n->height = 0;
+   hdr->right = slot;
+
+   sv_assoc_rebalance(base, stride, parent);
+}
+
+static void sv_assoc_first(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+   int32_t cur = sv_assoc_meta(base, stride, 0)->left;
+   if (cur != 0) {
+      while (sv_assoc_meta(base, stride, cur)->left != 0)
+         cur = sv_assoc_meta(base, stride, cur)->left;
+   }
+   args[0].integer = cur;
+}
+
+static void sv_assoc_last(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+   int32_t cur = sv_assoc_meta(base, stride, 0)->left;
+   if (cur != 0) {
+      while (sv_assoc_meta(base, stride, cur)->right != 0)
+         cur = sv_assoc_meta(base, stride, cur)->right;
+   }
+   args[0].integer = cur;
+}
+
+static void sv_assoc_next(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+   int32_t cur = (int32_t)args[2].integer;
+   if (cur == 0) {
+      args[0].integer = 0;
+      return;
+   }
+   sv_assoc_node_t *n = sv_assoc_meta(base, stride, cur);
+   if (n->right != 0) {
+      cur = n->right;
+      while (sv_assoc_meta(base, stride, cur)->left != 0)
+         cur = sv_assoc_meta(base, stride, cur)->left;
+      args[0].integer = cur;
+      return;
+   }
+   int32_t p = n->parent;
+   while (p != 0 && cur == sv_assoc_meta(base, stride, p)->right) {
+      cur = p;
+      p = sv_assoc_meta(base, stride, p)->parent;
+   }
+   args[0].integer = p;
+}
+
+static void sv_assoc_prev(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   char *base = args[0].pointer;
+   const ptrdiff_t stride = (char *)args[1].pointer - base;
+   int32_t cur = (int32_t)args[2].integer;
+   if (cur == 0) {
+      args[0].integer = 0;
+      return;
+   }
+   sv_assoc_node_t *n = sv_assoc_meta(base, stride, cur);
+   if (n->left != 0) {
+      cur = n->left;
+      while (sv_assoc_meta(base, stride, cur)->right != 0)
+         cur = sv_assoc_meta(base, stride, cur)->right;
+      args[0].integer = cur;
+      return;
+   }
+   int32_t p = n->parent;
+   while (p != 0 && cur == sv_assoc_meta(base, stride, p)->left) {
+      cur = p;
+      p = sv_assoc_meta(base, stride, p)->parent;
+   }
+   args[0].integer = p;
+}
+
 static void sv_assoc_badkey(jit_func_t *func, jit_anchor_t *caller,
                             jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7295,6 +7707,18 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_rng_format", sv_rng_format },
    { "__sv_rng_parse", sv_rng_parse },
    { "__sv_assoc_badkey", sv_assoc_badkey },
+   { "__sv_assoc_init", sv_assoc_init },
+   { "__sv_assoc_alloc", sv_assoc_alloc },
+   { "__sv_assoc_high", sv_assoc_high },
+   { "__sv_assoc_set_cap", sv_assoc_set_cap },
+   { "__sv_assoc_find_int", sv_assoc_find_int },
+   { "__sv_assoc_find_str", sv_assoc_find_str },
+   { "__sv_assoc_link", sv_assoc_link },
+   { "__sv_assoc_unlink", sv_assoc_unlink },
+   { "__sv_assoc_first", sv_assoc_first },
+   { "__sv_assoc_last", sv_assoc_last },
+   { "__sv_assoc_next", sv_assoc_next },
+   { "__sv_assoc_prev", sv_assoc_prev },
    { "__sv_array_badwrite", sv_array_badwrite },
    { "__sv_sva_new", sv_sva_new },
    { "__sv_sva_node", sv_sva_node },

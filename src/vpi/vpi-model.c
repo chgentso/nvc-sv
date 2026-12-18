@@ -290,6 +290,7 @@ struct _c_regArray {
    vlog_node_t     key;      // Index type of an associative array
    uint32_t        esize;    // Bytes in memory of an element (or record)
    uint32_t        valoff;   // Offset of the value in an associative record
+   uint32_t        metaoff;  // Offset of AVL meta[4] (0 when flat sorted)
    int64_t         count64;  // Full 64-bit element count (STORE_SPARSE)
    int64_t         left64;   // Full 64-bit left bound (STORE_SPARSE)
    int64_t         right64;  // Full 64-bit right bound (STORE_SPARSE)
@@ -3349,8 +3350,22 @@ static c_abstractDecl *build_dyn_array(c_abstractDecl *base, vlog_node_t where,
       if (ksize == 0 || arr->esize == 0)
          arr->esize = 0;   // The layout of the pairs is not known
       else {
+         const bool tree = arr->key == NULL
+            || (vlog_kind(arr->key) == V_DATA_TYPE
+                && vlog_subkind(arr->key) == DT_STRING)
+            || (vlog_kind(arr->key) == V_CLASS_DECL)
+            || ((vlog_kind(arr->key) != V_STRUCT_DECL
+                 || (vlog_flags(arr->key) & VLOG_F_PACKED))
+                && vlog_size(arr->key) <= 64);
          arr->valoff = ALIGN_UP(ksize, 8);
-         arr->esize  = ALIGN_UP(arr->valoff + arr->esize, 8);
+         if (tree) {
+            arr->metaoff = ALIGN_UP(arr->valoff + arr->esize, 4);
+            arr->esize   = ALIGN_UP(arr->metaoff + 16, 8);
+         }
+         else {
+            arr->metaoff = 0;
+            arr->esize   = ALIGN_UP(arr->valoff + arr->esize, 8);
+         }
       }
    }
 
@@ -3702,6 +3717,61 @@ static const char *vpi_key_text(c_regArray *arr, const uint8_t *key,
    }
 }
 
+static inline int32_t *vpi_assoc_meta(const uint8_t *data,
+                                      const c_regArray *arr, int32_t slot)
+{
+   return (int32_t *)(data + (size_t)slot * arr->esize + arr->metaoff);
+}
+
+static int32_t vpi_assoc_first_slot(const uint8_t *data, const c_regArray *arr)
+{
+   if (data == NULL || arr->metaoff == 0)
+      return 0;
+   int32_t cur = vpi_assoc_meta(data, arr, 0)[0];
+   while (cur != 0) {
+      int32_t l = vpi_assoc_meta(data, arr, cur)[0];
+      if (l == 0) break;
+      cur = l;
+   }
+   return cur;
+}
+
+static int32_t vpi_assoc_next_slot(const uint8_t *data, const c_regArray *arr,
+                                   int32_t cur)
+{
+   if (cur == 0) return 0;
+   int32_t r = vpi_assoc_meta(data, arr, cur)[1];
+   if (r != 0) {
+      cur = r;
+      while (vpi_assoc_meta(data, arr, cur)[0] != 0)
+         cur = vpi_assoc_meta(data, arr, cur)[0];
+      return cur;
+   }
+   int32_t p = vpi_assoc_meta(data, arr, cur)[2];
+   while (p != 0 && cur == vpi_assoc_meta(data, arr, p)[1]) {
+      cur = p;
+      p = vpi_assoc_meta(data, arr, p)[2];
+   }
+   return p;
+}
+
+static int32_t vpi_assoc_build_bal(uint8_t *data, const c_regArray *arr,
+                                   int32_t lo, int32_t hi, int32_t parent)
+{
+   if (lo > hi) return 0;
+   const int32_t mid = lo + (hi - lo) / 2;
+   int32_t *m = vpi_assoc_meta(data, arr, mid);
+   const int32_t l = vpi_assoc_build_bal(data, arr, lo, mid - 1, mid);
+   const int32_t r = vpi_assoc_build_bal(data, arr, mid + 1, hi, mid);
+   const int32_t hl = l ? vpi_assoc_meta(data, arr, l)[3] : 0;
+   const int32_t hr = r ? vpi_assoc_meta(data, arr, r)[3] : 0;
+   m[0] = l;
+   m[1] = r;
+   m[2] = parent;
+   m[3] = 1 + (hl > hr ? hl : hr);
+   return mid;
+}
+
 static c_abstractDecl *vpi_dyn_element(c_regArray *arr, int64_t pos,
                                        const uint8_t *data)
 {
@@ -3760,8 +3830,10 @@ static void vpi_dyn_elements(c_regArray *arr, vpiObjectList *list)
       return;
 
    const int64_t count = ffi_array_length(u->dims[0].length);
-   for (int64_t i = 0; i < count; i++) {
-      c_abstractDecl *e = vpi_dyn_element(arr, i, u->ptr);
+   const bool tree = arr->dyn == vpiAssocArray && arr->metaoff != 0;
+   for (int64_t i = 0, slot = tree ? vpi_assoc_first_slot(u->ptr, arr) : 0;
+        i < count; i++, slot = tree ? vpi_assoc_next_slot(u->ptr, arr, slot) : i) {
+      c_abstractDecl *e = vpi_dyn_element(arr, slot, u->ptr);
       if (e != NULL)
          vpi_list_push(list, &(e->object));
    }
@@ -3787,11 +3859,12 @@ static c_vpiObject *vpi_dyn_select(c_regArray *arr, int64_t index)
    if (arr->esize == 0 || vpi_assoc_key_kind(arr) != KEY_INT)
       return NULL;
 
-   for (int64_t i = 0; i < count; i++) {
+   for (int64_t i = 0, slot = arr->metaoff ? vpi_assoc_first_slot(u->ptr, arr) : 0;
+        i < count; i++, slot = arr->metaoff ? vpi_assoc_next_slot(u->ptr, arr, slot) : i) {
       int64_t ival;
-      vpi_key_text(arr, (const uint8_t *)u->ptr + i * arr->esize, &ival);
+      vpi_key_text(arr, (const uint8_t *)u->ptr + slot * arr->esize, &ival);
       if (ival == index) {
-         c_abstractDecl *e = vpi_dyn_element(arr, i, u->ptr);
+         c_abstractDecl *e = vpi_dyn_element(arr, slot, u->ptr);
          return e != NULL ? &(e->object) : NULL;
       }
    }
@@ -10589,6 +10662,74 @@ static void vpi_assoc_bulk_close(vpi_mem_bulk_t *b)
       u->ptr != NULL ? ffi_array_length(u->dims[0].length) : 0;
    const uint8_t *old = u->ptr;
    const size_t esize = arr->esize;
+
+   if (arr->metaoff != 0) {
+      // Collect existing entries in sorted key order via the AVL tree
+      int32_t *slots = count > 0 ? xmalloc_array(count, sizeof(int32_t)) : NULL;
+      int32_t cur = count > 0 ? vpi_assoc_first_slot(old, arr) : 0;
+      for (int64_t i = 0; i < count; i++) {
+         slots[i] = cur;
+         cur = vpi_assoc_next_slot(old, arr, cur);
+      }
+
+      int64_t nnew = 0;
+      for (int64_t i = 0, j = 0; i < count || j < nuniq; nnew++) {
+         if (j == nuniq)
+            i++;
+         else if (i == count)
+            j++;
+         else {
+            const int64_t k = *(const int64_t *)(old + slots[i] * esize);
+            if (k < b->loads[j].key)
+               i++;
+            else if (k > b->loads[j].key)
+               j++;
+            else
+               i++, j++;
+         }
+      }
+
+      const int64_t cap = MAX(nnew + 1, 8);
+      mspace_t *mspace = jit_get_mspace(vpi_get_jit(vpi_context()));
+      uint8_t *data = mspace_alloc(mspace, cap * esize);
+      memset(data, '\0', cap * esize);
+
+      if (has_default)
+         memcpy(data + arr->valoff, old + arr->valoff,
+                arr->metaoff - arr->valoff);
+
+      for (int64_t i = 0, j = 0, n = 1; n <= nnew; n++) {
+         uint8_t *dst = data + n * esize;
+         const int64_t k = i < count
+            ? *(const int64_t *)(old + slots[i] * esize) : 0;
+         if (j == nuniq || (i < count && k < b->loads[j].key))
+            memcpy(dst, old + slots[i++] * esize, esize);
+         else {
+            if (i < count && k == b->loads[j].key)
+               memcpy(dst, old + slots[i++] * esize, esize);
+
+            const vpi_assoc_load_t *l = &(b->loads[j++]);
+            *(int64_t *)dst = l->key;
+
+            uint64_t *cell = (uint64_t *)(dst + arr->valoff);
+            cell[0] = l->abits;
+            if (b->four)
+               cell[1] = l->bbits;
+         }
+      }
+      free(slots);
+
+      int32_t *hdr = vpi_assoc_meta(data, arr, 0);
+      hdr[0] = vpi_assoc_build_bal(data, arr, 1, (int32_t)nnew, 0);
+      hdr[1] = 0;
+      hdr[2] = (int32_t)nnew;
+      hdr[3] = (int32_t)cap;
+
+      u->ptr = data;
+      u->dims[0].left = -cap;
+      u->dims[0].length = has_default ? ~nnew : nnew;
+      return;
+   }
 
    int64_t nnew = 0;
    for (int64_t i = 0, j = 0; i < count || j < nuniq; nnew++) {
