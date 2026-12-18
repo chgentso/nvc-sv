@@ -35,7 +35,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_PORT_DECL
    (I_IDENT | I_SUBKIND | I_IDENT2 | I_REF | I_RANGES | I_TYPE | I_VALUE
-    | I_PRAGMAS),
+    | I_PRAGMAS | I_FLAGS),
 
    // V_REF
    (I_IDENT | I_REF),

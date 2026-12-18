@@ -634,6 +634,7 @@ typedef enum {
    VLOG_F_BIND_WILDCARD = VLOG_F_GLOBAL, // On a wildcard port connection from a bind directive
    VLOG_F_RESTRICT_ENUM = VLOG_F_SIGNED,
    VLOG_F_RESTRICT_STRUCT = VLOG_F_PACKED,
+   VLOG_F_VAR_PORT = VLOG_F_PURE,    // On a port declared with var or reg
    VLOG_F_RESTRICT_UNION = VLOG_F_VIRTUAL,
    VLOG_F_RESTRICT_CLASS = VLOG_F_STATIC,
    VLOG_F_RESTRICT_IFACE = VLOG_F_INTERFACE,

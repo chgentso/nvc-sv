@@ -44,10 +44,6 @@ with a small example.
   supported when ...".  The value of such a port is the effective value of the Verilog net, which includes what
   the module itself drives onto the net, and the hub converters cannot exclude that echo.  Under a VHDL top level
   it works.  Diverges from the plain pure-Verilog case only in this one topology.
-- A SystemVerilog input net port with an explicit data type (`input logic p`, `input wire logic p`, `input var logic p`)
-  connected to a VHDL `std_logic` signal at `'H'` or `'L'` shows strong drive (`St1`, `St0`) with `%v` and the
-  M1 fuzz tier reports it against the all-SystemVerilog oracle (`sv.in/h-1`, `l-0`); without a data type
-  (`input wire q`, `input p`) the weak drive is kept (`We1`), as in pure SystemVerilog.  0.26.0 showed `Hi1`.
 - Variable output port connected to a net (IEEE 1800-2017 23.3.3: a continuous driver of the net): the port is
   aliased to the net unless the parent also drives that net (including via a sibling assign, gate, or
   instance/inout connection).  When the other driver is a continuous assignment through a hierarchical name from
@@ -206,13 +202,6 @@ See GATE-LEVEL.md.
   unpacked array of vectors or reals is only read and put through its elements, only the propagating put modes
   (deposit, force, release) are supported, and a cocotb write to a Verilog string cannot be longer than the
   string was when the handle was made (cocotb sees a VHDL `string`, which has a fixed length).
-- Known bugs found by the mixed-language fuzz tier M1 (`test/fuzz`, not fixed yet): a Verilog `x` read from VHDL
-  is `'U'` instead of `'X'` (weak `x`: `'U'` instead of `'W'`); a weak value (`'H'`/`'L'`, a pull) crossing a vector
-  port of a Verilog module, an `out` port of a VHDL entity or an `in` port of a VHDL entity below a Verilog module
-  arrives strong; a module that drives bits of an `inout` vector port from other bits of the same port never leaves
-  the time step (delta-cycle limit) when a VHDL entity above it passes the vector through an `inout` port.
-  In pure Verilog, a vector port bit seen from inside a module loses the weak strength of its net (`%v` shows
-  `St1` where the parent sees `We1`).
 - Through VPI with a Verilog top level, a VHDL entity instantiated by a Verilog module is not a VPI object: VPI
   does not list it as a module and its ports and signals are not found, although Verilog objects below it are
   found by full name.

@@ -48512,7 +48512,14 @@ static void vlog_lower_net_signal(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    assert(wrap != NULL);
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(v));
-   const int total_size = vlog_decl_total_size(v, ti);
+   int total_size;
+   if (sv_elaborating && vlog_sparse_plan_current() == NULL
+       && opt_get_size(OPT_SPARSE_THRESHOLD) > 0
+       && vlog_is_fixed_unpacked(v)
+       && vlog_sat_mul_u64((uint64_t)ti->size, vlog_size64(v)) > INT32_MAX)
+      total_size = 1;
+   else
+      total_size = vlog_decl_total_size(v, ti);
 
    // An undriven trireg holds x with medium charge strength (6.6.4)
    const bool trireg =

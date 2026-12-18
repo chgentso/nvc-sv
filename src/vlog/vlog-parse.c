@@ -3305,12 +3305,15 @@ static vlog_node_t p_data_type_or_implicit(void)
    }
 }
 
-static void p_net_port_type(vlog_net_kind_t *kind, vlog_node_t *dt)
+static void p_net_port_type(vlog_net_kind_t *kind, vlog_node_t *dt,
+                            bool *is_var)
 {
    // [ net_type ] data_type_or_implicit | net_type_identifier
    //   | interconnect implicit_data_type
 
    BEGIN("net port type");
+
+   *is_var = false;
 
    vlog_node_t nettype = nettype_lookup();
    if (nettype != NULL && peek_nth(2) == tID) {
@@ -3329,6 +3332,7 @@ static void p_net_port_type(vlog_net_kind_t *kind, vlog_node_t *dt)
 
    if (optional(tVAR)) {
       // var_data_type: a variable port
+      *is_var = true;
       *kind = V_NET_WIRE;
       *dt = p_data_type_or_implicit();
       if (vlog_kind(*dt) == V_DATA_TYPE && vlog_subkind(*dt) == DT_IMPLICIT)
@@ -3385,7 +3389,7 @@ static void bind_port_net_type(vlog_node_t mod, vlog_node_t port,
 
 static void p_list_of_port_identifiers(vlog_node_t mod, v_port_kind_t kind,
                                        vlog_net_kind_t net_kind,
-                                       vlog_node_t datatype)
+                                       vlog_node_t datatype, bool is_var)
 {
    // port_identifier { unpacked_dimension }
    //    { , port_identifier { unpacked_dimension } }
@@ -3402,6 +3406,8 @@ static void p_list_of_port_identifiers(vlog_node_t mod, v_port_kind_t kind,
       vlog_set_ident2(v, ext);
       vlog_set_type(v, datatype);
       vlog_set_loc(v, &state.last_loc);
+      if (is_var)
+         vlog_set_flags(v, VLOG_F_VAR_PORT);
 
       while (peek() == tLSQUARE)
          vlog_add_range(v, p_unpacked_dimension());
@@ -3434,6 +3440,7 @@ static void p_list_of_variable_port_identifiers(vlog_node_t mod,
       vlog_set_ident2(v, ext);
       vlog_set_type(v, datatype);
       vlog_set_loc(v, &state.last_loc);
+      vlog_set_flags(v, VLOG_F_VAR_PORT);
 
       while (peek() == tLSQUARE)
          vlog_add_range(v, p_unpacked_dimension());
@@ -3458,9 +3465,10 @@ static void p_inout_declaration(vlog_node_t mod)
 
    vlog_node_t dt;
    vlog_net_kind_t kind;
-   p_net_port_type(&kind, &dt);
+   bool is_var;
+   p_net_port_type(&kind, &dt, &is_var);
 
-   p_list_of_port_identifiers(mod, V_PORT_INOUT, kind, dt);
+   p_list_of_port_identifiers(mod, V_PORT_INOUT, kind, dt, is_var);
 }
 
 static void p_input_declaration(vlog_node_t mod)
@@ -3474,14 +3482,15 @@ static void p_input_declaration(vlog_node_t mod)
 
    vlog_node_t dt;
    vlog_net_kind_t kind;
+   bool is_var;
    switch (peek()) {
    case tREG:
       dt = p_variable_port_type();
       p_list_of_variable_port_identifiers(mod, V_PORT_INPUT, dt);
       break;
    default:
-      p_net_port_type(&kind, &dt);
-      p_list_of_port_identifiers(mod, V_PORT_INPUT, kind, dt);
+      p_net_port_type(&kind, &dt, &is_var);
+      p_list_of_port_identifiers(mod, V_PORT_INPUT, kind, dt, is_var);
       break;
    }
 }
@@ -3506,8 +3515,9 @@ static void p_output_declaration(vlog_node_t mod)
       {
          vlog_node_t dt;
          vlog_net_kind_t kind;
-         p_net_port_type(&kind, &dt);
-         p_list_of_port_identifiers(mod, V_PORT_OUTPUT, kind, dt);
+         bool is_var;
+         p_net_port_type(&kind, &dt, &is_var);
+         p_list_of_port_identifiers(mod, V_PORT_OUTPUT, kind, dt, is_var);
       }
       break;
    }
@@ -3532,7 +3542,7 @@ static void p_port_declaration(vlog_node_t mod)
 }
 
 static void p_net_port_header(v_port_kind_t *dir, vlog_net_kind_t *net_kind,
-                              vlog_node_t *dt)
+                              vlog_node_t *dt, bool *is_var)
 {
    // [ port_direction ] net_port_type
 
@@ -3547,7 +3557,7 @@ static void p_net_port_header(v_port_kind_t *dir, vlog_net_kind_t *net_kind,
    else if (optional(tREF))
       *dir = V_PORT_REF;
 
-   p_net_port_type(net_kind, dt);
+   p_net_port_type(net_kind, dt, is_var);
 }
 
 static void p_part_select_range(vlog_node_t ps)
@@ -30213,7 +30223,8 @@ static void p_interface_port_declaration(vlog_node_t mod, ident_t iface)
 
 static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
                                     vlog_net_kind_t *net_kind,
-                                    vlog_node_t *dt, ident_t *iface)
+                                    vlog_node_t *dt, bool *is_var,
+                                    ident_t *iface)
 {
    // [ net_port_header | interface_port_header ] port_identifier
    //     { unpacked_dimension } [ = constant_expression ]
@@ -30245,10 +30256,11 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    if (peek() != tID || peek_nth(2) == tID || peek_nth(2) == tSCOPE
        || (peek_nth(2) == tLSQUARE && is_type_name(peek_reference())
            && dims_precede_name()))
-      p_net_port_header(kind, net_kind, dt);
+      p_net_port_header(kind, net_kind, dt, is_var);
    else if (*dt == NULL) {
       *dt = implicit_type();
       *net_kind = V_NET_WIRE;
+      *is_var = false;
    }
 
    ident_t id, ext;
@@ -30260,6 +30272,8 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    vlog_set_ident2(v, ext);
    vlog_set_type(v, *dt);
    vlog_set_loc(v, &state.last_loc);
+   if (*is_var)
+      vlog_set_flags(v, VLOG_F_VAR_PORT);
 
    // An unpacked array of elements which are not held in signals is a
    // dynamic array with a fixed size like a variable of that type
@@ -30306,6 +30320,7 @@ static void p_list_of_port_declarations(vlog_node_t mod)
       v_port_kind_t kind = V_PORT_INPUT;
       vlog_net_kind_t net_kind = V_NET_WIRE;
       vlog_node_t dt = NULL;
+      bool is_var = false;
       ident_t iface = NULL;
       bool first_port = true;
       pending_attrs.count = 0;
@@ -30317,7 +30332,7 @@ static void p_list_of_port_declarations(vlog_node_t mod)
                                 tWOR))
             kind = V_PORT_INOUT;   // Direction omitted on the first port
          first_port = false;
-         p_ansi_port_declaration(mod, &kind, &net_kind, &dt, &iface);
+         p_ansi_port_declaration(mod, &kind, &net_kind, &dt, &is_var, &iface);
 
          if (pending_attrs.count > 0) {
             const int ndecls = vlog_decls(mod);
