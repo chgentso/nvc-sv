@@ -70,6 +70,8 @@ lib_libnvc_a_SOURCES = \
 	src/printf.c \
 	src/sha256.h \
 	src/sha256.c \
+	src/protect.h \
+	src/protect.c \
 	src/reheat.c \
 	src/parse.h
 
@@ -86,6 +88,7 @@ bin_nvc_sv_LDADD = \
 	$(libffi_LIBS) \
 	$(capstone_LIBS) \
 	$(libzstd_LIBS) \
+	$(MBEDTLS_LIBS) \
 	$(jansson_LIBS) \
 	$(LLVM_LIBS) \
 	$(TCL_LIBS)

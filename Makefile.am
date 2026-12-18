@@ -29,6 +29,7 @@ AM_CFLAGS += \
 	$(capstone_CFLAGS) \
 	$(LLVM_CFLAGS) \
 	$(libzstd_CFLAGS) \
+	$(MBEDTLS_CFLAGS) \
 	$(TCL_CFLAGS)
 
 bin_PROGRAMS =

@@ -227,6 +227,121 @@ PKG_CHECK_MODULES([libffi], [libffi >= 3.0])
 
 PKG_CHECK_MODULES([libzstd], [libzstd >= 1.4])
 
+# Optional mbedTLS 3.x (libmbedcrypto) for IEEE 1735 decryption.  Only the
+# 3.x series is accepted: 4.x removed the legacy cipher API (aes.h, des.h)
+# and 2.x is end of life.
+AC_ARG_WITH([mbedtls],
+  [AS_HELP_STRING([--with-mbedtls@<:@=DIR@:>@],
+    [Use mbedTLS 3.x libmbedcrypto for IEEE 1735 decryption, optionally
+     installed under DIR @<:@default=auto@:>@])],
+  [with_mbedtls=$withval],
+  [with_mbedtls=auto])
+
+AC_ARG_ENABLE([static-mbedtls],
+  [AS_HELP_STRING([--enable-static-mbedtls],
+    [Link libmbedcrypto.a statically instead of the shared library])],
+  [enable_static_mbedtls=$enableval],
+  [enable_static_mbedtls=no])
+
+MBEDTLS_CFLAGS=
+MBEDTLS_LIBS=
+have_mbedtls=no
+
+AS_IF([test "x$with_mbedtls" != xno], [
+  # Candidate include:lib directory pairs, an empty side means the
+  # compiler's default search path
+  nvc_mbedtls_cands=
+  case $with_mbedtls in
+    yes|auto) ;;
+    *) nvc_mbedtls_cands="$with_mbedtls/include:$with_mbedtls/lib
+                          $with_mbedtls/include:$with_mbedtls/lib64" ;;
+  esac
+  AS_IF([test -z "$nvc_mbedtls_cands"], [
+    AS_IF([test -n "$PKG_CONFIG" && $PKG_CONFIG --exists mbedcrypto], [
+      nvc_pc_inc=`$PKG_CONFIG --variable=includedir mbedcrypto`
+      nvc_pc_lib=`$PKG_CONFIG --variable=libdir mbedcrypto`
+      nvc_mbedtls_cands="$nvc_pc_inc:$nvc_pc_lib"])
+    # Side-by-side 3.x install on distributions that ship 4.x by default
+    for nvc_d in /usr/lib64/mbedtls3 /usr/lib/mbedtls3 \
+                 /usr/local/lib64/mbedtls3 /usr/local/lib/mbedtls3; do
+      nvc_mbedtls_cands="$nvc_mbedtls_cands ${nvc_d%/lib*/mbedtls3}/include/mbedtls3:$nvc_d"
+    done
+    nvc_mbedtls_cands="$nvc_mbedtls_cands :"])
+
+  nvc_mbedtls_extra=
+  case $host_os in
+    *cygwin*|msys*|mingw32*) nvc_mbedtls_extra="-lbcrypt" ;;
+  esac
+
+  AC_MSG_CHECKING([for mbedTLS 3.x libmbedcrypto])
+  for nvc_cand in $nvc_mbedtls_cands; do
+    nvc_inc=${nvc_cand%%:*}
+    nvc_lib=${nvc_cand#*:}
+    nvc_cflags=
+    AS_IF([test -n "$nvc_inc"], [
+      test -f "$nvc_inc/mbedtls/aes.h" || continue
+      nvc_cflags="-I$nvc_inc"])
+    AS_IF([test "x$enable_static_mbedtls" = xyes], [
+      AS_IF([test -n "$nvc_lib"],
+            [nvc_a="$nvc_lib/libmbedcrypto.a"],
+            [nvc_a=`$CC -print-file-name=libmbedcrypto.a`])
+      test -f "$nvc_a" || continue
+      nvc_libs="$nvc_a"
+    ], [
+      AS_IF([test -n "$nvc_lib"],
+            [test -d "$nvc_lib" || continue
+             nvc_libs="-L$nvc_lib -lmbedcrypto"],
+            [nvc_libs="-lmbedcrypto"])
+    ])
+    nvc_libs="$nvc_libs $nvc_mbedtls_extra"
+    nvc_save_CPPFLAGS=$CPPFLAGS
+    nvc_save_LIBS=$LIBS
+    CPPFLAGS="$nvc_cflags $CPPFLAGS"
+    LIBS="$nvc_libs $LIBS"
+    AC_LINK_IFELSE(
+      [AC_LANG_PROGRAM([[
+#include <mbedtls/version.h>
+#include <mbedtls/aes.h>
+#include <mbedtls/des.h>
+#include <mbedtls/pk.h>
+#if !defined MBEDTLS_VERSION_NUMBER || MBEDTLS_VERSION_NUMBER < 0x03000000 \
+  || MBEDTLS_VERSION_NUMBER >= 0x04000000
+#error mbedTLS 3.x is required
+#endif
+]], [[
+mbedtls_aes_context aes;
+mbedtls_aes_init(&aes);
+mbedtls_aes_free(&aes);
+mbedtls_pk_context pk;
+mbedtls_pk_init(&pk);
+mbedtls_pk_free(&pk);
+]])],
+      [have_mbedtls=yes
+       MBEDTLS_CFLAGS=$nvc_cflags
+       MBEDTLS_LIBS=$nvc_libs])
+    CPPFLAGS=$nvc_save_CPPFLAGS
+    LIBS=$nvc_save_LIBS
+    test x$have_mbedtls = xyes && break
+  done
+
+  AS_IF([test x$have_mbedtls = xyes],
+        [AC_MSG_RESULT([yes ($MBEDTLS_CFLAGS $MBEDTLS_LIBS)])],
+        [AC_MSG_RESULT([no])])
+
+  AS_IF([test x$have_mbedtls = xno && test "x$with_mbedtls" != xauto],
+        [AC_MSG_ERROR([mbedTLS 3.x libmbedcrypto not found (4.x is not supported)])])
+  AS_IF([test x$have_mbedtls = xno && test "x$enable_static_mbedtls" = xyes],
+        [AC_MSG_ERROR([--enable-static-mbedtls given but no mbedTLS 3.x libmbedcrypto.a found])])
+  AS_IF([test x$have_mbedtls = xno],
+        [AC_MSG_WARN([mbedTLS 3.x not found: IEEE 1735 decryption disabled])])
+])
+
+AS_IF([test x$have_mbedtls = xyes],
+      [AC_DEFINE_UNQUOTED([HAVE_MBEDTLS], [1],
+                          [Have mbedTLS 3.x for IEEE 1735 decryption])])
+AC_SUBST(MBEDTLS_CFLAGS)
+AC_SUBST(MBEDTLS_LIBS)
+
 AC_ARG_ENABLE([tcl],
   [AS_HELP_STRING([--enable-tcl], [Build TCL interface])],
   [enable_tcl=$enableval],

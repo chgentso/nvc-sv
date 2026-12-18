@@ -49,7 +49,8 @@ bin_unit_test_SOURCES = \
 	test/test_lint.c \
 	test/test_crv.c \
 	test/test_blast.c \
-	test/test_sparse.c
+	test/test_sparse.c \
+	test/test_protect.c
 
 if ARCH_X86_64
 bin_unit_test_SOURCES += test/test_native.c
@@ -67,6 +68,7 @@ bin_unit_test_LDADD = \
 	$(libffi_LIBS) \
 	$(capstone_LIBS) \
 	$(libzstd_LIBS) \
+	$(MBEDTLS_LIBS) \
 	$(jansson_LIBS) \
 	$(zlib_LIBS) \
 	$(TCL_LIBS) \
@@ -94,6 +96,7 @@ bin_lockbench_LDADD = \
 	$(libdw_LIBS) \
 	$(libffi_LIBS) \
 	$(libzstd_LIBS) \
+	$(MBEDTLS_LIBS) \
 	$(libdwarf_LIBS)
 
 bin_jitperf_SOURCES = test/jitperf.c
@@ -105,6 +108,7 @@ bin_jitperf_LDADD = \
 	$(libffi_LIBS) \
 	$(capstone_LIBS) \
 	$(libzstd_LIBS) \
+	$(MBEDTLS_LIBS) \
 	$(libdwarf_LIBS)
 
 bin_jitperf_LDFLAGS = $(LDFLAGS) $(AM_LDFLAGS) $(EXPORT_LDFLAGS)
@@ -123,6 +127,7 @@ bin_workqbench_LDADD = \
 	$(libffi_LIBS) \
 	$(check_LIBS) \
 	$(libzstd_LIBS) \
+	$(MBEDTLS_LIBS) \
 	$(libdwarf_LIBS)
 
 bin_mtstress_SOURCES = test/mtstress.c
@@ -136,6 +141,7 @@ bin_mtstress_LDADD = \
 	$(libffi_LIBS) \
 	$(check_LIBS) \
 	$(libzstd_LIBS) \
+	$(MBEDTLS_LIBS) \
 	$(libdwarf_LIBS)
 
 vpi_dump_vpi_SOURCES = test/vpi-dump.c

@@ -36,6 +36,7 @@
 #include "option.h"
 #include "phase.h"
 #include "printf.h"
+#include "protect.h"
 #include "rt/assert.h"
 #include "rt/defs.h"
 #include "rt/model.h"
@@ -4118,6 +4119,7 @@ int main(int argc, char **argv)
    check_cpu_features();
 
    atexit(fbuf_cleanup);
+   atexit(protect_cleanup);
 
    static struct option long_options[] = {
       { "help",          no_argument,       0, 'h' },
