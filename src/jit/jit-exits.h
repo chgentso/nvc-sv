@@ -143,6 +143,10 @@ void x_sv_event_wait(void *event);
 void x_sv_queue_wait(void *event);
 void x_sv_mailbox_wait(void *event, int64_t *count);
 void x_sv_mailbox_resumed(void);
+void x_sv_sem_wait(void *event, int64_t *serving, int64_t *wanted,
+                   int64_t ticket);
+void x_sv_sem_resumed(void);
+void x_sv_sem_served(int64_t *serving);
 int64_t x_sv_program_begin(void);
 int64_t x_sv_reactive_yield(void);
 int64_t x_sv_sva_yield(void);

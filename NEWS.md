@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a process killed while it waits in `get` of a semaphore (by `disable fork` or `kill()`) gives up its place in the queue of waiting requests: the requests behind it are served when keys are put back, and `try_get` succeeds again once no request waits.  The requests behind it waited for ever, also when the killed process had already been woken by a `put` but had not yet run.
 - SystemVerilog: large fixed-size unpacked arrays of integral elements (up to 64 bits per element) can now use sparse page-table storage (`--sparse-threshold=BITS` / `NVC_SPARSE_THRESHOLD`, default 64 Mbit; `0` disables) instead of dense signals, allocating 1024-element pages on first write so multi-gigabit testbench memories run in a few megabytes, including `$readmemh`/`$readmemb`, `$writememh`/`$writememb`, VPI by-index / lazy-iterator access, and UVM HDL backdoor (`uvm_hdl_check_path`/`uvm_hdl_read`/`uvm_hdl_deposit`); `--wave` skips sparse arrays with a warning and `--stats` reports `sparse:<arrays>/<pages>p/<MB>`.
 
 ## nvc-sv 0.28.0 - 2026-12-18

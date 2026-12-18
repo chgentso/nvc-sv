@@ -7,9 +7,9 @@ with a small example.
 ## SystemVerilog
 
 - Sparse unpacked arrays (`--sparse-threshold` / `NVC_SPARSE_THRESHOLD`) currently support one-dimensional fixed-size unpacked arrays of integral elements up to 64 bits accessed from procedural code, `$readmem*`/`$writemem*`, VPI by-index/lazy-iterator access, and UVM HDL backdoor check/read/deposit; other uses (hierarchical element access from another module, continuous assignments, `@(mem[i])`, multi-dimensional/wide/real elements, whole-array operations) fall back to dense storage below 2^31 bits or stop with a "sorry" above it. Sparse arrays are not dumped to waveforms (`--wave` prints a warning), and VPI `cbValueChange` callbacks and force/release (`vpiForceFlag`/`vpiReleaseFlag`, `uvm_hdl_force`/`uvm_hdl_release`) on sparse arrays return a "sorry" error.
-- A process killed (`disable fork`, `kill()`) while it waits in `get` of a semaphore keeps its place in the queue of
-  waiting requests, so later requests of that semaphore wait for ever even when keys are put back.  A killed `get` of a
-  mailbox gives its place back.
+- `disable` of a named block from another process does not stop a process that waits inside the block in `get` of a
+  semaphore or a mailbox: the wait goes on and the rest of the block runs when it returns (IEEE 1800-2017 9.6.2).  A
+  process killed there (`disable fork`, `kill()`) does give its place in the queue back.
 - The conditional operator with an x or z condition on unpacked unions, or on unpacked structures with a member of a
   class, dynamic array, queue or associative array type, chooses the second operand instead of giving the default
   value when they differ (IEEE 1800-2017 11.4.11).

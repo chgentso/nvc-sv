@@ -13433,6 +13433,10 @@ struct _sv_task {
    unsigned         handle;        // Identifier given out by process::self
    void            *wait_event;    // Event or queue it is blocked on
    int64_t         *wait_count;    // Blocked getters of a mailbox it is in
+   int64_t         *sem_serving;   // Semaphore queue it holds a ticket in
+   int64_t         *sem_wanted;    // Keys wanted by the oldest request
+   void            *sem_event;     // Event of that semaphore
+   int64_t          sem_ticket;    // Its place in the queue
    bool             killed;
    int64_t          disabled;      // Label of block disabled by a child
    uint32_t         runs;          // Times resumed since it was created
@@ -13765,6 +13769,111 @@ void x_sv_mailbox_resumed(void)
    rt_proc_t *proc = get_active_proc();
    if (proc != NULL && proc->task != NULL)
       proc->task->wait_count = NULL;
+}
+
+typedef struct {
+   int64_t  *tickets;
+   unsigned  count;
+   unsigned  max;
+} sv_sem_skip_t;
+
+static hash_t *sv_sem_skips = NULL;   // Tickets given up, by semaphore
+
+static void sv_sem_skip_free(void)
+{
+   if (sv_sem_skips == NULL)
+      return;
+
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN;
+        hash_iter(sv_sem_skips, &it, &key, &value); ) {
+      sv_sem_skip_t *s = value;
+      if (s != NULL) {
+         free(s->tickets);
+         free(s);
+      }
+   }
+
+   hash_free(sv_sem_skips);
+   sv_sem_skips = NULL;
+}
+
+void x_sv_sem_served(int64_t *serving)
+{
+   // The oldest blocked request of a semaphore has its keys or was
+   // stopped: the next one which still waits is served, passing over the
+   // tickets of requests that were stopped while they waited
+
+   (*serving)++;
+
+   sv_sem_skip_t *s =
+      sv_sem_skips != NULL ? hash_get(sv_sem_skips, serving) : NULL;
+   if (s == NULL)
+      return;
+
+   for (unsigned i = 0; i < s->count; ) {
+      if (s->tickets[i] == *serving) {
+         s->tickets[i] = s->tickets[--s->count];
+         (*serving)++;
+         i = 0;
+      }
+      else
+         i++;
+   }
+
+   if (s->count == 0) {
+      free(s->tickets);
+      free(s);
+      hash_delete(sv_sem_skips, serving);
+   }
+}
+
+static void sv_sem_forget(sv_task_t *t)
+{
+   // A process stopped while it waited in get of a semaphore gives up its
+   // place in the queue so the requests behind it are served
+
+   int64_t *serving = t->sem_serving;
+   t->sem_serving = NULL;
+
+   if (*serving == t->sem_ticket) {
+      *(t->sem_wanted) = 0;
+      x_sv_sem_served(serving);
+      x_sv_event_trigger(t->sem_event);   // The next one may proceed
+   }
+   else {
+      if (sv_sem_skips == NULL)
+         sv_sem_skips = hash_new(16);
+
+      sv_sem_skip_t *s = hash_get(sv_sem_skips, serving);
+      if (s == NULL) {
+         s = xcalloc(sizeof(sv_sem_skip_t));
+         hash_put(sv_sem_skips, serving, s);
+      }
+
+      if (s->count == s->max) {
+         s->max = MAX(4, s->max * 2);
+         s->tickets = xrealloc_array(s->tickets, s->max, sizeof(int64_t));
+      }
+
+      s->tickets[s->count++] = t->sem_ticket;
+   }
+}
+
+void x_sv_sem_wait(void *event, int64_t *serving, int64_t *wanted,
+                   int64_t ticket)
+{
+   // A get of a semaphore waits for its turn with a ticket: if the
+   // process is stopped before it gets its keys the ticket is given up
+
+   x_sv_queue_wait(event);
+
+   sv_task_t *t = sv_task_for(get_active_proc());
+   t->sem_serving = serving;
+   t->sem_wanted = wanted;
+   t->sem_event = event;
+   t->sem_ticket = ticket;
 }
 
 static int sv_programs = 0;   // Program initial blocks that have started
@@ -16058,6 +16167,8 @@ static void sv_mforce_free(rt_model_t *m)
 
 static void sv_poll_free(void)
 {
+   sv_sem_skip_free();
+
    for (sv_nba_t *it = sv_nba_pending, *tmp; it != NULL; it = tmp) {
       tmp = it->next;
       free(it);
@@ -16244,6 +16355,9 @@ static void sv_task_kill(rt_model_t *m, sv_task_t *t)
       (*t->wait_count)--;   // No longer waiting for a message
       t->wait_count = NULL;
    }
+
+   if (t->sem_serving != NULL)
+      sv_sem_forget(t);
 
    while (t->nregs > 0) {
       const unsigned before = t->nregs;
@@ -16610,6 +16724,24 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
       sv_task_interrupt(m, parent);
 
    return 1;
+}
+
+void x_sv_sem_resumed(void)
+{
+   // A get of a semaphore runs again after it waited: it gives up its
+   // ticket if a block around it was disabled and it now unwinds
+
+   rt_proc_t *proc = get_active_proc();
+   if (proc == NULL || proc->task == NULL)
+      return;
+
+   sv_task_t *t = proc->task;
+   if (t->sem_serving == NULL)
+      return;
+   else if (t->disabled != 0 && sv_task_in_block(t, t->disabled))
+      sv_sem_forget(t);
+   else
+      t->sem_serving = NULL;
 }
 
 int64_t x_sv_fork_disabled(void)

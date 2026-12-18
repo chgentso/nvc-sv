@@ -1,0 +1,9 @@
+2: getter 1 got 1
+6: getter 0 got 1
+7: getter 2 got 1
+12: getter 3 got 1
+13: try_get 1
+16: try_get 1
+18: getter 1 got 1
+21: getter 1 got 2
+22: try_get 1

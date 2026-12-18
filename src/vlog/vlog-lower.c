@@ -15164,6 +15164,34 @@ static void vlog_lower_mailbox_wait(vlog_gen_t *g, mir_value_t event,
    mir_build_consume(g->mu, res2);
 }
 
+static void vlog_lower_sem_wait(vlog_gen_t *g, mir_value_t event,
+                                mir_value_t serving, mir_value_t wanted,
+                                mir_value_t ticket)
+{
+   // As vlog_lower_queue_wait for a get of a semaphore which holds a
+   // ticket for its place in the queue: the runtime gives the ticket up
+   // if the process is killed or unwinds before it gets its keys
+
+   mir_value_t args[] = { event, serving, wanted, ticket };
+   mir_value_t res = mir_build_fcall(g->mu, ident_new("__sv_sem_wait"),
+                                     mir_offset_type(g->mu), MIR_NULL_STAMP,
+                                     args, ARRAY_LEN(args));
+   mir_build_consume(g->mu, res);
+
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   vlog_wait_mark(g);
+   mir_build_wait(g->mu, wait_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+
+   mir_value_t res2 = mir_build_fcall(g->mu, ident_new("__sv_sem_resumed"),
+                                      mir_offset_type(g->mu), MIR_NULL_STAMP,
+                                      NULL, 0);
+   mir_build_consume(g->mu, res2);
+
+   vlog_wait_resume(g);
+}
+
 static void vlog_lower_event_trigger(vlog_gen_t *g, mir_value_t event)
 {
    mir_value_t args[] = { event };
@@ -23919,8 +23947,9 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
          mir_build_cond(g->mu, ready, take_bb, wait_bb);
 
          mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
-         vlog_lower_queue_wait(g, mir_build_load(
-                                  g->mu, mir_build_record_ref(g->mu, rec, 1)));
+         vlog_lower_sem_wait(g, mir_build_load(
+                                g->mu, mir_build_record_ref(g->mu, rec, 1)),
+                             serving, wanted, mir_build_load(g->mu, mine));
          mir_build_jump(g->mu, test_bb);
 
          mir_set_cursor(g->mu, take_bb, MIR_APPEND);
@@ -23930,13 +23959,13 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
                          mir_build_sub(g->mu, t_cell,
                                        mir_build_load(g->mu, keys3),
                                        mir_build_load(g->mu, count)));
-         mir_value_t serving3 = mir_build_record_ref(g->mu, rec3, 4);
-         mir_build_store(g->mu, serving3,
-                         mir_build_add(g->mu, t_cell,
-                                       mir_build_load(g->mu, serving3),
-                                       mir_const(g->mu, t_cell, 1)));
          mir_build_store(g->mu, mir_build_record_ref(g->mu, rec3, 5),
                          mir_const(g->mu, t_cell, 0));
+         mir_value_t served_args[] = { mir_build_record_ref(g->mu, rec3, 4) };
+         mir_build_consume(
+            g->mu, mir_build_fcall(g->mu, ident_new("__sv_sem_served"),
+                                   mir_offset_type(g->mu), MIR_NULL_STAMP,
+                                   served_args, 1));
          vlog_lower_event_trigger(g, mir_build_load(
                                      g->mu, mir_build_record_ref(g->mu, rec3, 1)));
          mir_build_jump(g->mu, done_bb);

@@ -5198,6 +5198,28 @@ static void sv_mailbox_resumed(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_sem_wait(jit_func_t *func, jit_anchor_t *caller,
+                        jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_sem_wait(args[0].pointer, args[1].pointer, args[2].pointer,
+                 args[3].integer);
+   args[0].integer = 0;
+}
+
+static void sv_sem_resumed(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_sem_resumed();
+   args[0].integer = 0;
+}
+
+static void sv_sem_served(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_sem_served(args[0].pointer);
+   args[0].integer = 0;
+}
+
 static void sv_program_begin(jit_func_t *func, jit_anchor_t *caller,
                              jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7207,6 +7229,9 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_queue_wait", sv_queue_wait },
    { "__sv_mailbox_wait", sv_mailbox_wait },
    { "__sv_mailbox_resumed", sv_mailbox_resumed },
+   { "__sv_sem_wait", sv_sem_wait },
+   { "__sv_sem_resumed", sv_sem_resumed },
+   { "__sv_sem_served", sv_sem_served },
    { "__sv_program_begin", sv_program_begin },
    { "__sv_reactive_yield", sv_reactive_yield },
    { "__sv_sva_yield", sv_sva_yield },
