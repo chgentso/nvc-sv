@@ -4249,3 +4249,5 @@ vlog_patcopy1 shell
 vlog_condfmt1 shell
 vlog_island_portinit1 shell
 svportarrhier1  verilog,gold
+inertial2       normal,2008
+vlog_pathpulse1 verilog

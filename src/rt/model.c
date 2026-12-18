@@ -3236,16 +3236,23 @@ static inline uint8_t *value_ptr(rt_nexus_t *n, rt_value_t *v)
       return v->ext;
 }
 
+static inline void copy_value_small(rt_value_t *v, const void *p, size_t size)
+{
+   v->qword = 0;
+   switch (size) {
+   case 1: v->bytes[0] = *(const uint8_t *)p; break;
+   case 2: memcpy(v->bytes, p, 2); break;
+   case 4: memcpy(v->bytes, p, 4); break;
+   case 8: memcpy(v->bytes, p, 8); break;
+   default: memcpy(v->bytes, p, size); break;
+   }
+}
+
 static void copy_value_ptr(rt_nexus_t *n, rt_value_t *v, const void *p)
 {
    const size_t valuesz = n->width * n->size;
-   if (valuesz <= sizeof(rt_value_t)) {
-#if ASAN_ENABLED
-      memcpy(v->bytes, p, valuesz);
-#else
-      v->qword = unaligned_load(p, uint64_t);
-#endif
-   }
+   if (valuesz <= sizeof(rt_value_t))
+      copy_value_small(v, p, valuesz);
    else
       memcpy(v->ext, p, valuesz);
 }
@@ -3568,26 +3575,26 @@ static void split_value(rt_nexus_t *nexus, rt_value_t *v_new,
       v_new->ext = (char *)v_old->ext + split;
    }
    else if (newsz > sizeof(rt_value_t)) {
-      // Wasting up to eight bytes at the start of the the old waveform
+      // Wasting up to eight bytes at the start of the old waveform
       char *ext = v_old->ext;
-      v_old->qword = *(uint64_t *)ext;
+      copy_value_small(v_old, ext, split);
       v_new->ext = ext + split;
    }
    else if (split > sizeof(rt_value_t)) {
-      // Wasting up to eight bytes at the end of the the old waveform
-      memcpy(v_new->bytes, v_old->ext + split, newsz);
+      // Wasting up to eight bytes at the end of the old waveform
+      copy_value_small(v_new, (const char *)v_old->ext + split, newsz);
    }
    else if (oldsz > sizeof(rt_value_t)) {
       // The memory backing this waveform is lost now but this can only
       // happen a bounded number of times as nexuses only ever shrink
       char *ext = v_old->ext;
-      memcpy(v_new->bytes, ext + split, newsz);
-      v_old->qword = *(uint64_t *)ext;
+      copy_value_small(v_new, ext + split, newsz);
+      copy_value_small(v_old, ext, split);
    }
    else {
-      // This trick with shifting probably only works on little-endian
-      // systems
-      v_new->qword = v_old->qword >> (split * 8);
+      rt_value_t tmp = *v_old;
+      copy_value_small(v_new, tmp.bytes + split, newsz);
+      copy_value_small(v_old, tmp.bytes, split);
    }
 }
 
