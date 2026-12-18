@@ -13613,6 +13613,45 @@ static vlog_node_t elab_hier_ref_member(vlog_node_t base, ident_t id,
             f = vlog_decl(type, i);
       }
    }
+   else if (type != NULL && vlog_kind(type) == V_DATA_TYPE
+            && vlog_subkind(type) == DT_VIRTUAL) {
+      vlog_node_t iface = vlog_virtual_iface(type);
+      if (iface != NULL) {
+         ident_t alt = strchr(istr(id), '$') == NULL
+            ? ident_sprintf("%s$ev", istr(id)) : NULL;
+         const int ndecls = vlog_decls(iface);
+         for (int i = 0; i < ndecls && f == NULL; i++) {
+            vlog_node_t d = vlog_decl(iface, i);
+            if (!vlog_has_ident(d))
+               continue;
+            if (vlog_ident(d) == id)
+               f = d;
+            else if (alt != NULL && vlog_ident(d) == alt) {
+               f = d;
+               id = alt;
+            }
+         }
+         if (f == NULL) {
+            const char *dollar = strchr(istr(id), '$');
+            if (dollar != NULL && dollar != istr(id)) {
+               ident_t mp = ident_new_n(istr(id), dollar - istr(id));
+               for (int i = 0; i < ndecls && f == NULL; i++) {
+                  vlog_node_t d = vlog_decl(iface, i);
+                  if (vlog_kind(d) == V_MODPORT && vlog_ident(d) == mp) {
+                     ident_t stripped = ident_new(dollar + 1);
+                     for (int j = 0; j < ndecls && f == NULL; j++) {
+                        vlog_node_t d2 = vlog_decl(iface, j);
+                        if (vlog_has_ident(d2) && vlog_ident(d2) == stripped)
+                           f = d2;
+                     }
+                     if (f != NULL)
+                        id = stripped;
+                  }
+               }
+            }
+         }
+      }
+   }
 
    if (f == NULL)
       return NULL;

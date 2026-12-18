@@ -6226,6 +6226,13 @@ static void sv_fork_name(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_fork_detach(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_fork_detach(args[0].pointer);
+   args[0].integer = 0;
+}
+
 static void sv_fork_disable_name(jit_func_t *func, jit_anchor_t *caller,
                                  jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7265,6 +7272,7 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_fork_disabled", sv_fork_disabled },
    { "__sv_wait_mark", sv_wait_mark },
    { "__sv_fork_name", sv_fork_name },
+   { "__sv_fork_detach", sv_fork_detach },
    { "__sv_fork_disable_name", sv_fork_disable_name },
    { "__sv_defer_disable", sv_defer_disable },
    { "__sv_process_self", sv_process_self },

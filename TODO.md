@@ -36,10 +36,6 @@ with a small example.
   - A bind to a module declared later in the file is applied once the file is read, but an implicit `.*` port
     connection of that bind does not see the target's declarations because `elab.c` only accepts declarations
     that precede the connection in the file (t_bind2).
-  - Clocking blocks: `##0` does not wait for the clocking event of the current time step, `input #0` samples in
-    the Preponed region instead of the Observed region (the sampled value is one step old), and `cb.x <= ##1 v`
-    with a clock that is a package variable, re-driving the same value after a procedural override, and the
-    effect of `disable fork` on pending drives differ from IEEE 1800 14.4, 14.11 and 9.6.3.
 - always_comb event deferral: an `@(posedge v)` or `@(negedge v)` waiter misses a pulse (0 -> 1 -> 0) that an
   always_comb/always_latch process makes within one activation, because the edge trigger is evaluated against
   the final value.  Plain `@(v)` waiters do resume (IEEE 1800-2017 9.4.2).  Pinned by test svcombposedge1.

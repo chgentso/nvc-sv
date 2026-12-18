@@ -282,6 +282,7 @@ static vlog_node_t default_disable_scope = NULL;
 static hash_t     *clocking_blocks = NULL;
 static hset_t     *clocking_names = NULL;
 static vlog_node_t default_cycle = NULL;
+static vlog_node_t default_last = NULL;
 static unsigned    monitor_count = 0;
 static bool        in_subroutine = false;
 
@@ -11368,9 +11369,11 @@ static vlog_node_t clocking_assign(vlog_node_t target, vlog_node_t value,
                                    vlog_node_t delay, bool nba,
                                    const loc_t *loc);
 
-static vlog_node_t clocking_event_of(vlog_node_t target)
+static vlog_node_t clocking_sibling_ref(vlog_node_t target, const char *suffix,
+                                        bool check_symtab)
 {
-   // The event of the clocking block which a clockvar belongs to
+   // Reference to a synthesised helper variable (<cb>$ev, <cb>$last, ...)
+   // belonging to the same clocking block as target
 
    const char *name = NULL;
    switch (vlog_kind(target)) {
@@ -11387,19 +11390,21 @@ static vlog_node_t clocking_event_of(vlog_node_t target)
    if (dollar == NULL || dollar == name)
       return NULL;
 
-   ident_t evname = ident_sprintf("%.*s$ev", (int)(dollar - name), name);
+   ident_t sname = ident_sprintf("%.*s%s", (int)(dollar - name), name, suffix);
 
    vlog_node_t ref;
    switch (vlog_kind(target)) {
    case V_REF:
+      if (check_symtab && vlog_symtab_query(symtab, sname) == NULL)
+         return NULL;
       ref = vlog_new(V_REF);
-      vlog_set_ident(ref, evname);
+      vlog_set_ident(ref, sname);
       vlog_set_loc(ref, vlog_loc(target));
       vlog_symtab_lookup(symtab, ref);
       break;
    case V_MEMBER_REF:
       ref = vlog_new(V_MEMBER_REF);
-      vlog_set_ident(ref, evname);
+      vlog_set_ident(ref, sname);
       vlog_set_value(ref, vlog_copy(vlog_value(target), vlog_always_true_cb,
                                     NULL));
       vlog_set_loc(ref, vlog_loc(target));
@@ -11407,15 +11412,26 @@ static vlog_node_t clocking_event_of(vlog_node_t target)
       break;
    default:
       // A new reference as the copy would keep the declaration of the
-      // clockvar and so refer to it instead of the event
+      // clockvar and so refer to it instead of the helper
       ref = vlog_new(V_HIER_REF);
-      vlog_set_ident(ref, evname);
+      vlog_set_ident(ref, sname);
       if (vlog_has_value(target))
          vlog_set_value(ref, vlog_copy(vlog_value(target),
                                        vlog_always_true_cb, NULL));
       vlog_set_loc(ref, vlog_loc(target));
       break;
    }
+
+   return ref;
+}
+
+static vlog_node_t clocking_event_of(vlog_node_t target)
+{
+   // The event of the clocking block which a clockvar belongs to
+
+   vlog_node_t ref = clocking_sibling_ref(target, "$ev", false);
+   if (ref == NULL)
+      return NULL;
 
    vlog_node_t ev = vlog_new(V_EVENT);
    vlog_set_subkind(ev, V_EVENT_LEVEL);
@@ -11426,6 +11442,178 @@ static vlog_node_t clocking_event_of(vlog_node_t target)
    vlog_add_param(ctrl, ev);
    vlog_set_loc(ctrl, vlog_loc(target));
    return ctrl;
+}
+
+static bool clocking_is_zero_const(vlog_node_t expr)
+{
+   if (expr == NULL)
+      return false;
+
+   if (vlog_kind(expr) == V_DELAY_CONTROL)
+      expr = vlog_value(expr);
+
+   if (vlog_kind(expr) == V_NUMBER) {
+      number_t n = vlog_number(expr);
+      return number_is_defined(n) && number_integer(n) == 0;
+   }
+
+   return false;
+}
+
+static vlog_node_t clocking_time_plus_one(const loc_t *loc);
+
+static vlog_node_t clocking_tick_ref(vlog_node_t lhs)
+{
+   // For a clocking output drive, return a reference to <cb>$<sig>$t so
+   // driving the same value again (e.g. after a procedural override) wakes
+   // the output driver process.
+
+   vlog_node_t base = lhs;
+   while (vlog_kind(base) == V_BIT_SELECT || vlog_kind(base) == V_PART_SELECT)
+      base = vlog_value(base);
+
+   ident_t id;
+   switch (vlog_kind(base)) {
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      id = vlog_ident(base);
+      break;
+   default:
+      return NULL;
+   }
+
+   const char *name = istr(id);
+   const char *dollar = strchr(name, '$');
+   if (dollar == NULL || dollar == name || strchr(dollar + 1, '$') != NULL)
+      return NULL;
+
+   const char *sig = dollar + 1;
+   if (strcmp(sig, "ev") == 0 || strcmp(sig, "last") == 0
+       || strcmp(sig, "done") == 0)
+      return NULL;
+
+   ident_t tname = ident_sprintf("%s$t", name);
+   switch (vlog_kind(base)) {
+   case V_REF:
+      {
+         if (vlog_symtab_query(symtab, tname) == NULL)
+            return NULL;
+         vlog_node_t ref = vlog_new(V_REF);
+         vlog_set_ident(ref, tname);
+         vlog_set_loc(ref, vlog_loc(base));
+         vlog_symtab_lookup(symtab, ref);
+         return ref;
+      }
+   case V_MEMBER_REF:
+      {
+         vlog_node_t ptype = vlog_get_type(vlog_value(base));
+         if (ptype != NULL && vlog_kind(ptype) == V_DATA_TYPE
+             && vlog_subkind(ptype) == DT_VIRTUAL) {
+            vlog_node_t iface = vlog_virtual_iface(ptype);
+            if (iface == NULL || !iface_declares(iface, tname))
+               return NULL;
+         }
+         else if (ptype == NULL || vlog_kind(ptype) != V_MODULE
+                  || !iface_declares(ptype, tname))
+            return NULL;
+         vlog_node_t ref = vlog_new(V_MEMBER_REF);
+         vlog_set_ident(ref, tname);
+         vlog_set_value(ref, vlog_copy(vlog_value(base), vlog_always_true_cb,
+                                       NULL));
+         vlog_set_loc(ref, vlog_loc(base));
+         vlog_symtab_lookup(symtab, ref);
+         return ref;
+      }
+   default:
+      {
+         vlog_node_t ref = vlog_new(V_HIER_REF);
+         vlog_set_ident(ref, tname);
+         if (vlog_has_value(base))
+            vlog_set_value(ref, vlog_copy(vlog_value(base),
+                                          vlog_always_true_cb, NULL));
+         vlog_set_loc(ref, vlog_loc(base));
+         return ref;
+      }
+   }
+}
+
+static vlog_node_t clocking_drive_assign(vlog_node_t lhs, vlog_node_t value,
+                                         const loc_t *loc)
+{
+   vlog_node_t nba = clocking_assign(lhs, value, NULL, true, loc);
+   vlog_node_t tick = clocking_tick_ref(lhs);
+   if (tick == NULL)
+      return nba;
+
+   vlog_node_t one = vlog_new(V_NUMBER);
+   vlog_set_number(one, number_from_int(1));
+   vlog_set_loc(one, loc);
+
+   vlog_node_t sum = vlog_new(V_BINARY);
+   vlog_set_subkind(sum, V_BINARY_PLUS);
+   vlog_set_left(sum, tick);
+   vlog_set_right(sum, one);
+   vlog_set_loc(sum, loc);
+
+   vlog_node_t tick_lhs = clocking_tick_ref(lhs);
+   vlog_node_t bump = clocking_assign(tick_lhs, sum, NULL, true, loc);
+
+   vlog_node_t blk = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(blk, loc);
+   vlog_add_stmt(blk, nba);
+   vlog_add_stmt(blk, bump);
+   return blk;
+}
+
+static vlog_node_t clocking_wait_if_not_now(vlog_node_t last_ref,
+                                            vlog_node_t ctrl, const loc_t *loc)
+{
+   vlog_node_t neq = vlog_new(V_BINARY);
+   vlog_set_subkind(neq, V_BINARY_CASE_NEQ);
+   vlog_set_left(neq, last_ref);
+   vlog_set_right(neq, clocking_time_plus_one(loc));
+   vlog_set_loc(neq, loc);
+
+   vlog_node_t wait = vlog_new(V_TIMING);
+   vlog_set_value(wait, ctrl);
+   vlog_set_loc(wait, loc);
+
+   vlog_node_t c = vlog_new(V_COND);
+   vlog_set_value(c, neq);
+   vlog_add_stmt(c, wait);
+   vlog_set_loc(c, loc);
+
+   vlog_node_t iff = vlog_new(V_IF);
+   vlog_add_cond(iff, c);
+   vlog_set_loc(iff, loc);
+   return iff;
+}
+
+static vlog_node_t clocking_drive_var_ref(vlog_node_t lhs, const char *suffix,
+                                          bool check_symtab)
+{
+   const char *name = NULL;
+   switch (vlog_kind(lhs)) {
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      name = istr(vlog_ident(lhs));
+      break;
+   default:
+      return NULL;
+   }
+
+   const char *dollar = strchr(name, '$');
+   if (dollar == NULL || dollar == name)
+      return NULL;
+
+   ident_t sname = ident_sprintf("%.*s%s", (int)(dollar - name), name, suffix);
+   if (vlog_kind(lhs) == V_REF && check_symtab
+       && vlog_symtab_query(symtab, sname) == NULL)
+      return NULL;
+
+   return clocking_sibling_ref(lhs, suffix, check_symtab);
 }
 
 static vlog_node_t p_clocking_drive(vlog_node_t lhs)
@@ -11448,6 +11636,9 @@ static vlog_node_t p_clocking_drive(vlog_node_t lhs)
    vlog_node_t rhs = p_expression_of_lhs(lhs);
 
    const loc_t *loc = CURRENT_LOC;
+
+   if (clocking_is_zero_const(count))
+      return clocking_drive_assign(lhs, rhs, loc);
 
    vlog_node_t ctrl = clocking_event_of(lhs);
    if (ctrl == NULL) {
@@ -11491,25 +11682,119 @@ static vlog_node_t p_clocking_drive(vlog_node_t lhs)
       value = clocking_ref(tmp, loc);
    }
 
+   vlog_node_t count_val = count;
+   const bool const_count = vlog_kind(count) == V_NUMBER;
+   if (!const_count) {
+      static unsigned count_ntmp = 0;
+      vlog_node_t ntmp = vlog_new(V_LOCAL_DECL);
+      vlog_set_ident(ntmp, ident_sprintf("$cdn%u", count_ntmp++));
+      vlog_set_type(ntmp, make_integer_atom_type(DT_INT));
+      vlog_set_loc(ntmp, loc);
+      vlog_add_decl(blk, ntmp);
+
+      vlog_node_t nset = vlog_new(V_BASSIGN);
+      vlog_set_target(nset, clocking_ref(ntmp, loc));
+      vlog_set_value(nset, count);
+      vlog_set_loc(nset, loc);
+      vlog_add_stmt(blk, nset);
+
+      count_val = clocking_ref(ntmp, loc);
+   }
+
    vlog_node_t wait = vlog_new(V_TIMING);
    vlog_set_value(wait, ctrl);
    vlog_set_loc(wait, loc);
 
    vlog_node_t rpt = vlog_new(V_REPEAT);
-   vlog_set_value(rpt, count);
+   vlog_set_value(rpt, vlog_kind(count_val) == V_REF
+                  ? clocking_ref(vlog_ref(count_val), loc)
+                  : vlog_copy(count_val, vlog_always_true_cb, NULL));
    vlog_add_stmt(rpt, wait);
    vlog_set_loc(rpt, loc);
 
    vlog_node_t body = vlog_new(V_SEQ_BLOCK);
    vlog_set_loc(body, loc);
+
+   // If the clocking event already occurred in Active of this time step
+   // (e.g. a package-variable clock) and has not yet triggered cb$ev in
+   // Reactive, skip that pending event so ##N counts N future cycles.
+   vlog_node_t last_ref = clocking_drive_var_ref(lhs, "$last", true);
+   vlog_node_t done_ref = clocking_drive_var_ref(lhs, "$done", true);
+   if (last_ref != NULL && done_ref != NULL) {
+      vlog_node_t eq_last = vlog_new(V_BINARY);
+      vlog_set_subkind(eq_last, V_BINARY_CASE_EQ);
+      vlog_set_left(eq_last, last_ref);
+      vlog_set_right(eq_last, clocking_time_plus_one(loc));
+      vlog_set_loc(eq_last, loc);
+
+      vlog_node_t neq_done = vlog_new(V_BINARY);
+      vlog_set_subkind(neq_done, V_BINARY_CASE_NEQ);
+      vlog_set_left(neq_done, done_ref);
+      vlog_set_right(neq_done, clocking_time_plus_one(loc));
+      vlog_set_loc(neq_done, loc);
+
+      vlog_node_t pending = vlog_new(V_BINARY);
+      vlog_set_subkind(pending, V_BINARY_LOG_AND);
+      vlog_set_left(pending, eq_last);
+      vlog_set_right(pending, neq_done);
+      vlog_set_loc(pending, loc);
+
+      vlog_node_t skip_wait = vlog_new(V_TIMING);
+      vlog_set_value(skip_wait, clocking_event_of(lhs));
+      vlog_set_loc(skip_wait, loc);
+
+      vlog_node_t sc = vlog_new(V_COND);
+      vlog_set_value(sc, pending);
+      vlog_add_stmt(sc, skip_wait);
+      vlog_set_loc(sc, loc);
+
+      vlog_node_t skip_if = vlog_new(V_IF);
+      vlog_add_cond(skip_if, sc);
+      vlog_set_loc(skip_if, loc);
+      vlog_add_stmt(body, skip_if);
+   }
+
    vlog_add_stmt(body, rpt);
-   vlog_add_stmt(body, clocking_assign(lhs, value, NULL, true, loc));
+   vlog_add_stmt(body, clocking_drive_assign(lhs, value, loc));
 
    vlog_node_t fork = vlog_new(V_FORK);
    vlog_set_subkind(fork, V_FORK_JOIN_NONE);
+   vlog_set_flags(fork, VLOG_F_DETACHED);
    vlog_set_loc(fork, loc);
    vlog_add_stmt(fork, body);
-   vlog_add_stmt(blk, fork);
+
+   if (!const_count) {
+      vlog_node_t zero = vlog_new(V_NUMBER);
+      vlog_set_number(zero, number_from_int(0));
+      vlog_set_loc(zero, loc);
+
+      vlog_node_t is_zero = vlog_new(V_BINARY);
+      vlog_set_subkind(is_zero, V_BINARY_LOG_EQ);
+      vlog_set_left(is_zero, count_val);
+      vlog_set_right(is_zero, zero);
+      vlog_set_loc(is_zero, loc);
+
+      vlog_node_t c0 = vlog_new(V_COND);
+      vlog_set_value(c0, is_zero);
+      vlog_add_stmt(c0, clocking_drive_assign(
+                       vlog_copy(lhs, vlog_always_true_cb, NULL),
+                       vlog_kind(value) == V_REF
+                       ? clocking_ref(vlog_ref(value), loc)
+                       : vlog_copy(value, vlog_always_true_cb, NULL), loc));
+      vlog_set_loc(c0, loc);
+
+      vlog_node_t cn = vlog_new(V_COND);
+      vlog_add_stmt(cn, fork);
+      vlog_set_loc(cn, loc);
+
+      vlog_node_t sel = vlog_new(V_IF);
+      vlog_add_cond(sel, c0);
+      vlog_add_cond(sel, cn);
+      vlog_set_loc(sel, loc);
+      vlog_add_stmt(blk, sel);
+   }
+   else
+      vlog_add_stmt(blk, fork);
 
    return blk;
 }
@@ -11529,18 +11814,25 @@ static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
       return drive;
    }
 
+   vlog_node_t delay = NULL;
+   if (scan(tHASH, tAT, tREPEAT))
+      delay = p_delay_or_event_control();
+
+   vlog_node_t rhs;
+   if (is_real_view(lhs))
+      rhs = real_view_call("$realtobits", p_expression());
+   else
+      rhs = p_expression_of_lhs(lhs);
+
+   const loc_t *loc = CURRENT_LOC;
+   if (delay == NULL)
+      return clocking_drive_assign(lhs, rhs, loc);
+
    vlog_node_t v = vlog_new(V_NBASSIGN);
    vlog_set_target(v, lhs);
-
-   if (scan(tHASH, tAT, tREPEAT))
-      vlog_set_delay(v, p_delay_or_event_control());
-
-   if (is_real_view(lhs))
-      vlog_set_value(v, real_view_call("$realtobits", p_expression()));
-   else
-      vlog_set_value(v, p_expression_of_lhs(lhs));
-
-   vlog_set_loc(v, CURRENT_LOC);
+   vlog_set_delay(v, delay);
+   vlog_set_value(v, rhs);
+   vlog_set_loc(v, loc);
    return v;
 }
 
@@ -14899,17 +15191,75 @@ static vlog_node_t p_cycle_delay_statement(void)
       ctrl = vlog_new(V_EVENT_CONTROL);
    }
 
-   vlog_node_t wait = vlog_new(V_TIMING);
-   vlog_set_value(wait, vlog_copy(ctrl, vlog_always_true_cb, NULL));
-   vlog_set_loc(wait, CURRENT_LOC);
-
-   vlog_node_t rpt = vlog_new(V_REPEAT);
-   vlog_set_value(rpt, count);
-   vlog_add_stmt(rpt, wait);
-   vlog_set_loc(rpt, CURRENT_LOC);
-
+   const loc_t *loc = CURRENT_LOC;
    vlog_node_t blk = vlog_new(V_SEQ_BLOCK);
-   vlog_add_stmt(blk, rpt);
+
+   if (clocking_is_zero_const(count) && default_last != NULL) {
+      vlog_add_stmt(blk, clocking_wait_if_not_now(
+                       clocking_ref(default_last, loc),
+                       vlog_copy(ctrl, vlog_always_true_cb, NULL), loc));
+   }
+   else if (vlog_kind(count) == V_NUMBER || default_last == NULL) {
+      vlog_node_t wait = vlog_new(V_TIMING);
+      vlog_set_value(wait, vlog_copy(ctrl, vlog_always_true_cb, NULL));
+      vlog_set_loc(wait, loc);
+
+      vlog_node_t rpt = vlog_new(V_REPEAT);
+      vlog_set_value(rpt, count);
+      vlog_add_stmt(rpt, wait);
+      vlog_set_loc(rpt, loc);
+      vlog_add_stmt(blk, rpt);
+   }
+   else {
+      static unsigned stmt_ntmp = 0;
+      vlog_node_t ntmp = vlog_new(V_LOCAL_DECL);
+      vlog_set_ident(ntmp, ident_sprintf("$csn%u", stmt_ntmp++));
+      vlog_set_type(ntmp, make_integer_atom_type(DT_INT));
+      vlog_set_loc(ntmp, loc);
+      vlog_add_decl(blk, ntmp);
+
+      vlog_node_t nset = vlog_new(V_BASSIGN);
+      vlog_set_target(nset, clocking_ref(ntmp, loc));
+      vlog_set_value(nset, count);
+      vlog_set_loc(nset, loc);
+      vlog_add_stmt(blk, nset);
+
+      vlog_node_t zero = vlog_new(V_NUMBER);
+      vlog_set_number(zero, number_from_int(0));
+      vlog_set_loc(zero, loc);
+
+      vlog_node_t is_zero = vlog_new(V_BINARY);
+      vlog_set_subkind(is_zero, V_BINARY_LOG_EQ);
+      vlog_set_left(is_zero, clocking_ref(ntmp, loc));
+      vlog_set_right(is_zero, zero);
+      vlog_set_loc(is_zero, loc);
+
+      vlog_node_t c0 = vlog_new(V_COND);
+      vlog_set_value(c0, is_zero);
+      vlog_add_stmt(c0, clocking_wait_if_not_now(
+                       clocking_ref(default_last, loc),
+                       vlog_copy(ctrl, vlog_always_true_cb, NULL), loc));
+      vlog_set_loc(c0, loc);
+
+      vlog_node_t wait = vlog_new(V_TIMING);
+      vlog_set_value(wait, vlog_copy(ctrl, vlog_always_true_cb, NULL));
+      vlog_set_loc(wait, loc);
+
+      vlog_node_t rpt = vlog_new(V_REPEAT);
+      vlog_set_value(rpt, clocking_ref(ntmp, loc));
+      vlog_add_stmt(rpt, wait);
+      vlog_set_loc(rpt, loc);
+
+      vlog_node_t cn = vlog_new(V_COND);
+      vlog_add_stmt(cn, rpt);
+      vlog_set_loc(cn, loc);
+
+      vlog_node_t sel = vlog_new(V_IF);
+      vlog_add_cond(sel, c0);
+      vlog_add_cond(sel, cn);
+      vlog_set_loc(sel, loc);
+      vlog_add_stmt(blk, sel);
+   }
 
    vlog_node_t s = p_statement_or_null();
    if (s != NULL)
@@ -25243,10 +25593,23 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
    vlog_node_t last = clocking_var(
       parent, ident_sprintf("%s$last", istr(name)),
       make_integer_atom_type(DT_TIME), NULL, loc);
+   vlog_node_t last_zero = vlog_new(V_NUMBER);
+   vlog_set_number(last_zero, number_from_int(0));
+   vlog_set_loc(last_zero, loc);
+   vlog_set_value(last, last_zero);
+   vlog_node_t done = clocking_var(
+      parent, ident_sprintf("%s$done", istr(name)),
+      make_integer_atom_type(DT_TIME), NULL, loc);
+   vlog_node_t done_zero = vlog_new(V_NUMBER);
+   vlog_set_number(done_zero, number_from_int(0));
+   vlog_set_loc(done_zero, loc);
+   vlog_set_value(done, done_zero);
    vlog_node_t captures = vlog_new(V_SEQ_BLOCK);
    vlog_set_loc(captures, loc);
    vlog_node_t samples = vlog_new(V_SEQ_BLOCK);
    vlog_set_loc(samples, loc);
+   vlog_node_t obs_samples = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(obs_samples, loc);
    vlog_node_t drives = vlog_new(V_SEQ_BLOCK);
    vlog_set_loc(drives, loc);
    vlog_node_t publish = vlog_new(V_SEQ_BLOCK);
@@ -25302,7 +25665,13 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
 
       if (cv->input) {
          vlog_node_t src = sig;
-         if (cv->in_skew != NULL) {
+         const bool obs_zero = cv->in_skew != NULL
+            && clocking_is_zero_const(cv->in_skew) && cv->in_edge < 0;
+         if (obs_zero) {
+            // IEEE 1800-2017 14.13: input #0 samples in the Observed region
+            // (after $__reactive settles), so skip the $cbd NBA tracker.
+         }
+         else if (cv->in_skew != NULL) {
             // The value a number of time units before the clock
             vlog_node_t d = clocking_var(
                parent, ident_sprintf("%s$%s$d", istr(name), istr(cv->sig)),
@@ -25351,9 +25720,12 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
             }
          }
 
+         vlog_node_t dst_blk = obs_zero ? obs_samples : samples;
+         vlog_node_t src_ref = obs_zero
+            ? clocking_sigref(cv, sig, loc) : clocking_ref(src, loc);
          if (cv->output)
-            vlog_add_stmt(samples, clocking_assign(
-                             clocking_ref(shadow, loc), clocking_ref(src, loc),
+            vlog_add_stmt(dst_blk, clocking_assign(
+                             clocking_ref(shadow, loc), src_ref,
                              NULL, false, loc));
          else {
             // The sampled value is visible to the processes waiting on the
@@ -25361,8 +25733,8 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
             vlog_node_t taken = clocking_var(
                parent, ident_sprintf("%s$%s$s", istr(name), istr(cv->sig)),
                sigtype, cv->expr ? NULL : sig, loc);
-            vlog_add_stmt(samples, clocking_assign(
-                             clocking_ref(taken, loc), clocking_ref(src, loc),
+            vlog_add_stmt(dst_blk, clocking_assign(
+                             clocking_ref(taken, loc), src_ref,
                              NULL, false, loc));
             vlog_add_stmt(publish, clocking_assign(
                              clocking_ref(shadow, loc),
@@ -25392,6 +25764,12 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
             && vlog_ranges(target_decl) == 0;
          const int nfields = split_fields ? vlog_decls(st) : 1;
 
+         vlog_node_t tick = NULL;
+         if (!split_fields)
+            tick = clocking_var(
+               parent, ident_sprintf("%s$%s$t", istr(name), istr(cv->sig)),
+               make_integer_atom_type(DT_INT), NULL, loc);
+
          for (int fi = 0; fi < nfields; fi++) {
             vlog_node_t field = split_fields ? vlog_decl(st, fi) : NULL;
             ident_t fname = field != NULL
@@ -25400,13 +25778,20 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
                : ident_sprintf("%s$%s", istr(name), istr(cv->sig));
             vlog_node_t ftype = field != NULL ? vlog_type(field) : sigtype;
 
+            vlog_node_t c1 = vlog_new(V_EVENT_CONTROL);
             vlog_node_t ev1 = vlog_new(V_EVENT);
             vlog_set_subkind(ev1, V_EVENT_LEVEL);
             vlog_set_value(ev1, clocking_field_ref(clocking_ref(shadow, loc),
                                                    field, loc));
             vlog_set_loc(ev1, loc);
-            vlog_node_t c1 = vlog_new(V_EVENT_CONTROL);
             vlog_add_param(c1, ev1);
+            if (tick != NULL) {
+               vlog_node_t ev_t = vlog_new(V_EVENT);
+               vlog_set_subkind(ev_t, V_EVENT_LEVEL);
+               vlog_set_value(ev_t, clocking_ref(tick, loc));
+               vlog_set_loc(ev_t, loc);
+               vlog_add_param(c1, ev_t);
+            }
             vlog_set_loc(c1, loc);
 
             if (cv->out_edge >= 0) {
@@ -25539,9 +25924,17 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
 
    vlog_add_stmt(body, marker);
 
+   const int nobs = vlog_stmts(obs_samples);
+   for (int i = 0; i < nobs; i++)
+      vlog_add_stmt(body, vlog_stmt(obs_samples, i));
+
    const int ndrives = vlog_stmts(drives);
    for (int i = 0; i < ndrives; i++)
       vlog_add_stmt(body, vlog_stmt(drives, i));
+
+   vlog_add_stmt(body, clocking_assign(clocking_ref(done, loc),
+                                       clocking_time_plus_one(loc), NULL,
+                                       false, loc));
 
    vlog_node_t trig = vlog_new(V_EVENT_TRIGGER);
    vlog_set_ident(trig, vlog_ident(ev));
@@ -25566,6 +25959,7 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
    if (clocking_blocks == NULL)
       clocking_blocks = hash_new(16);
    hash_put(clocking_blocks, ident_sprintf("%s$cycle", istr(name)), evc);
+   hash_put(clocking_blocks, ident_sprintf("%s$last", istr(name)), last);
 }
 
 static int clocking_def_in_edge = -1, clocking_def_out_edge = -1;
@@ -25711,6 +26105,8 @@ static void p_clocking_declaration(vlog_node_t parent, bool is_default)
             default_clock = ctrl;
             default_cycle = hash_get(clocking_blocks,
                                      ident_sprintf("%s$cycle", istr(name)));
+            default_last = hash_get(clocking_blocks,
+                                    ident_sprintf("%s$last", istr(name)));
          }
          return;
       }
@@ -25766,6 +26162,9 @@ static void p_clocking_declaration(vlog_node_t parent, bool is_default)
       default_clock = ctrl;
       default_cycle = name != NULL
          ? hash_get(clocking_blocks, ident_sprintf("%s$cycle", istr(name)))
+         : NULL;
+      default_last = name != NULL
+         ? hash_get(clocking_blocks, ident_sprintf("%s$last", istr(name)))
          : NULL;
    }
 }
@@ -31520,10 +31919,12 @@ static vlog_node_t p_module_declaration(void)
    const unsigned first_sampled = sampled_calls;
 
    vlog_node_t saved_clock = default_clock;
+   vlog_node_t saved_cycle = default_cycle;
+   vlog_node_t saved_last = default_last;
    vlog_node_t saved_disable = default_disable;
    vlog_node_t saved_clock_scope = default_clock_scope;
    vlog_node_t saved_disable_scope = default_disable_scope;
-   default_clock = default_disable = NULL;
+   default_clock = default_cycle = default_last = default_disable = NULL;
    default_clock_scope = default_disable_scope = NULL;
 
    const uint64_t saved_time_scale = time_scale;
@@ -31663,6 +32064,8 @@ static vlog_node_t p_module_declaration(void)
    gen_constructs = saved_constructs;
    gen_construct = saved_construct;
    default_clock = saved_clock;
+   default_cycle = saved_cycle;
+   default_last = saved_last;
    default_disable = saved_disable;
    default_clock_scope = saved_clock_scope;
    default_disable_scope = saved_disable_scope;

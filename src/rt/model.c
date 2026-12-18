@@ -13376,6 +13376,7 @@ typedef struct {
    int        live;       // Children still running
    int        finished;   // Children that ran to completion
    bool       ended;      // Parent has finished with this group
+   bool       detached;   // Ignored by disable fork / wait fork (clocking drives)
    rt_proc_t *waiter;
    sv_task_t *parent;     // Task that forked the children
 } sv_group_t;
@@ -13430,6 +13431,7 @@ struct _sv_task {
    rt_proc_t       *waiter;        // Blocked in wait fork
    mptr_t           frame;
    bool             done;
+   bool             detached;      // Clocking drive process ignored by disable/wait fork
    unsigned         handle;        // Identifier given out by process::self
    void            *wait_event;    // Event or queue it is blocked on
    int64_t         *wait_count;    // Blocked getters of a mailbox it is in
@@ -16314,7 +16316,7 @@ static void sv_task_finish(rt_model_t *m, sv_task_t *t, bool completed)
       sv_group_child_gone(m, t->group);
 
    sv_task_t *p = t->parent;
-   if (p != NULL) {
+   if (p != NULL && !t->detached) {
       p->live_children--;
       if (p->live_children == 0 && p->waiter != NULL) {
          rt_proc_t *waiter = p->waiter;
@@ -16371,8 +16373,10 @@ static void sv_task_kill(rt_model_t *m, sv_task_t *t)
       t->proc->tlab = NULL;
    }
 
-   for (sv_task_t *c = t->first_child; c != NULL; c = c->next_sibling)
-      sv_task_kill_tree(m, c);
+   for (sv_task_t *c = t->first_child; c != NULL; c = c->next_sibling) {
+      if (!c->detached)
+         sv_task_kill_tree(m, c);
+   }
 
    sv_task_finish(m, t, false);
 }
@@ -16475,6 +16479,12 @@ void *x_sv_fork_begin(void)
    rt_proc_t *proc = get_active_proc();
    g->parent = proc != NULL ? sv_task_for(proc) : NULL;
    return g;
+}
+
+void x_sv_fork_detach(void *arg)
+{
+   sv_group_t *g = arg;
+   g->detached = true;
 }
 
 void x_sv_fork_name(void *arg, int64_t label)
@@ -16605,8 +16615,10 @@ void x_sv_fork_disable(void)
 
    rt_model_t *m = get_model();
    sv_task_t *t = sv_task_for(proc);
-   for (sv_task_t *c = t->first_child; c != NULL; c = c->next_sibling)
-      sv_task_kill_tree(m, c);
+   for (sv_task_t *c = t->first_child; c != NULL; c = c->next_sibling) {
+      if (!c->detached)
+         sv_task_kill_tree(m, c);
+   }
 }
 
 static void sv_task_interrupt(rt_model_t *m, sv_task_t *t)
@@ -17027,10 +17039,12 @@ void x_sv_spawn(const ffi_closure_t *closure, void *group, int64_t label)
    if (pt->first_child != NULL)
       pt->first_child->prev_sibling = task;
    pt->first_child = task;
-   pt->live_children++;
-
    sv_group_t *g = group;
    g->live++;
+
+   task->detached = g->detached;
+   if (!g->detached)
+      pt->live_children++;
 
    // Only the process state is a root for the garbage collector and it
    // has not been created yet so keep the captured frame alive until then

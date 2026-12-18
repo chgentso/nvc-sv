@@ -288,6 +288,7 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label);
 int64_t x_sv_fork_disabled(void);
 void x_sv_wait_mark(int64_t label, int64_t first);
 void x_sv_fork_name(void *group, int64_t label);
+void x_sv_fork_detach(void *group);
 int64_t x_sv_fork_disable_name(int64_t label);
 int64_t x_sv_defer_disable(int64_t label);
 void x_sv_fork_finish(void);

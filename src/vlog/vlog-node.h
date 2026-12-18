@@ -662,6 +662,7 @@ typedef enum {
    VLOG_F_SDF_TCHECK = VLOG_F_TIMELIT, // On an instance body whose timing
                                        // checks receive per-instance SDF limits
    VLOG_F_PARAM_SHARED = VLOG_F_UNIQUE, // On a module body shared by instances
+   VLOG_F_DETACHED = VLOG_F_DISABLE,    // On a V_FORK ignored by disable/wait fork
                                         // that differ only in runtime data
                                         // parameters (VLOG_F_RUNTIME_PARAM)
    VLOG_F_RUNTIME_PARAM = VLOG_F_UNIQUE, // On a V_LOCALPARAM in a shared body

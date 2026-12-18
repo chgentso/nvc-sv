@@ -27306,6 +27306,13 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
                                        ident_uniq("fork_group"), 0);
    mir_build_store(g->mu, group_var, group);
 
+   if (vlog_flags(v) & VLOG_F_DETACHED) {
+      mir_value_t det_args[] = { group };
+      mir_value_t det = mir_build_fcall(g->mu, ident_new("__sv_fork_detach"),
+                                        t_offset, MIR_NULL_STAMP, det_args, 1);
+      mir_build_consume(g->mu, det);
+   }
+
    if (vlog_has_ident(v)) {
       mir_value_t name_args[] = {
          group, mir_const(g->mu, t_offset, vlog_label_hash(vlog_ident(v)))
