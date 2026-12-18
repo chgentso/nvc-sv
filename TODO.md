@@ -146,9 +146,6 @@ with a small example.
 
 Own tests are in test/regress/svcrv* and test/regress/crv*.
 
-- A class may have more than 64 rand properties, but only the first 64 have a rand_mode bit: the others are
-  always random and rand_mode() on one of them is a sorry ("rand_mode of the property ... which is not among
-  the first 64 rand properties of its class").
 - `rand real` and real operands in a constraint (IEEE 1800-2023): not supported; rejected with a diagnostic.
 - `**` in a constraint: a constant exponent is expanded to multiplications (also a negative one), the power
   of two with a variable exponent is a shift; any other variable exponent, and `**` on a value wider than 64

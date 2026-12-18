@@ -20275,15 +20275,17 @@ static void add_rand_state(vlog_node_t class)
    // state of each randc variable
 
    bool own = false;
-   int ncons = 0;
+   int ncons = 0, nrand = 0;
    for (vlog_node_t c = class; ; c = vlog_ref(c)) {
       const int ndecls = vlog_decls(c);
       for (int i = 0; i < ndecls; i++) {
          vlog_node_t d = vlog_decl(c, i);
          switch (vlog_kind(d)) {
          case V_VAR_DECL:
-            if (vlog_flags(d) & (VLOG_F_RAND | VLOG_F_RANDC))
+            if (vlog_flags(d) & (VLOG_F_RAND | VLOG_F_RANDC)) {
+               nrand++;
                own |= (c == class);
+            }
             break;
          case V_CONSTRAINT:
             // An override in a derived class uses the same bit
@@ -20355,6 +20357,21 @@ static void add_rand_state(vlog_node_t class)
       add_hidden_property(class, rand_off);
       add_hidden_property(class, ident_new("$cons_off"));
       add_hidden_property(class, ident_new("$seed"));
+   }
+
+   // Each word of rand_mode bits covers 64 rand properties
+   for (int w = 1; w * 64 < nrand; w++) {
+      ident_t id = ident_sprintf("$rand_off%d", w);
+      bool found = false;
+      for (vlog_node_t c = class; !found; ) {
+         found = class_has_decl(c, id);
+         if (found || !vlog_has_ref(c))
+            break;
+         c = vlog_ref(c);
+      }
+
+      if (!found)
+         add_hidden_property(class, id);
    }
 
    // Each word of constraint_mode bits covers 64 constraints

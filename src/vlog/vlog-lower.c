@@ -481,6 +481,19 @@ static mir_value_t vlog_crv_from_offset(vlog_gen_t *g, mir_value_t value,
                                         mir_type_t type);
 static mir_value_t vlog_crv_hidden(vlog_gen_t *g, mir_value_t obj,
                                    const char *name);
+static mir_value_t vlog_crv_rand_word(vlog_gen_t *g, mir_value_t obj,
+                                      int word)
+{
+   // The rand_mode bits of the rand properties from 64 * word
+
+   if (word == 0)
+      return vlog_crv_hidden(g, obj, "$rand_off");
+
+   char name[32];
+   checked_sprintf(name, sizeof(name), "$rand_off%d", word);
+   return vlog_crv_hidden(g, obj, name);
+}
+
 static mir_value_t vlog_crv_cons_word(vlog_gen_t *g, mir_value_t obj,
                                       int word)
 {
@@ -35957,6 +35970,14 @@ static bool vlog_crv_has_hidden(vlog_node_t class)
    return vlog_class_member(class, ident_new("$rand_off")) != NULL;
 }
 
+static int vlog_crv_rand_words(vlog_node_t class)
+{
+   int nwords = 1;
+   while (vlog_class_member(class, ident_sprintf("$rand_off%d", nwords)))
+      nwords++;
+   return nwords;
+}
+
 static void vlog_crv_dispatch_defer(vlog_gen_t *g, vlog_node_t class,
                                     ident_t *name)
 {
@@ -37696,9 +37717,11 @@ static void vlog_crv_build_prop(vlog_gen_t *g, mir_value_t this, mir_value_t ctx
       bit = vlog_crv_int(g, vlog_crv_static_rand_bit(owner, d));
    }
    else if (is_rand && vlog_crv_has_hidden(class)) {
+      const int rbit = vlog_crv_rand_bit(class, d);
+      assert(rbit >= 0);
       rand_off = vlog_crv_to_offset(
-         g, mir_build_load(g->mu, vlog_crv_hidden(g, this, "$rand_off")));
-      bit = vlog_crv_int(g, vlog_crv_rand_bit(class, d));
+         g, mir_build_load(g->mu, vlog_crv_rand_word(g, this, rbit / 64)));
+      bit = vlog_crv_int(g, rbit % 64);
    }
 
    vlog_crv_build_decl(g, this, ctx, d, obj, key, is_rand, rand_off, bit);
@@ -38247,18 +38270,26 @@ static void vlog_crv_nested_one(vlog_gen_t *g, vlog_node_t d,
       mir_value_t off = mir_const(g->mu, mir_bool_type(g->mu), 0);
 
       if (vlog_crv_has_hidden(g->crv_class)) {
+         const int rbit = vlog_crv_rand_bit(g->crv_class, d);
+         assert(rbit >= 0);
          mir_value_t mode = vlog_crv_to_offset(
-            g, mir_build_load(g->mu, vlog_crv_hidden(g, this, "$rand_off")));
-         mir_value_t test = CRV2(g, CRV_OP_TEST_BIT, mode, vlog_crv_int(
-                                    g, vlog_crv_rand_bit(g->crv_class, d)));
+            g, mir_build_load(g->mu, vlog_crv_rand_word(g, this, rbit / 64)));
+         mir_value_t test = CRV2(g, CRV_OP_TEST_BIT, mode,
+                                 vlog_crv_int(g, rbit % 64));
          off = mir_build_cmp(g->mu, MIR_CMP_NEQ, test, vlog_crv_int(g, 0));
       }
 
       if (vlog_crv_has_hidden(sub)) {
-         mir_value_t mode = vlog_crv_to_offset(
-            g, mir_build_load(g->mu, vlog_crv_hidden(g, handle, "$rand_off")));
-         off = mir_build_or(g->mu, off, mir_build_cmp(
-                               g->mu, MIR_CMP_EQ, mode, vlog_crv_int(g, -1)));
+         const int nwords = vlog_crv_rand_words(sub);
+         mir_value_t all_off = mir_const(g->mu, mir_bool_type(g->mu), 1);
+         for (int w = 0; w < nwords; w++) {
+            mir_value_t mode = vlog_crv_to_offset(
+               g, mir_build_load(g->mu, vlog_crv_rand_word(g, handle, w)));
+            all_off = mir_build_and(g->mu, all_off, mir_build_cmp(
+                                       g->mu, MIR_CMP_EQ, mode,
+                                       vlog_crv_int(g, -1)));
+         }
+         off = mir_build_or(g->mu, off, all_off);
       }
 
       mir_block_t build_bb = mir_add_block(g->mu);
@@ -39761,10 +39792,7 @@ static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v)
    if (decl != NULL) {
       if (is_rand) {
          bit = vlog_crv_rand_bit(class, decl);
-         if (bit >= 64)
-            fatal_at(vlog_loc(v), "sorry, rand_mode of the property %s which "
-                     "is not among the first 64 rand properties of its class "
-                     "is not supported", istr(vlog_ident(decl)));
+         assert(bit >= 0);
       }
       else {
          vlog_node_t *list LOCAL = xmalloc_array(
@@ -39830,16 +39858,18 @@ static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v)
       return mir_const_vec(g->mu, t_sint, 0, 0);
    }
 
-   // The mode bits of the constraints are held in as many words as needed
+   // The mode bits are held in as many 64-bit words as needed
    int nwords = 1;
-   if (!is_rand) {
+   if (is_rand)
+      nwords = vlog_crv_rand_words(class);
+   else {
       while (vlog_class_member(class, ident_sprintf("$cons_off%d", nwords)))
          nwords++;
    }
 
    int word = 0;
    mir_value_t ibit = vlog_crv_int(g, bit);
-   if (bit >= 0 && !is_rand) {
+   if (bit >= 0) {
       word = bit / 64;
       ibit = vlog_crv_int(g, bit % 64);
    }
@@ -39852,7 +39882,7 @@ static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v)
       for (int w = bit >= 0 ? word : 0; w < (bit >= 0 ? word + 1 : nwords);
            w++) {
          mir_value_t ptr = is_rand
-            ? vlog_crv_hidden(g, obj, "$rand_off")
+            ? vlog_crv_rand_word(g, obj, w)
             : vlog_crv_cons_word(g, obj, w);
          mir_value_t off = vlog_crv_to_offset(g, mir_build_load(g->mu, ptr));
          mir_value_t t = CRV2(g, CRV_OP_TEST_BIT, off, ibit);
@@ -39885,7 +39915,7 @@ static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v)
 
    for (int w = bit >= 0 ? word : 0; w < (bit >= 0 ? word + 1 : nwords); w++) {
       mir_value_t ptr = is_rand
-         ? vlog_crv_hidden(g, obj, "$rand_off")
+         ? vlog_crv_rand_word(g, obj, w)
          : vlog_crv_cons_word(g, obj, w);
       mir_value_t off = vlog_crv_to_offset(g, mir_build_load(g->mu, ptr));
       mir_value_t next = CRV3(g, CRV_OP_SET_BIT, off, ibit, mode);
