@@ -113,8 +113,14 @@ to `rand`.  nvc-sv repeated it in 11.4% of calls.
   speed matters more.
 - VHDL, and VHDL mixed with SystemVerilog in one hierarchy; Verilator
   reads Verilog and SystemVerilog.
-- Gate-level timing: `specify` path delays, timing checks and SDF
-  back-annotation, which Verilator ignores.
+- IEEE 1735 v1/v2 encrypted IP: nvc-sv decrypts protected VHDL (`.vhdp`)
+  and Verilog/SystemVerilog (`.vp`, `.svp`) sources in memory with
+  user-supplied keys (`--protect-key`, `NVC_PROTECT_KEYS`, optional
+  `libmbedcrypto`) and enforces black-box visibility across diagnostics,
+  waveforms, VPI/VHPI and coverage.
+- Sparse large unpacked SystemVerilog arrays (`--sparse-threshold`),
+  backing multi-gigabit testbench memories with on-demand pages instead
+  of dense signal storage.
 
 ## What Verilator offers that nvc-sv does not
 
@@ -131,9 +137,10 @@ From the Verilator manual and our measurements:
   program, a SystemC platform or a virtual prototype can embed and
   drive.  nvc-sv runs a design in its own process; C code reaches it
   through DPI, VPI and VHPI.
-- Protected libraries (`--protect-lib`): a compiled model that others
-  can simulate without seeing its source.  nvc-sv has no protected or
-  encrypted IP.
+- Protected libraries (`--protect-lib`): a compiled C++ wrapper model that
+  others can simulate without seeing its source.  nvc-sv does not generate
+  compiled wrapper libraries; instead it decrypts IEEE 1735 v1/v2 encrypted
+  IP sources with user-supplied keys (`--protect-key`).
 - Save and restore of the model state (`--savable`), for checkpoints of
   long runs.  nvc-sv cannot save a running simulation.
 - Hierarchical verilation (`--hierarchical`): very large designs built

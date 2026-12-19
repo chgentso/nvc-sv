@@ -43,6 +43,12 @@ after a run of a UVM test: its benches and tests, coverage and waves.*
 - Live waveforms and debugging with a
   [Surfer fork](https://gitlab.com/cgentsos/surfer) and a
   [nvc-sv IDE for VS Code](https://gitlab.com/cgentsos/nvc-sv-ide).
+- IEEE 1735 v1/v2 encrypted IP decryption with user-supplied keys
+  (`--protect-key`, `NVC_PROTECT_KEYS`) and black-box visibility enforcement
+  across diagnostics, waveforms, VPI/VHPI and coverage (optional
+  `libmbedcrypto`).
+- Sparse storage for large unpacked SystemVerilog arrays
+  (`--sparse-threshold`) and pool-indexed AVL-tree associative arrays.
 - Lint (`--lint`) and JSON output of design units, symbols and netlists
   for editors.
 
@@ -113,8 +119,14 @@ C++ or SystemC.  Both lists are in [COMPARISON.md](COMPARISON.md).
   - **Design & hierarchy:** modules, interfaces and modports, programs,
     packages, generate, `bind`, `config`, clocking blocks.
   - **Verification & types:** parameterized classes and virtual methods,
-    `fork`/`join` variants, queues, dynamic and associative arrays, structs,
+    `fork`/`join` variants (with GC-boxed `join_none`/`join_any` captures),
+    clocking blocks, queues, dynamic arrays, AVL-backed associative arrays,
+    sparse storage for large unpacked arrays (`--sparse-threshold`), structs,
     unions, enums, constrained random, and precompiled UVM 1.2.
+  - **Encrypted IP:** IEEE 1735 v1 and v2 decryption for VHDL (`.vhdp`)
+    and Verilog/SystemVerilog (`.vp`, `.svp`) with user-supplied keys
+    (`--protect-key`, `NVC_PROTECT_KEYS`) and visibility enforcement
+    across diagnostics, waveforms, VPI/VHPI and coverage.
   - **Gate-level:** user-defined primitives, `specify` blocks, timing
     checks, and SDF back-annotation ([GATE-LEVEL.md](GATE-LEVEL.md)).
 - **Assertions**
@@ -125,10 +137,11 @@ C++ or SystemC.  Both lists are in [COMPARISON.md](COMPARISON.md).
     `never`, `eventually!`, `next`, `until`, `before`, `abort`, `|->`,
     `|=>`), SEREs, built-ins (`rose`, `fell`, `prev`, `stable`), and
     `assert`, `assume`, `cover`.
-- **Coverage (`--cover`):** statement, branch, toggle, and other code
-  coverage for VHDL, Verilog, and mixed designs, plus assertion and
-  functional coverage (`covergroup`, PSL and SVA `cover`). Databases can be
-  merged, reported as HTML, or exported as XML, JSON, or Cobertura.
+- **Coverage (`--cover`):** statement, branch, toggle, Verilog FSM state
+  (`--cover=fsm-state`), and other code coverage for VHDL, Verilog, and mixed
+  designs, plus assertion and functional coverage (`covergroup`, PSL and SVA
+  `cover`). Databases can be merged, reported as HTML, or exported as XML,
+  JSON, or Cobertura.
 - **Foreign interfaces:** DPI-C (`--sv-lib`), a subset of VPI (including the
   SystemVerilog class model), and a subset of VHPI; plugins are loaded with
   `--load`.
@@ -233,7 +246,9 @@ the top-level unit and run (`-r`) it.  They can be given as one command:
     nvc-sv -a counter.vhd counter_tb.vhd -e counter_tb -r
 
 SystemVerilog and mixed designs work the same way; files ending in `.v`,
-`.sv` or `.svh` are read as Verilog:
+`.sv`, `.svh`, `.vp` or `.svp` are read as Verilog (and `.vhdp` as VHDL).
+IEEE 1735 encrypted sources are decrypted in memory using user-supplied keys
+(`--protect-key=PATH` or `NVC_PROTECT_KEYS`; see [FORK.md](FORK.md)).
 
     nvc-sv -a alu.vhd alu_tb.sv -e alu_tb -r
 

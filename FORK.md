@@ -22,11 +22,36 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   `rand` properties, `super`, `this` and `$cast`.
 - Interfaces with modports, virtual interfaces, arrays of interface
   instances and clocking blocks.
-- Queues, dynamic and associative arrays, strings, mailboxes, events,
-  packed and unpacked structures and unions, enumerations with their
-  methods, `type` parameters and `nettype`.
-- `fork` with `join`, `join_any` and `join_none`, `wait fork`, `disable`,
+- Queues, dynamic arrays, associative arrays (backed by a GC-safe
+  pool-indexed AVL tree with O(log n) insert/delete/lookup for integral,
+  class, wildcard and string keys), sparse page-table storage for large
+  fixed-size unpacked arrays of integral elements up to 64 bits
+  (`--sparse-threshold=BITS` / `NVC_SPARSE_THRESHOLD`, default 64 Mbit;
+  `0` disables, `--stats` prints `sparse:<arrays>/<pages>p/<MB>`),
+  strings, mailboxes, events, packed and unpacked structures and unions,
+  enumerations with their methods, `type` parameters and `nettype`.
+- `fork` with `join`, `join_any` and `join_none` (GC-boxed shared lifetimes
+  for captured automatic/block variables), `wait fork`, `disable`,
   `ref` arguments, and `always_comb`, `always_ff` and `always_latch`.
+- Hierarchical references inside `$unit` class methods and subroutines,
+  local `defparam`, forward `import pkg::*` within the same file, and
+  `input logic` / `input wire logic` ports treated as nets (`wire`) to
+  preserve weak drive strength.
+- IEEE 1735 v1 and v2 encrypted IP decryption for VHDL (`` `protect ``,
+  `.vhdp`) and Verilog/SystemVerilog (`` `pragma protect `` / `` `protect ``,
+  `.vp`/`.svp`), backed by optional static `libmbedcrypto` (mbedTLS 3.x,
+  `--with-mbedtls` / `--enable-static-mbedtls`).  User-supplied keys are
+  loaded via repeatable global `--protect-key=PATH` (`.pem`/`.key`,
+  directory scan, or TOML key manifest), `NVC_PROTECT_KEYS`, and optional
+  `NVC_PROTECT_PASSPHRASE`; no built-in keys are shipped.  Supports
+  `aes128-cbc`, `aes192-cbc`, `aes256-cbc`, `3des-cbc`, `des-cbc`, `rsa`
+  (PKCS#1 v1.5), `rsa-oaep` (SHA-256/SHA-1), `sha256`/`sha512`/`sha1`/`md5`
+  digests, and `base64`/`uuencode`/`raw` encodings.  Decrypted buffers stay
+  in memory and are zeroized on pop; `--preprocess` emits envelopes verbatim
+  and `--dump` refuses protected units.  Black-box visibility (ports and
+  explicit `viewport` entries visible, internals hidden unless permitted by
+  `rights_block`) is enforced across diagnostics, waveforms, VPI
+  (`vpiProtected == 1`), UVM HDL backdoor, VHPI, DAP/WCP, and coverage.
 - `$error` counts as an error severity failure and `$fatal` ends the run
   with a non-zero status.  `--exit-severity` changes the threshold.
 - The UVM 1.2 library compiles and runs: factory, phases, sequences,
@@ -195,6 +220,10 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 - `toggle` counts each bit of the nets, variables and ports of a module or
   generate block as `name[i]`, with `count-from-undefined`,
   `count-from-to-z` and `include-mems` as for VHDL.
+- `--cover=fsm-state` collects state coverage (`COV_ITEM_STATE`) for
+  Verilog/SystemVerilog FSM state registers (`enum` and `localparam`
+  binary/one-hot encodings) across all simulation engines, ignoring `x`/`z`
+  states and exporting `BIN_STATE.<name>` bins to XML and HTML reports.
 - The specification file (`--cover-spec`), the exclude file, `--cover-merge`
   and the HTML report work on Verilog names, which are compared without
   regard to case.  `// coverage off` and `// coverage on` turn coverage
@@ -385,9 +414,6 @@ nvc-sv builds and runs on Windows x64 with MSYS2.
 
 - An `@(posedge v)` waiter can miss a 0, 1, 0 pulse made inside one
   activation of an `always_comb` or `always_latch` process.
-- Variable capture by `fork ... join_none` is a heuristic, not the
-  lifetime model of IEEE 1800-2017.
-- `rand_mode()` works only on the first 64 `rand` properties of a class.
 - With `--access=auto` (the default), a signal that nothing in the design
   reads or writes may be optimised away and unavailable to VPI/VHPI or
   Tcl; use `--access=full` when full run-time visibility is needed.
