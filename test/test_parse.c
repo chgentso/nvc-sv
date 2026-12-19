@@ -7388,7 +7388,11 @@ START_TEST(test_protect1)
    input_from_file(TESTDIR "/parse/protect1.vhd");
 
    const error_t expect[] = {
+#ifdef HAVE_MBEDTLS
       {  1, "no matching key for IEEE 1735 protected envelope" },
+#else
+      {  1, "sorry, IEEE 1735 decryption requires a build with mbedTLS" },
+#endif
       { -1, NULL }
    };
    expect_errors(expect);
