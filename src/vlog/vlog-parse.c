@@ -25759,9 +25759,10 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
          parent, ident_sprintf("%s$%s", istr(name), istr(cv->sig)),
          sigtype, cv->expr ? NULL : sig, loc);
 
+      bool obs_zero = false;
       if (cv->input) {
          vlog_node_t src = sig;
-         const bool obs_zero = cv->in_skew != NULL
+         obs_zero = cv->in_skew != NULL
             && clocking_is_zero_const(cv->in_skew) && cv->in_edge < 0;
          if (obs_zero) {
             // IEEE 1800-2017 14.13: input #0 samples in the Observed region
@@ -25866,6 +25867,12 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
                parent, ident_sprintf("%s$%s$t", istr(name), istr(cv->sig)),
                make_integer_atom_type(DT_INT), NULL, loc);
 
+         // For inout clockvars with input #0, obs_samples writes the shadow
+         // variable after $__reactive; trigger $cbo only on explicit drive
+         // ticks so sampling cannot clobber a pending drive.
+         const bool tick_only = cv->input && cv->output && obs_zero
+            && tick != NULL;
+
          for (int fi = 0; fi < nfields; fi++) {
             vlog_node_t field = split_fields ? vlog_decl(st, fi) : NULL;
             ident_t fname = field != NULL
@@ -25875,12 +25882,14 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
             vlog_node_t ftype = field != NULL ? vlog_type(field) : sigtype;
 
             vlog_node_t c1 = vlog_new(V_EVENT_CONTROL);
-            vlog_node_t ev1 = vlog_new(V_EVENT);
-            vlog_set_subkind(ev1, V_EVENT_LEVEL);
-            vlog_set_value(ev1, clocking_field_ref(clocking_ref(shadow, loc),
-                                                   field, loc));
-            vlog_set_loc(ev1, loc);
-            vlog_add_param(c1, ev1);
+            if (!tick_only) {
+               vlog_node_t ev1 = vlog_new(V_EVENT);
+               vlog_set_subkind(ev1, V_EVENT_LEVEL);
+               vlog_set_value(ev1, clocking_field_ref(clocking_ref(shadow, loc),
+                                                      field, loc));
+               vlog_set_loc(ev1, loc);
+               vlog_add_param(c1, ev1);
+            }
             if (tick != NULL) {
                vlog_node_t ev_t = vlog_new(V_EVENT);
                vlog_set_subkind(ev_t, V_EVENT_LEVEL);
