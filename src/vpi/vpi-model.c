@@ -1261,9 +1261,14 @@ static c_abstractDecl *build_value(vlog_node_t where, c_abstractScope *scope,
 
 static void vpi_array_bounds(c_regArray *arr, int64_t *left, int64_t *right)
 {
-   vlog_node_t d = vlog_range(arr->decl.rnode ?: arr->decl.where,
-                              arr->decl.dim);
-   if (!vlog_bounds(d, left, right))
+   vlog_node_t where = arr->decl.rnode ?: arr->decl.where;
+   if (where == NULL || arr->decl.dim >= vlog_ranges(where)) {
+      *left = *right = 0;
+      return;
+   }
+
+   vlog_node_t d = vlog_range(where, arr->decl.dim);
+   if (d == NULL || !vlog_bounds(d, left, right))
       *left = *right = 0;
 }
 
@@ -11176,7 +11181,7 @@ bool vpi_mem_bounds64(vpiHandle mem, int64_t *left, int64_t *right)
       obj = p->low;
 
    c_regArray *arr = is_regArray(obj);
-   if (arr == NULL)
+   if (arr == NULL || arr->decl.storage == STORE_DARRAY)
       return false;
 
    if (arr->decl.storage == STORE_SPARSE) {
