@@ -384,6 +384,16 @@ Store cached JIT object files in
 (overrides
 .Ev NVC_JIT_CACHE_DIR ) .
 Also accepted as an elaboration or run option.
+.\" --protect-key
+.It Fl \-protect-key= Ns Ar path
+Register an IEEE 1735 decryption key file (bare PEM private key or TOML key
+manifest) or directory of key files.  May be repeated.  Equivalent paths can
+also be supplied via the
+.Ev NVC_PROTECT_KEYS
+environment variable (colon-separated on POSIX, semicolon-separated on Windows),
+with an optional passphrase for encrypted PEM files in
+.Ev NVC_PROTECT_PASSPHRASE .
+No built-in keys are shipped.
 .\" --lint
 .It Fl \-lint Ns Bo = Ns Ar rules Bc
 Report legal but suspicious code as warnings.  The warnings come from

@@ -23,6 +23,7 @@
 #include "cov/cov-structs.h"
 #include "ident.h"
 #include "option.h"
+#include "protect.h"
 #include "printf.h"
 
 #include <limits.h>
@@ -747,6 +748,18 @@ void cover_load_spec_file(cover_data_t *db, const char *path)
 
 bool cover_should_emit_scope(const cover_data_t *db, cover_obj_t scope)
 {
+   // Exclude IEEE 1735 protected scopes unless coverage visibility is granted
+   for (cover_obj_t s = scope; !cover_is_null(s);
+        s = cover_get_obj(db, s, COV_ATTR_PARENT)) {
+      const loc_t loc = cover_get_loc(db, s, COV_ATTR_LOC);
+      if (loc_is_protected(&loc)) {
+         const protect_rights_t *r = protect_get_rights(loc_rights_id(&loc));
+         if (!protect_rights_allows(r, PROT_VIS_COVER, NULL))
+            return false;
+         break;
+      }
+   }
+
    if (db->spec == NULL)
       return true;
 

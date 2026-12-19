@@ -264,6 +264,25 @@ uint32_t loc_rights_id(const loc_t *loc)
    return f->protected ? f->rights_id : 0;
 }
 
+bool loc_path_is_protected(const char *path, uint32_t *rights_id_out)
+{
+   if (path == NULL)
+      return false;
+   SCOPED_LOCK(loc_lock);
+   for (unsigned i = 0; i < loc_files.count; i++) {
+      const loc_file_t *f = &loc_files.items[i];
+      if (!f->protected)
+         continue;
+      if (strcmp(f->name_str, path) == 0
+          || (f->abs_str != NULL && strcmp(f->abs_str, path) == 0)) {
+         if (rights_id_out != NULL)
+            *rights_id_out = f->rights_id;
+         return true;
+      }
+   }
+   return false;
+}
+
 const char *loc_file_str(const loc_t *loc)
 {
    if (loc->file_ref == FILE_INVALID)

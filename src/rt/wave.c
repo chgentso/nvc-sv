@@ -20,6 +20,7 @@
 #include "array.h"
 #include "common.h"
 #include "diag.h"
+#include "protect.h"
 #include "fstapi.h"
 #include "hash.h"
 #include "jit/jit-layout.h"
@@ -3502,7 +3503,15 @@ static void fst_enter_scope(wave_dumper_t *wd, tree_t unit, tree_t where,
    }
 
    const loc_t *loc = tree_loc(unit);
-   fstWriterSetSourceStem(wd->fst_ctx, loc_file_str(loc), loc->first_line, 1);
+   if (loc_is_protected(loc)
+       || (scope != NULL && (scope->flags & SCOPE_F_PROTECTED))) {
+      const loc_t outer = loc_outer_loc(loc);
+      fstWriterSetSourceStem(wd->fst_ctx, loc_file_str(loc),
+                             loc_is_protected(loc) ? outer.first_line : 0, 1);
+   }
+   else {
+      fstWriterSetSourceStem(wd->fst_ctx, loc_file_str(loc), loc->first_line, 1);
+   }
 
    tb_rewind(tb);
    tb_istr(tb, tree_ident(where));
@@ -3654,6 +3663,7 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
       }
       wd->blocks[wd->nblocks++] = block;
 
+      const bool prot_scope = (scope->flags & SCOPE_F_PROTECTED) != 0;
       const int nports = tree_ports(block);
       for (int i = 0; i < nports; i++) {
          tree_t p = tree_port(block, i);
@@ -3666,7 +3676,9 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
          tree_t d = tree_decl(block, i);
          switch (tree_kind(d)) {
          case T_SIGNAL_DECL:
-            if (wave_should_dump(scope, tree_ident(d)))
+            if ((!prot_scope
+                 || scope_allows(scope, PROT_VIS_WAVES, istr(tree_ident(d))))
+                && wave_should_dump(scope, tree_ident(d)))
                fst_process_signal(wd, scope, d, tree_type(d), tb);
             break;
          case T_VERILOG:
@@ -3682,7 +3694,44 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
                   continue;
                else if (is_synth_sva_var(vlog_ident(v)))
                   continue;
-               else if (wave_should_dump(scope, vlog_ident(v)))
+               else if (prot_scope) {
+                  // Keep only module ports and explicit viewports visible
+                  bool is_vport = false;
+                  for (int pi = 0; pi < nports; pi++) {
+                     if (tree_ident(tree_port(block, pi)) == vlog_ident(v)) {
+                        is_vport = true;
+                        break;
+                     }
+                  }
+                  if (!is_vport && tree_has_ref(h)
+                      && tree_kind(tree_ref(h)) == T_VERILOG) {
+                     vlog_node_t body = tree_vlog(tree_ref(h));
+                     const int vp = vlog_ports(body);
+                     for (int pi = 0; pi < vp; pi++) {
+                        vlog_node_t p = vlog_port(body, pi);
+                        if (vlog_has_ident(p)
+                            && vlog_ident(p) == vlog_ident(v)) {
+                           is_vport = true;
+                           break;
+                        }
+                     }
+                     if (!is_vport) {
+                        const int vd = vlog_decls(body);
+                        for (int pi = 0; pi < vd; pi++) {
+                           vlog_node_t pd = vlog_decl(body, pi);
+                           if (vlog_kind(pd) == V_PORT_DECL
+                               && vlog_ident(pd) == vlog_ident(v)) {
+                              is_vport = true;
+                              break;
+                           }
+                        }
+                     }
+                  }
+                  if (!is_vport && !scope_allows(scope, PROT_VIS_WAVES,
+                                                 istr(vlog_ident(v))))
+                     continue;
+               }
+               if (wave_should_dump(scope, vlog_ident(v)))
                   fst_process_verilog(wd, scope, block, d, v, tb);
             }
             break;
@@ -3692,9 +3741,15 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
       }
    }
 
+   // Hide child scopes inside protected scopes unless waves or child_visibility allow
+   const bool hide_children = scope != NULL
+      && (scope->flags & SCOPE_F_PROTECTED)
+      && !scope_allows(scope, PROT_VIS_WAVES, NULL)
+      && !(scope->flags & SCOPE_F_CHILD_VISIBLE);
+
    // Interface instances are shown first so the ports connected to them
    // can refer to their data
-   const int nstmts = tree_stmts(block);
+   const int nstmts = hide_children ? 0 : tree_stmts(block);
    for (int pass = 0; pass < 2; pass++) {
       for (int i = 0; i < nstmts; i++) {
          tree_t s = tree_stmt(block, i);
@@ -3742,7 +3797,8 @@ static void fst_walk_packages(wave_dumper_t *wd)
       const int ndecls = tree_decls(s->where);
       for (int j = 0; j < ndecls; j++) {
          tree_t d = tree_decl(s->where, j);
-         if (tree_kind(d) == T_SIGNAL_DECL)
+         if (tree_kind(d) == T_SIGNAL_DECL
+             && scope_allows(s, PROT_VIS_WAVES, istr(tree_ident(d))))
             fst_process_signal(wd, s, d, tree_type(d), tb);
       }
 

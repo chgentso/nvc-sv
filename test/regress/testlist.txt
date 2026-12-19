@@ -2659,6 +2659,11 @@ protect_vhdl1   shell
 protect_vlog1   shell
 protect_mixed1  shell
 protect_preproc1 shell
+protect_vis_wave1 shell
+protect_vis_vpi1 shell
+protect_vis_vhpi1 shell
+protect_vis_cov1 shell
+protect_leak1   shell
 blackbox2       shell
 svbitstreamcast1 verilog
 wrapnames1      mixed,2008

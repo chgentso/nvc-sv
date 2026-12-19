@@ -252,7 +252,7 @@ bool protect_rights_allows(const protect_rights_t *rights, protect_vis_t vis,
    // Explicit viewport entries grant waves and VPI/VHPI access to that object
    if (member != NULL && (vis == PROT_VIS_WAVES || vis == PROT_VIS_VPI)) {
       for (unsigned i = 0; i < rights->nviewports; i++) {
-         if (strcmp(rights->viewports[i].object, member) == 0)
+         if (str_ieq(rights->viewports[i].object, member))
             return true;
       }
    }

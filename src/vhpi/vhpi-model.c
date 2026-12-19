@@ -26,6 +26,7 @@
 #include "jit/jit.h"
 #include "lib.h"
 #include "option.h"
+#include "protect.h"
 #include "printf.h"
 #include "rt/island.h"
 #include "rt/model.h"
@@ -3040,6 +3041,34 @@ static const char *vhpi_verilog_name_kind(tree_t block, const char *name)
    return NULL;
 }
 
+static bool vhpi_obj_allowed(c_vhpiObject *obj, c_vhpiObject *scope_obj)
+{
+   if (obj == NULL || obj->kind == vhpiPortDeclK)
+      return true;
+
+   const loc_t *sloc = scope_obj != NULL ? obj_loc(scope_obj) : NULL;
+   const loc_t *oloc = obj_loc(obj);
+   const loc_t *ploc = (sloc != NULL && loc_is_protected(sloc)) ? sloc
+      : ((oloc != NULL && loc_is_protected(oloc)) ? oloc : NULL);
+   if (ploc == NULL)
+      return true;
+
+   const protect_rights_t *r = protect_get_rights(loc_rights_id(ploc));
+   if (protect_rights_allows(r, PROT_VIS_VPI, NULL))
+      return true;
+
+   c_abstractDecl *d = is_abstractDecl(obj);
+   if (d != NULL && d->Name != NULL)
+      return protect_rights_allows(r, PROT_VIS_VPI, (const char *)d->Name);
+
+   return false;
+}
+
+static bool vhpi_child_blocked(c_vhpiObject *parent, c_vhpiObject *child)
+{
+   return !vhpi_obj_allowed(child, parent);
+}
+
 DLLEXPORT
 vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
 {
@@ -3093,6 +3122,8 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
          vhpiObjectListT *decls = expand_lazy_list(where, &(region->Decls));
          for (int i = 0; i < decls->count; i++) {
             if (vhpi_name_cmp(decls->items[i], elem)) {
+               if (vhpi_child_blocked(where, decls->items[i]))
+                  return NULL;
                where = decls->items[i];
                found = true;
                break;
@@ -3287,13 +3318,20 @@ vhpiHandleT vhpi_scan(vhpiHandleT iterator)
 
    if (it->single != NULL && it->pos++ > 0)
       goto end_of_iterator;
-   else if (it->single != NULL)
+   else if (it->single != NULL) {
+      if (is_abstractRegion(it->single) == NULL
+          && !vhpi_obj_allowed(it->single, NULL))
+         goto end_of_iterator;
       return user_handle_for(it->single);
+   }
 
    while (it->pos < it->list->count) {
       c_vhpiObject *obj = it->list->items[it->pos++];
-      if (it->filter == NULL || (*it->filter)(obj) != NULL)
+      if (it->filter == NULL || (*it->filter)(obj) != NULL) {
+         if (is_abstractRegion(obj) == NULL && !vhpi_obj_allowed(obj, NULL))
+            continue;
          return user_handle_for(obj);
+      }
    }
 
  end_of_iterator:
@@ -4256,6 +4294,12 @@ int vhpi_get_value(vhpiHandleT expr, vhpiValueT *value_p)
 {
    vhpi_clear_error();
 
+   c_vhpiObject *gobj = from_handle(expr);
+   if (gobj != NULL && !vhpi_obj_allowed(gobj, NULL)) {
+      vhpi_error(vhpiError, NULL, "access denied to IEEE 1735 protected object");
+      return -1;
+   }
+
    VHPI_TRACE("expr=%s value_p=%p", handle_pp(expr), value_p);
 
    c_vhpiObject *obj = from_handle(expr);
@@ -4573,6 +4617,12 @@ int vhpi_put_value(vhpiHandleT handle,
    // See LRM 2008 section 22.5.3 for discussion of semantics
 
    vhpi_clear_error();
+
+   c_vhpiObject *pobj = from_handle(handle);
+   if (pobj != NULL && !vhpi_obj_allowed(pobj, NULL)) {
+      vhpi_error(vhpiError, NULL, "access denied to IEEE 1735 protected object");
+      return -1;
+   }
 
    VHPI_TRACE("handle=%s value_p=%p mode=%s", handle_pp(handle), value_p,
               vhpi_put_value_mode_str(mode));

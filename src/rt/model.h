@@ -164,6 +164,7 @@ cover_data_t *get_coverage(rt_model_t *m);
 
 rt_scope_t *find_scope(rt_model_t *m, tree_t container);
 rt_scope_t *find_scope_by_context(rt_model_t *m, void *ctx);
+bool scope_allows(const rt_scope_t *s, int vis, const char *member);
 rt_scope_t *root_scope(rt_model_t *m);
 rt_scope_t *child_scope(rt_scope_t *scope, tree_t decl);
 rt_scope_t *child_scope_at(rt_scope_t *scope, int index);

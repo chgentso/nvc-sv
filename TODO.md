@@ -6,6 +6,7 @@ with a small example.
 
 ## SystemVerilog
 
+- IEEE 1735 encrypted IP: only user-supplied keys are supported (no built-in keys or external license-server checkouts). Legacy ciphers absent from mbedTLS 3.x (`blowfish-cbc`, `cast128-cbc`, `serpent-cbc`, `twofish-cbc`, `elgamal`) stop with a `"sorry"` diagnostic. External `rights_block` `license` directives stop with a `"sorry"` diagnostic.
 - Sparse unpacked arrays (`--sparse-threshold` / `NVC_SPARSE_THRESHOLD`) currently support one-dimensional fixed-size unpacked arrays of integral elements up to 64 bits accessed from procedural code, `$readmem*`/`$writemem*`, VPI by-index/lazy-iterator access, and UVM HDL backdoor check/read/deposit; other uses (hierarchical element access from another module, continuous assignments, `@(mem[i])`, multi-dimensional/wide/real elements, whole-array operations) fall back to dense storage below 2^31 bits or stop with a "sorry" above it. Sparse arrays are not dumped to waveforms (`--wave` prints a warning), and VPI `cbValueChange` callbacks and force/release (`vpiForceFlag`/`vpiReleaseFlag`, `uvm_hdl_force`/`uvm_hdl_release`) on sparse arrays return a "sorry" error.
 - `disable` of a named block from another process does not stop a process that waits inside the block in `get` of a
   semaphore or a mailbox: the wait goes on and the rest of the block runs when it returns (IEEE 1800-2017 9.6.2).  A

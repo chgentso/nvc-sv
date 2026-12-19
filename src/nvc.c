@@ -2770,12 +2770,18 @@ static void dump_one_unit(ident_t name, bool add_elab, bool add_body)
       fatal("%s not analysed", istr(name));
 
    tree_t t = tree_from_object(obj);
-   if (t != NULL)
+   if (t != NULL) {
+      if (loc_is_protected(tree_loc(t)))
+         fatal("cannot dump protected design unit %s", istr(name));
       dump(t);
+   }
 
    vlog_node_t v = vlog_from_object(obj);
-   if (v != NULL)
+   if (v != NULL) {
+      if (loc_is_protected(vlog_loc(v)))
+         fatal("cannot dump protected design unit %s", istr(name));
       vlog_dump(v, 0);
+   }
 }
 
 static int dump_cmd(int argc, char **argv, cmd_state_t *state)

@@ -65,6 +65,7 @@ bool loc_is_protected(const loc_t *loc);
 bool loc_file_is_protected(file_ref_t ref);
 loc_t loc_outer_loc(const loc_t *loc);
 uint32_t loc_rights_id(const loc_t *loc);
+bool loc_path_is_protected(const char *path, uint32_t *rights_id_out);
 bool loc_eq(const loc_t *a, const loc_t *b);
 const char *loc_get_source(const loc_t *loc);
 

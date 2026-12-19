@@ -30,6 +30,7 @@
 #include "mir/mir-leaf.h"
 #include "mir/mir-persist.h"
 #include "option.h"
+#include "protect.h"
 #include "object.h"
 #include "printf.h"
 #include "psl/psl-node.h"
@@ -1985,6 +1986,81 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
    m->leaf_scope_hits++;
 }
 
+static void scope_apply_rights(rt_scope_t *s, uint32_t rights_id)
+{
+   s->flags |= SCOPE_F_PROTECTED;
+   s->protect_rights_id = rights_id;
+   const protect_rights_t *r = protect_get_rights(rights_id);
+   if (r != NULL) {
+      if (r->flags & PROT_R_VIS_WAVES)       s->flags |= SCOPE_F_VIS_WAVES;
+      if (r->flags & PROT_R_VIS_VPI)         s->flags |= SCOPE_F_VIS_VPI;
+      if (r->flags & PROT_R_VIS_DEBUG)       s->flags |= SCOPE_F_VIS_DEBUG;
+      if (r->flags & PROT_R_VIS_COVER)       s->flags |= SCOPE_F_VIS_COVER;
+      if (r->flags & PROT_R_CHILD_VISIBLE)   s->flags |= SCOPE_F_CHILD_VISIBLE;
+   }
+}
+
+static bool tree_protect_rights(tree_t t, uint32_t *rid_out)
+{
+   if (t == NULL)
+      return false;
+   if (tree_kind(t) == T_VERILOG) {
+      const loc_t *vl = vlog_loc(tree_vlog(t));
+      if (loc_is_protected(vl)) {
+         *rid_out = loc_rights_id(vl);
+         return true;
+      }
+   }
+   const loc_t *loc = tree_loc(t);
+   if (loc_is_protected(loc)) {
+      *rid_out = loc_rights_id(loc);
+      return true;
+   }
+   return false;
+}
+
+static void scope_init_protect(rt_scope_t *s, tree_t block, rt_scope_t *parent)
+{
+   uint32_t rid = 0;
+   if (tree_protect_rights(block, &rid)) {
+      scope_apply_rights(s, rid);
+      return;
+   }
+
+   if (block != NULL && tree_kind(block) == T_BLOCK && tree_decls(block) > 0) {
+      tree_t d0 = tree_decl(block, 0);
+      if (tree_kind(d0) == T_HIER && tree_has_ref(d0)
+          && tree_protect_rights(tree_ref(d0), &rid)) {
+         scope_apply_rights(s, rid);
+         return;
+      }
+      // Also check partial-file encrypted declarations inside the block
+      const int ndecls = tree_decls(block);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(block, i);
+         if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL) {
+            if (tree_protect_rights(d, &rid)) {
+               scope_apply_rights(s, rid);
+               return;
+            }
+         }
+      }
+   }
+
+   if (parent != NULL && (parent->flags & SCOPE_F_PROTECTED)
+       && !(parent->flags & SCOPE_F_CHILD_VISIBLE)) {
+      scope_apply_rights(s, parent->protect_rights_id);
+   }
+}
+
+bool scope_allows(const rt_scope_t *s, int vis, const char *member)
+{
+   if (s == NULL || !(s->flags & SCOPE_F_PROTECTED))
+      return true;
+   return protect_rights_allows(protect_get_rights(s->protect_rights_id),
+                                (protect_vis_t)vis, member);
+}
+
 rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
 {
    if (parent == NULL) {
@@ -2010,6 +2086,7 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
       s->body_handle = JIT_HANDLE_INVALID;
       s->parent      = parent;
       s->name        = ident_prefix(parent->name, tree_ident(block), '.');
+      scope_init_protect(s, block, parent);
 
       APUSH(parent->children, s);
 
@@ -12613,6 +12690,9 @@ void x_push_scope(tree_t where, int32_t size, rt_scope_kind_t kind)
       assert(type_is_composite(type));
       if (type_kind(type) == T_SUBTYPE && type_has_resolution(type))
          s->flags |= SCOPE_F_RESOLVED;
+   }
+   else {
+      scope_init_protect(s, where, NULL);
    }
 
    thread->active_scope = s;

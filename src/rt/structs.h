@@ -325,7 +325,13 @@ typedef struct _rt_alias {
 } rt_alias_t;
 
 typedef enum {
-   SCOPE_F_RESOLVED = (1 << 0)
+   SCOPE_F_RESOLVED      = (1 << 0),
+   SCOPE_F_PROTECTED     = (1 << 1),
+   SCOPE_F_VIS_WAVES     = (1 << 2),
+   SCOPE_F_VIS_VPI       = (1 << 3),
+   SCOPE_F_VIS_DEBUG     = (1 << 4),
+   SCOPE_F_VIS_COVER     = (1 << 5),
+   SCOPE_F_CHILD_VISIBLE = (1 << 6),
 } rt_scope_flags_t;
 
 typedef struct _rt_scope {
@@ -335,6 +341,7 @@ typedef struct _rt_scope {
    prop_list_t      properties;
    rt_scope_kind_t  kind;
    rt_scope_flags_t flags;
+   uint32_t         protect_rights_id;
    unsigned         size;   // For signal scopes
    unsigned         offset;
    ident_t          name;

@@ -36,6 +36,7 @@
 #include "mir/mir-unit.h"
 #include "object.h"
 #include "option.h"
+#include "protect.h"
 #include "printf.h"
 #include "rt/assert.h"
 #include "rt/fileio.h"
@@ -6213,9 +6214,90 @@ void vpi_nvc_set_stmt_cb(vpi_nvc_stmt_fn_t fn, void *user_data)
    set_stmt_hook(fn != NULL ? vpi_stmt_hook : NULL, NULL);
 }
 
+static bool vpi_scope_is_protected(c_abstractScope *s, uint32_t *rid_out)
+{
+   if (s == NULL)
+      return false;
+   if (s->rtscope != NULL && (s->rtscope->flags & SCOPE_F_PROTECTED)) {
+      if (rid_out != NULL) *rid_out = s->rtscope->protect_rights_id;
+      return true;
+   }
+   if (loc_is_protected(&(s->object.loc))) {
+      if (rid_out != NULL) *rid_out = loc_rights_id(&(s->object.loc));
+      return true;
+   }
+   if (s->where != NULL && loc_is_protected(vlog_loc(s->where))) {
+      if (rid_out != NULL) *rid_out = loc_rights_id(vlog_loc(s->where));
+      return true;
+   }
+   return false;
+}
+
+static bool vpi_scope_has_port(c_abstractScope *s, ident_t name)
+{
+   if (s == NULL || s->where == NULL || name == NULL)
+      return false;
+   if (vlog_kind(s->where) == V_INST_BODY || vlog_kind(s->where) == V_MODULE) {
+      const int nports = vlog_ports(s->where);
+      for (int i = 0; i < nports; i++) {
+         vlog_node_t p = vlog_port(s->where, i);
+         if (vlog_has_ident(p) && vlog_ident(p) == name)
+            return true;
+      }
+      const int ndecls = vlog_decls(s->where);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(s->where, i);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_ident(d) == name)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool vpi_member_allowed(c_abstractScope *s, protect_vis_t vis,
+                               c_vpiObject *member)
+{
+   uint32_t rid = 0;
+   if (!vpi_scope_is_protected(s, &rid))
+      return true;
+   const protect_rights_t *r = protect_get_rights(rid);
+   if (protect_rights_allows(r, vis, NULL))
+      return true;
+   if (member == NULL)
+      return false;
+   if (is_port(member) != NULL || member->type == vpiPort)
+      return true;
+   c_abstractDecl *d = is_abstractDecl(member);
+   if (d != NULL && d->where != NULL) {
+      ident_t id = vlog_has_ident(d->where) ? vlog_ident(d->where) : NULL;
+      if (id != NULL && (vpi_scope_has_port(s, id)
+                         || protect_rights_allows(r, vis, istr(id))))
+         return true;
+   }
+   return false;
+}
+
+static bool vpi_obj_access_allowed(c_vpiObject *obj, protect_vis_t vis)
+{
+   if (obj == NULL || is_port(obj) != NULL || obj->type == vpiPort)
+      return true;
+   c_abstractDecl *d = is_abstractDecl(obj);
+   if (d != NULL && d->scope != NULL)
+      return vpi_member_allowed(d->scope, vis, obj);
+   if (loc_is_protected(&(obj->loc))) {
+      const protect_rights_t *r = protect_get_rights(loc_rights_id(&(obj->loc)));
+      return protect_rights_allows(r, vis, NULL);
+   }
+   return true;
+}
+
 DLLEXPORT
 PLI_INT32 vpi_nvc_stmt_breakpoint_add(const char *file, int line)
 {
+   uint32_t rid = 0;
+   if (loc_path_is_protected(file, &rid)
+       && !protect_rights_allows(protect_get_rights(rid), PROT_VIS_DEBUG, NULL))
+      return 0;
    stmt_break_add(file, line);
    return opt_get_int(OPT_DEBUG_STMTS) ? 1 : 0;
 }
@@ -6250,6 +6332,10 @@ PLI_INT32 vpi_nvc_stmt_site_query(const char *file, PLI_INT32 line,
                                   PLI_INT32 *nearest)
 {
    if (!opt_get_int(OPT_DEBUG_STMTS))
+      return -1;
+   uint32_t rid = 0;
+   if (loc_path_is_protected(file, &rid)
+       && !protect_rights_allows(protect_get_rights(rid), PROT_VIS_DEBUG, NULL))
       return -1;
 
    int near = 0;
@@ -6380,12 +6466,15 @@ PLI_INT32 vpi_nvc_get_frames(vpi_nvc_frame_fn_t fn, void *user_data)
       // innermost frame
       const loc_t *loc = (i == 0 && have_probe) ? &probe : &(f->loc);
       const bool valid = !loc_invalid_p(loc);
+      const bool hide_loc = valid && loc_is_protected(loc)
+         && !protect_rights_allows(protect_get_rights(loc_rights_id(loc)),
+                                   PROT_VIS_DEBUG, NULL);
 
       vpi_nvc_frame_t out = {
          .index  = (PLI_INT32)i,
          .symbol = istr(f->symbol),
-         .file   = valid ? loc_file_str(loc) : NULL,
-         .line   = valid ? loc->first_line : 0,
+         .file   = (valid && !hide_loc) ? loc_file_str(loc) : NULL,
+         .line   = (valid && !hide_loc) ? loc->first_line : 0,
       };
       vpi_describe_frame(f, &out.kind, &out.name);
 
@@ -7093,6 +7182,12 @@ PLI_INT32 vpi_nvc_object_members(vpiHandle object, vpi_nvc_member_fn_t fn,
    c_classObj *o = vpi_object_of(object);
    if (o == NULL)
       return -1;
+   if (o->cls != NULL && loc_is_protected(vlog_loc(o->cls))) {
+      const protect_rights_t *r =
+         protect_get_rights(loc_rights_id(vlog_loc(o->cls)));
+      if (!protect_rights_allows(r, PROT_VIS_DEBUG, NULL))
+         return 0;
+   }
 
    const class_desc_t *d = vpi_class_desc(o->cls);
 
@@ -7697,6 +7792,10 @@ vpiHandle vpi_handle_by_index(vpiHandle handle, PLI_INT32 index)
    c_vpiObject *obj = from_handle(handle);
    if (obj == NULL)
       return NULL;
+   if (!vpi_obj_access_allowed(obj, PROT_VIS_VPI)) {
+      vpi_error(vpiError, NULL, "access denied to IEEE 1735 protected object");
+      return NULL;
+   }
 
    obj = vpi_memory_alias(obj);
 
@@ -7779,11 +7878,14 @@ static c_vpiObject *vpi_find_child(c_vpiObject *parent, const char *path,
       c_abstractScope *s = is_abstractScope(parent);
 
       vpiObjectList *decls = expand_lazy_list(parent, &(s->decls));
-      for (int i = 0; i < decls->count; i++)
-         vpi_consider(decls->items[i], path, &best, &bestlen);
+      for (int i = 0; i < decls->count; i++) {
+         if (vpi_member_allowed(s, PROT_VIS_VPI, decls->items[i]))
+            vpi_consider(decls->items[i], path, &best, &bestlen);
+      }
 
       vpiObjectList *scopes = expand_lazy_list(parent, &(s->scopes));
-      for (int i = 0; i < scopes->count; i++) {
+      const bool hide_child_scopes = !vpi_member_allowed(s, PROT_VIS_VPI, NULL);
+      for (int i = 0; !hide_child_scopes && i < scopes->count; i++) {
          vpi_consider(scopes->items[i], path, &best, &bestlen);
 
          c_scopeArray *sa = is_scopeArray(scopes->items[i]);
@@ -7957,7 +8059,8 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
       case vpiFinal:
          {
             vpiObjectList *procs = expand_lazy_list(obj, &(s->procs));
-            for (int i = 0; i < procs->count; i++) {
+            const bool allow_procs = vpi_member_allowed(s, PROT_VIS_VPI, NULL);
+            for (int i = 0; allow_procs && i < procs->count; i++) {
                if (type == vpiProcess || procs->items[i]->type == type)
                   vpi_list_push(&filtered, procs->items[i]);
             }
@@ -7978,7 +8081,8 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
       case vpiInstance:
          {
             vpiObjectList *scopes = expand_lazy_list(obj, &(s->scopes));
-            for (int i = 0; i < scopes->count; i++) {
+            const bool allow_scopes = vpi_member_allowed(s, PROT_VIS_VPI, NULL);
+            for (int i = 0; allow_scopes && i < scopes->count; i++) {
                c_vpiObject *child = scopes->items[i];
                c_scopeArray *sa = is_scopeArray(child);
                if (sa != NULL) {
@@ -8026,7 +8130,8 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
          {
             vpiObjectList *decls = expand_lazy_list(obj, &(s->decls));
             for (int i = 0; i < decls->count; i++) {
-               if (vpi_type_matches(type, decls->items[i]))
+               if (vpi_type_matches(type, decls->items[i])
+                   && vpi_member_allowed(s, PROT_VIS_VPI, decls->items[i]))
                   vpi_list_push(&filtered, decls->items[i]);
             }
          }
@@ -8353,9 +8458,10 @@ static PLI_INT32 vpi_get_scope(PLI_INT32 property, c_abstractScope *s)
    case vpiLineNo:
       return s->object.loc.first_line;
    case vpiCellInstance:
-   case vpiProtected:
    case vpiAutomatic:
       return 0;
+   case vpiProtected:
+      return vpi_scope_is_protected(s, NULL) ? 1 : 0;
    case vpiTop:
       return parent_scope(s) == NULL;
    case vpiDefNetType:
@@ -8792,6 +8898,10 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
    c_vpiObject *obj = from_handle(handle);
    if (obj == NULL)
       return;
+   if (!vpi_obj_access_allowed(obj, PROT_VIS_VPI)) {
+      vpi_error(vpiError, NULL, "access denied to IEEE 1735 protected object");
+      return;
+   }
 
    vpi_context_t *c = vpi_context();
    tb_rewind(c->valuestr);
@@ -8891,6 +9001,10 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
    c_vpiObject *obj = from_handle(handle);
    if (obj == NULL)
       return NULL;
+   if (!vpi_obj_access_allowed(obj, PROT_VIS_VPI)) {
+      vpi_error(vpiError, NULL, "access denied to IEEE 1735 protected object");
+      return NULL;
+   }
 
    vpi_context_t *c = vpi_context();
    if (c->model != NULL)
@@ -10073,6 +10187,8 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
 
       c_abstractDecl *decl = hdl_find_decl(scope, path, len);
       if (decl == NULL)
+         return false;
+      if (!vpi_member_allowed(scope, PROT_VIS_VPI, &(decl->object)))
          return false;
 
       int64_t hi, lo;
