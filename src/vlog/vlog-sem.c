@@ -1743,6 +1743,31 @@ static void vlog_check_unsized_concat(vlog_node_t v, bool packed)
    }
 }
 
+static bool allow_real_concat = false;
+
+static bool vlog_is_unpacked_concat_target(vlog_node_t target)
+{
+   if (target == NULL)
+      return false;
+
+   vlog_node_t t = vlog_get_type(target);
+   if (t != NULL && vlog_kind(t) == V_DATA_TYPE
+       && (vlog_subkind(t) == DT_QUEUE || vlog_subkind(t) == DT_DYNARRAY))
+      return true;
+
+   switch (vlog_kind(target)) {
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+      return vlog_ranges(target) > 0;
+   case V_REF:
+      return vlog_has_ref(target)
+         && vlog_is_unpacked_concat_target(vlog_ref(target));
+   default:
+      return false;
+   }
+}
+
 static void vlog_check_nbassign(vlog_node_t v)
 {
    if (in_final)
@@ -1771,7 +1796,11 @@ static void vlog_check_nbassign(vlog_node_t v)
                "an automatic variable or a ref argument");
 
    vlog_node_t value = vlog_value(v);
+   const bool prev_real_concat = allow_real_concat;
+   allow_real_concat = vlog_kind(value) == V_CONCAT
+      && vlog_is_unpacked_concat_target(target);
    type_mask_t rmask = vlog_check_expr(value);
+   allow_real_concat = prev_real_concat;
 
    vlog_check_same_type(target, lmask, value, rmask);
    vlog_check_enum_value(target, value);
@@ -1790,7 +1819,11 @@ static void vlog_check_bassign(vlog_node_t v)
    vlog_check_variable_lvalue(target, target);
 
    vlog_node_t value = vlog_value(v);
+   const bool prev_real_concat = allow_real_concat;
+   allow_real_concat = vlog_kind(value) == V_CONCAT
+      && vlog_is_unpacked_concat_target(target);
    type_mask_t rmask = vlog_check_expr(value);
+   allow_real_concat = prev_real_concat;
 
    vlog_check_same_type(target, lmask, value, rmask);
    vlog_check_enum_value(target, value);
@@ -1809,7 +1842,11 @@ static void vlog_check_assign(vlog_node_t v)
    vlog_check_net_lvalue(target, target);
 
    vlog_node_t value = vlog_value(v);
+   const bool prev_real_concat = allow_real_concat;
+   allow_real_concat = vlog_kind(value) == V_CONCAT
+      && vlog_is_unpacked_concat_target(target);
    type_mask_t rmask = vlog_check_expr(value);
+   allow_real_concat = prev_real_concat;
 
    vlog_check_same_type(target, lmask, value, rmask);
    vlog_check_unpacked_scalar_assign(target, value, rmask);
@@ -2373,7 +2410,12 @@ static void vlog_check_var_decl(vlog_node_t v)
    vlog_check_ranges(v);
 
    if (vlog_has_value(v)) {
-      const type_mask_t rmask = vlog_check_expr(vlog_value(v));
+      vlog_node_t val = vlog_value(v);
+      const bool prev_real_concat = allow_real_concat;
+      allow_real_concat = vlog_kind(val) == V_CONCAT
+         && vlog_is_unpacked_concat_target(v);
+      const type_mask_t rmask = vlog_check_expr(val);
+      allow_real_concat = prev_real_concat;
       // The initial value is assigned as by an assignment (10.5)
       if (vlog_kind(v) == V_VAR_DECL && vlog_ranges(v) == 0
           && vlog_kind(vlog_type(v)) == V_DATA_TYPE)
@@ -5075,6 +5117,9 @@ static void vlog_check_replication(vlog_node_t v)
 
 static type_mask_t vlog_check_concat(vlog_node_t v)
 {
+   const bool real_ok = allow_real_concat && !vlog_has_value(v);
+   allow_real_concat = false;
+
    if (vlog_has_value(v)) {
       vlog_node_t repeat = vlog_value(v);
       vlog_check_expr(repeat);
@@ -5088,7 +5133,8 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
       zero_repl_ok = (nparams > 1 && !vlog_has_value(v)) ? p : NULL;
       type_mask_t pmask = vlog_check_expr(p);
       zero_repl_ok = NULL;
-      if (pmask != TM_ERROR && (pmask & TM_REAL) && !(pmask & TM_INTEGRAL))
+      if (!real_ok && pmask != TM_ERROR && (pmask & TM_REAL)
+          && !(pmask & TM_INTEGRAL))
          error_at(vlog_loc(p), "real operand is not allowed in concatenation");
       mask &= pmask;
    }
