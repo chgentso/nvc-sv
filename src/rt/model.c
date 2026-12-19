@@ -4129,7 +4129,7 @@ static void setup_process(rt_model_t *m, rt_proc_t *p, const char *path)
 }
 
 static void copy_sub_signal_sources(rt_scope_t *scope, void *buf, int stride,
-                                    unsigned limit)
+                                    unsigned limit, int base)
 {
    assert(is_signal_scope(scope));
 
@@ -4145,14 +4145,15 @@ static void copy_sub_signal_sources(rt_scope_t *scope, void *buf, int stride,
             else if (o >= limit)
                break;
 
-            memcpy(buf + s->offset + n->offset + (o++ * stride), data,
+            memcpy(buf + s->offset - base + n->offset + (o++ * stride), data,
                    n->size * n->width);
          }
       }
    }
 
    for (int i = 0; i < scope->children.count; i++)
-      copy_sub_signal_sources(scope->children.items[i], buf, stride, limit);
+      copy_sub_signal_sources(scope->children.items[i], buf, stride, limit,
+                              base);
 }
 
 static bool has_active_source(const rt_nexus_t *n)
@@ -4312,15 +4313,16 @@ static void call_resolution(rt_model_t *m, rt_nexus_t *n, res_memo_t *r,
             rscope = scope;
       }
 
-      TRACE("resolved composite signal needs %d bytes", scope->size);
+      TRACE("resolved composite signal needs %d bytes", rscope->size);
 
       model_thread_t *thread = model_thread(m);
       assert(thread->tlab != NULL);
 
       const uint32_t mark = tlab_mark(thread->tlab);
 
-      uint8_t *inputs = tlab_alloc(thread->tlab, nonnull * scope->size);
-      copy_sub_signal_sources(scope, inputs, scope->size, nonnull);
+      uint8_t *inputs = tlab_alloc(thread->tlab, nonnull * rscope->size);
+      copy_sub_signal_sources(rscope, inputs, rscope->size, nonnull,
+                              rscope->offset);
 
       tlab_t res_tlab = jit_null_tlab(m->jit);
       jit_scalar_t result;
@@ -12688,7 +12690,8 @@ void x_push_scope(tree_t where, int32_t size, rt_scope_kind_t kind)
    if (kind != SCOPE_PACKAGE) {
       type_t type = tree_type(where);
       assert(type_is_composite(type));
-      if (type_kind(type) == T_SUBTYPE && type_has_resolution(type))
+      if (type_kind(type) == T_SUBTYPE && type_has_resolution(type)
+          && tree_kind(type_resolution(type)) != T_ELEM_RESOLUTION)
          s->flags |= SCOPE_F_RESOLVED;
    }
    else {

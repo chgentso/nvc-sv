@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: record fields whose subtype is a resolved array subtype driven by multiple processes (including fields at non-zero offsets and inside arrays of records) now call the resolution function with the field's own scope size and offset instead of the enclosing record's scope.
 - VHDL: relative external names in instance port maps (including `^` upward paths and synthetic inertial actuals such as `not <<signal s : bit>>`) now resolve from the enclosing architecture instead of the instantiated entity (IEEE 1076-2008 8.7).
 - VHDL: names through two levels of package generics (such as `q.p.x` or `p.p.k`, including when the intermediate generic package has no declarations of its own) now map nested generic package declarations and generics to the actual instantiated package instead of failing during elaboration.
 - SystemVerilog: the conditional operator with an x or z condition (IEEE 1800-2017 11.4.11) now also handles unpacked unions (both tagged and untagged, including those lowered with `VLOG_F_UNPACKED_VIEW` — returning the default value of the union's first member per Table 7-1 when they differ) and unpacked structures containing class handles, dynamic arrays, queues, or associative arrays (including pool-indexed AVL-tree associative arrays, flattened to sorted order for comparison, yielding `null` or empty arrays on mismatch).
