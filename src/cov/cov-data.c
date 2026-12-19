@@ -1155,6 +1155,14 @@ cover_obj_t cover_get_child(const cover_data_t *db, cover_obj_t scope,
    return COVER_NULL_OBJ;
 }
 
+bool cover_scope_emitted(const cover_data_t *db, cover_obj_t scope)
+{
+   if (cover_is_null(scope))
+      return false;
+
+   return cover_scope_data_const(db, scope)->emit;
+}
+
 cover_obj_t cover_get_item(const cover_data_t *db, cover_obj_t scope,
                            cover_item_kind_t kind, int nth)
 {

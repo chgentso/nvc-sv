@@ -3,8 +3,8 @@
 // loops, blocking and non-blocking assignments, system task calls and a
 // named block.
 
-// Code in a package is not counted and the call which initialises the
-// package is not a statement of the module
+// Package subroutines are counted in their own package scope; the call
+// which initialises the package is not a statement of the module
 package vlogcover1_pkg;
    int base = 1;
 

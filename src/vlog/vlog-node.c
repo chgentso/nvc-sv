@@ -1040,6 +1040,16 @@ bool vlog_kind_has_type(vlog_kind_t kind)
    return !!(has_map[kind] & I_TYPE);
 }
 
+bool vlog_kind_has_ident2(vlog_kind_t kind)
+{
+   return !!(has_map[kind] & I_IDENT2);
+}
+
+bool vlog_kind_has_ref(vlog_kind_t kind)
+{
+   return !!(has_map[kind] & I_REF);
+}
+
 bool vlog_frozen(vlog_node_t v)
 {
    return arena_frozen(object_arena(&(v->object)));

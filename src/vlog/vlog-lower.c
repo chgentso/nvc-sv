@@ -312,6 +312,9 @@ static mir_value_t vlog_cover_counters(vlog_gen_t *g)
    return mir_build_load(g->mu, ptr);
 }
 
+static ident_t vlog_find_class_home_by_name(ident_t name);
+static vlog_node_t vlog_find_scope(ident_t name);
+
 static ident_t vlog_cover_body(vlog_gen_t *g)
 {
    // The name of the instance unit with the items of coverage that this
@@ -328,6 +331,10 @@ static ident_t vlog_cover_body(vlog_gen_t *g)
       if (vlog_cover_is_body(name))
          return name;
 
+      ident_t home = vlog_find_class_home_by_name(name);
+      if (home != NULL && vlog_cover_is_body(home))
+         return home;
+
       mir_shape_t *shape = mir_get_shape(g->mir, name);
       if (shape == NULL)
          break;
@@ -336,6 +343,44 @@ static ident_t vlog_cover_body(vlog_gen_t *g)
    }
 
    return NULL;
+}
+
+static void vlog_cover_ensure_counters(vlog_gen_t *g)
+{
+   if (g->constfunc || mir_get_kind(g->mu) == MIR_UNIT_THUNK)
+      return;
+
+   int hops;
+   if (!mir_is_null(mir_search_object(g->mu, well_known(W_COUNTERS), &hops)))
+      return;
+
+   ident_t home = NULL;
+   for (ident_t name = mir_get_parent(g->mu); name != NULL; ) {
+      home = vlog_find_class_home_by_name(name);
+      if (home != NULL)
+         break;
+
+      mir_shape_t *shape = mir_get_shape(g->mir, name);
+      if (shape == NULL)
+         break;
+
+      name = mir_get_shape_parent(shape);
+   }
+   if (home == NULL)
+      return;
+
+   vlog_node_t unit = vlog_find_scope(home);
+   if (unit == NULL || !vlog_cover_bind_unit(unit, home))
+      return;
+
+   if (g->subr != NULL && !vlog_cover_unit_has_subr(home, g->subr))
+      return;
+
+   mir_type_t t_counters = vlog_counters_type(g->mu);
+   mir_value_t var = mir_add_var(g->mu, t_counters, MIR_NULL_STAMP,
+                                 well_known(W_COUNTERS), 0);
+   mir_build_store(g->mu, var, mir_build_get_counters(g->mu, home));
+   mir_put_object(g->mu, well_known(W_COUNTERS), var);
 }
 
 static bool vlog_cover_get_tag(vlog_gen_t *g, vlog_node_t v,
@@ -28584,6 +28629,8 @@ static void vlog_lower_fork_process(mir_unit_t *mu, object_t *obj)
 
    mir_set_cursor(mu, start_bb, MIR_APPEND);
 
+   vlog_cover_ensure_counters(&g);
+
    gen_stack_t gs = {};
 
    fork_escape_t fe = { .subr = NULL };
@@ -41883,6 +41930,15 @@ static void vlog_lower_namespace(mir_unit_t *mu, object_t *obj)
       .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
    };
 
+   ident_t name = mir_get_name(mu, MIR_NULL_VALUE);
+   if (vlog_cover_bind_unit(v, name)) {
+      mir_type_t t_counters = vlog_counters_type(mu);
+      mir_value_t var = mir_add_var(mu, t_counters, MIR_NULL_STAMP,
+                                    well_known(W_COUNTERS), 0);
+      mir_build_store(mu, var, mir_build_get_counters(mu, name));
+      mir_put_object(mu, well_known(W_COUNTERS), var);
+   }
+
    vlog_lower_namespace_vars(&g, v);
 
    // Exports are registered first so that foreign code called from a static
@@ -41912,6 +41968,8 @@ static void vlog_lower_spec_scope(mir_unit_t *mu, object_t *obj)
       .mir       = mir_get_context(mu),
       .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
    };
+
+   vlog_cover_bind_unit(c, mir_get_name(mu, MIR_NULL_VALUE));
 
    // As for a package, all have their default value first
    vlog_lower_namespace_vars(&g, c);
@@ -42178,6 +42236,17 @@ ident_t vlog_class_home(vlog_node_t c)
          return NULL;
       len--;   // Remove the dot
    }
+}
+
+static ident_t vlog_find_class_home_by_name(ident_t name)
+{
+   vlog_node_t cls = NULL;
+   {
+      SCOPED_SV_META_LOCK();
+      if (sv_classes != NULL)
+         cls = hash_get(sv_classes, name);
+   }
+   return cls != NULL ? vlog_class_home(cls) : NULL;
 }
 
 bool vlog_class_typename(vlog_node_t c, text_buf_t *tb, bool qualified)
@@ -51493,6 +51562,8 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
       mir_add_param(mu, t_context, MIR_NULL_STAMP, ident_new("context"));
    }
 
+   vlog_cover_ensure_counters(&g);
+
    const int nports = is_ctor ? vlog_params(v) : vlog_ports(v);
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = is_ctor ? vlog_param(v, i) : vlog_port(v, i);
@@ -51595,6 +51666,8 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
 
    mir_type_t t_context = mir_context_type(mu, mir_get_parent(mu));
    mir_add_param(mu, t_context, MIR_NULL_STAMP, ident_new("context"));
+
+   vlog_cover_ensure_counters(&g);
 
    uint32_t sigref_mask = 0;
    const char *mname = istr(mir_get_name(mu, MIR_NULL_VALUE));

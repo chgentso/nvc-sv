@@ -957,6 +957,7 @@ static void reheat_lower_eager(tree_t top, unit_registry_t *ur,
    };
 
    const int ntops = tree_stmts(top);
+   vlog_cover_set_db(cover);
    vlog_lower_set_design(mc, top);
 
    object_arena_t *saved_arena = detach_global_arena();
@@ -1440,6 +1441,7 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    };
 
    const int ntops = tree_stmts(top);
+   vlog_cover_set_db(cover);
    vlog_lower_set_design(mc, top);
 
    if (mir_persist_try_load(lib_work(), top, mc, cover)) {

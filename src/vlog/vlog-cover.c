@@ -22,7 +22,9 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "lib.h"
 #include "thread.h"
+#include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-sparse.h"
@@ -63,6 +65,7 @@ typedef struct {
    hash_t *assert;
    hash_t *func;
    hash_t *state;
+   hset_t *subrs;   // Subroutines with at least one bound stmt/branch tag
 } body_tags_t;
 
 typedef struct {
@@ -76,6 +79,8 @@ typedef struct {
    cover_obj_t   inst;
    bool          bind;
    body_tags_t  *tags;
+   vlog_node_t   cur_subr;     // Enclosing subroutine being walked
+   unsigned      item_count;   // Number of stmt/branch items seen
    A(ignore_range_t) ignore;   // Lines with coverage turned off
 } vlog_cover_t;
 
@@ -84,8 +89,9 @@ typedef struct {
    uint32_t count;
 } toggle_info_t;
 
-static hash_t     *body_maps = NULL;   // Name of body to body_tags_t
-static nvc_lock_t  cover_lock = 0;
+static hash_t       *body_maps = NULL;   // Name of body/unit to body_tags_t
+static cover_data_t *active_db = NULL;   // Database for lazy unit binding
+static nvc_lock_t    cover_lock = 0;
 
 static body_tags_t *vlog_cover_body_tags(ident_t body, bool create)
 {
@@ -124,8 +130,22 @@ static bool vlog_cover_is_off(vlog_cover_t *g, const loc_t *loc)
    return false;
 }
 
+static void vlog_cover_note_subr(vlog_cover_t *g)
+{
+   g->item_count++;
+
+   if (g->bind && g->tags != NULL && g->cur_subr != NULL) {
+      if (g->tags->subrs == NULL)
+         g->tags->subrs = hset_new(32);
+      hset_insert(g->tags->subrs, g->cur_subr);
+   }
+}
+
 static void vlog_cover_find_ignored(vlog_cover_t *g, vlog_node_t body)
 {
+   if (vlog_kind(body) != V_INST_BODY)
+      return;
+
    const int npragmas = vlog_pragmas(body);
    bool on = true;
    for (int i = 0; i < npragmas; i++) {
@@ -172,6 +192,9 @@ static cover_obj_t get_cover_scope(vlog_cover_t *g, lazy_cscope_t *lcs)
       return lcs->cscope = COVER_NULL_OBJ;
    else if (g->bind)
       return lcs->cscope = cover_get_child(g->db, parent, lcs->name);
+   else if (!cover_scope_emitted(g->db, parent)
+            && loc_is_protected(vlog_loc(lcs->node)))
+      return lcs->cscope = COVER_NULL_OBJ;
 
    // A condition or item without a location is where the scope above it is
    loc_t loc = *vlog_loc(lcs->node);
@@ -461,7 +484,10 @@ ident_t vlog_cover_scope_name(vlog_node_t v, int nth)
    switch (vlog_kind(v)) {
    case V_FUNC_DECL:
    case V_TASK_DECL:
+   case V_CLASS_DECL:
       return vlog_ident(v);
+   case V_CONSTRUCTOR:
+      return vlog_has_ident(v) ? vlog_ident(v) : ident_new("new");
    case V_SEQ_BLOCK:
    case V_FORK:
       if (vlog_has_ident(v))
@@ -502,9 +528,11 @@ static void vlog_cover_stmt(vlog_cover_t *g, vlog_node_t s,
    if (g->bind) {
       cover_obj_t bin = cover_at(g->db, item, COV_REL_BINS, 0);
       vlog_cover_remember(&g->tags->stmt, s, cover_get_tag(g->db, bin));
+      vlog_cover_note_subr(g);
       return;
    }
 
+   g->item_count++;
    cover_put_loc(g->db, item, COV_ATTR_LOC, *loc);
 
    cover_src_t src;
@@ -823,9 +851,11 @@ static void vlog_cover_branch(vlog_cover_t *g, hash_t **map, vlog_node_t key,
    if (g->bind) {
       cover_obj_t bin = cover_at(g->db, item, COV_REL_BINS, 0);
       vlog_cover_remember(map, key, cover_get_tag(g->db, bin));
+      vlog_cover_note_subr(g);
       return;
    }
 
+   g->item_count++;
    cover_put_u32(g->db, item, COV_ATTR_SOURCE, src);
 
    static const cover_flags_t choice_flags[] = { COV_FLAG_CHOICE };
@@ -1177,6 +1207,77 @@ static void vlog_cover_fsm_cb(vlog_node_t state_decl, ident_t type_name,
    cover_put_i64(g->db, set, COV_ATTR_METADATA, 0);
 }
 
+static bool vlog_cover_is_synth_method(vlog_node_t d)
+{
+   if (!vlog_has_ident(d))
+      return false;
+
+   const char *name = istr(vlog_ident(d));
+   if (name[0] != '_' || name[1] != '_')
+      return false;
+
+   return strcmp(name, "__cname") == 0
+      || strcmp(name, "__oidn") == 0
+      || strcmp(name, "__cl") == 0
+      || strcmp(name, "__pn") == 0
+      || strcmp(name, "__p0") == 0
+      || strcmp(name, "__p1") == 0
+      || strcmp(name, "__ps0") == 0
+      || strcmp(name, "__ps1") == 0;
+}
+
+static void vlog_cover_subr(vlog_cover_t *g, vlog_node_t d, int nth,
+                            lazy_cscope_t *parent)
+{
+   if (vlog_flags(d) & (VLOG_F_PURE | VLOG_F_DPI))
+      return;
+
+   // Skip compiler-synthesised helper methods (e.g. %p formatting)
+   if (loc_invalid_p(vlog_loc(d)) || vlog_cover_is_synth_method(d))
+      return;
+
+   lazy_cscope_t fl =
+      lazy_cover_scope(d, parent, vlog_cover_scope_name(d, nth));
+   vlog_node_t prev = g->cur_subr;
+   g->cur_subr = d;
+   vlog_cover_stmt_list(g, d, &fl);
+   g->cur_subr = prev;
+}
+
+static void vlog_cover_class_members(vlog_cover_t *g, vlog_node_t cls,
+                                     lazy_cscope_t *parent);
+
+static void vlog_cover_class(vlog_cover_t *g, vlog_node_t cls,
+                             lazy_cscope_t *parent)
+{
+   if (vlog_flags(cls) & (VLOG_F_GENERIC | VLOG_F_SPEC))
+      return;
+
+   lazy_cscope_t cl = lazy_cover_scope(cls, parent, vlog_ident(cls));
+   vlog_cover_class_members(g, cls, &cl);
+}
+
+static void vlog_cover_class_members(vlog_cover_t *g, vlog_node_t cls,
+                                     lazy_cscope_t *parent)
+{
+   const int ndecls = vlog_decls(cls);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(cls, i);
+      switch (vlog_kind(d)) {
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+      case V_CONSTRUCTOR:
+         vlog_cover_subr(g, d, i, parent);
+         break;
+      case V_CLASS_DECL:
+         vlog_cover_class(g, d, parent);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
                             cover_obj_t cs, bool bind)
 {
@@ -1231,11 +1332,10 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
          break;
       case V_FUNC_DECL:
       case V_TASK_DECL:
-         {
-            lazy_cscope_t fl =
-               lazy_cover_scope(d, &root, vlog_cover_scope_name(d, i));
-            vlog_cover_stmt_list(&g, d, &fl);
-         }
+         vlog_cover_subr(&g, d, i, &root);
+         break;
+      case V_CLASS_DECL:
+         vlog_cover_class(&g, d, &root);
          break;
       case V_NET_DECL:
          if (!hset_contains(port_decls, d))
@@ -1289,6 +1389,310 @@ void vlog_cover_block(vlog_node_t body, cover_data_t *db, cover_obj_t cs)
 void vlog_cover_bind(vlog_node_t body, cover_data_t *db, cover_obj_t cs)
 {
    vlog_cover_walk(body, db, cs, true);
+}
+
+static bool vlog_cover_walk_unit(vlog_node_t unit, cover_data_t *db,
+                                 ident_t name, bool bind)
+{
+   if (db == NULL || unit == NULL || name == NULL)
+      return false;
+
+   if (!cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH))
+      return false;
+
+   cover_obj_t inst = cover_find(db, name);
+   cover_obj_t cs = COVER_NULL_OBJ;
+
+   if (bind) {
+      if (cover_is_null(inst))
+         return false;
+
+      cs = cover_get_obj(db, inst, COV_ATTR_ROOT);
+      if (cover_is_null(cs))
+         return false;
+   }
+   else {
+      if (!cover_is_null(inst))
+         return true;
+
+      ident_t lib_name = ident_until(name, '.');
+      ident_t short_name = ident_from(name, '.');
+      if (short_name == NULL)
+         short_name = name;
+
+      inst = cover_inst_new(db, short_name, COVER_NULL_OBJ, short_name,
+                            lib_name, name);
+      cs = cover_scope_new(db, inst, COVER_NULL_OBJ, CSCOPE_PACKAGE,
+                           short_name, *vlog_loc(unit));
+      if (!cover_scope_emitted(db, cs))
+         return false;
+   }
+
+   body_tags_t *tags = NULL;
+   if (bind) {
+      SCOPED_LOCK(cover_lock);
+      tags = vlog_cover_body_tags(name, false);
+      if (tags != NULL)
+         return tags->stmt != NULL || tags->branch != NULL;
+      tags = vlog_cover_body_tags(name, true);
+   }
+
+   vlog_cover_t g = {
+      .db   = db,
+      .inst = inst,
+      .bind = bind,
+      .tags = tags,
+   };
+
+   lazy_cscope_t root = lazy_cover_scope(unit, NULL, NULL);
+   root.cscope = cs;
+   root.resolved = true;
+
+   if (vlog_kind(unit) == V_CLASS_DECL) {
+      if (!(vlog_flags(unit) & VLOG_F_GENERIC))
+         vlog_cover_class_members(&g, unit, &root);
+   }
+   else {
+      const int ndecls = vlog_decls(unit);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(unit, i);
+         switch (vlog_kind(d)) {
+         case V_FUNC_DECL:
+         case V_TASK_DECL:
+            vlog_cover_subr(&g, d, i, &root);
+            break;
+         case V_CLASS_DECL:
+            vlog_cover_class(&g, d, &root);
+            break;
+         default:
+            break;
+         }
+      }
+   }
+
+   return g.item_count > 0;
+}
+
+void vlog_cover_set_db(cover_data_t *db)
+{
+   SCOPED_LOCK(cover_lock);
+   if (active_db != db) {
+      active_db = db;
+      if (body_maps != NULL) {
+         // Free previous database's cached unit/body tag maps so a fresh
+         // run in the same process never reuses stale tags.
+         const void *key;
+         void *val;
+         for (hash_iter_t it = HASH_BEGIN;
+              hash_iter(body_maps, &it, &key, &val); ) {
+            body_tags_t *bt = val;
+            if (bt->stmt != NULL) hash_free(bt->stmt);
+            if (bt->branch != NULL) hash_free(bt->branch);
+            if (bt->toggle != NULL) hash_free(bt->toggle);
+            if (bt->assert != NULL) hash_free(bt->assert);
+            if (bt->func != NULL) hash_free(bt->func);
+            if (bt->state != NULL) hash_free(bt->state);
+            if (bt->subrs != NULL) hset_free(bt->subrs);
+            free(bt);
+         }
+         hash_free(body_maps);
+         body_maps = NULL;
+      }
+   }
+}
+
+bool vlog_cover_bind_unit(vlog_node_t unit, ident_t name)
+{
+   cover_data_t *db;
+   {
+      SCOPED_LOCK(cover_lock);
+      db = active_db;
+   }
+   return vlog_cover_walk_unit(unit, db, name, true);
+}
+
+bool vlog_cover_unit_has_subr(ident_t name, vlog_node_t subr)
+{
+   if (name == NULL || subr == NULL || load_acquire(&body_maps) == NULL)
+      return false;
+
+   SCOPED_LOCK(cover_lock);
+   body_tags_t *bt = vlog_cover_body_tags(name, false);
+   return bt != NULL && bt->subrs != NULL && hset_contains(bt->subrs, subr);
+}
+
+typedef struct {
+   ident_t     name;
+   vlog_node_t node;
+} cover_unit_entry_t;
+
+typedef struct {
+   cover_data_t *db;
+   hash_t       *ns_scopes;
+   hset_t       *seen_units;
+   hset_t       *seen_trees;
+   hset_t       *checked_names;
+   A(cover_unit_entry_t) queue;
+} cover_discover_t;
+
+static void vlog_cover_enqueue_unit(cover_discover_t *dc, ident_t name,
+                                    vlog_node_t node)
+{
+   if (name == NULL || node == NULL || hset_contains(dc->seen_units, name))
+      return;
+
+   hset_insert(dc->seen_units, name);
+   cover_unit_entry_t ent = { .name = name, .node = node };
+   APUSH(dc->queue, ent);
+}
+
+static void vlog_cover_check_scope_name(cover_discover_t *dc, ident_t full)
+{
+   if (full == NULL)
+      return;
+
+   const char *str = istr(full);
+   size_t len = strlen(str);
+   while (len > 0) {
+      ident_t name = ident_new_n(str, len);
+      if (hset_contains(dc->checked_names, name))
+         break;
+      hset_insert(dc->checked_names, name);
+
+      if (hset_contains(dc->seen_units, name))
+         break;
+
+      if (dc->ns_scopes != NULL) {
+         vlog_node_t ns = hash_get(dc->ns_scopes, name);
+         if (ns != NULL) {
+            vlog_cover_enqueue_unit(dc, name, ns);
+            break;
+         }
+      }
+
+      ident_t libn = ident_until(name, '.');
+      if (libn != NULL && libn != name) {
+         lib_t lib = lib_find(libn);
+         if (lib != NULL) {
+            object_t *obj = lib_get_generic(lib, name, NULL);
+            vlog_node_t v = obj != NULL ? vlog_from_object(obj) : NULL;
+            if (v != NULL && (vlog_kind(v) == V_PACKAGE
+                              || vlog_kind(v) == V_NAMESPACE)) {
+               vlog_cover_enqueue_unit(dc, name, v);
+               break;
+            }
+         }
+      }
+
+      while (len > 0 && str[len - 1] != '.')
+         len--;
+      if (len == 0)
+         break;
+      len--;
+   }
+}
+
+static void vlog_cover_discover_cb(vlog_node_t v, void *ctx)
+{
+   cover_discover_t *dc = ctx;
+   const vlog_kind_t kind = vlog_kind(v);
+
+   if (kind == V_CLASS_DECL && (vlog_flags(v) & VLOG_F_SPEC)
+       && vlog_has_ident2(v))
+      vlog_cover_enqueue_unit(dc, vlog_ident2(v), v);
+
+   if (vlog_kind_has_ident2(kind) && vlog_has_ident2(v))
+      vlog_cover_check_scope_name(dc, vlog_ident2(v));
+
+   if (vlog_kind_has_ref(kind) && vlog_has_ref(v)) {
+      vlog_node_t r = vlog_ref(v);
+      const vlog_kind_t rkind = vlog_kind(r);
+      switch (rkind) {
+      case V_PACKAGE:
+         vlog_cover_enqueue_unit(dc, vlog_ident(r), r);
+         break;
+      case V_CLASS_DECL:
+         if ((vlog_flags(r) & VLOG_F_SPEC) && vlog_has_ident2(r))
+            vlog_cover_enqueue_unit(dc, vlog_ident2(r), r);
+         else if (vlog_has_ident2(r))
+            vlog_cover_check_scope_name(dc, vlog_ident2(r));
+         break;
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+      case V_CONSTRUCTOR:
+      case V_VAR_DECL:
+         if (vlog_kind_has_ident2(rkind) && vlog_has_ident2(r))
+            vlog_cover_check_scope_name(dc, vlog_ident2(r));
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static void vlog_cover_collect_blocks(tree_t t, cover_discover_t *dc)
+{
+   const int ndecls = tree_decls(t);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(t, i);
+      if (tree_kind(d) == T_VERILOG && vlog_kind(tree_vlog(d)) == V_NAMESPACE) {
+         ident_t name = tree_ident(d);
+         vlog_node_t ns = tree_vlog(d);
+         if (dc->ns_scopes == NULL)
+            dc->ns_scopes = hash_new(16);
+         hash_put(dc->ns_scopes, name, ns);
+         vlog_cover_enqueue_unit(dc, name, ns);
+      }
+      else if (tree_kind(d) == T_HIER && tree_subkind(d) == T_VERILOG) {
+         tree_t wrap = tree_ref(d);
+         if (wrap != NULL && tree_kind(wrap) == T_VERILOG) {
+            vlog_node_t body = tree_vlog(wrap);
+            if (body != NULL && !hset_contains(dc->seen_trees, body)) {
+               hset_insert(dc->seen_trees, body);
+               vlog_visit(body, vlog_cover_discover_cb, dc);
+            }
+         }
+      }
+   }
+
+   const int nstmts = tree_stmts(t);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(t, i);
+      if (tree_kind(s) == T_BLOCK)
+         vlog_cover_collect_blocks(s, dc);
+   }
+}
+
+void vlog_cover_design_units(tree_t top, cover_data_t *db)
+{
+   if (db == NULL || top == NULL
+       || !cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH))
+      return;
+
+   cover_discover_t dc = {
+      .db            = db,
+      .seen_units    = hset_new(32),
+      .seen_trees    = hset_new(64),
+      .checked_names = hset_new(64),
+   };
+
+   vlog_cover_collect_blocks(top, &dc);
+
+   for (unsigned i = 0; i < dc.queue.count; i++) {
+      cover_unit_entry_t ent = dc.queue.items[i];
+      if (!hset_contains(dc.seen_trees, ent.node)) {
+         hset_insert(dc.seen_trees, ent.node);
+         vlog_visit(ent.node, vlog_cover_discover_cb, &dc);
+      }
+      vlog_cover_walk_unit(ent.node, db, ent.name, false);
+   }
+
+   ACLEAR(dc.queue);
+   if (dc.ns_scopes != NULL)
+      hash_free(dc.ns_scopes);
+   hset_free(dc.seen_units);
+   hset_free(dc.seen_trees);
+   hset_free(dc.checked_names);
 }
 
 static bool vlog_cover_lookup(hash_t *map, vlog_node_t v, uint32_t *tag)

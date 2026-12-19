@@ -15802,6 +15802,9 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (opt_get_verbose(OPT_ELAB_VERBOSE, NULL))
       dump(e);
 
+   if (cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH))
+      vlog_cover_design_units(e, cover);
+
    for (generic_list_t *it = generic_override; it != NULL; it = it->next)
       warnf("generic value for %pI not used", it->name);
 

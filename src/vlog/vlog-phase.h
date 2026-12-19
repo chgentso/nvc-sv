@@ -207,6 +207,10 @@ bool vlog_svsim_stmt_unique(vlog_node_t stmt);
 
 void vlog_cover_block(vlog_node_t body, cover_data_t *db, cover_obj_t cs);
 void vlog_cover_bind(vlog_node_t body, cover_data_t *db, cover_obj_t cs);
+void vlog_cover_design_units(tree_t top, cover_data_t *db);
+void vlog_cover_set_db(cover_data_t *db);
+bool vlog_cover_bind_unit(vlog_node_t unit, ident_t name);
+bool vlog_cover_unit_has_subr(ident_t name, vlog_node_t subr);
 bool vlog_cover_tag(ident_t body, vlog_node_t v, cover_item_kind_t kind,
                     uint32_t *tag);
 bool vlog_cover_toggle(ident_t body, vlog_node_t decl, uint32_t *tag,

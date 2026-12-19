@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- Verilog coverage: `--cover=statement,branch` now collects statement and branch coverage inside SystemVerilog package functions and tasks, `$unit` subroutines and classes, module-scoped classes, package-scoped classes (constructors, instance/static methods, nested classes, `fork` blocks), and parameterised class specialisations across all simulation engines (`auto`, `islands`, `fast`, `core`), persisting across separate `-e`/`-r` runs and exporting to XML and HTML reports while respecting `cover_should_emit_scope()` for IEEE 1735 protected units and skipping compiler-synthesised `%p` helper methods.
 - VHDL: record fields whose subtype is a resolved array subtype driven by multiple processes (including fields at non-zero offsets and inside arrays of records) now call the resolution function with the field's own scope size and offset instead of the enclosing record's scope.
 - VHDL: relative external names in instance port maps (including `^` upward paths and synthetic inertial actuals such as `not <<signal s : bit>>`) now resolve from the enclosing architecture instead of the instantiated entity (IEEE 1076-2008 8.7).
 - VHDL: names through two levels of package generics (such as `q.p.x` or `p.p.k`, including when the intermediate generic package has no declarations of its own) now map nested generic package declarations and generics to the actual instantiated package instead of failing during elaboration.

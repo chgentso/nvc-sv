@@ -80,4 +80,11 @@
       </scope>
     </scope>
   </scope>
+  <scope name="VLOGCOVER1_PKG" block_name="VLOGCOVER1_PKG" file="vlogcover1.sv" line="8">
+    <scope name="get_base" line="11">
+      <scope name="_S0" line="12">
+        <statement hier="WORK.VLOGCOVER1_PKG.get_base._S0" data="1"/>
+      </scope>
+    </scope>
+  </scope>
 </scope>
