@@ -68,6 +68,7 @@ static const vpi_test_t tests[] = {
    { "vpi_svsim_dep2", vpi_svsim_dep2_startup },
    { "vpi_putrand1", vpi_putrand1_startup },
    { "vpi_poll_mem1", vpi_poll_mem1_startup },
+   { "vpi_assoc1", vpi_assoc1_startup },
    { "vpi_ifarr1", vpi_ifarr1_startup },
    { "vpi_handle_reuse1", vpi_handle_reuse1_startup },
    { "vpi_access2", vpi_access2_startup },

@@ -168,6 +168,7 @@ void vpi_portbit1_startup(void);
 void vpi_svsim_dep2_startup(void);
 void vpi_putrand1_startup(void);
 void vpi_poll_mem1_startup(void);
+void vpi_assoc1_startup(void);
 void vpi_ifarr1_startup(void);
 void vpi_handle_reuse1_startup(void);
 void vpi_access2_startup(void);

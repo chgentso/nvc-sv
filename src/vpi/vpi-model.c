@@ -246,6 +246,7 @@ typedef struct {
    bool     deref;
    bool     obj;       // The pointer that is followed is a class object
    uint32_t esz;       // Follows the data of an array with this element size
+   uint32_t meta;      // Offset of AVL meta[4] when that array is a tree
 } vpi_step_t;
 
 typedef struct {
@@ -2786,8 +2787,20 @@ static void *vpi_field_ptr(c_abstractDecl *d)
          if (d->path[i].esz != 0) {
             // The data of a dynamic array or queue: check the element exists
             const ffi_uarray_t *u = (const ffi_uarray_t *)ptr;
-            if (u->ptr == NULL || d->path[i].offset / d->path[i].esz
-                >= ffi_array_length(u->dims[0].length)) {
+            const uint32_t slot = d->path[i].offset / d->path[i].esz;
+            int64_t limit = 0;
+            if (u->ptr != NULL && d->path[i].meta != 0) {
+               // Slots of a tree are numbered from one up to the capacity
+               // in the header, which is more than the number of entries
+               // once the highest slots are in use or entries were removed
+               const int32_t *hdr = (const int32_t *)
+                  ((const uint8_t *)u->ptr + d->path[i].meta);
+               limit = hdr[3];
+            }
+            else if (u->ptr != NULL)
+               limit = ffi_array_length(u->dims[0].length);
+
+            if (u->ptr == NULL || slot >= limit) {
                vpi_error(vpiError, &(d->object.loc), "array element does "
                          "not exist");
                return NULL;
@@ -3792,6 +3805,9 @@ static c_abstractDecl *vpi_dyn_element(c_regArray *arr, int64_t pos,
 
    vpi_mark_step(e, false, arr->esize);
    e->index = pos;
+
+   if (assoc)
+      ((vpi_step_t *)&(e->path[e->npath - 1]))->meta = arr->metaoff;
 
    if (assoc && data != NULL) {
       int64_t ival;
