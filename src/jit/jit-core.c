@@ -156,6 +156,7 @@ typedef struct _jit {
    void             *lower_ctx;
    bool              silent;
    unsigned          suppressed;
+   uint64_t          fold_backedges;
    bool              shutdown;
    int               exit_status;
    jit_tier_t       *tiers;
@@ -1910,6 +1911,23 @@ bool jit_set_silent(jit_t *j, bool silent)
 bool jit_is_silent(jit_t *j)
 {
    return j->silent;
+}
+
+void jit_reset_fold_backedges(jit_t *j)
+{
+   j->fold_backedges = 0;
+}
+
+bool jit_count_fold_backedge(jit_t *j)
+{
+   // Called once every INTERP_LOOP_WEIGHT (256) loop backedges during
+   // silent/constant evaluation: 16384 * 256 = 4,194,304 iterations
+   return ++(j->fold_backedges) <= 16384;
+}
+
+bool jit_fold_limit_hit(jit_t *j)
+{
+   return j->fold_backedges > 16384;
 }
 
 bool jit_force_interp(jit_func_t *f, jit_entry_fn_t entry)

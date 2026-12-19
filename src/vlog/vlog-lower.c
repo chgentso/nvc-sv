@@ -244,6 +244,7 @@ typedef struct {
       uint32_t    sig;
    }             *svsim_restore;         // Values a 2-state variant puts
    unsigned       svsim_nrestore;        // back before it returns a deopt
+   bool           in_port_var;
    bool           two_state;
    bool           preserve_xz;
    bool           operand_2s;   // Operand of an operator: z reads as 0
@@ -49687,6 +49688,60 @@ static bool vlog_init_has_hier_ref(vlog_node_t decl)
       && vlog_has_hier_ref(class);
 }
 
+typedef struct {
+   mir_unit_t *mu;
+   bool        missing;
+} unlowered_ref_ctx_t;
+
+static void vlog_unlowered_ref_cb(vlog_node_t v, void *arg)
+{
+   unlowered_ref_ctx_t *ctx = arg;
+   if (ctx->missing || vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) != V_NET_DECL && vlog_kind(d) != V_VAR_DECL)
+      return;
+
+   int hops;
+   if (mir_is_null(mir_search_object(ctx->mu, d, &hops)))
+      ctx->missing = true;
+}
+
+typedef struct {
+   vlog_node_t body;
+   bool        found;
+} body_decl_ref_ctx_t;
+
+static void vlog_body_decl_ref_cb(vlog_node_t v, void *arg)
+{
+   body_decl_ref_ctx_t *ctx = arg;
+   if (ctx->found || vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t ref = vlog_ref(v);
+   if (vlog_kind(ref) != V_NET_DECL && vlog_kind(ref) != V_VAR_DECL)
+      return;
+
+   const int ndecls = vlog_decls(ctx->body);
+   for (int i = 0; i < ndecls; i++) {
+      if (vlog_decl(ctx->body, i) == ref) {
+         ctx->found = true;
+         return;
+      }
+   }
+}
+
+static bool vlog_init_refs_body_decl(vlog_node_t body, vlog_node_t decl)
+{
+   if (!vlog_has_value(decl))
+      return false;
+
+   body_decl_ref_ctx_t ctx = { .body = body, .found = false };
+   vlog_visit(vlog_value(decl), vlog_body_decl_ref_cb, &ctx);
+   return ctx.found;
+}
+
 static void vlog_lower_one_local(vlog_gen_t *g, vlog_node_t d, ident_t name);
 
 static hash_t *sv_ic_nettypes = NULL;   // Interconnect to its net type
@@ -50441,8 +50496,14 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 
    assert(wrap != NULL);
 
+   const bool unlowered_ref = !sv_elab_only && vlog_has_value(v)
+      && ({ unlowered_ref_ctx_t _u = { g->mu, false };
+            vlog_visit(vlog_value(v), vlog_unlowered_ref_cb, &_u);
+            _u.missing; });
    const bool defer_init =
-      sv_elab_only || vlog_init_has_hier_ref(v);
+      sv_elab_only || vlog_init_has_hier_ref(v) || unlowered_ref;
+   const bool emit_defer = defer_init && !sv_elab_only
+      && !(unlowered_ref && g->in_port_var);
 
    if (allow_pack && vlog_var_can_pack(g, v)) {
       mir_value_t value;
@@ -50478,7 +50539,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
       vlog_cover_toggle_signal(g, v, signal);
    vlog_cover_state_signal(g, v, signal);
 
-      if (defer_init && !sv_elab_only) {
+      if (emit_defer) {
          ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
          ident_t sym = ident_sprintf("%s.%s#init", istr(parent),
                                      istr(vlog_ident(v)));
@@ -50539,7 +50600,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    vlog_cover_toggle_signal(g, v, signal);
    vlog_cover_state_signal(g, v, signal);
 
-   if (defer_init && !sv_elab_only) {
+   if (emit_defer) {
       ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
       ident_t sym = ident_sprintf("%s.%s#init", istr(parent),
                                   istr(vlog_ident(v)));
@@ -52900,7 +52961,25 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
                   port = p;
             }
 
-            if (!sv_elab_only && port != NULL && vlog_subkind(port) == V_PORT_OUTPUT
+            if (!sv_elab_only && port != NULL && vlog_has_value(d)
+                && hash_get(map, d) != NULL
+                && !vlog_init_has_hier_ref(d)
+                && vlog_init_refs_body_decl(body, d)) {
+               ident_t parent = mir_get_name(mu, MIR_NULL_VALUE);
+               ident_t sym = ident_sprintf("%s.%s#init", istr(parent),
+                                           istr(vlog_ident(d)));
+               mir_defer(st->g.mir, sym, parent, MIR_UNIT_PROCESS,
+                         vlog_lower_deferred, vlog_to_object(d));
+
+               mir_value_t self = mir_build_context_upref(mu, 0);
+               mir_value_t args[] = { self };
+               mir_value_t closure =
+                  mir_build_closure(mu, sym, mir_offset_type(mu), args, 1);
+               mir_value_t locus =
+                  mir_build_debug_locus(mu, tree_to_object(hash_get(map, d)));
+               mir_build_process_init(mu, closure, locus);
+            }
+            else if (!sv_elab_only && port != NULL && vlog_subkind(port) == V_PORT_OUTPUT
                 && hash_get(map, d) != NULL && vlog_ranges(d) == 0
                 && !vlog_has_value(d) && !vlog_has_net_driver(body, d, port)
                 && !vlog_is_dynamic_type(vlog_type(d))
@@ -56699,7 +56778,9 @@ static void vlog_lower_port_var(vlog_gen_t *g, vlog_node_t body,
       hset_insert(g->rtl_only, d);
    }
 
+   g->in_port_var = true;
    vlog_lower_var_decl(g, d, wrap, SIG_F_INIT_EVENT);
+   g->in_port_var = false;
 
    if (g->rtl_only != NULL) {
       hset_free(g->rtl_only);
@@ -60173,6 +60254,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
          continue;
 
       ident_t id = tree_ident(t);
+      bool matched = false;
       for (; pos < vlog_ndecls; pos++) {
          vlog_node_t v = vlog_decl(body, pos);
          const vlog_kind_t kind = vlog_kind(v);
@@ -60181,11 +60263,13 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             continue;
          else if (vlog_ident(v) == id) {
             hash_put(map, v, t);
+            pos++;
+            matched = true;
             break;
          }
       }
 
-      if (pos == vlog_ndecls)
+      if (!matched)
          fatal_trace("missing VHDL signal for %s", istr(id));
    }
 

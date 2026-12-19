@@ -459,6 +459,7 @@ void jit_fill_irbuf(jit_func_t *f);
 bool jit_interp_svcore_mir(jit_func_t *f, jit_scalar_t *args);
 jit_entry_fn_t jit_call_entry(jit_func_t *f);
 bool jit_force_interp(jit_func_t *f, jit_entry_fn_t entry);
+bool jit_count_fold_backedge(jit_t *j);
 jit_entry_fn_t jit_bind_intrinsic(ident_t name);
 jit_thread_local_t *jit_attach_thread(jit_anchor_t *anchor);
 

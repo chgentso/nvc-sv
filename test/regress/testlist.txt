@@ -4284,3 +4284,4 @@ vlog_stream_struct verilog
 vlog_assoc_avl verilog
 vlog_cover_fsm shell
 svreana2        shell
+vlog_crashfuzz1 shell

@@ -5086,8 +5086,11 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
       zero_repl_ok = (nparams > 1 && !vlog_has_value(v)) ? p : NULL;
-      mask &= vlog_check_expr(p);
+      type_mask_t pmask = vlog_check_expr(p);
       zero_repl_ok = NULL;
+      if (pmask != TM_ERROR && (pmask & TM_REAL) && !(pmask & TM_INTEGRAL))
+         error_at(vlog_loc(p), "real operand is not allowed in concatenation");
+      mask &= pmask;
    }
 
    return TM(DT_LOGIC) | mask;
@@ -5259,6 +5262,33 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_WILD_NEQ:
       allow = TM_INTEGRAL | TM(DT_STRING) | TM_CONST;
       result = TM(DT_LOGIC);
+      break;
+   }
+
+   // $sformatf and $typename carry TM_INTEGRAL so they can be assigned to
+   // packed vectors, but their string result is illegal in arithmetic,
+   // bitwise, shift and logical operators
+   switch (binop) {
+   case V_BINARY_LOG_EQ:
+   case V_BINARY_LOG_NEQ:
+   case V_BINARY_CASE_EQ:
+   case V_BINARY_CASE_NEQ:
+   case V_BINARY_WILD_EQ:
+   case V_BINARY_WILD_NEQ:
+   case V_BINARY_LT:
+   case V_BINARY_LEQ:
+   case V_BINARY_GT:
+   case V_BINARY_GEQ:
+      break;
+   default:
+      if (vlog_kind(left) == V_SYS_FCALL
+          && (vlog_is_sformatf(vlog_ident(left))
+              || vlog_ident(left) == ident_new("$typename")))
+         lmask &= ~TM_INTEGRAL;
+      if (vlog_kind(right) == V_SYS_FCALL
+          && (vlog_is_sformatf(vlog_ident(right))
+              || vlog_ident(right) == ident_new("$typename")))
+         rmask &= ~TM_INTEGRAL;
       break;
    }
 
