@@ -465,6 +465,7 @@ enum {
    OPT_CLI_SDF_STRICT,
    OPT_CLI_NO_SDF,
    OPT_CLI_SPARSE_THRESHOLD,
+   OPT_CLI_PROTECT_KEY,
 };
 
 static void parse_sparse_threshold_option(const char *arg)
@@ -3655,6 +3656,8 @@ static void usage(void)
              "Enable, disable, or clear persistent JIT object cache" },
            { "--jit-cache-dir=DIR",
              "Directory for cached JIT object files" },
+           { "--protect-key=PATH",
+             "Add IEEE 1735 decryption key file or directory (repeatable)" },
            { "--lint[=RULES]",
              "Warn about suspicious code: RULES is a list of unused, "
              "undriven, width, latch, sensitivity, all, none or -RULE to remove "
@@ -4153,6 +4156,7 @@ int main(int argc, char **argv)
       { "no-timing-checks", no_argument,    0, OPT_CLI_NO_TIMING_CHECKS },
       { "delay",         required_argument, 0, OPT_CLI_DELAY },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
+      { "protect-key",   required_argument, 0, OPT_CLI_PROTECT_KEY },
       { 0, 0, 0, 0 }
    };
 
@@ -4288,6 +4292,9 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_THREADS:
          parse_threads_option(optarg);
+         break;
+      case OPT_CLI_PROTECT_KEY:
+         protect_add_key_path(optarg);
          break;
       case '?':
          bad_option("global", argv);
