@@ -564,12 +564,12 @@ static vlog_node_t fold_call_thunk(vlog_node_t v, fold_ctx_t *ctx)
 {
    mir_unit_t *mu = vlog_lower_thunk(ctx->mir, NULL, v);
 
-   const bool prev_silent = jit_set_silent(ctx->jit, true);
+   const bool prev_fold = jit_set_fold_limit(ctx->jit, true);
    jit_reset_fold_backedges(ctx->jit);
    vlog_node_t result = jit_call_thunk2(ctx->jit, mu, NULL,
                                         fold_make_node_cb, mu);
    const bool limit_hit = jit_fold_limit_hit(ctx->jit);
-   jit_set_silent(ctx->jit, prev_silent);
+   jit_set_fold_limit(ctx->jit, prev_fold);
    jit_reset_exit_status(ctx->jit);
 
    if (result == NULL && limit_hit)

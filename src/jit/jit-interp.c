@@ -634,13 +634,15 @@ __attribute__((noinline))
 static void interp_loop_hot(jit_interp_t *state)
 {
    jit_func_t *f = state->func;
-   if (unlikely(jit_is_silent(f->jit))) {
+   if (unlikely(jit_is_silent(f->jit) || jit_has_fold_limit(f->jit))) {
       if (jit_count_fold_backedge(f->jit)) {
          state->backedges = INTERP_LOOP_WEIGHT;
          return;
       }
-      jit_msg(NULL, DIAG_FATAL, "maximum iteration limit exceeded during "
-              "constant evaluation");
+      if (jit_is_silent(f->jit))
+         jit_msg(NULL, DIAG_FATAL, "maximum iteration limit exceeded during "
+                 "constant evaluation");
+      jit_abort();
    }
    if (relaxed_load(&f->next_tier) == NULL || thread_id() != 0)
       state->backedges = UINT_MAX;   // Already compiled or queued
@@ -1182,7 +1184,7 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
    // Only the main thread counts calls and loop iterations; check hints and
    // MIR-keyed code cache before building the JIT IR buffer
    unsigned backedges = UINT_MAX;
-   if (unlikely(jit_is_silent(f->jit)))
+   if (unlikely(jit_is_silent(f->jit) || jit_has_fold_limit(f->jit)))
       backedges = INTERP_LOOP_WEIGHT;
    else if (relaxed_load(&f->next_tier) != NULL && thread_id() == 0) {
       if (unlikely(f->hint_pending))

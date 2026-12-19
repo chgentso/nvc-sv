@@ -155,6 +155,7 @@ typedef struct _jit {
    mspace_t         *mspace;
    void             *lower_ctx;
    bool              silent;
+   bool              fold_limit;
    unsigned          suppressed;
    uint64_t          fold_backedges;
    bool              shutdown;
@@ -1913,6 +1914,18 @@ bool jit_is_silent(jit_t *j)
    return j->silent;
 }
 
+bool jit_set_fold_limit(jit_t *j, bool active)
+{
+   const bool prev = j->fold_limit;
+   j->fold_limit = active;
+   return prev;
+}
+
+bool jit_has_fold_limit(jit_t *j)
+{
+   return j->fold_limit;
+}
+
 void jit_reset_fold_backedges(jit_t *j)
 {
    j->fold_backedges = 0;
@@ -1935,7 +1948,8 @@ bool jit_force_interp(jit_func_t *f, jit_entry_fn_t entry)
    // Speculative constant folding relies on the depth guard in jit_interp
    // to stop unbounded recursion, which generated code does not have, so
    // run everything through the interpreter while folding silently
-   return entry != jit_interp && jit_is_silent(f->jit) && !f->c_entry;
+   return entry != jit_interp && (jit_is_silent(f->jit) || f->jit->fold_limit)
+      && !f->c_entry;
 }
 
 jit_entry_fn_t jit_call_entry(jit_func_t *f)

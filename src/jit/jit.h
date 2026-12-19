@@ -96,6 +96,8 @@ unsigned jit_get_arg_slots(jit_t *j, jit_handle_t handle);
 #endif
 bool jit_set_silent(jit_t *j, bool silent);
 bool jit_is_silent(jit_t *j);
+bool jit_set_fold_limit(jit_t *j, bool active);
+bool jit_has_fold_limit(jit_t *j);
 void jit_reset_fold_backedges(jit_t *j);
 bool jit_fold_limit_hit(jit_t *j);
 unsigned jit_suppressed_count(jit_t *j);
