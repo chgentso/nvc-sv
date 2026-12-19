@@ -60,6 +60,11 @@ loc_t get_loc(unsigned first_line, unsigned first_column,
               file_ref_t file_ref);
 bool loc_invalid_p(const loc_t *loc);
 file_ref_t loc_file_ref(const char *name, const char *linebuf);
+file_ref_t loc_file_ref_protected(const loc_t *outer_loc, uint32_t rights_id);
+bool loc_is_protected(const loc_t *loc);
+bool loc_file_is_protected(file_ref_t ref);
+loc_t loc_outer_loc(const loc_t *loc);
+uint32_t loc_rights_id(const loc_t *loc);
 bool loc_eq(const loc_t *a, const loc_t *b);
 const char *loc_get_source(const loc_t *loc);
 

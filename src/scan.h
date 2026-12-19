@@ -690,5 +690,7 @@ void reset_sdf_parser(void);
 #define tLIBLIST       726
 #define tINCDIR        727
 #define tINCLUDEWORD   728
+#define tNVCPROTPUSH   729
+#define tNVCPROTPOP    730
 
 #endif  // _SCAN_H

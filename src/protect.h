@@ -130,4 +130,13 @@ unsigned char *protect_decode_data(const char *enctype, const char *src,
                                    size_t src_len, size_t expected_bytes,
                                    size_t *out_len, char **err_out);
 
+// Interned rights table (1-based ID; 0 = unprotected)
+uint32_t protect_intern_rights(const protect_rights_t *rights);
+const protect_rights_t *protect_get_rights(uint32_t id);
+
+// Active parser protection stack (0 = unprotected)
+void protect_push_active(uint32_t rights_id);
+void protect_pop_active(void);
+uint32_t protect_active_rights(void);
+
 #endif  // _PROTECT_H

@@ -2655,6 +2655,10 @@ svwidetest1     verilog
 svwidetest2     verilog
 svassertctlgen1 verilog
 blackbox1       shell
+protect_vhdl1   shell
+protect_vlog1   shell
+protect_mixed1  shell
+protect_preproc1 shell
 blackbox2       shell
 svbitstreamcast1 verilog
 wrapnames1      mixed,2008

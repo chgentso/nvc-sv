@@ -22,6 +22,7 @@
 #include "ident.h"
 #include "option.h"
 #include "parse.h"
+#include "protect.h"
 #include "vlog/vlog-phase.h"
 
 #include <assert.h>
@@ -211,6 +212,8 @@ static token_t lex_directive(scan_buf_t buf)
       return make_token(tTEXT, buf, (yylval_t){ .span = buf });
    if (buf.len == 7 && strncmp(buf.ptr, "`pragma", buf.len) == 0)
       return make_token(tTEXT, buf, (yylval_t){ .span = buf });
+   if (buf.len == 8 && strncmp(buf.ptr, "`protect", buf.len) == 0)
+      return make_token(tTEXT, buf, (yylval_t){ .span = buf });
    if (buf.len == 5 && strncmp(buf.ptr, "`line", buf.len) == 0)
       return make_token(tTEXT, buf, (yylval_t){ .span = buf });
    if (buf.len == 18 && strncmp(buf.ptr, "`unconnected_drive", buf.len) == 0)
@@ -232,7 +235,153 @@ static token_t lex_directive(scan_buf_t buf)
 static bool is_ignored_directive(scan_buf_t span)
 {
    return (span.len == 7 && strncmp(span.ptr, "`pragma", span.len) == 0)
+      || (span.len == 8 && strncmp(span.ptr, "`protect", span.len) == 0)
       || (span.len == 5 && strncmp(span.ptr, "`line", span.len) == 0);
+}
+
+static void append_token_raw(text_buf_t *tb, token_t tok)
+{
+   switch (tok) {
+   case tLPAREN:
+   case tRPAREN:
+   case tLBRACE:
+   case tRBRACE:
+   case tLSQUARE:
+   case tRSQUARE:
+   case tCOMMA:
+   case tEQ:
+      tb_append(tb, state.last_lval.ch);
+      break;
+   case tCONTINUATION:
+      tb_append(tb, '\\');
+      break;
+   case tNEWLINE:
+      tb_append(tb, '\n');
+      break;
+   default:
+      tb_catn(tb, state.last_lval.span.ptr, state.last_lval.span.len);
+      break;
+   }
+}
+
+static bool line_is_protect_kw(const char *dir_name, const char *args,
+                               const char *kw)
+{
+   const char *p = args;
+   while (*p == ' ' || *p == '\t')
+      p++;
+
+   if (strcmp(dir_name, "`pragma") == 0) {
+      if (strncasecmp(p, "protect", 7) != 0)
+         return false;
+      p += 7;
+      if (*p != ' ' && *p != '\t' && *p != '\0')
+         return false;
+      while (*p == ' ' || *p == '\t')
+         p++;
+   }
+
+   size_t kwlen = strlen(kw);
+   if (strncasecmp(p, kw, kwlen) != 0)
+      return false;
+   char after = p[kwlen];
+   return after == '\0' || after == ' ' || after == '\t' || after == ','
+      || after == '\r' || after == '\n';
+}
+
+static void p_protect_envelope(const char *dir_name, const char *first_args,
+                               const loc_t *outer_loc)
+{
+   LOCAL_TEXT_BUF env = tb_new();
+   tb_cat(env, dir_name);
+   tb_cat(env, first_args);
+   tb_append(env, '\n');
+
+   bool closed = line_is_protect_kw(dir_name, first_args, "end_protected");
+   while (!closed) {
+      if (peek() == tNEWLINE)
+         consume(tNEWLINE);
+      if (peek() == tEOF)
+         break;
+
+      LOCAL_TEXT_BUF line = tb_new();
+      const char *first_dir = NULL;
+      bool saw_first = false;
+      for (token_t next = peek(); next != tNEWLINE && next != tEOF;
+           next = peek()) {
+         consume(next);
+         if (!saw_first && next != tWHITESPACE) {
+            saw_first = true;
+            if (next == tTEXT && state.last_lval.span.len == 7
+                && strncmp(state.last_lval.span.ptr, "`pragma", 7) == 0)
+               first_dir = "`pragma";
+            else if (next == tTEXT && state.last_lval.span.len == 8
+                     && strncmp(state.last_lval.span.ptr, "`protect", 8) == 0)
+               first_dir = "`protect";
+         }
+         append_token_raw(line, next);
+      }
+
+      const char *lstr = tb_get(line);
+      tb_cat(env, lstr);
+      tb_append(env, '\n');
+
+      if (first_dir != NULL) {
+         const char *after = strstr(lstr, first_dir);
+         if (after != NULL
+             && line_is_protect_kw(first_dir, after + strlen(first_dir),
+                                   "end_protected"))
+            closed = true;
+      }
+   }
+
+   // Inside an inactive `ifdef branch, skip without requiring keys
+   if (ifdefs != NULL && !ifdefs->cond)
+      return;
+
+   if (!closed) {
+      error_at(outer_loc, "unterminated IEEE 1735 protected envelope");
+      return;
+   }
+
+   // Under --preprocess (emit_locs == false), pass envelope through verbatim
+   if (!emit_locs) {
+      tb_catn(output, tb_get(env), tb_len(env));
+      return;
+   }
+
+   protect_result_t res;
+   protect_status_t st = protect_decrypt_envelope(tb_get(env), tb_len(env),
+                                                  false, *outer_loc, true,
+                                                  &res);
+   if (st != PROTECT_OK) {
+      protect_free_result(&res);
+      return;
+   }
+
+   const uint32_t rights_id = protect_intern_rights(&res.rights);
+   const file_ref_t pref = loc_file_ref_protected(outer_loc, rights_id);
+
+   tb_printf(output, "\n`__nvc_protect_push %u,%u\n",
+             rights_id, outer_loc->first_line);
+
+   if (state.tokenq_head != state.tokenq_tail
+       && state.tokenq[state.tokenq_tail].token == tEOF)
+      drop_token(&state);
+
+   hash_t *saved_args = macro_args;
+   macro_args = NULL;
+
+   push_buffer(res.plaintext, res.plaintext_len, pref);
+   while (not_at_token(tEOF))
+      p_block_of_text();
+   consume(tEOF);
+   pop_buffer();
+
+   macro_args = saved_args;
+
+   tb_cat(output, "\n`__nvc_protect_pop\n");
+   protect_free_result(&res);
 }
 
 static void check_ignored_directive(const char *name, const char *args,
@@ -1480,21 +1629,26 @@ static void p_block_of_text(void)
    case tSTRING:
       consume(tok);
       if (tok == tTEXT && (is_ignored_directive(state.last_lval.span))) {
-         // The rest of the line holds arguments which have no effect
+         // The rest of the line holds arguments which may be an IEEE 1735
+         // protected envelope or an ignored directive
          const bool is_pragma = state.last_lval.span.len == 7;
+         const bool is_protect = state.last_lval.span.len == 8;
+         const char *dir_name = is_pragma ? "`pragma"
+            : (is_protect ? "`protect" : "`line");
          const loc_t loc = state.last_loc;
          LOCAL_TEXT_BUF args = tb_new();
          for (token_t next = peek(); next != tNEWLINE && next != tEOF;
               next = peek()) {
             consume(next);
-            if (next != tCOMMENT)
-               tb_catn(args, state.last_lval.span.ptr,
-                       state.last_lval.span.len);
+            if (is_pragma || is_protect || next != tCOMMENT)
+               append_token_raw(args, next);
          }
 
-         if (ifdefs == NULL || ifdefs->cond)
-            check_ignored_directive(is_pragma ? "`pragma" : "`line",
-                                    tb_get(args), &loc);
+         if ((is_pragma || is_protect)
+             && line_is_protect_kw(dir_name, tb_get(args), "begin_protected"))
+            p_protect_envelope(dir_name, tb_get(args), &loc);
+         else if (ifdefs == NULL || ifdefs->cond)
+            check_ignored_directive(dir_name, tb_get(args), &loc);
       }
       else if (ifdefs == NULL || ifdefs->cond)
          tb_catn(output, state.last_lval.span.ptr, state.last_lval.span.len);

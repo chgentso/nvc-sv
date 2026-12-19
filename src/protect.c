@@ -54,6 +54,14 @@ static unsigned   loaded_key_paths;
 static bool       env_keys_loaded;
 static bool       des_warned;
 
+static protect_rights_t *interned_rights;
+static unsigned          ninterned_rights;
+static unsigned          max_interned_rights;
+
+static uint32_t         *active_rights_stack;
+static unsigned          nactive_rights;
+static unsigned          max_active_rights;
+
 #ifdef HAVE_MBEDTLS
 typedef struct {
    char               *owner;      // NULL for bare PEM auto-match
@@ -265,6 +273,74 @@ void protect_free_result(protect_result_t *res)
    memset(res, 0, sizeof(*res));
 }
 
+static bool rights_equal(const protect_rights_t *a, const protect_rights_t *b)
+{
+   if (a->flags != b->flags || a->has_rights != b->has_rights
+       || a->nviewports != b->nviewports)
+      return false;
+   for (unsigned i = 0; i < a->nviewports; i++) {
+      if (strcmp(a->viewports[i].object, b->viewports[i].object) != 0)
+         return false;
+      const char *aa = a->viewports[i].access ? a->viewports[i].access : "";
+      const char *ba = b->viewports[i].access ? b->viewports[i].access : "";
+      if (strcmp(aa, ba) != 0)
+         return false;
+   }
+   return true;
+}
+
+uint32_t protect_intern_rights(const protect_rights_t *rights)
+{
+   if (rights == NULL)
+      return 0;
+
+   for (unsigned i = 0; i < ninterned_rights; i++) {
+      if (rights_equal(&interned_rights[i], rights))
+         return i + 1;
+   }
+
+   if (ninterned_rights == max_interned_rights) {
+      max_interned_rights = MAX(max_interned_rights * 2, 8u);
+      interned_rights = xrealloc_array(interned_rights, max_interned_rights,
+                                       sizeof(protect_rights_t));
+   }
+
+   uint32_t id = ninterned_rights + 1;
+   protect_rights_copy(&interned_rights[ninterned_rights++], rights);
+   return id;
+}
+
+const protect_rights_t *protect_get_rights(uint32_t id)
+{
+   if (id == 0 || id > ninterned_rights)
+      return NULL;
+   return &interned_rights[id - 1];
+}
+
+void protect_push_active(uint32_t rights_id)
+{
+   if (nactive_rights == max_active_rights) {
+      max_active_rights = MAX(max_active_rights * 2, 8u);
+      active_rights_stack = xrealloc_array(active_rights_stack,
+                                           max_active_rights,
+                                           sizeof(uint32_t));
+   }
+   active_rights_stack[nactive_rights++] = rights_id;
+}
+
+void protect_pop_active(void)
+{
+   if (nactive_rights > 0)
+      nactive_rights--;
+}
+
+uint32_t protect_active_rights(void)
+{
+   if (nactive_rights == 0)
+      return 0;
+   return active_rights_stack[nactive_rights - 1];
+}
+
 // ---------------------------------------------------------------------------
 // Public version & key path API
 // ---------------------------------------------------------------------------
@@ -356,6 +432,16 @@ void protect_cleanup(void)
    nkey_paths = max_key_paths = loaded_key_paths = 0;
    env_keys_loaded = false;
    des_warned = false;
+
+   for (unsigned i = 0; i < ninterned_rights; i++)
+      protect_rights_free(&interned_rights[i]);
+   free(interned_rights);
+   interned_rights = NULL;
+   ninterned_rights = max_interned_rights = 0;
+
+   free(active_rights_stack);
+   active_rights_stack = NULL;
+   nactive_rights = max_active_rights = 0;
 
 #ifdef HAVE_MBEDTLS
    for (unsigned i = 0; i < nkeys; i++) {

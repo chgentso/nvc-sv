@@ -22,6 +22,7 @@
 #include "fbuf.h"
 #include "option.h"
 #include "printf.h"
+#include "protect.h"
 #include "thread.h"
 
 #include <ctype.h>
@@ -33,7 +34,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#define LOC_MAGIC 0xf00e
+#define LOC_MAGIC 0xf00f
 
 typedef struct _hint_rec hint_rec_t;
 
@@ -43,6 +44,9 @@ typedef struct {
    char       *abs_str;
    const char *linebuf;
    bool        tried_open;
+   bool        protected;
+   loc_t       outer_loc;
+   uint32_t    rights_id;
    const char **lines;     // Start of each line seen so far
    unsigned    nlines;
    unsigned    maxlines;
@@ -154,7 +158,8 @@ file_ref_t loc_file_ref(const char *name, const char *linebuf)
    SCOPED_LOCK(loc_lock);
 
    for (unsigned i = 0; i < loc_files.count; i++) {
-      if (strcmp(loc_files.items[i].name_str, name) == 0)
+      if (!loc_files.items[i].protected
+          && strcmp(loc_files.items[i].name_str, name) == 0)
          return loc_files.items[i].ref;
    }
 
@@ -173,7 +178,8 @@ file_ref_t loc_file_ref(const char *name, const char *linebuf)
 
    // TODO: use a hash table
    for (unsigned i = 0; i < loc_files.count; i++) {
-      if (strcmp(loc_files.items[i].name_str, tb_get(tb)) == 0)
+      if (!loc_files.items[i].protected
+          && strcmp(loc_files.items[i].name_str, tb_get(tb)) == 0)
          return loc_files.items[i].ref;
    }
 
@@ -186,6 +192,76 @@ file_ref_t loc_file_ref(const char *name, const char *linebuf)
    APUSH(loc_files, new);
 
    return new.ref;
+}
+
+file_ref_t loc_file_ref_protected(const loc_t *outer_loc, uint32_t rights_id)
+{
+   SCOPED_LOCK(loc_lock);
+
+   const char *outer_name = "<protected>";
+   loc_t norm_outer = LOC_INVALID;
+   if (outer_loc != NULL && outer_loc->file_ref != FILE_INVALID) {
+      loc_file_t *of = AREF(loc_files, outer_loc->file_ref);
+      outer_name = of->name_str;
+      norm_outer = of->protected ? of->outer_loc : *outer_loc;
+   }
+
+   for (unsigned i = 0; i < loc_files.count; i++) {
+      const loc_file_t *f = &loc_files.items[i];
+      if (f->protected
+          && strcmp(f->name_str, outer_name) == 0
+          && f->outer_loc.first_line == norm_outer.first_line
+          && f->rights_id == rights_id)
+         return f->ref;
+   }
+
+   loc_file_t new = {
+      .ref        = loc_files.count,
+      .name_str   = xstrdup(outer_name),
+      .linebuf    = NULL,
+      .tried_open = true,
+      .protected  = true,
+      .outer_loc  = norm_outer,
+      .rights_id  = rights_id,
+   };
+
+   APUSH(loc_files, new);
+   return new.ref;
+}
+
+bool loc_file_is_protected(file_ref_t ref)
+{
+   if (ref == FILE_INVALID)
+      return false;
+   SCOPED_LOCK(loc_lock);
+   if (ref >= loc_files.count)
+      return false;
+   return loc_files.items[ref].protected;
+}
+
+bool loc_is_protected(const loc_t *loc)
+{
+   if (loc == NULL || loc->file_ref == FILE_INVALID)
+      return false;
+   return loc_file_is_protected(loc->file_ref);
+}
+
+loc_t loc_outer_loc(const loc_t *loc)
+{
+   if (loc == NULL || loc->file_ref == FILE_INVALID)
+      return LOC_INVALID;
+   SCOPED_LOCK(loc_lock);
+   loc_file_t *f = loc_file_data(loc);
+   return f->protected ? f->outer_loc : *loc;
+}
+
+uint32_t loc_rights_id(const loc_t *loc)
+{
+   if (loc == NULL || loc->file_ref == FILE_INVALID)
+      return 0;
+   SCOPED_LOCK(loc_lock);
+   loc_file_t *f = loc_file_data(loc);
+   return f->protected ? f->rights_id : 0;
 }
 
 const char *loc_file_str(const loc_t *loc)
@@ -254,6 +330,8 @@ const char *loc_get_source(const loc_t *loc)
    SCOPED_LOCK(loc_lock);
 
    loc_file_t *file = loc_file_data(loc);
+   if (file->protected)
+      return NULL;
 
    if (file->linebuf == NULL && !file->tried_open) {
       file->tried_open = true;
@@ -349,17 +427,52 @@ void loc_write(const loc_t *loc, loc_wr_ctx_t *ctx)
       }
 
       unsigned *local = &(ctx->local_map[loc->file_ref]);
+      loc_file_t *lf = &(loc_files.items[loc->file_ref]);
       if (*local == 0) {
          *local = ++(ctx->n_files);
          fbuf_put_uint(ctx->fbuf, *local);
 
-         const char *name = loc_files.items[loc->file_ref].name_str;
+         const char *name = lf->name_str;
          const size_t len = strlen(name) + 1;
          fbuf_put_uint(ctx->fbuf, len);
          write_raw(name, len, ctx->fbuf);
+
+         write_u8(lf->protected ? 1 : 0, ctx->fbuf);
+         if (lf->protected) {
+            fbuf_put_uint(ctx->fbuf, lf->outer_loc.first_line);
+            const protect_rights_t *r = protect_get_rights(lf->rights_id);
+            fbuf_put_uint(ctx->fbuf, r ? r->flags : PROT_R_DECRYPT);
+            write_u8(r && r->has_rights ? 1 : 0, ctx->fbuf);
+            const unsigned nvp = r ? r->nviewports : 0;
+            fbuf_put_uint(ctx->fbuf, nvp);
+            for (unsigned vi = 0; vi < nvp; vi++) {
+               const size_t olen = strlen(r->viewports[vi].object) + 1;
+               fbuf_put_uint(ctx->fbuf, olen);
+               write_raw(r->viewports[vi].object, olen, ctx->fbuf);
+               const char *acc = r->viewports[vi].access ? r->viewports[vi].access : "";
+               const size_t alen = strlen(acc) + 1;
+               fbuf_put_uint(ctx->fbuf, alen);
+               write_raw(acc, alen, ctx->fbuf);
+            }
+         }
       }
       else
          fbuf_put_uint(ctx->fbuf, *local);
+
+      if (lf->protected) {
+         // Never serialize internal decrypted line/column numbers
+         const unsigned oline = lf->outer_loc.first_line;
+         fbuf_put_int(ctx->fbuf, oline - ctx->first_line);
+         fbuf_put_int(ctx->fbuf, 0 - ctx->line_delta);
+         fbuf_put_int(ctx->fbuf, 0 - ctx->first_column);
+         fbuf_put_int(ctx->fbuf, 0 - ctx->column_delta);
+
+         ctx->first_line   = oline;
+         ctx->first_column = 0;
+         ctx->line_delta   = 0;
+         ctx->column_delta = 0;
+         return;
+      }
    }
 
    fbuf_put_int(ctx->fbuf, loc->first_line - ctx->first_line);
@@ -421,16 +534,73 @@ void loc_read(loc_t *loc, loc_rd_ctx_t *ctx)
          read_raw(buf, len, ctx->fbuf);
          buf[len] = '\0';
 
+         const bool is_prot = read_u8(ctx->fbuf) != 0;
+         uint32_t rights_id = 0;
+         unsigned outer_line = LINE_INVALID;
+         if (is_prot) {
+            outer_line = fbuf_get_uint(ctx->fbuf);
+            protect_rights_t r = {};
+            r.flags = (uint32_t)fbuf_get_uint(ctx->fbuf);
+            r.has_rights = read_u8(ctx->fbuf) != 0;
+            const unsigned nvp = (unsigned)fbuf_get_uint(ctx->fbuf);
+            if (nvp > 0) {
+               r.viewports = xcalloc_array(nvp, sizeof(protect_viewport_t));
+               r.nviewports = nvp;
+               for (unsigned vi = 0; vi < nvp; vi++) {
+                  const size_t olen = fbuf_get_uint(ctx->fbuf);
+                  r.viewports[vi].object = xmalloc(olen + 1);
+                  read_raw(r.viewports[vi].object, olen, ctx->fbuf);
+                  r.viewports[vi].object[olen] = '\0';
+                  const size_t alen = fbuf_get_uint(ctx->fbuf);
+                  r.viewports[vi].access = xmalloc(alen + 1);
+                  read_raw(r.viewports[vi].access, alen, ctx->fbuf);
+                  r.viewports[vi].access[alen] = '\0';
+               }
+            }
+            rights_id = protect_intern_rights(&r);
+            protect_rights_free(&r);
+         }
+
          ctx->file_map[ctx->n_files] = buf;
          ctx->ref_map[ctx->n_files]  = FILE_INVALID;
+
+         if (is_prot) {
+            loc_t ol = LOC_INVALID;
+            ol.first_line = outer_line;
+            for (unsigned i = 0; i < loc_files.count; i++) {
+               const loc_file_t *f = &loc_files.items[i];
+               if (f->protected
+                   && strcmp(f->name_str, buf) == 0
+                   && f->outer_loc.first_line == outer_line
+                   && f->rights_id == rights_id) {
+                  ctx->ref_map[ctx->n_files] = f->ref;
+                  break;
+               }
+            }
+            if (ctx->ref_map[ctx->n_files] == FILE_INVALID) {
+               loc_file_t new = {
+                  .linebuf    = NULL,
+                  .name_str   = buf,
+                  .ref        = loc_files.count,
+                  .tried_open = true,
+                  .protected  = true,
+                  .outer_loc  = ol,
+                  .rights_id  = rights_id,
+               };
+               APUSH(loc_files, new);
+               ctx->ref_map[ctx->n_files] = new.ref;
+               ctx->file_map[ctx->n_files] = NULL;
+            }
+         }
          ctx->n_files++;
       }
 
       const size_t index = local - 1;
       if (ctx->ref_map[index] == FILE_INVALID) {
          for (unsigned i = 0; i < loc_files.count; i++) {
-            if (strcmp(loc_files.items[i].name_str,
-                       ctx->file_map[index]) == 0)
+            if (!loc_files.items[i].protected
+                && strcmp(loc_files.items[i].name_str,
+                          ctx->file_map[index]) == 0)
                ctx->ref_map[index] = loc_files.items[i].ref;
          }
       }
@@ -882,14 +1052,19 @@ static int diag_compar(const void *_a, const void *_b)
 
 static void diag_emit_loc(const loc_t *loc, ostream_t *os)
 {
-   const char *file = loc_file_str(loc);
+   loc_file_t *fd = loc_file_data(loc);
+   const char *file = fd->name_str;
    const char *abspath = loc_abs_path(loc);
+   const unsigned line = fd->protected ? fd->outer_loc.first_line : loc->first_line;
 
    if (abspath != file)
       nvc_fprintf(os, "$link:file://%s#%u\07%s:%u$",
-                  abspath, loc->first_line, file, loc->first_line);
+                  abspath, line, file, line);
    else
-      nvc_fprintf(os, "%s:%u", file, loc->first_line);
+      nvc_fprintf(os, "%s:%u", file, line);
+
+   if (fd->protected)
+      nvc_fprintf(os, " (protected)");
 }
 
 static void diag_emit_hints(diag_t *d, ostream_t *os)
@@ -1104,8 +1279,10 @@ static void diag_format_compact(diag_t *d, ostream_t *os)
       loc_t *loc = &(d->hints.items[0].loc);
       if (!loc_invalid_p(loc)) {
          loc_file_t *file_data = loc_file_data(loc);
-         nvc_fprintf(os, "%s:%d:%d: ", file_data->name_str, loc->first_line,
-                     loc->first_column + 1);
+         const unsigned line = file_data->protected
+            ? file_data->outer_loc.first_line : loc->first_line;
+         const unsigned col = file_data->protected ? 1 : loc->first_column + 1;
+         nvc_fprintf(os, "%s:%u:%u: ", file_data->name_str, line, col);
       }
    }
 
@@ -1161,13 +1338,16 @@ static void json_loc(text_buf_t *tb, const loc_t *loc)
    tb_cat(tb, "\"file\":");
    json_string(tb, file_data->name_str, strlen(file_data->name_str), false);
 
-   const unsigned line = loc->first_line;
-   const unsigned col = loc->first_column + 1;
+   const unsigned line = file_data->protected
+      ? file_data->outer_loc.first_line : loc->first_line;
+   const unsigned col = file_data->protected ? 1 : loc->first_column + 1;
 
    unsigned end_line = line, end_col = col + 1;
-   if (loc->line_delta == 0 && loc->column_delta != DELTA_INVALID)
+   if (!file_data->protected && loc->line_delta == 0
+       && loc->column_delta != DELTA_INVALID)
       end_col = col + loc->column_delta + 1;
-   else if (loc->line_delta != DELTA_INVALID && loc->line_delta > 0) {
+   else if (!file_data->protected && loc->line_delta != DELTA_INVALID
+            && loc->line_delta > 0) {
       // The end column of a location spanning several lines is not
       // reliable so use the end of the last line
       end_line = line + loc->line_delta;

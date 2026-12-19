@@ -25,6 +25,7 @@
 #include "lib.h"
 #include "option.h"
 #include "phase.h"
+#include "protect.h"
 #include "scan.h"
 #include "scandeps.h"
 #include "vlog/vlog-util.h"
@@ -2519,6 +2520,7 @@ unsigned scan_file_deps(const char *file, text_buf_t *json)
             if (fsms != NULL)
                vlog_fsm_scan(unit, fsms, &nfsms);
          }
+         protect_wipe((void *)tb_get(tb), tb_len(tb));
       }
       break;
 

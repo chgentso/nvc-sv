@@ -21,6 +21,7 @@
 #include "diag.h"
 #include "ident.h"
 #include "option.h"
+#include "protect.h"
 #include "scan.h"
 #include "hash.h"
 
@@ -62,6 +63,8 @@ typedef struct {
    int         lookahead;
    file_ref_t  file_ref;
    char       *dir;
+   char       *protected_buf;
+   size_t      protected_len;
 } input_buf_t;
 
 typedef A(input_buf_t) buf_stack_t;
@@ -83,6 +86,23 @@ extern int yylex(void);
 extern void reset_scanner(void);
 extern void push_scanner(void);
 extern void pop_scanner(void);
+extern void scanner_end_protect(void);
+
+static text_buf_t *protect_capture_tb;
+
+void protect_capture_reset(void)
+{
+   if (protect_capture_tb == NULL)
+      protect_capture_tb = tb_new();
+   else
+      tb_rewind(protect_capture_tb);
+}
+
+void protect_capture_str(const char *s)
+{
+   if (protect_capture_tb != NULL)
+      tb_cat(protect_capture_tb, s);
+}
 
 static bool pp_cond_analysis_expr(void);
 static void pp_defines_init(void);
@@ -131,7 +151,9 @@ static bool is_verilog_ext(const char *file, vlog_version_t *keywords)
       *keywords = VLOG_1364_2001;
       return true;
    }
-   else if ((len > 3 && strcmp(file + len - 3, ".sv") == 0)
+   else if ((len > 3 && strcmp(file + len - 3, ".vp") == 0)
+            || (len > 3 && strcmp(file + len - 3, ".sv") == 0)
+            || (len > 4 && strcmp(file + len - 4, ".svp") == 0)
             || (len > 4 && strcmp(file + len - 4, ".svh") == 0)) {
       *keywords = VLOG_1800_2023;
       return true;
@@ -233,6 +255,8 @@ void push_buffer(const char *buf, size_t len, file_ref_t file_ref)
    input_buf.lookahead  = -1;
    input_buf.file_ref   = file_ref;
    input_buf.dir        = NULL;
+   input_buf.protected_buf = NULL;
+   input_buf.protected_len = 0;
 }
 
 static char *file_directory(const char *path)
@@ -366,6 +390,11 @@ void push_file(const char *file, const loc_t *srcloc)
 
 void pop_buffer(void)
 {
+   if (input_buf.protected_buf != NULL) {
+      protect_wipe(input_buf.protected_buf, input_buf.protected_len + 1);
+      free(input_buf.protected_buf);
+      protect_pop_active();
+   }
    free(input_buf.dir);
    input_buf = APOP(buf_stack);
    yylloc = LOC_INVALID;
@@ -643,6 +672,7 @@ const char *token_str(token_t tok)
          "$skew", "$timeskew", "$fullskew", "$nochange", "showcancelled",
          "noshowcancelled", "pulsestyle_onevent", "pulsestyle_ondetect", "cmos",
          "config", "endconfig", "liblist", "incdir", "include",
+         "`__nvc_protect_push", "`__nvc_protect_pop",
       };
 
       if (tok >= 200 && tok - 200 < ARRAY_LEN(token_strs))
@@ -970,31 +1000,131 @@ static void pp_nvc_pop(void)
       diag_remove_hint_fn(macro_hint_cb, NULL);
 }
 
-static void pp_protect_block(void)
+static void pp_nvc_protect_push(void)
 {
-   if (!pp_expect(tBEGINPROT))
+   token_t tok;
+   unsigned rights_id, outer_line;
+   file_ref_t outer_ref = input_buf.file_ref;
+
+   if ((tok = pp_yylex()) != tUNSNUM)
+      goto error;
+   rights_id = (unsigned)strtoul(yylval.str, NULL, 10);
+   free(yylval.str);
+
+   if ((tok = pp_yylex()) != tCOMMA)
+      goto error;
+
+   if ((tok = pp_yylex()) != tUNSNUM)
+      goto error;
+   outer_line = (unsigned)strtoul(yylval.str, NULL, 10);
+   free(yylval.str);
+
+   macro_expansion_t exp = {
+      .expandloc = get_loc(outer_line, 0, outer_line, 0, outer_ref),
+      .file_ref  = input_buf.file_ref,
+   };
+   APUSH(macro_stack, exp);
+
+   protect_push_active(rights_id);
+   input_buf.file_ref = loc_file_ref_protected(&exp.expandloc, rights_id);
+   input_buf.lineno = outer_line;
+   input_buf.colno = 0;
+   yylloc = LOC_INVALID;
+   return;
+
+ error:
+   pp_error("unexpected %s while parsing `__nvc_protect_push directive",
+            token_str(tok));
+}
+
+static void pp_nvc_protect_pop(void)
+{
+   if (macro_stack.count == 0)
       return;
 
-   diag_t *d = diag_new(DIAG_ERROR, &yylloc);
-   diag_printf(d, "`protect directives are not supported");
-   diag_hint(d, NULL, "encrypted IP can only be practicably implemented by "
-             "proprietary tools as the decryption key is shared between "
-             "the simulator and IP vendors");
-   diag_lrm(d, STD_08, "24.1");
-   diag_emit(d);
+   const macro_expansion_t top = APOP(macro_stack);
+   protect_pop_active();
+   input_buf.file_ref = top.file_ref;
+   input_buf.lineno = top.expandloc.first_line;
+   yylloc = LOC_INVALID;
+}
 
+static void pp_protect_block(void)
+{
+   const loc_t outer_loc = yylloc;
+
+   if (pp_yylex() != tBEGINPROT) {
+      scanner_end_protect();
+      pp_error("expected $yellow$begin_protected$$ after `protect");
+      return;
+   }
+
+   bool after_protect = false;
    for (;;) {
       token_t token = pp_yylex();
       switch (token) {
       case tEOF:
+         scanner_end_protect();
+         if (protect_capture_tb != NULL) {
+            protect_wipe((void *)tb_get(protect_capture_tb),
+                         tb_len(protect_capture_tb));
+            tb_rewind(protect_capture_tb);
+         }
          pp_error("unexpected end-of-file before $yellow$end_protected$$");
          return;
       case tPROTECT:
-         if (pp_yylex() == tENDPROT)
-            return;
+         after_protect = true;
+         break;
+      case tENDPROT:
+         if (after_protect) {
+            scanner_end_protect();
+            goto captured;
+         }
+         break;
+      default:
+         after_protect = false;
          break;
       }
    }
+
+ captured:
+   if (protect_capture_tb == NULL)
+      return;
+
+   const char *raw = tb_get(protect_capture_tb);
+   const size_t raw_len = tb_len(protect_capture_tb);
+
+   protect_result_t res;
+   protect_status_t st = protect_decrypt_envelope(raw, raw_len, true,
+                                                  outer_loc, true, &res);
+   tb_rewind(protect_capture_tb);
+
+   if (st != PROTECT_OK) {
+      protect_free_result(&res);
+      return;
+   }
+
+   const uint32_t rights_id = protect_intern_rights(&res.rights);
+   const file_ref_t pref = loc_file_ref_protected(&outer_loc, rights_id);
+
+   // Hand ownership of decrypted buffer to input_buf; wiped on pop_buffer()
+   char *pt = res.plaintext;
+   size_t pt_len = res.plaintext_len;
+   res.plaintext = NULL;
+   res.plaintext_len = 0;
+   protect_free_result(&res);
+
+   APUSH(cond_saved, cond_stack);
+   cond_stack = (cond_stack_t)AINIT;
+
+   push_buffer(pt, pt_len, pref);
+   input_buf.lineno = outer_loc.first_line;
+   input_buf.colno  = 0;
+   input_buf.protected_buf = pt;
+   input_buf.protected_len = pt_len;
+
+   protect_push_active(rights_id);
+   push_scanner();
 }
 
 token_t processed_yylex(void)
@@ -1097,6 +1227,22 @@ token_t processed_yylex(void)
          break;
 
       case tEOF:
+         if (input_buf.protected_buf != NULL) {
+            while (cond_stack.count > 0) {
+               diag_t *d = diag_new(DIAG_ERROR, &(ATOP(cond_stack).loc));
+               diag_scan_visible(d);
+               diag_printf(d, "unterminated conditional analysis block");
+               diag_emit(d);
+               APOP(cond_stack);
+            }
+            pop_scanner();
+            pop_buffer();
+            ACLEAR(cond_stack);
+            cond_stack = APOP(cond_saved);
+            if (cond_saved.count == 0)
+               ACLEAR(cond_saved);
+            break;
+         }
          while (cond_stack.count > 0) {
             diag_t *d = diag_new(DIAG_ERROR, &(ATOP(cond_stack).loc));
             diag_scan_visible(d);
@@ -1112,6 +1258,14 @@ token_t processed_yylex(void)
 
       case tNVCPOP:
          pp_nvc_pop();
+         break;
+
+      case tNVCPROTPUSH:
+         pp_nvc_protect_push();
+         break;
+
+      case tNVCPROTPOP:
+         pp_nvc_protect_pop();
          break;
 
       case tPROTECT:

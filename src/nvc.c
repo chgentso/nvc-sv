@@ -681,6 +681,7 @@ static void analyse_file(const char *file, cmd_state_t *state)
                   vlog_lint_partial(module);
             }
          }
+         protect_wipe((void *)tb_get(tb), tb_len(tb));
       }
       break;
 
@@ -1250,6 +1251,8 @@ static bool check_all_files(const char *file, void *ctx)
    // subprograms which cannot be lowered on their own
    const char *dot = strrchr(file, '.');
    return dot != NULL && (strcmp(dot, ".v") == 0 || strcmp(dot, ".sv") == 0
+                          || strcmp(dot, ".vp") == 0
+                          || strcmp(dot, ".svp") == 0
                           || strcmp(dot, ".vh") == 0
                           || strcmp(dot, ".svh") == 0);
 }

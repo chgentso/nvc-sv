@@ -1173,10 +1173,19 @@ static void wr_emit_loc(const write_tabs_t *t, pb_wr_t *w, const loc_t *loc)
    const uint32_t fidx = wr_file_ro(t, loc);
    pb_wr_uint(w, fidx);
    if (fidx != 0) {
-      pb_wr_uint(w, loc->first_line);
-      pb_wr_uint(w, loc->first_column);
-      pb_wr_u8(w, (uint8_t)loc->line_delta);
-      pb_wr_u8(w, (uint8_t)loc->column_delta);
+      if (loc_is_protected(loc)) {
+         const loc_t outer = loc_outer_loc(loc);
+         pb_wr_uint(w, outer.first_line);
+         pb_wr_uint(w, 0);
+         pb_wr_u8(w, 0);
+         pb_wr_u8(w, 0);
+      }
+      else {
+         pb_wr_uint(w, loc->first_line);
+         pb_wr_uint(w, loc->first_column);
+         pb_wr_u8(w, (uint8_t)loc->line_delta);
+         pb_wr_u8(w, (uint8_t)loc->column_delta);
+      }
    }
 }
 

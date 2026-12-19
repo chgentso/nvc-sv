@@ -37,6 +37,9 @@
 #include <math.h>
 #include <string.h>
 
+extern void protect_capture_reset(void);
+extern void protect_capture_str(const char *s);
+
 #define YY_INPUT(buf, result, max_size) {    \
       result = get_next_char(buf, max_size); \
       if (result <= 0)                       \
@@ -601,9 +604,18 @@ PROTECT           ?i:protect
 `{ERROR}                 { TOKEN(tCONDERROR); }
 `{WARNING}               { TOKEN(tCONDWARN); }
 `{PROTECT}               { comment_caller = YY_START;
+                           protect_capture_reset();
+                           protect_capture_str(yytext);
                            BEGIN(PROTECT);
                            TOKEN(tPROTECT);
                          }
+
+<PROTECT>`{PROTECT}        { protect_capture_str(yytext); TOKEN(tPROTECT); }
+<PROTECT>"begin_protected" { protect_capture_str(yytext); TOKEN(tBEGINPROT); }
+<PROTECT>"end_protected"   { protect_capture_str(yytext); TOKEN(tENDPROT); }
+<PROTECT>{SPACE}           { protect_capture_str(yytext); }
+<PROTECT>\n                { protect_capture_str("\n"); }
+<PROTECT>.                 { protect_capture_str(yytext); }
 
 <INITIAL,PSL>{AND}       { TOKEN(tAND); }
 <INITIAL,PSL>{OR}        { TOKEN(tOR); }
@@ -817,6 +829,8 @@ PROTECT           ?i:protect
 <VLOG>"`end_keywords"    { return tENDKEYWORDS; }
 <VLOG>"`__nvc_push"      { return tNVCPUSH; }
 <VLOG>"`__nvc_pop"       { return tNVCPOP; }
+<VLOG>"`__nvc_protect_push" { return tNVCPROTPUSH; }
+<VLOG>"`__nvc_protect_pop"  { return tNVCPROTPOP; }
 <VLOG>"`resetall"        { return tRESETALL; }
 <VLOG>"highz0"           { return tHIGHZ0; }
 <VLOG>"highz1"           { return tHIGHZ1; }
@@ -1229,11 +1243,6 @@ PROTECT           ?i:protect
                            }
                            return sdf_identifier(yytext, len);
                         }
-
-<PROTECT>`{PROTECT}        { TOKEN(tPROTECT); }
-<PROTECT>"begin_protected" { TOKEN(tBEGINPROT); }
-<PROTECT>"end_protected"   { TOKEN(tENDPROT); BEGIN(comment_caller); }
-<PROTECT>.                 { }
 
 <INITIAL,PSL>{UTF8_MB}   { warn_utf8(yytext); REJECT; }
 
@@ -1745,6 +1754,11 @@ static int verilog_identifier(void)
 
    yylval.ident = ident_new(yytext);
    return tID;
+}
+
+void scanner_end_protect(void)
+{
+   BEGIN(comment_caller);
 }
 
 void reset_scanner(void)

@@ -7388,7 +7388,7 @@ START_TEST(test_protect1)
    input_from_file(TESTDIR "/parse/protect1.vhd");
 
    const error_t expect[] = {
-      {  1, "`protect directives are not supported" },
+      {  1, "no matching key for IEEE 1735 protected envelope" },
       { -1, NULL }
    };
    expect_errors(expect);

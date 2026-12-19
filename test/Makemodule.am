@@ -2,7 +2,7 @@ TESTS = \
 	bin/unit_test \
 	bin/run_regr    # Must always be last
 
-check_PROGRAMS += $(TESTS) bin/fstdump
+check_PROGRAMS += $(TESTS) bin/fstdump bin/mk_1735
 
 EXTRA_PROGRAMS += \
 	bin/lockbench \
@@ -87,6 +87,9 @@ bin_run_regr_SOURCES = test/run_regr.c
 bin_fstdump_SOURCES = test/fstdump.c
 
 bin_fstdump_LDADD = lib/libthirdparty.a $(zlib_LIBS)
+
+bin_mk_1735_SOURCES = test/protect/mk_1735.c
+bin_mk_1735_LDADD = $(MBEDTLS_LIBS)
 
 bin_lockbench_SOURCES = test/lockbench.c
 
