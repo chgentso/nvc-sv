@@ -4214,6 +4214,7 @@ crashb_realgen1   verilog,gold
 crashb_ppredef1   verilog,gold
 crashb_extern1    shell
 genpack22       normal,2008
+genpack23       normal,2008
 config25        normal,2008
 ename20         normal,2008
 gensub9         normal,2008

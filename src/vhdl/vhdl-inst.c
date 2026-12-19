@@ -179,6 +179,7 @@ static void collect_generics(tree_t t, object_copy_ctx_t *ctx)
             if (tree_has_ref(ref)) {
                tree_t pack = tree_ref(ref);
                assert(is_uninstantiated_package(pack));
+               tree_copy_mark(pack, ctx);
                collect_generics(pack, ctx);
                collect_decls(pack, ctx);
             }

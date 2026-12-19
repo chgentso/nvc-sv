@@ -608,8 +608,32 @@ void map_generic_package(nametab_t *tab, tree_t generic, tree_t actual)
       tree_t ag = tree_generic(actual, i);
       hash_put(tab->top_scope->gmap, gg, ag);
 
-      if (tree_class(gg) == C_TYPE)
+      switch (tree_class(gg)) {
+      case C_TYPE:
          hash_put(tab->top_scope->gmap, tree_type(gg), tree_type(ag));
+         break;
+      case C_PACKAGE:
+         {
+            // A name such as q.p.x through a package generic of the
+            // generic package refers to the declarations of the
+            // uninstantiated package of p: map those to the package
+            // the actual associates with p
+            tree_t formal = tree_value(gg), value =
+               find_generic_map(actual, i, ag);
+            if (value != NULL && tree_kind(value) == T_REF
+                && tree_has_ref(value) && tree_has_ref(formal)) {
+               tree_t pack = tree_ref(value);
+               tree_t base = tree_ref(formal);
+               if (tree_kind(pack) == T_PACK_INST
+                   && tree_kind(base) == T_PACKAGE
+                   && tree_decls(pack) >= tree_decls(base))
+                  map_generic_package(tab, base, pack);
+            }
+         }
+         break;
+      default:
+         break;
+      }
    }
 }
 
