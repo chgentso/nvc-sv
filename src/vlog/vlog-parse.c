@@ -11379,6 +11379,96 @@ static vlog_node_t clocking_assign(vlog_node_t target, vlog_node_t value,
                                    vlog_node_t delay, bool nba,
                                    const loc_t *loc);
 
+static vlog_node_t clocking_copy_expr(vlog_node_t v)
+{
+   // Clone a clocking prefix or expression without following I_REF into
+   // declarations (vlog_copy with vlog_always_true_cb walks I_REF and can
+   // clone a variable, class, or interface declaration whenever a descendant
+   // matches the predicate).
+   if (v == NULL)
+      return NULL;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      {
+         vlog_node_t c = vlog_new(V_REF);
+         vlog_set_ident(c, vlog_ident(v));
+         vlog_set_loc(c, vlog_loc(v));
+         if (vlog_has_ref(v))
+            vlog_set_ref(c, vlog_ref(v));
+         return c;
+      }
+   case V_MEMBER_REF:
+      {
+         vlog_node_t c = vlog_new(V_MEMBER_REF);
+         vlog_set_ident(c, vlog_ident(v));
+         vlog_set_loc(c, vlog_loc(v));
+         vlog_set_value(c, clocking_copy_expr(vlog_value(v)));
+         if (vlog_has_ref(v))
+            vlog_set_ref(c, vlog_ref(v));
+         return c;
+      }
+   case V_HIER_REF:
+      {
+         vlog_node_t c = vlog_new(V_HIER_REF);
+         vlog_set_ident(c, vlog_ident(v));
+         vlog_set_loc(c, vlog_loc(v));
+         if (vlog_has_value(v))
+            vlog_set_value(c, clocking_copy_expr(vlog_value(v)));
+         if (vlog_has_ref(v))
+            vlog_set_ref(c, vlog_ref(v));
+         return c;
+      }
+   case V_BIT_SELECT:
+      {
+         vlog_node_t c = vlog_new(V_BIT_SELECT);
+         vlog_set_loc(c, vlog_loc(v));
+         vlog_set_value(c, clocking_copy_expr(vlog_value(v)));
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            vlog_add_param(c, clocking_copy_expr(vlog_param(v, i)));
+         return c;
+      }
+   case V_PART_SELECT:
+      {
+         vlog_node_t c = vlog_new(V_PART_SELECT);
+         vlog_set_subkind(c, vlog_subkind(v));
+         vlog_set_loc(c, vlog_loc(v));
+         vlog_set_value(c, clocking_copy_expr(vlog_value(v)));
+         vlog_set_left(c, clocking_copy_expr(vlog_left(v)));
+         vlog_set_right(c, clocking_copy_expr(vlog_right(v)));
+         return c;
+      }
+   case V_NUMBER:
+      {
+         vlog_node_t c = vlog_new(V_NUMBER);
+         vlog_set_number(c, vlog_number(v));
+         vlog_set_loc(c, vlog_loc(v));
+         vlog_set_flags(c, vlog_flags(v));
+         return c;
+      }
+   case V_BINARY:
+      {
+         vlog_node_t c = vlog_new(V_BINARY);
+         vlog_set_subkind(c, vlog_subkind(v));
+         vlog_set_loc(c, vlog_loc(v));
+         vlog_set_left(c, clocking_copy_expr(vlog_left(v)));
+         vlog_set_right(c, clocking_copy_expr(vlog_right(v)));
+         return c;
+      }
+   case V_UNARY:
+      {
+         vlog_node_t c = vlog_new(V_UNARY);
+         vlog_set_subkind(c, vlog_subkind(v));
+         vlog_set_loc(c, vlog_loc(v));
+         vlog_set_value(c, clocking_copy_expr(vlog_value(v)));
+         return c;
+      }
+   default:
+      return v;
+   }
+}
+
 static vlog_node_t clocking_sibling_ref(vlog_node_t target, const char *suffix,
                                         bool check_symtab)
 {
@@ -11415,8 +11505,7 @@ static vlog_node_t clocking_sibling_ref(vlog_node_t target, const char *suffix,
    case V_MEMBER_REF:
       ref = vlog_new(V_MEMBER_REF);
       vlog_set_ident(ref, sname);
-      vlog_set_value(ref, vlog_copy(vlog_value(target), vlog_always_true_cb,
-                                    NULL));
+      vlog_set_value(ref, clocking_copy_expr(vlog_value(target)));
       vlog_set_loc(ref, vlog_loc(target));
       vlog_symtab_lookup(symtab, ref);
       break;
@@ -11426,8 +11515,7 @@ static vlog_node_t clocking_sibling_ref(vlog_node_t target, const char *suffix,
       ref = vlog_new(V_HIER_REF);
       vlog_set_ident(ref, sname);
       if (vlog_has_value(target))
-         vlog_set_value(ref, vlog_copy(vlog_value(target),
-                                       vlog_always_true_cb, NULL));
+         vlog_set_value(ref, clocking_copy_expr(vlog_value(target)));
       vlog_set_loc(ref, vlog_loc(target));
       break;
    }
@@ -11529,8 +11617,7 @@ static vlog_node_t clocking_tick_ref(vlog_node_t lhs)
             return NULL;
          vlog_node_t ref = vlog_new(V_MEMBER_REF);
          vlog_set_ident(ref, tname);
-         vlog_set_value(ref, vlog_copy(vlog_value(base), vlog_always_true_cb,
-                                       NULL));
+         vlog_set_value(ref, clocking_copy_expr(vlog_value(base)));
          vlog_set_loc(ref, vlog_loc(base));
          vlog_symtab_lookup(symtab, ref);
          return ref;
@@ -11540,8 +11627,7 @@ static vlog_node_t clocking_tick_ref(vlog_node_t lhs)
          vlog_node_t ref = vlog_new(V_HIER_REF);
          vlog_set_ident(ref, tname);
          if (vlog_has_value(base))
-            vlog_set_value(ref, vlog_copy(vlog_value(base),
-                                          vlog_always_true_cb, NULL));
+            vlog_set_value(ref, clocking_copy_expr(vlog_value(base)));
          vlog_set_loc(ref, vlog_loc(base));
          return ref;
       }
@@ -11718,7 +11804,7 @@ static vlog_node_t p_clocking_drive(vlog_node_t lhs)
    vlog_node_t rpt = vlog_new(V_REPEAT);
    vlog_set_value(rpt, vlog_kind(count_val) == V_REF
                   ? clocking_ref(vlog_ref(count_val), loc)
-                  : vlog_copy(count_val, vlog_always_true_cb, NULL));
+                  : clocking_copy_expr(count_val));
    vlog_add_stmt(rpt, wait);
    vlog_set_loc(rpt, loc);
 
@@ -11787,10 +11873,10 @@ static vlog_node_t p_clocking_drive(vlog_node_t lhs)
       vlog_node_t c0 = vlog_new(V_COND);
       vlog_set_value(c0, is_zero);
       vlog_add_stmt(c0, clocking_drive_assign(
-                       vlog_copy(lhs, vlog_always_true_cb, NULL),
+                       clocking_copy_expr(lhs),
                        vlog_kind(value) == V_REF
                        ? clocking_ref(vlog_ref(value), loc)
-                       : vlog_copy(value, vlog_always_true_cb, NULL), loc));
+                       : clocking_copy_expr(value), loc));
       vlog_set_loc(c0, loc);
 
       vlog_node_t cn = vlog_new(V_COND);

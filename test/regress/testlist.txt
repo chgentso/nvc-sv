@@ -4278,6 +4278,7 @@ crv_randmode_many1 verilog
 vlog_bind_wildcard1 verilog
 vlog_tri_resolve1 verilog
 vlog_clocking_fixes1 verilog
+vlog_clocking_vif_chain1 verilog
 vlog_fork_lifetime1 verilog
 vlog_stream_struct verilog
 vlog_assoc_avl verilog
