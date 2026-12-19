@@ -993,12 +993,15 @@ START_TEST(test_concat1)
    input_from_file(TESTDIR "/vlog/concat1.v");
 
    const error_t expect[] = {
+      {  8, "real operand is not allowed in concatenation" },
       { 12, "cannot reference net 'z' in constant expression" },
       { -1, NULL }
    };
    expect_errors(expect);
 
-   do_parse_check_fold(V_MODULE);
+   vlog_node_t v = do_parse_check(V_MODULE);
+   vlog_simp(v);
+   vlog_fold(v, get_mir(), get_jit());
 
    fail_unless(vlog_parse() == NULL);
 
