@@ -41064,7 +41064,7 @@ static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v)
    mir_type_t t_longint = mir_vec2_type(g->mu, 64, true);
 
    if (vlog_params(v) == 0) {
-      mir_value_t test = MIR_NULL_VALUE;
+      mir_value_t any_off = mir_const(g->mu, mir_bool_type(g->mu), 0);
       for (int w = bit >= 0 ? word : 0; w < (bit >= 0 ? word + 1 : nwords);
            w++) {
          mir_value_t ptr = is_rand
@@ -41072,7 +41072,9 @@ static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v)
             : vlog_crv_cons_word(g, obj, w);
          mir_value_t off = vlog_crv_to_offset(g, mir_build_load(g->mu, ptr));
          mir_value_t t = CRV2(g, CRV_OP_TEST_BIT, off, ibit);
-         test = mir_is_null(test) ? t : mir_build_or(g->mu, test, t);
+         mir_value_t is_off = mir_build_cmp(g->mu, MIR_CMP_NEQ, t,
+                                            vlog_crv_int(g, 0));
+         any_off = mir_build_or(g->mu, any_off, is_off);
       }
 
       if (is_rand && bit < 0) {
@@ -41082,8 +41084,10 @@ static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v)
             if (sd != NULL && vlog_ref(sd) == c) {
                mir_value_t off = vlog_crv_to_offset(
                   g, mir_build_load(g->mu, vlog_lower_decl_ptr(g, sd)));
-               test = mir_build_or(g->mu, test,
-                                   CRV2(g, CRV_OP_TEST_BIT, off, ibit));
+               mir_value_t t = CRV2(g, CRV_OP_TEST_BIT, off, ibit);
+               mir_value_t is_off = mir_build_cmp(g->mu, MIR_CMP_NEQ, t,
+                                                  vlog_crv_int(g, 0));
+               any_off = mir_build_or(g->mu, any_off, is_off);
             }
 
             if (!vlog_has_ref(c))
@@ -41092,8 +41096,8 @@ static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v)
       }
 
       return mir_build_select(
-         g->mu, t_int, mir_build_cmp(g->mu, MIR_CMP_EQ, test, vlog_crv_int(g, 0)),
-         mir_const_vec(g->mu, t_int, 1, 0), mir_const_vec(g->mu, t_int, 0, 0));
+         g->mu, t_int, any_off,
+         mir_const_vec(g->mu, t_int, 0, 0), mir_const_vec(g->mu, t_int, 1, 0));
    }
 
    mir_value_t mode =
