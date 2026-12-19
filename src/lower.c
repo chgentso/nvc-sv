@@ -4232,7 +4232,17 @@ static vcode_reg_t lower_external_name(lower_unit_t *lu, tree_t ref)
 
    ident_t scope;
    vunit_kind_t scope_kind;
-   for (vcode_unit_t vu = lu->vunit;; vu = vcode_unit_context(vu)) {
+   vcode_unit_t vu = lu->vunit;
+   if (lu->in_port_map && lu->parent != NULL) {
+      // Port map actuals (including their synthetic inertial processes)
+      // resolve in the enclosing unit, not the instantiated entity
+      lower_unit_t *base = lu;
+      if (lu->container != NULL && tree_kind(lu->container) == T_INERTIAL
+          && lu->parent->parent != NULL)
+         base = lu->parent;
+      vu = base->parent->vunit;
+   }
+   for (;; vu = vcode_unit_context(vu)) {
       scope = vcode_unit_name(vu);
 
       scope_kind = vcode_unit_kind(vu);
@@ -4240,7 +4250,7 @@ static vcode_reg_t lower_external_name(lower_unit_t *lu, tree_t ref)
          break;
    }
 
-   if (scope_kind == VCODE_UNIT_INSTANCE)
+   if (scope_kind == VCODE_UNIT_INSTANCE && !lu->in_port_map)
       scope = NULL;   // Resolve from the active instance at runtime
 
    int hops = 0;
@@ -13441,6 +13451,7 @@ static void lower_inertial_actual_process(lower_unit_t *lu, object_t *obj)
    assert(tree_has_type(inertial));
 
    lu->container = inertial;
+   lu->in_port_map = true;
 
    gen_stack_t gs = {
       .cscope = lower_get_cscope(lu),
@@ -13643,6 +13654,8 @@ static void lower_port_map(lower_unit_t *lu, tree_t block, tree_t map,
       assert(value_reg == VCODE_INVALID_REG);
 
       tree_t p0 = lower_conv_target(value);
+      const bool saved_in_pm = lu->in_port_map;
+      lu->in_port_map = true;
       if (lower_is_signal_ref(p0)) {
          value_reg = lower_lvalue(lu, p0);
 
@@ -13653,6 +13666,7 @@ static void lower_port_map(lower_unit_t *lu, tree_t block, tree_t map,
       }
       else
          value_reg = lower_rvalue(lu, value);
+      lu->in_port_map = saved_in_pm;
    }
 
    tree_t out_conv = NULL;
@@ -14473,6 +14487,8 @@ static void lower_ports(lower_unit_t *lu, tree_t block, tree_t src,
    vcode_reg_t *map_regs LOCAL = xmalloc_array(nparams, sizeof(vcode_reg_t));
    vcode_var_t *port_vars LOCAL = xmalloc_array(nports, sizeof(vcode_var_t));
 
+   const bool saved_in_pm = lu->in_port_map;
+   lu->in_port_map = true;
    for (int i = 0; i < nparams; i++) {
       tree_t p = tree_param(block, i);
 
@@ -14488,6 +14504,7 @@ static void lower_ports(lower_unit_t *lu, tree_t block, tree_t src,
       else
          map_regs[i] = lower_rvalue(lu, value);
    }
+   lu->in_port_map = saved_in_pm;
 
    for (int i = 0; i < nports; i++) {
       tree_t port = tree_port(block, i);

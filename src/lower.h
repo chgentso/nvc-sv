@@ -50,6 +50,7 @@ typedef struct _lower_unit {
    cover_data_t    *cover;
    cover_obj_t      cscope;
    bool             finished;
+   bool             in_port_map;
    lower_mode_t     mode;
    unsigned         deferred;
    struct _force_scan *force_scan;   // Ports forced with mode in
