@@ -4256,6 +4256,7 @@ svhdlparam1     verilog,gold
 vlog_mboxkill1  verilog,gold
 vlog_condstruct2 verilog,gold
 vlog_condstruct3 shell
+vlog_cond_xz_struct1 verilog
 vlog_combinit1 shell
 vlog_tdlocal1 shell
 vlog_patcopy1 shell

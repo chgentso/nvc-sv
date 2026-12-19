@@ -11,9 +11,6 @@ with a small example.
 - `disable` of a named block from another process does not stop a process that waits inside the block in `get` of a
   semaphore or a mailbox: the wait goes on and the rest of the block runs when it returns (IEEE 1800-2017 9.6.2).  A
   process killed there (`disable fork`, `kill()`) does give its place in the queue back.
-- The conditional operator with an x or z condition on unpacked unions, or on unpacked structures with a member of a
-  class, dynamic array, queue or associative array type, chooses the second operand instead of giving the default
-  value when they differ (IEEE 1800-2017 11.4.11).
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or
   package that follows the class at compilation-unit scope: the class is stored when that description begins, so a later
   definition is rejected with a sorry.
