@@ -13621,6 +13621,7 @@ static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg)
       hset_insert(defparam_targets, vlog_target(v));
    }
    else if (vlog_kind(v) == V_DISABLE && hctx->gen_depth == 0
+            && tree_kind(hctx->where) == T_BLOCK
             && vlog_has_value(v) && vlog_kind(vlog_value(v)) == V_HIER_REF) {
       // Same-instance hierarchical disable of a named block or fork
       // (e.g. disable t.named; or disable fork_blk.begin_blk;)
@@ -14628,6 +14629,153 @@ static void elab_fold_port_maps(tree_t block, const elab_ctx_t *ctx)
    }
 }
 
+static void elab_find_unbound_href_cb(vlog_node_t v, void *arg)
+{
+   if (!vlog_has_ref(v) && vlog_ident(v) != ident_new("$self"))
+      *(bool *)arg = true;
+}
+
+typedef struct {
+   const elab_ctx_t *ctx;
+   hset_t           *seen;
+} elab_ns_ctx_t;
+
+static void elab_try_fold_ns(ident_t ns_name, const elab_ctx_t *ctx,
+                             hset_t *seen)
+{
+   if (ns_name == NULL || hset_contains(seen, ns_name))
+      return;
+   hset_insert(seen, ns_name);
+
+   ident_t lib_id = ident_until(ns_name, '.');
+   if (lib_id == NULL || lib_id == ns_name)
+      return;
+   lib_t lib = lib_find(lib_id);
+   if (lib == NULL)
+      return;
+
+   object_t *obj = lib_get_generic(lib, ns_name, NULL);
+   vlog_node_t ns = obj != NULL ? vlog_from_object(obj) : NULL;
+   if (ns == NULL || vlog_kind(ns) != V_NAMESPACE)
+      return;
+
+   bool found = false;
+   vlog_visit_only(ns, elab_find_unbound_href_cb, &found, V_HIER_REF);
+   if (!found)
+      return;
+
+   vlog_node_t copy = vlog_copy(ns, elab_copy_all_cb, NULL);
+   elab_href_ctx_t hctx = {
+      .where        = ctx->out,
+      .parents      = ctx->block_parents,
+      .iface_first  = ctx->iface_first,
+      .iface_values = ctx->iface_values,
+      .root         = copy,
+   };
+   vlog_rewrite(copy, elab_rewrite_hier_ref_pre_cb,
+                elab_rewrite_hier_ref_cb, &hctx);
+   vlog_fold(copy, ctx->mir, ctx->jit);
+
+   tree_t wrap = tree_new(T_VERILOG);
+   tree_set_ident(wrap, ns_name);
+   tree_set_loc(wrap, vlog_loc(ns));
+   tree_set_vlog(wrap, copy);
+   tree_add_decl(ctx->out, wrap);
+}
+
+static void elab_find_ns_ref_cb(vlog_node_t v, void *arg)
+{
+   elab_ns_ctx_t *nc = arg;
+   vlog_node_t target = NULL;
+   switch (vlog_kind(v)) {
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+   case V_REF:
+      if (vlog_has_ref(v))
+         target = vlog_ref(v);
+      break;
+   case V_DATA_TYPE:
+      if (vlog_has_type(v))
+         target = vlog_get_type(v);
+      break;
+   default:
+      break;
+   }
+
+   if (target == NULL)
+      return;
+
+   switch (vlog_kind(target)) {
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+   case V_CONSTRUCTOR:
+   case V_CLASS_DECL:
+   case V_VAR_DECL:
+      if (!vlog_has_ident2(target))
+         return;
+      break;
+   default:
+      return;
+   }
+
+   ident_t id = vlog_ident2(target);
+   while (id != NULL && strchr(istr(id), '$') != NULL) {
+      elab_try_fold_ns(id, nc->ctx, nc->seen);
+      ident_t up = ident_runtil(id, '.');
+      if (up == id)
+         break;
+      id = up;
+   }
+}
+
+static void elab_fold_ns_in_block(tree_t b, const elab_ctx_t *ctx,
+                                  hset_t *seen, hset_t *bodies)
+{
+   if (tree_kind(b) == T_BLOCK && tree_decls(b) > 0) {
+      tree_t hier = tree_decl(b, 0);
+      if (tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG
+          && tree_has_ref(hier) && tree_kind(tree_ref(hier)) == T_VERILOG) {
+         vlog_node_t body = tree_vlog(tree_ref(hier));
+         if (!hset_contains(bodies, body)) {
+            hset_insert(bodies, body);
+            elab_ns_ctx_t nc = { .ctx = ctx, .seen = seen };
+            vlog_visit(body, elab_find_ns_ref_cb, &nc);
+         }
+      }
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK) {
+         elab_fold_ns_in_block(s, ctx, seen, bodies);
+         continue;
+      }
+      else if (tree_kind(s) != T_VERILOG)
+         continue;
+
+      vlog_node_t init = tree_vlog(s);
+      if (!elab_is_scope_init(init))
+         continue;
+
+      ident_t ns_name = ident_new(istr(vlog_ident(vlog_stmt(init, 0))) + 8);
+      elab_try_fold_ns(ns_name, ctx, seen);
+   }
+}
+
+static void elab_fold_ns_hrefs(const elab_ctx_t *ctx)
+{
+   // Compilation-unit namespaces ($unit) are frozen library units, so a
+   // namespace with hierarchical references inside a class method or
+   // subroutine is copied, rewritten against the elaborated design, and
+   // attached to the T_ELAB unit for lowering and visibility planning.
+   hset_t *seen = hset_new(16);
+   hset_t *bodies = hset_new(32);
+   elab_fold_ns_in_block(ctx->out, ctx, seen, bodies);
+   hset_free(bodies);
+   hset_free(seen);
+}
+
 static void elab_root_cb(void *arg)
 {
    elab_ctx_t *ctx = arg;
@@ -14672,6 +14820,8 @@ static void elab_root_cb(void *arg)
    }
 
    elab_fold_port_maps(ctx->out, ctx);
+
+   elab_fold_ns_hrefs(ctx);
 }
 
 static int elab_compar_modcache(const void *a, const void *b)

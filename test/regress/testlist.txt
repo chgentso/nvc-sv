@@ -3224,6 +3224,7 @@ mixedext6       mixed,2008,fail,gold
 mixedext6b      mixed,2008,fail,gold
 vlog_waitassoc2 shell
 vlog_class_hier1 verilog
+vlog_class_hier2 verilog
 sva_disable_inside1 verilog
 svreadmem2      verilog
 textio_real1    2008

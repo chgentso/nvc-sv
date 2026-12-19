@@ -3124,7 +3124,8 @@ tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where)
       if (mod_ref_alias != NULL && vlog_mod_ref_name(v) == mod_ref_alias_id)
          return mod_ref_alias;
 
-      if (!vlog_block_has_child(where, vlog_mod_ref_name(v))) {
+      if (tree_kind(where) != T_ELAB
+          && !vlog_block_has_child(where, vlog_mod_ref_name(v))) {
          where = tree_container(where);
          assert(tree_kind(where) == T_ELAB);
       }

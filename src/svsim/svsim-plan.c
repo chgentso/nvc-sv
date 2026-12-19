@@ -1176,6 +1176,13 @@ svsim_plan_t *svsim_plan_build(tree_t top)
    for (int i = 0; i < ntops; i++)
       walk_block(p, tree_stmt(top, i), NULL, NULL, false, true);
 
+   const int ndecls = tree_decls(top);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(top, i);
+      if (tree_kind(d) == T_VERILOG && vlog_kind(tree_vlog(d)) == V_NAMESPACE)
+         scan_tree(p, tree_vlog(d), tree_vlog(d), true);
+   }
+
    resolve_hrefs(p);
    resolve_hdl_paths(p);
 

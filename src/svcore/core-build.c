@@ -1154,7 +1154,9 @@ static bool mod_ref_path(blk_node_t *src_bn, vlog_node_t mr, text_buf_t *tb)
    const unsigned nparams = vlog_params(mr);
    for (unsigned i = 0; i < nparams; i++) {
       int64_t iv;
-      if (!blk_eval_const_int(src_bn, vlog_param(mr, i), &iv))
+      if (src_bn == NULL
+          ? !vlog_get_const(vlog_param(mr, i), &iv)
+          : !blk_eval_const_int(src_bn, vlog_param(mr, i), &iv))
          return false;
       tb_printf(tb, "[%"PRIi64"]", iv);
    }
@@ -1293,9 +1295,11 @@ static void record_href(build_index_t *idx, blk_node_t *src_bn,
                                               : "external hier write");
          }
       }
-      blk_disqualify(src_bn, is_subr ? "hier call" : "hier write");
+      if (src_bn != NULL)
+         blk_disqualify(src_bn, is_subr ? "hier call" : "hier write");
    }
-   else if (target_bn == NULL || !blk_is_descendant(src_bn, target_bn)) {
+   else if (src_bn != NULL
+            && (target_bn == NULL || !blk_is_descendant(src_bn, target_bn))) {
       bool ok_ext_rd = false;
       if (target_bn != NULL && decl != NULL
           && (vlog_kind(decl) == V_NET_DECL || vlog_kind(decl) == V_VAR_DECL)
@@ -2010,6 +2014,30 @@ static void scan_all_hrefs(build_index_t *idx)
                scan_hrefs_node(idx, bn->parent, vlog_value(pm), is_out);
             }
          }
+      }
+   }
+   // Also scan compilation-unit namespaces ($unit) attached to T_ELAB
+   const int top_decls = tree_decls(idx->top);
+   for (int i = 0; i < top_decls; i++) {
+      tree_t td = tree_decl(idx->top, i);
+      if (tree_kind(td) != T_VERILOG)
+         continue;
+      vlog_node_t ns = tree_vlog(td);
+      if (vlog_kind(ns) != V_NAMESPACE)
+         continue;
+      const unsigned ndecls = vlog_decls(ns);
+      for (unsigned j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(ns, j);
+         if (vlog_kind(d) == V_VAR_DECL && vlog_has_value(d))
+            scan_hrefs_node(idx, NULL, vlog_value(d), false);
+         else if (vlog_kind(d) == V_FUNC_DECL || vlog_kind(d) == V_TASK_DECL) {
+            if (is_uvm_hdl_dpi(d))
+               idx->has_uvm_hdl = true;
+            for (unsigned k = 0; k < vlog_stmts(d); k++)
+               scan_hrefs_node(idx, NULL, vlog_stmt(d, k), false);
+         }
+         else if (vlog_kind(d) == V_CLASS_DECL)
+            scan_class_hrefs(idx, NULL, d);
       }
    }
 }
@@ -13126,7 +13154,8 @@ core_design_t *svcore_build_regions(tree_t top)
       if (hr->is_write || hr->target_bn == NULL || hr->target_decl == NULL)
          continue;
       if (hr->target_bn->region_id >= 0
-          && hr->src_bn->region_id != hr->target_bn->region_id) {
+          && (hr->src_bn == NULL
+              || hr->src_bn->region_id != hr->target_bn->region_id)) {
          if (hr->target_bn->mat_decls == NULL)
             hr->target_bn->mat_decls = hset_new(8);
          hset_insert(hr->target_bn->mat_decls, hr->target_decl);

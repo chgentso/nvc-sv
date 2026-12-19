@@ -666,6 +666,7 @@ static void vlog_defer_class(mir_context_t *mc, vlog_node_t c, ident_t parent);
 static void vlog_lower_class_statics(vlog_gen_t *g, vlog_node_t c);
 static vlog_node_t vlog_find_scope(ident_t name);
 static hash_t *sv_spec_scopes = NULL;   // Scope of class specialisation
+static hash_t *sv_ns_scopes = NULL;     // Rewritten $unit namespaces for design
 static void vlog_check_context(mir_context_t *mc);
 static void vlog_note_spec(vlog_node_t class);
 static void vlog_emit_checker_kernel_begin(vlog_gen_t *g);
@@ -838,27 +839,15 @@ static mir_value_t vlog_bind_hier_flags(vlog_gen_t *g, vlog_node_t v,
 
    mir_value_t locus = vlog_debug_locus(g, v);
 
-   int hops = 0;
-   {
-      SCOPED_SV_META_LOCK();
-
-      ident_t unit = mir_get_name(g->mu, MIR_NULL_VALUE);
-      ident_t it = unit;
-      while (it != NULL && ((sv_classes != NULL && hash_get(sv_classes, it) != NULL)
-                            || mir_get_kind(g->mu) != MIR_UNIT_INSTANCE)) {
-         if (it != unit && (sv_classes == NULL || hash_get(sv_classes, it) == NULL)
-             && ident_runtil(it, '$') == it)
-            break;   // Not a class or a fork frame so must be the instance
-
-         it = hops == 0 ? mir_get_parent(g->mu)
-            : mir_get_shape_parent(mir_get_shape(g->mir, it));
-         hops++;
-      }
-   }
+   const int hops = vlog_instance_hops(g);
 
    mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t ctx = hops < 0
+      ? mir_build_null(g->mu, mir_context_type(
+                          g->mu, mir_get_name(g->mu, MIR_NULL_VALUE)))
+      : mir_build_context_upref(g->mu, hops);
    mir_value_t args[3] = {
-      mir_build_context_upref(g->mu, hops),
+      ctx,
       mir_const(g->mu, t_offset, g->bind_size),
       mir_const(g->mu, t_offset, flags)
    };
@@ -41847,6 +41836,10 @@ static void vlog_reset_meta_sets(bool reset_all)
       hash_free(sv_spec_scopes);
       sv_spec_scopes = NULL;
    }
+   if (reset_all && sv_ns_scopes != NULL) {
+      hash_free(sv_ns_scopes);
+      sv_ns_scopes = NULL;
+   }
    if (reset_all && sv_iface_bodies != NULL) {
       hash_free(sv_iface_bodies);
       sv_iface_bodies = NULL;
@@ -42123,6 +42116,12 @@ static vlog_node_t vlog_find_scope(ident_t name)
       vlog_node_t spec = hash_get(sv_spec_scopes, name);
       if (spec != NULL)
          return spec;
+   }
+
+   if (sv_ns_scopes != NULL) {
+      vlog_node_t ns = hash_get(sv_ns_scopes, name);
+      if (ns != NULL)
+         return ns;
    }
 
    lib_t lib = lib_find(ident_until(name, '.'));
@@ -49301,6 +49300,13 @@ static void vlog_find_const_vars(mir_context_t *mc, tree_t top)
          vlog_const_vars_walk(s, plan, seen, &cs);
    }
 
+   const int ndecls = tree_decls(top);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(top, i);
+      if (tree_kind(d) == T_VERILOG && vlog_kind(tree_vlog(d)) == V_NAMESPACE)
+         vlog_visit(tree_vlog(d), vlog_const_scan_cb, &cs);
+   }
+
    hset_t *result = NULL;
    hash_iter_t it = HASH_BEGIN;
    const void *d;
@@ -49379,6 +49385,25 @@ void vlog_lower_set_design(mir_context_t *mc, tree_t top)
       }
 
       sv_href_top = top;
+   }
+
+   {
+      SCOPED_SV_META_LOCK();
+      if (sv_ns_scopes != NULL) {
+         hash_free(sv_ns_scopes);
+         sv_ns_scopes = NULL;
+      }
+
+      const int ndecls = tree_decls(top);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(top, i);
+         if (tree_kind(d) == T_VERILOG
+             && vlog_kind(tree_vlog(d)) == V_NAMESPACE) {
+            if (sv_ns_scopes == NULL)
+               sv_ns_scopes = hash_new(16);
+            hash_put(sv_ns_scopes, tree_ident(d), tree_vlog(d));
+         }
+      }
    }
 
    SCOPED_LOCK(sv_const_lock);
