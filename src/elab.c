@@ -4765,7 +4765,7 @@ static vlog_node_t elab_apply_defparams(vlog_node_t list, vlog_node_t mod,
    unsigned nset = 0;
    for (unsigned i = 0; i < ctx->ndefparams; i++) {
       const elab_defparam_t *dp = &(ctx->defparams[i]);
-      if (dp->path[0] != label)
+      if (dp->npath == 0 || dp->path[0] != label)
          continue;
       else if (dp->npath > 1) {
          *dp->passed = true;
@@ -4881,6 +4881,110 @@ static vlog_node_t elab_apply_defparams(vlog_node_t list, vlog_node_t mod,
    return copy ?: list;
 }
 
+static vlog_node_t elab_apply_local_defparams(vlog_node_t list, vlog_node_t mod)
+{
+   // A defparam with a simple name overrides a parameter of the enclosing
+   // module itself (IEEE 1800-2017 23.10)
+
+   vlog_node_t copy = NULL;
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) != V_DEFPARAM)
+         continue;
+
+      vlog_node_t target = vlog_target(s);
+      if (vlog_kind(target) != V_REF)
+         continue;
+
+      ident_t pname = vlog_ident(target);
+      bool found = false;
+      const int ndecls = vlog_decls(mod);
+      for (int j = 0; j < ndecls && !found; j++) {
+         vlog_node_t d = vlog_decl(mod, j);
+         found = vlog_kind(d) == V_PARAM_DECL && vlog_ident(d) == pname;
+      }
+
+      if (!found)
+         continue;   // Reported by elab_check_defparams
+
+      vlog_node_t value = vlog_value(s);
+      for (;;) {
+         if (vlog_kind(value) == V_MIN_TYP_MAX)
+            value = vlog_mtm_select(value);
+         else if (vlog_kind(value) == V_REF && vlog_has_ref(value)
+                  && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
+            value = vlog_value(vlog_ref(value));
+         else
+            break;
+      }
+
+      if (vlog_kind(value) != V_NUMBER && vlog_kind(value) != V_REAL
+          && vlog_kind(value) != V_STRING)
+         continue;   // Reported by elab_collect_defparams
+
+      if (copy == NULL) {
+         copy = vlog_new(V_INST_LIST);
+         vlog_set_ident(copy, vlog_ident(list));
+         vlog_set_loc(copy, vlog_loc(list));
+
+         int pidx = 0;
+         const int nparams = vlog_params(list);
+         for (int j = 0; j < ndecls; j++) {
+            vlog_node_t d = vlog_decl(mod, j);
+            if (vlog_kind(d) != V_PARAM_DECL)
+               continue;
+
+            vlog_node_t p = NULL;
+            if (pidx < nparams && !vlog_has_ident(vlog_param(list, pidx)))
+               p = vlog_param(list, pidx);
+            else {
+               for (int k = 0; k < nparams && p == NULL; k++) {
+                  vlog_node_t q = vlog_param(list, k);
+                  if (vlog_has_ident(q) && vlog_ident(q) == vlog_ident(d))
+                     p = q;
+               }
+            }
+
+            pidx++;
+
+            if (p == NULL || !vlog_has_value(p))
+               continue;
+
+            vlog_node_t named = vlog_new(V_PARAM_ASSIGN);
+            vlog_set_ident(named, vlog_ident(d));
+            vlog_set_value(named, vlog_value(p));
+            vlog_set_loc(named, vlog_loc(p));
+            vlog_add_param(copy, named);
+         }
+
+         const int nlst = vlog_stmts(list);
+         for (int j = 0; j < nlst; j++)
+            vlog_add_stmt(copy, vlog_stmt(list, j));
+      }
+
+      bool replaced = false;
+      const int nparams = vlog_params(copy);
+      for (int j = 0; j < nparams && !replaced; j++) {
+         vlog_node_t p = vlog_param(copy, j);
+         if (vlog_ident(p) == pname) {
+            vlog_set_value(p, value);
+            replaced = true;
+         }
+      }
+
+      if (!replaced) {
+         vlog_node_t named = vlog_new(V_PARAM_ASSIGN);
+         vlog_set_ident(named, pname);
+         vlog_set_value(named, value);
+         vlog_set_loc(named, vlog_loc(value));
+         vlog_add_param(copy, named);
+      }
+   }
+
+   return copy ?: list;
+}
+
 static void elab_collect_defparams(vlog_node_t body, elab_defparam_t *out,
                                    unsigned *count, const elab_ctx_t *ctx,
                                    const void *home)
@@ -4892,25 +4996,38 @@ static void elab_collect_defparams(vlog_node_t body, elab_defparam_t *out,
          continue;
 
       vlog_node_t target = vlog_target(s);
-      if (vlog_kind(target) != V_HIER_REF) {
+      unsigned depth = 0;
+      ident_t *path = NULL;
+      bool local_applied = false;
+      if (vlog_kind(target) == V_REF) {
+         ident_t pname = vlog_ident(target);
+         const int nd = vlog_decls(body);
+         for (int j = 0; j < nd && !local_applied; j++) {
+            vlog_node_t d = vlog_decl(body, j);
+            local_applied = (vlog_kind(d) == V_PARAM_DECL
+                             || vlog_kind(d) == V_LOCALPARAM)
+               && vlog_ident(d) == pname;
+         }
+      }
+      else if (vlog_kind(target) == V_HIER_REF) {
+         for (vlog_node_t it = vlog_value(target); ; it = vlog_value(it)) {
+            depth++;
+            if (!vlog_has_value(it))
+               break;
+         }
+
+         path = pool_malloc(ctx->pool, depth * sizeof(ident_t));
+         unsigned pos = depth;
+         for (vlog_node_t it = vlog_value(target); ; it = vlog_value(it)) {
+            path[--pos] = vlog_kind(it) == V_MOD_REF ? vlog_mod_ref_name(it)
+               : vlog_ident(it);
+            if (!vlog_has_value(it))
+               break;
+         }
+      }
+      else {
          error_at(vlog_loc(s), "sorry, this defparam target is not supported");
          continue;
-      }
-
-      unsigned depth = 0;
-      for (vlog_node_t it = vlog_value(target); ; it = vlog_value(it)) {
-         depth++;
-         if (!vlog_has_value(it))
-            break;
-      }
-
-      ident_t *path = pool_malloc(ctx->pool, depth * sizeof(ident_t));
-      unsigned pos = depth;
-      for (vlog_node_t it = vlog_value(target); ; it = vlog_value(it)) {
-         path[--pos] = vlog_kind(it) == V_MOD_REF ? vlog_mod_ref_name(it)
-            : vlog_ident(it);
-         if (!vlog_has_value(it))
-            break;
       }
 
       vlog_node_t value = vlog_value(s);
@@ -4932,6 +5049,7 @@ static void elab_collect_defparams(vlog_node_t body, elab_defparam_t *out,
       }
 
       bool *flags = pool_calloc(ctx->pool, 2 * sizeof(bool));
+      flags[1] = local_applied;
 
       out[(*count)++] = (elab_defparam_t){
          .path    = path,
@@ -4970,7 +5088,8 @@ static void elab_check_defparams(vlog_node_t body, const elab_ctx_t *ctx)
       tb_cat(tb, istr(dp->param));
 
       error_at(vlog_loc(dp->where), "cannot find %pQ in hierarchical "
-               "identifier '%s'", *dp->passed ? dp->param : dp->path[0],
+               "identifier '%s'",
+               (dp->npath == 0 || *dp->passed) ? dp->param : dp->path[0],
                tb_get(tb));
    }
 }
@@ -7074,6 +7193,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       down = pool_malloc(ctx->pool, ctx->ndefparams * sizeof(elab_defparam_t));
       list = elab_apply_defparams(list, mod, label, ctx, down, &ndown);
    }
+   list = elab_apply_local_defparams(list, mod);
 
    ident_t ndotted = ident_prefix(ctx->dotted, label, '.');
 
@@ -7450,7 +7570,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          // The name of the scope containing the defparam may start the path
          for (unsigned i = ndown; i < nall; i++) {
             elab_defparam_t *dp = &(all[i]);
-            if (dp->path[0] == label && dp->npath > 1) {
+            if (dp->npath > 1 && dp->path[0] == label) {
                dp->path++;
                dp->npath--;
             }
@@ -9578,7 +9698,8 @@ static bool elab_gen_cacheable(vlog_node_t tmpl, const elab_ctx_t *ctx,
 
    ident_t id = vlog_ident(tmpl);
    for (unsigned i = 0; i < ctx->ndefparams; i++) {
-      if (ctx->defparams[i].path[0] == ident_until(id, '['))
+      if (ctx->defparams[i].npath > 0
+          && ctx->defparams[i].path[0] == ident_until(id, '['))
          return false;
    }
 
@@ -9669,7 +9790,7 @@ static void elab_verilog_gen_block(vlog_node_t tmpl, vlog_node_t genvar,
       for (unsigned i = 0; i < ctx->ndefparams; i++) {
          const elab_defparam_t *dp = &(ctx->defparams[i]);
          all[nall++] = *dp;
-         if (dp->path[0] == id && dp->npath > 1) {
+         if (dp->npath > 1 && dp->path[0] == id) {
             *dp->passed = true;
             all[nall] = *dp;
             all[nall].path++;
@@ -9721,7 +9842,7 @@ static void elab_verilog_gen_block(vlog_node_t tmpl, vlog_node_t genvar,
       // The name of the block containing the defparam may start the path
       for (unsigned i = 0; i < nown; i++) {
          elab_defparam_t *dp = &(all[i]);
-         if (dp->path[0] == id && dp->npath > 1) {
+         if (dp->npath > 1 && dp->path[0] == id) {
             dp->path++;
             dp->npath--;
          }

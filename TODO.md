@@ -1,6 +1,6 @@
 # TODO
 
-Known limits of nvc-sv 0.26.0.  In each section the limits that can give a wrong result come first, then the
+Known limits of nvc-sv 0.29.0.  In each section the limits that can give a wrong result come first, then the
 features that stop with a "sorry" message or are ignored with a warning.  Please report anything else you find
 with a small example.
 
@@ -28,15 +28,6 @@ with a small example.
 - Assertions with more than one clocking event (multi-clock sequences and properties) are not supported: analysis stops with a "sorry" error.
 - LLVM 18 (Ubuntu 24.04): `vlog_wide_inline4` aborts in the LLVM backend ("Do not know how to promote this operator's operand") on a wide-integer operation; it passes with LLVM 22. All other regress tests and unit checks pass with LLVM 18 and GCC 13.
 
-- Parser gaps found by the compliance sweep of 2026-12-16, not fixed yet:
-  - `defparam c = 2'd2;` with the simple name of a parameter of the enclosing module is rejected (the target must
-    be a hierarchical name); needs a zero-length path in `elab_collect_defparams`.
-  - `` `pragma protect begin_protected `` ... `end_protected` envelopes are not skipped (the encrypted data lines
-    are parsed as source); the preprocessor has to drop the envelope.
-  - `import pkg::*` of a package declared later in the same file is an error (declaration order).
-  - A bind to a module declared later in the file is applied once the file is read, but an implicit `.*` port
-    connection of that bind does not see the target's declarations because `elab.c` only accepts declarations
-    that precede the connection in the file (t_bind2).
 - always_comb event deferral: an `@(posedge v)` or `@(negedge v)` waiter misses a pulse (0 -> 1 -> 0) that an
   always_comb/always_latch process makes within one activation, because the edge trigger is evaluated against
   the final value.  Plain `@(v)` waiters do resume (IEEE 1800-2017 9.4.2).  Pinned by test svcombposedge1.
@@ -175,7 +166,6 @@ See GATE-LEVEL.md.
 - The direct feed to the waveform (`NVC_WAVE_DIRECT=0` turns it off when debugging) is not used for: memories and arrays dumped with `--dump-arrays` and nets written by VPI/DPI/force (writable), ports and nets shared with a port, a net which a dump variable shows as a bit or part select, and any design simulated with `--threads` above one (the users of a signal may then run on any thread).  Those nets keep the kernel path.  A net which gains a reader at run time (a VPI value change callback, a VPI/Tcl read, a hierarchical name bound late) leaves the direct feed for good and is written to its kernel signal once first.
 - A hierarchical reference inside a class method (`return top.s.v;`) stops the simulation with "unbound hierarchical reference".
 - Run variants of the lowered design (`--wave` with the static engine, `NVC_2STATE`, `--load`, `--access` given to `-r`): the first run with new options lowers the whole design the way the elaboration does and writes it, which costs about as much as the lowering it replaces and once more the load; `-e ... -r` in one command with such run options keeps nothing (the elaboration defers the lowering to the run).  The interactive commands (`-i`, `--do`) do not make variants.
-- `--sv-engine=core` with `--wave` still visits about eight nets for every one that changes: the compiled comb units are shared between regions and address the state through a slot map, so they cannot mark the nets they write, and the change groups of a step do not separate the dump-only nets.  The scan is a compare loop over one-word entries; a publish with no scan at all (measured with a recorded list of the nets that change) would be another 1.2-1.4x.  On very large designs `--sv-engine=fast` is faster with `--wave`.
 
 ## Mixed VHDL and SystemVerilog
 

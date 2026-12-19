@@ -4285,3 +4285,5 @@ vlog_assoc_avl verilog
 vlog_cover_fsm shell
 svreana2        shell
 vlog_crashfuzz1 shell
+vlog_defparam_local1 verilog
+vlog_import_fwd1 verilog

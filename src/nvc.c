@@ -578,6 +578,179 @@ static bool parse_warn_option(char *optarg)
    }
 }
 
+static bool is_sv_ident_char(unsigned char c)
+{
+   return isalnum_iso88591(c) || c == '_' || c == '$';
+}
+
+static bool vlog_split_forward_packages(const char *buf, size_t len,
+                                        text_buf_t *pkgs, text_buf_t *rest)
+{
+   // Only needed when a package appears after an import in the same file
+   if (strstr(buf, "package") == NULL || strstr(buf, "import") == NULL)
+      return false;
+
+   typedef struct { size_t start, end; } pkg_span_t;
+   A(pkg_span_t) spans = AINIT;
+   bool saw_import = false, need_split = false;
+
+   for (size_t i = 0; i < len; ) {
+      if (i + 1 < len && buf[i] == '/' && buf[i + 1] == '/') {
+         while (i < len && buf[i] != '\n')
+            i++;
+         continue;
+      }
+      if (i + 1 < len && buf[i] == '/' && buf[i + 1] == '*') {
+         i += 2;
+         while (i + 1 < len && !(buf[i] == '*' && buf[i + 1] == '/'))
+            i++;
+         i = (i + 2 <= len) ? i + 2 : len;
+         continue;
+      }
+      if (buf[i] == '"') {
+         i++;
+         while (i < len && buf[i] != '"') {
+            if (buf[i] == '\\' && i + 1 < len)
+               i++;
+            i++;
+         }
+         if (i < len)
+            i++;
+         continue;
+      }
+      if (!is_sv_ident_char((unsigned char)buf[i])) {
+         i++;
+         continue;
+      }
+
+      const size_t wstart = i;
+      while (i < len && is_sv_ident_char((unsigned char)buf[i]))
+         i++;
+      const size_t wlen = i - wstart;
+
+      if (wlen == 6 && strncmp(buf + wstart, "import", 6) == 0)
+         saw_import = true;
+      else if (wlen == 7 && strncmp(buf + wstart, "package", 7) == 0) {
+         if (saw_import)
+            need_split = true;
+
+         // Scan forward to matching endpackage
+         size_t end = len;
+         for (size_t j = i; j < len; ) {
+            if (j + 1 < len && buf[j] == '/' && buf[j + 1] == '/') {
+               while (j < len && buf[j] != '\n')
+                  j++;
+               continue;
+            }
+            if (j + 1 < len && buf[j] == '/' && buf[j + 1] == '*') {
+               j += 2;
+               while (j + 1 < len && !(buf[j] == '*' && buf[j + 1] == '/'))
+                  j++;
+               j = (j + 2 <= len) ? j + 2 : len;
+               continue;
+            }
+            if (buf[j] == '"') {
+               j++;
+               while (j < len && buf[j] != '"') {
+                  if (buf[j] == '\\' && j + 1 < len)
+                     j++;
+                  j++;
+               }
+               if (j < len)
+                  j++;
+               continue;
+            }
+            if (!is_sv_ident_char((unsigned char)buf[j])) {
+               j++;
+               continue;
+            }
+            const size_t s2 = j;
+            while (j < len && is_sv_ident_char((unsigned char)buf[j]))
+               j++;
+            if (j - s2 == 10 && strncmp(buf + s2, "endpackage", 10) == 0) {
+               // Include optional trailing ': name' label
+               end = j;
+               break;
+            }
+         }
+         APUSH(spans, ((pkg_span_t){ .start = wstart, .end = end }));
+         i = end;
+      }
+   }
+
+   if (!need_split || spans.count == 0) {
+      ACLEAR(spans);
+      return false;
+   }
+
+   unsigned s = 0;
+   for (size_t i = 0; i < len; i++) {
+      while (s < spans.count && i >= spans.items[s].end)
+         s++;
+      const bool in_pkg = s < spans.count
+         && i >= spans.items[s].start && i < spans.items[s].end;
+      const char ch = buf[i];
+      if (in_pkg) {
+         tb_append(pkgs, ch);
+         tb_append(rest, ch == '\n' ? '\n' : ' ');
+      }
+      else {
+         tb_append(pkgs, ch == '\n' ? '\n' : ' ');
+         tb_append(rest, ch);
+      }
+   }
+
+   ACLEAR(spans);
+   return true;
+}
+
+static void analyse_vlog_buffer(const char *buf, size_t len, file_ref_t file_ref,
+                                cmd_state_t *state, lib_t work, bool pp_errors)
+{
+   input_from_buffer(buf, len, file_ref, SOURCE_VERILOG);
+
+   vlog_node_t module;
+   int base_errors = 0;
+   unsigned base_all = 0;
+
+   while (base_errors = error_count(), base_all = lint_error_count(),
+          (module = vlog_parse())) {
+      // Without --lint a unit after one with errors is still checked
+      // and kept for the units which follow it in this command, so a
+      // package they import is found; the library is not saved
+      const int clean_count = opt_get_int(OPT_LINT) ? 0 : base_errors;
+      if (error_count() == clean_count) {
+         vlog_check(module);
+
+         if (error_count() == clean_count) {
+            if (opt_get_int(OPT_LINT))
+               vlog_lint(module);
+
+            vlog_simp(module);
+            vlog_fold(module, state->mir, state->jit);
+            lib_put_vlog(work, module);
+         }
+         else if (opt_get_int(OPT_LINT))
+            vlog_lint_partial(module);
+      }
+      else if (opt_get_int(OPT_LINT)) {
+         // With errors in the file the rest of the module is still
+         // checked for what they do not touch.  Nothing is stored.
+         if (!pp_errors && error_count() == base_errors
+             && lint_error_count() == base_all) {
+            vlog_check(module);
+
+            if (error_count() == base_errors)
+               vlog_lint(module);
+            else
+               vlog_lint_partial(module);
+         }
+         else
+            vlog_lint_partial(module);
+      }
+   }
+}
+
 static void analyse_file(const char *file, cmd_state_t *state)
 {
    if (state->scan) {
@@ -631,56 +804,31 @@ static void analyse_file(const char *file, cmd_state_t *state)
          vlog_preprocess(tb, true);
 
          file_ref_t file_ref = loc_file_ref(file, NULL);
-         input_from_buffer(tb_get(tb), tb_len(tb), file_ref, SOURCE_VERILOG);
 
          if (state->vpi == NULL)
             state->vpi = vpi_context_new();
 
          lib_t work = lib_work();
-         vlog_node_t module;
-         int base_errors = 0;
-         unsigned base_all = 0;
 
          // Errors from the preprocessor leave a module that looks correct
          // to the parser but cannot be checked
          const bool pp_errors = opt_get_int(OPT_LINT) && lint_error_count() > 0;
 
-         while (base_errors = error_count(), base_all = lint_error_count(),
-                (module = vlog_parse())) {
-            // Without --lint a unit after one with errors is still checked
-            // and kept for the units which follow it in this command, so a
-            // package they import is found; the library is not saved
-            const int clean_count = opt_get_int(OPT_LINT) ? 0 : base_errors;
-            if (error_count() == clean_count) {
-               vlog_check(module);
-
-               if (error_count() == clean_count) {
-                  if (opt_get_int(OPT_LINT))
-                     vlog_lint(module);
-
-                  vlog_simp(module);
-                  vlog_fold(module, state->mir, state->jit);
-                  lib_put_vlog(work, module);
-               }
-               else if (opt_get_int(OPT_LINT))
-                  vlog_lint_partial(module);
-            }
-            else if (opt_get_int(OPT_LINT)) {
-               // With errors in the file the rest of the module is still
-               // checked for what they do not touch.  Nothing is stored.
-               if (!pp_errors && error_count() == base_errors
-                   && lint_error_count() == base_all) {
-                  vlog_check(module);
-
-                  if (error_count() == base_errors)
-                     vlog_lint(module);
-                  else
-                     vlog_lint_partial(module);
-               }
-               else
-                  vlog_lint_partial(module);
-            }
+         LOCAL_TEXT_BUF pkgs = tb_new();
+         LOCAL_TEXT_BUF rest = tb_new();
+         if (!opt_get_int(OPT_LINT)
+             && vlog_split_forward_packages(tb_get(tb), tb_len(tb), pkgs, rest)) {
+            analyse_vlog_buffer(tb_get(pkgs), tb_len(pkgs), file_ref,
+                                state, work, pp_errors);
+            analyse_vlog_buffer(tb_get(rest), tb_len(rest), file_ref,
+                                state, work, pp_errors);
+            protect_wipe((void *)tb_get(pkgs), tb_len(pkgs));
+            protect_wipe((void *)tb_get(rest), tb_len(rest));
          }
+         else
+            analyse_vlog_buffer(tb_get(tb), tb_len(tb), file_ref,
+                                state, work, pp_errors);
+
          protect_wipe((void *)tb_get(tb), tb_len(tb));
       }
       break;

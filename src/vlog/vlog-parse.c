@@ -29419,7 +29419,17 @@ static vlog_node_t p_defparam_assignment(void)
    BEGIN("defparam assignment");
 
    vlog_node_t v = vlog_new(V_DEFPARAM);
-   vlog_set_target(v, p_hierarchical_identifier(NULL));
+   ident_t id = p_identifier();
+   vlog_node_t target;
+   if (peek() == tEQ) {
+      target = vlog_new(V_REF);
+      vlog_set_ident(target, id);
+      vlog_set_loc(target, CURRENT_LOC);
+      vlog_symtab_lookup(symtab, target);
+   }
+   else
+      target = p_hierarchical_identifier(id);
+   vlog_set_target(v, target);
 
    consume(tEQ);
 
