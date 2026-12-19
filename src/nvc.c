@@ -699,7 +699,8 @@ static void analyse_file(const char *file, cmd_state_t *state)
    }
 }
 
-static void do_file_list(const char *file, cmd_state_t *state)
+static void read_file_list(const char *file, char ***list, unsigned *count,
+                           unsigned *cap)
 {
    FILE *f;
    if (strcmp(file, "-") == 0)
@@ -758,11 +759,16 @@ static void do_file_list(const char *file, cmd_state_t *state)
             tb_append(tb, *p++);
       }
 
-      analyse_file(tb_get(tb), state);
+      if (*count == *cap) {
+         *cap = *cap ? *cap * 2 : 16;
+         *list = xrealloc_array(*list, *cap, sizeof(char *));
+      }
+      (*list)[(*count)++] = xstrdup(tb_get(tb));
    }
 
    free(line);
-   fclose(f);
+   if (f != stdin)
+      fclose(f);
 }
 
 static void lint_error_diag_cb(diag_t *d, void *ctx)
@@ -1052,10 +1058,25 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
          vhpi_run_callbacks(vhpiCbStartOfAnalysis);
    }
 
+   char **files = NULL;
+   unsigned nfiles = 0, files_cap = 0;
+
    if (file_list != NULL)
-      do_file_list(file_list, state);
+      read_file_list(file_list, &files, &nfiles, &files_cap);
    else if (optind == next_cmd)
       fatal("missing file name");
+
+   for (int i = optind; i < next_cmd; i++) {
+      if (argv[i][0] == '@')
+         read_file_list(argv[i] + 1, &files, &nfiles, &files_cap);
+      else {
+         if (nfiles == files_cap) {
+            files_cap = files_cap ? files_cap * 2 : 16;
+            files = xrealloc_array(files, files_cap, sizeof(char *));
+         }
+         files[nfiles++] = xstrdup(argv[i]);
+      }
+   }
 
    const bool recovery = !scan && opt_get_int(OPT_LINT) != 0;
    if (recovery) {
@@ -1070,18 +1091,17 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
 
    if (!scan) {
       // Units declared later in these files may be referenced earlier
-      for (int i = optind; i < next_cmd; i++) {
-         if (argv[i][0] != '@' && is_verilog_file(argv[i]))
-            lib_supersede_file(argv[i]);
+      for (unsigned i = 0; i < nfiles; i++) {
+         if (is_verilog_file(files[i]))
+            lib_supersede_file(files[i]);
       }
    }
 
-   for (int i = optind; i < next_cmd; i++) {
-      if (argv[i][0] == '@')
-         do_file_list(argv[i] + 1, state);
-      else
-         analyse_file(argv[i], state);
+   for (unsigned i = 0; i < nfiles; i++) {
+      analyse_file(files[i], state);
+      free(files[i]);
    }
+   free(files);
 
    if (recovery) {
       parse_set_recovery(false);

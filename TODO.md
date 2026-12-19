@@ -118,7 +118,6 @@ with a small example.
     23.2.2.3 says.
   - A top-level module with interface ports is an error (IEEE 1800-2017 23.3.3.4); there is no option to
     create its interfaces implicitly.
-- Analysing Verilog files again over an existing work library: the files named on the command line (not those read from an `@file` list or `--files`) are registered before the first is parsed, so a forward reference from an earlier file to a unit of a later file in a list can still find the copy of the previous run and report `depends on an obsolete version`.
 
 ## Constrained random
 
