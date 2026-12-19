@@ -18,6 +18,7 @@
 #include "util.h"
 #include "array.h"
 #include "cov/cov-api.h"
+#include "fsm.h"
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
@@ -61,6 +62,7 @@ typedef struct {
    hash_t *toggle;
    hash_t *assert;
    hash_t *func;
+   hash_t *state;
 } body_tags_t;
 
 typedef struct {
@@ -1113,6 +1115,68 @@ static void vlog_cover_process(vlog_cover_t *g, vlog_node_t p, int nth,
    vlog_cover_stmt_list(g, p, &pl);
 }
 
+typedef struct {
+   vlog_cover_t  *g;
+   lazy_cscope_t *root;
+   hset_t        *seen;
+} fsm_cover_ctx_t;
+
+static void vlog_cover_fsm_cb(vlog_node_t state_decl, ident_t type_name,
+                              const vlog_fsm_state_t *states, unsigned nstates,
+                              void *ctx)
+{
+   fsm_cover_ctx_t *fc = ctx;
+   vlog_cover_t *g = fc->g;
+
+   if (state_decl == NULL || nstates < 2 || hset_contains(fc->seen, state_decl))
+      return;
+
+   const loc_t *loc = vlog_loc(state_decl);
+   if (loc_invalid_p(loc) || vlog_cover_is_off(g, loc))
+      return;
+
+   if (!cover_should_emit_fsm_type(g->db, type_name))
+      return;
+
+   hset_insert(fc->seen, state_decl);
+
+   cover_obj_t set = vlog_cover_item(g, fc->root, COV_ITEM_STATE, loc,
+                                     (int)nstates);
+   if (cover_is_null(set))
+      return;
+
+   cover_obj_t first = cover_at(g->db, set, COV_REL_BINS, 0);
+
+   if (g->bind) {
+      if (g->tags != NULL) {
+         SCOPED_LOCK(cover_lock);
+         if (g->tags->state == NULL)
+            g->tags->state = hash_new(8);
+         const uint32_t tag = cover_get_tag(g->db, first);
+         hash_put(g->tags->state, state_decl, (void *)(uintptr_t)(tag + 1));
+      }
+      return;
+   }
+
+   cover_obj_t *bins LOCAL = xmalloc_array(nstates, sizeof(cover_obj_t));
+   cover_rel(g->db, set, COV_REL_BINS, 0, bins, nstates);
+
+   for (unsigned i = 0; i < nstates; i++) {
+      ident_t suffix = ident_prefix(ident_new("BIN_STATE"), states[i].name, '.');
+      ident_t prefix = cover_get_ident(g->db, bins[i], COV_ATTR_HIER);
+      cover_put_ident(g->db, bins[i], COV_ATTR_HIER,
+                      ident_prefix(prefix, suffix, '.'));
+      cover_put_flags(g->db, bins[i], COV_FLAG_STATE);
+      cover_add_ranges(g->db, bins[i], 1);
+      cover_obj_t rng = cover_at(g->db, bins[i], COV_REL_RANGES, 0);
+      cover_put_i64(g->db, rng, COV_ATTR_MIN, states[i].value);
+      cover_put_i64(g->db, rng, COV_ATTR_MAX, states[i].value);
+   }
+
+   cover_put_ident(g->db, set, COV_ATTR_FUNC_NAME, type_name);
+   cover_put_i64(g->db, set, COV_ATTR_METADATA, 0);
+}
+
 static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
                             cover_obj_t cs, bool bind)
 {
@@ -1123,7 +1187,7 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
 
    if (!cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH
                       | COVER_MASK_TOGGLE | COVER_MASK_ASSERTION
-                      | COVER_MASK_FUNCTIONAL))
+                      | COVER_MASK_FUNCTIONAL | COVER_MASK_STATE))
       return;
 
    body_tags_t *tags = NULL;
@@ -1208,6 +1272,12 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
       }
    }
 
+   if (cover_enabled(db, COVER_MASK_STATE)) {
+      fsm_cover_ctx_t fc = { .g = &g, .root = &root, .seen = hset_new(8) };
+      vlog_fsm_collect(body, vlog_cover_fsm_cb, &fc);
+      hset_free(fc.seen);
+   }
+
    ACLEAR(g.ignore);
 }
 
@@ -1254,6 +1324,8 @@ bool vlog_cover_tag(ident_t body, vlog_node_t v, cover_item_kind_t kind,
       return vlog_cover_lookup(bt->assert, v, tag);
    case COV_ITEM_FUNCTIONAL:
       return vlog_cover_lookup(bt->func, v, tag);
+   case COV_ITEM_STATE:
+      return vlog_cover_lookup(bt->state, v, tag);
    default:
       return false;
    }

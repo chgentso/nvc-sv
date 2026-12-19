@@ -396,6 +396,21 @@ static void vlog_cover_toggle_signal(vlog_gen_t *g, vlog_node_t v,
                                     count | COVER_TOGGLE_VERILOG), tag);
 }
 
+static void vlog_cover_state_signal(vlog_gen_t *g, vlog_node_t v,
+                                    mir_value_t signal)
+{
+   // Count visited states of a detected Verilog FSM register
+
+   uint32_t tag;
+   ident_t body = vlog_cover_body(g);
+   if (body == NULL || !vlog_cover_tag(body, v, COV_ITEM_STATE, &tag))
+      return;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_build_cover_state(g->mu, signal, mir_const(g->mu, t_offset, INT64_MIN),
+                         tag);
+}
+
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v);
 static bool vlog_is_param_select(vlog_node_t v);
@@ -49622,6 +49637,7 @@ static void vlog_lower_net_signal(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    mir_put_object(g->mu, v, var);
 
    vlog_cover_toggle_signal(g, v, signal);
+   vlog_cover_state_signal(g, v, signal);
 }
 
 static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
@@ -50460,6 +50476,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
       mir_put_object(g->mu, v, var);
 
       vlog_cover_toggle_signal(g, v, signal);
+   vlog_cover_state_signal(g, v, signal);
 
       if (defer_init && !sv_elab_only) {
          ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
@@ -50520,6 +50537,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    mir_put_object(g->mu, v, var);
 
    vlog_cover_toggle_signal(g, v, signal);
+   vlog_cover_state_signal(g, v, signal);
 
    if (defer_init && !sv_elab_only) {
       ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
@@ -50567,6 +50585,7 @@ static void vlog_lower_port_decl(vlog_gen_t *g, vlog_node_t v)
    mir_put_object(g->mu, d, var);
 
    vlog_cover_toggle_signal(g, v, p);
+   vlog_cover_state_signal(g, v, p);
 
    // A net which is connected to the port takes the wired logic of the
    // net type declared for it
@@ -52551,7 +52570,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    // The tags of the items are needed to lower the declarations
    if (!sv_elab_only && cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
                       | COVER_MASK_TOGGLE | COVER_MASK_ASSERTION
-                      | COVER_MASK_FUNCTIONAL) && !cover_is_null(cscope))
+                      | COVER_MASK_FUNCTIONAL | COVER_MASK_STATE)
+       && !cover_is_null(cscope))
       vlog_cover_bind(body, cover, cscope);
 
    hash_t *map = hash_new(16);

@@ -31,6 +31,17 @@ typedef struct _fsm_out fsm_out_t;
 // including those of files with errors.
 void vhdl_fsm_scan(tree_t unit, text_buf_t *out, unsigned *count);
 void vlog_fsm_scan(vlog_node_t unit, text_buf_t *out, unsigned *count);
+
+typedef struct {
+   ident_t name;
+   int64_t value;
+} vlog_fsm_state_t;
+
+typedef void (*vlog_fsm_cb_t)(vlog_node_t state_decl, ident_t type_name,
+                              const vlog_fsm_state_t *states, unsigned nstates,
+                              void *ctx);
+
+void vlog_fsm_collect(vlog_node_t body, vlog_fsm_cb_t cb, void *ctx);
 void vlog_fsm_reset_skipped(void);
 void vhdl_fsm_reset_skipped(void);
 unsigned vhdl_fsm_skipped(void);

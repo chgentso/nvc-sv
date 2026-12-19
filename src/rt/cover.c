@@ -383,6 +383,120 @@ static void cover_state_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
    increment_counter(counters + offset);
 }
 
+typedef struct {
+   int32_t *counters;
+   int      nstates;
+   int64_t *values;
+} vlog_state_cb_t;
+
+static void cover_vlog_state_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
+                                void *user)
+{
+   vlog_state_cb_t *st = user;
+   int64_t val = 0;
+
+   if (s->shared.flags & SIG_F_PACKED) {
+      const uint32_t width = s->bit_width;
+      const int nwords = (width + 63) / 64;
+      const uint64_t *a = (const uint64_t *)signal_value(s);
+      const uint64_t top_mask = (width % 64) == 0
+         ? UINT64_MAX : ((UINT64_C(1) << (width % 64)) - 1);
+
+      if (s->shared.flags & SIG_F_PACKED4) {
+         const uint64_t *b = a + nwords;
+         for (int i = 0; i < nwords; i++) {
+            const uint64_t m = (i + 1 == nwords) ? top_mask : UINT64_MAX;
+            if ((b[i] & m) != 0)
+               return;   // X or Z bit: do not count
+         }
+      }
+      for (int i = 1; i < nwords; i++) {
+         const uint64_t m = (i + 1 == nwords) ? top_mask : UINT64_MAX;
+         if ((a[i] & m) != 0)
+            return;   // Outside 64-bit state value range
+      }
+      val = (int64_t)(a[0] & (nwords == 1 ? top_mask : UINT64_MAX));
+   }
+   else {
+      const uint32_t w = signal_width(s);
+      if (w > 64)
+         return;
+      const uint8_t *bytes = signal_value(s);
+      uint64_t uval = 0;
+      for (uint32_t i = 0; i < w; i++) {
+         if (bytes[i] >= 2)
+            return;   // X or Z bit: do not count
+         uval = (uval << 1) | (bytes[i] & 1);
+      }
+      val = (int64_t)uval;
+   }
+
+   for (int i = 0; i < st->nstates; i++) {
+      if (st->values[i] == val) {
+         increment_counter(st->counters + i);
+         return;
+      }
+   }
+}
+
+static bool find_vlog_state_item(const cover_data_t *data, cover_obj_t scope,
+                                 uint32_t tag, cover_obj_t *out)
+{
+   cover_iter_t it = cover_begin(data, scope, COV_REL_ITEMS);
+   cover_obj_t item;
+   while (cover_next(&it, &item)) {
+      if (cover_get_u32(data, item, COV_ATTR_KIND, 0) == COV_ITEM_STATE
+          && cover_count(data, item, COV_REL_BINS) > 0
+          && cover_get_u32(data, cover_at(data, item, COV_REL_BINS, 0),
+                           COV_ATTR_TAG, UINT32_MAX) == tag) {
+         *out = item;
+         return true;
+      }
+   }
+   return false;
+}
+
+static void x_cover_setup_vlog_state_cb(rt_model_t *m, cover_data_t *data,
+                                        rt_signal_t *s, int32_t *counters,
+                                        int32_t tag)
+{
+   cover_obj_t inst = cover_find(data, get_active_scope(m)->name);
+   if (cover_is_null(inst))
+      return;
+
+   cover_obj_t root = cover_get_obj(data, inst, COV_ATTR_ROOT);
+   cover_obj_t item;
+   if (cover_is_null(root)
+       || !find_vlog_state_item(data, root, (uint32_t)tag, &item))
+      return;
+
+   const size_t nbins = cover_count(data, item, COV_REL_BINS);
+   if (nbins == 0)
+      return;
+
+   cover_obj_t *bins LOCAL = xmalloc_array(nbins, sizeof(cover_obj_t));
+   cover_rel(data, item, COV_REL_BINS, 0, bins, nbins);
+
+   vlog_state_cb_t *st = xmalloc(sizeof(vlog_state_cb_t)
+                                 + nbins * sizeof(int64_t));
+   st->counters = counters + tag;
+   st->nstates  = (int)nbins;
+   st->values   = (int64_t *)(st + 1);
+   for (size_t i = 0; i < nbins; i++) {
+      if (cover_count(data, bins[i], COV_REL_RANGES) > 0) {
+         cover_obj_t rng = cover_at(data, bins[i], COV_REL_RANGES, 0);
+         st->values[i] = cover_get_i64(data, rng, COV_ATTR_MIN, (int64_t)i);
+      }
+      else
+         st->values[i] = (int64_t)i;
+   }
+
+   rt_watch_t *w = watch_new(m, cover_vlog_state_cb, st, WATCH_EVENT, 1);
+   w->owns_user = true;
+   cover_vlog_state_cb(0, s, w, st);   // Count initial state at time 0
+   model_set_event_cb(m, s, 0, signal_width(s), w);
+}
+
 void x_cover_setup_state_cb(sig_shared_t *ss, int64_t low, int32_t tag)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
@@ -395,6 +509,11 @@ void x_cover_setup_state_cb(sig_shared_t *ss, int64_t low, int32_t tag)
    int32_t *counters = cover_get_counters(data, get_active_scope(m)->name);
    if (counters == NULL)
       return;
+
+   if (low == INT64_MIN) {
+      x_cover_setup_vlog_state_cb(m, data, s, counters, tag);
+      return;
+   }
 
    // TYPE'left is a default value of enum type that does not
    // cause an event. First tag needs to be flagged as covered manually.

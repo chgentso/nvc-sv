@@ -24,6 +24,7 @@
 #include "ident.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
+#include "vlog/vlog-util.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -1195,8 +1196,71 @@ static ident_t macro_initial(const machine_t *m)
    return NULL;
 }
 
+static bool fsm_eval_const(const machine_t *m, vlog_node_t expr, int64_t *out)
+{
+   if (expr == NULL)
+      return false;
+
+   switch (vlog_kind(expr)) {
+   case V_NUMBER:
+      {
+         number_t n = vlog_number(expr);
+         if (!number_is_defined(n))
+            return false;
+         *out = number_integer(n);
+         return true;
+      }
+   case V_REF:
+      if (vlog_has_ref(expr)) {
+         vlog_node_t ref = vlog_ref(expr);
+         if ((vlog_kind(ref) == V_LOCALPARAM || vlog_kind(ref) == V_PARAM_DECL
+              || vlog_kind(ref) == V_ENUM_NAME) && vlog_has_value(ref))
+            return fsm_eval_const(m, vlog_value(ref), out);
+      }
+      if (m != NULL && vlog_has_ident(expr)) {
+         vlog_node_t cd = const_decl(m, vlog_ident(expr));
+         if (cd != NULL && vlog_has_value(cd))
+            return fsm_eval_const(m, vlog_value(cd), out);
+      }
+      return false;
+   case V_UNARY:
+      {
+         int64_t v;
+         if (!fsm_eval_const(m, vlog_value(expr), &v))
+            return false;
+         switch (vlog_subkind(expr)) {
+         case V_UNARY_NEG: *out = -v; return true;
+         case V_UNARY_IDENTITY: *out = v; return true;
+         case V_UNARY_BITNEG: *out = ~v; return true;
+         default: return false;
+         }
+      }
+   case V_BINARY:
+      {
+         int64_t l, r;
+         if (!fsm_eval_const(m, vlog_left(expr), &l)
+             || !fsm_eval_const(m, vlog_right(expr), &r))
+            return false;
+         switch (vlog_subkind(expr)) {
+         case V_BINARY_SHIFT_LL:
+         case V_BINARY_SHIFT_LA:
+            if (r < 0 || r >= 63) return false;
+            *out = (int64_t)((uint64_t)l << r);
+            return true;
+         case V_BINARY_PLUS: *out = l + r; return true;
+         case V_BINARY_MINUS: *out = l - r; return true;
+         case V_BINARY_OR: *out = l | r; return true;
+         default: return false;
+         }
+      }
+   default:
+      return vlog_get_const(expr, out);
+   }
+}
+
 static void emit_machine(vlog_node_t unit, vlog_node_t scope,
                          text_buf_t *out, unsigned *count,
+                         vlog_fsm_cb_t cb, void *cb_ctx,
                          const sobj_t *state, const sobj_t *next,
                          vlog_node_t cs, const proc_t *cs_proc,
                          const proc_t *reg_proc, const char *macro_args)
@@ -1228,6 +1292,67 @@ static void emit_machine(vlog_node_t unit, vlog_node_t scope,
 
    if (!item_assigns_literal(&m, cs))
       goto done;
+
+   if (cb != NULL) {
+      A(vlog_fsm_state_t) list = AINIT;
+      if (m.have_enum) {
+         vlog_node_t e = state->enum_decl;
+         int64_t next_val = 0;
+         for (unsigned i = 0; i < vlog_decls(e); i++) {
+            vlog_node_t l = vlog_decl(e, i);
+            if (!vlog_has_ident(l))
+               continue;
+            int64_t val = next_val;
+            if (vlog_has_value(l) && !fsm_eval_const(&m, vlog_value(l), &val)) {
+               ACLEAR(list);
+               goto done;
+            }
+            next_val = val + 1;
+            vlog_fsm_state_t st = { .name = vlog_ident(l), .value = val };
+            APUSH(list, st);
+         }
+      }
+      else if (m.consts) {
+         for (unsigned i = 0; i < vlog_stmts(cs); i++) {
+            vlog_node_t it = vlog_stmt(cs, i);
+            for (unsigned j = 0; j < vlog_params(it); j++) {
+               ident_t n = ref_name(vlog_param(it, j));
+               if (n != NULL && !ident_in(&m.seen, n))
+                  note_state(&m, n);
+            }
+         }
+         for (unsigned pass = 0; pass < 2; pass++) {
+            const idents_t *names = pass == 0 ? &m.names : &m.seen;
+            for (unsigned i = 0; i < names->count; i++) {
+               ident_t n = names->items[i];
+               if (pass == 1 && ident_in(&m.names, n))
+                  continue;
+               vlog_node_t cd = const_decl(&m, n);
+               int64_t val;
+               if (cd == NULL || !vlog_has_value(cd)
+                   || !fsm_eval_const(&m, vlog_value(cd), &val))
+                  continue;
+               bool dup = false;
+               for (unsigned k = 0; k < list.count; k++)
+                  dup |= list.items[k].name == n;
+               if (!dup) {
+                  vlog_fsm_state_t st = { .name = n, .value = val };
+                  APUSH(list, st);
+               }
+            }
+         }
+      }
+      if (list.count >= 2) {
+         ident_t tname = state->enum_decl != NULL
+            && vlog_has_ident(state->enum_decl)
+            ? vlog_ident(state->enum_decl)
+            : (state->type_text ? ident_new(state->type_text) : state->name);
+         cb(state->decl, tname, list.items, list.count, cb_ctx);
+         (*count)++;
+      }
+      ACLEAR(list);
+      goto done;
+   }
 
    m.f = fsm_begin(out, count, istr(vlog_ident(unit)), istr(vlog_ident(unit)),
                    m.consts ? "constants" : "enum",
@@ -1406,6 +1531,8 @@ typedef struct {
    vlog_node_t    scope;
    text_buf_t    *out;
    unsigned      *count;
+   vlog_fsm_cb_t  cb;
+   void          *cb_ctx;
 } drive_t;
 
 typedef struct {
@@ -1467,11 +1594,11 @@ static bool try_machine(drive_t *d, const sobj_t *state, const sobj_t *next,
 
    const char *file = loc_file(vlog_loc(d->unit));
    for (unsigned i = 0; i < c.n; i++) {
-      if (!same_file(vlog_loc(c.found[i]), file))
+      if (d->cb == NULL && !same_file(vlog_loc(c.found[i]), file))
          continue;   // From an included file
       const unsigned before = *d->count;
-      emit_machine(d->unit, d->scope, d->out, d->count, state, next, c.found[i],
-                   cp, reg, macro_args);
+      emit_machine(d->unit, d->scope, d->out, d->count, d->cb, d->cb_ctx,
+                   state, next, c.found[i], cp, reg, macro_args);
       if (*d->count != before)
          return true;   // The first case that makes a machine
    }
@@ -1525,17 +1652,17 @@ static const char *macro_use(const char *text, const char **pos, ident_t state,
 
 static void scan_scope(vlog_node_t unit, vlog_node_t scope,
                        const sobjs_t *outer, text_buf_t *out,
-                       unsigned *count);
+                       unsigned *count, vlog_fsm_cb_t cb, void *cb_ctx);
 
 static void scan_children(vlog_node_t unit, vlog_node_t scope,
                           const sobjs_t *objs, text_buf_t *out,
-                          unsigned *count)
+                          unsigned *count, vlog_fsm_cb_t cb, void *cb_ctx)
 {
    for (unsigned i = 0; i < vlog_stmts(scope); i++) {
       vlog_node_t s = vlog_stmt(scope, i);
       switch (vlog_kind(s)) {
       case V_GEN_BLOCK:
-         scan_scope(unit, s, objs, out, count);
+         scan_scope(unit, s, objs, out, count, cb, cb_ctx);
          break;
       case V_IF_GENERATE:
          for (unsigned c = 0; c < vlog_conds(s); c++) {
@@ -1543,7 +1670,7 @@ static void scan_children(vlog_node_t unit, vlog_node_t scope,
             for (unsigned j = 0; j < vlog_stmts(cond); j++) {
                vlog_node_t b = vlog_stmt(cond, j);
                if (vlog_kind(b) == V_GEN_BLOCK)
-                  scan_scope(unit, b, objs, out, count);
+                  scan_scope(unit, b, objs, out, count, cb, cb_ctx);
             }
          }
          break;
@@ -1551,7 +1678,7 @@ static void scan_children(vlog_node_t unit, vlog_node_t scope,
          for (unsigned j = 0; j < vlog_stmts(s); j++) {
             vlog_node_t b = vlog_stmt(s, j);
             if (vlog_kind(b) == V_GEN_BLOCK)
-               scan_scope(unit, b, objs, out, count);
+               scan_scope(unit, b, objs, out, count, cb, cb_ctx);
          }
          break;
       default:
@@ -1562,7 +1689,7 @@ static void scan_children(vlog_node_t unit, vlog_node_t scope,
 
 static void scan_scope(vlog_node_t unit, vlog_node_t scope,
                        const sobjs_t *outer, text_buf_t *out,
-                       unsigned *count)
+                       unsigned *count, vlog_fsm_cb_t cb, void *cb_ctx)
 {
    // The objects of this scope come first, then those of the scopes around
    sobjs_t objs = { 0 };
@@ -1595,7 +1722,7 @@ static void scan_scope(vlog_node_t unit, vlog_node_t scope,
    if (any) {
 
       drive_t d = { .objs = &objs, .unit = unit, .scope = scope, .out = out,
-                    .count = count };
+                    .count = count, .cb = cb, .cb_ctx = cb_ctx };
       char *text LOCAL = NULL;
 
       for (unsigned i = 0; i < ninner; i++) {
@@ -1688,7 +1815,7 @@ static void scan_scope(vlog_node_t unit, vlog_node_t scope,
    ACLEAR(procs);
    ACLEAR(subjects);
 
-   scan_children(unit, scope, &objs, out, count);
+   scan_children(unit, scope, &objs, out, count, cb, cb_ctx);
 
    for (unsigned i = 0; i < objs.count; i++) {
       if (i < ninner || objs.items[i].type_text
@@ -1704,5 +1831,15 @@ void vlog_fsm_scan(vlog_node_t unit, text_buf_t *out, unsigned *count)
    if (uk != V_MODULE && uk != V_PROGRAM)
       return;
 
-   scan_scope(unit, unit, NULL, out, count);
+   scan_scope(unit, unit, NULL, out, count, NULL, NULL);
+}
+
+void vlog_fsm_collect(vlog_node_t body, vlog_fsm_cb_t cb, void *ctx)
+{
+   const vlog_kind_t uk = vlog_kind(body);
+   if (uk != V_INST_BODY && uk != V_MODULE && uk != V_PROGRAM)
+      return;
+
+   unsigned count = 0;
+   scan_scope(body, body, NULL, NULL, &count, cb, ctx);
 }

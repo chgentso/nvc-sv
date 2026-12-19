@@ -4271,3 +4271,4 @@ vlog_clocking_fixes1 verilog
 vlog_fork_lifetime1 verilog
 vlog_stream_struct verilog
 vlog_assoc_avl verilog
+vlog_cover_fsm shell
