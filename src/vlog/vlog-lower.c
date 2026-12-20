@@ -745,6 +745,7 @@ static mir_value_t vlog_lower_subr_call(vlog_gen_t *g, vlog_node_t decl,
 static mir_value_t vlog_lower_this(vlog_gen_t *g);
 static bool vlog_in_class_scope(vlog_gen_t *g);
 static mir_value_t vlog_scope_context(vlog_gen_t *g, ident_t scope);
+static bool vlog_needs_copy(vlog_node_t type);
 static mir_value_t vlog_copy_value(vlog_gen_t *g, mir_value_t value,
                                    vlog_node_t type);
 static mir_value_t vlog_lower_default_value(vlog_gen_t *g,
@@ -14382,10 +14383,15 @@ static mir_value_t vlog_queue_concat(vlog_gen_t *g, vlog_node_t v,
                                mir_build_uarray_len(g->mu, value, 0));
       }
       else {
-         // Kept in a variable as the array is built after all parts
+         // Kept in a variable as the array is built after all parts; copy
+         // before casting to t_elem so vlog_copy_value sees value's own type
+         vlog_node_t pt = vlog_get_type(p);
+         if (pt != NULL && vlog_needs_copy(pt)) {
+            const type_info_t *pti = vlog_type_info(g, vlog_get_type(pt));
+            if (mir_equals(mir_get_type(g->mu, value), pti->type))
+               value = vlog_copy_value(g, value, pt);
+         }
          parts[i] = vlog_lower_cast(g, t_elem, value);
-         if (vlog_get_type(p) != NULL)
-            parts[i] = vlog_copy_value(g, parts[i], vlog_get_type(p));
          total = mir_build_add(g->mu, t_offset, total,
                                mir_const(g->mu, t_offset, 1));
       }
