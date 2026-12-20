@@ -93,6 +93,57 @@ static vlog_node_t concat_to_array_pattern(vlog_node_t c, vlog_node_t elem_type,
    return pat;
 }
 
+static vlog_node_t clone_pattern_expr(vlog_node_t v)
+{
+   if (v == NULL)
+      return NULL;
+
+   switch (vlog_kind(v)) {
+   case V_PATTERN_EXPR:
+      {
+         vlog_node_t n = vlog_new(V_PATTERN_EXPR);
+         vlog_set_loc(n, vlog_loc(v));
+         if (vlog_has_type(v))
+            vlog_set_type(n, vlog_type(v));
+         for (int i = 0; i < vlog_params(v); i++)
+            vlog_add_param(n, clone_pattern_expr(vlog_param(v, i)));
+         return n;
+      }
+   case V_PATTERN_ITEM:
+      {
+         vlog_node_t n = vlog_new(V_PATTERN_ITEM);
+         vlog_set_subkind(n, vlog_subkind(v));
+         vlog_set_loc(n, vlog_loc(v));
+         if (vlog_has_left(v)) {
+            vlog_node_t left = vlog_left(v);
+            if (vlog_kind(left) == V_REF) {
+               vlog_node_t r = vlog_new(V_REF);
+               vlog_set_ident(r, vlog_ident(left));
+               vlog_set_loc(r, vlog_loc(left));
+               if (vlog_has_ref(left))
+                  vlog_set_ref(r, vlog_ref(left));
+               left = r;
+            }
+            vlog_set_left(n, left);
+         }
+         if (vlog_has_right(v))
+            vlog_set_right(n, clone_pattern_expr(vlog_right(v)));
+         return n;
+      }
+   case V_COND_EXPR:
+      {
+         vlog_node_t n = vlog_new(V_COND_EXPR);
+         vlog_set_loc(n, vlog_loc(v));
+         vlog_set_value(n, vlog_value(v));
+         vlog_set_left(n, clone_pattern_expr(vlog_left(v)));
+         vlog_set_right(n, clone_pattern_expr(vlog_right(v)));
+         return n;
+      }
+   default:
+      return v;
+   }
+}
+
 static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
 {
    vlog_node_t value = NULL;
@@ -164,9 +215,9 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
                                       decl_unpacked_depth(decl));
    }
    else if (given && vlog_has_type(decl)
-       && ((vlog_kind(value) == V_PATTERN_EXPR && !vlog_has_type(value))
+       && (vlog_kind(value) == V_PATTERN_EXPR
            || vlog_kind(value) == V_COND_EXPR)) {
-      value = vlog_copy(value, copy_all_pred, NULL);
+      value = clone_pattern_expr(value);
       resolve_inst_pattern_expr(value, vlog_type(decl),
                                 decl_unpacked_depth(decl));
    }
@@ -540,8 +591,7 @@ static void resolve_inst_pattern(vlog_node_t pat, vlog_node_t dt,
 
       vlog_node_t member = NULL;
       if (is_struct && vlog_subkind(item) == 0 && vlog_has_left(item)
-          && vlog_kind(vlog_left(item)) == V_REF
-          && !vlog_has_ref(vlog_left(item))) {
+          && vlog_kind(vlog_left(item)) == V_REF) {
          vlog_node_t key = vlog_left(item);
          ident_t id = vlog_ident(key);
          const int ndecls = vlog_decls(bt);
@@ -553,7 +603,7 @@ static void resolve_inst_pattern(vlog_node_t pat, vlog_node_t dt,
                break;
             }
          }
-         if (member == NULL) {
+         if (member == NULL && !vlog_has_ref(key)) {
             diag_t *d = diag_new(DIAG_ERROR, vlog_loc(key));
             diag_printf(d, "struct or union has no field %pQ", id);
             diag_hint(d, vlog_loc(bt), "data type declared here");
@@ -563,6 +613,19 @@ static void resolve_inst_pattern(vlog_node_t pat, vlog_node_t dt,
       else if (is_struct && !vlog_has_left(item) && vlog_subkind(item) == 0
                && i < vlog_decls(bt))
          member = vlog_decl(bt, i);
+
+      if (vlog_subkind(item) == 2 && vlog_has_right(item)
+          && vlog_kind(vlog_right(item)) == V_PATTERN_EXPR) {
+         vlog_node_t list = vlog_right(item);
+         for (int k = 0; k < vlog_params(list); k++) {
+            vlog_node_t sub = vlog_param(list, k);
+            if (vlog_has_right(sub)
+                && vlog_kind(vlog_right(sub)) == V_PATTERN_EXPR)
+               resolve_inst_pattern(vlog_right(sub), dt,
+                                    array_depth > 0 ? array_depth - 1 : 0);
+         }
+         continue;
+      }
 
       if (vlog_has_right(item)
           && vlog_kind(vlog_right(item)) == V_PATTERN_EXPR) {
@@ -591,7 +654,7 @@ static void resolve_inst_pattern_expr(vlog_node_t expr, vlog_node_t dt,
    if (expr == NULL || dt == NULL)
       return;
 
-   if (vlog_kind(expr) == V_PATTERN_EXPR && !vlog_has_type(expr))
+   if (vlog_kind(expr) == V_PATTERN_EXPR)
       resolve_inst_pattern(expr, dt, array_depth);
    else if (vlog_kind(expr) == V_COND_EXPR) {
       resolve_inst_pattern_expr(vlog_left(expr), dt, array_depth);

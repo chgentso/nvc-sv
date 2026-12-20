@@ -5042,7 +5042,8 @@ static void elab_collect_defparams(vlog_node_t body, elab_defparam_t *out,
       }
 
       if (vlog_kind(value) != V_NUMBER && vlog_kind(value) != V_REAL
-          && vlog_kind(value) != V_STRING) {
+          && vlog_kind(value) != V_STRING
+          && vlog_kind(value) != V_PATTERN_EXPR) {
          error_at(vlog_loc(value), "sorry, the value of a defparam must be "
                   "a constant");
          continue;

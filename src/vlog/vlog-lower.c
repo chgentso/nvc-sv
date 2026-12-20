@@ -13626,6 +13626,24 @@ static mir_value_t vlog_lower_packed_default(vlog_gen_t *g, vlog_node_t dt,
    return vlog_lower_cast(g, ti->type, elem);
 }
 
+static int vlog_find_struct_field(vlog_node_t st, vlog_node_t key)
+{
+   const int ndecls = vlog_decls(st);
+   if (vlog_has_ref(key)) {
+      vlog_node_t ref = vlog_ref(key);
+      for (int i = 0; i < ndecls; i++) {
+         if (vlog_decl(st, i) == ref)
+            return i;
+      }
+   }
+   ident_t name = vlog_ident(key);
+   for (int i = 0; i < ndecls; i++) {
+      if (vlog_ident(vlog_decl(st, i)) == name)
+         return i;
+   }
+   return -1;
+}
+
 static mir_value_t vlog_lower_pattern_with_type(vlog_gen_t *g, vlog_node_t v,
                                                 vlog_node_t dt,
                                                 mir_type_t context)
@@ -13656,13 +13674,9 @@ static mir_value_t vlog_lower_pattern_with_type(vlog_gen_t *g, vlog_node_t v,
          if (vlog_subkind(item) == 1)
             def = vlog_right(item);
          else if (vlog_has_left(item)) {
-            vlog_node_t key = vlog_left(item);
-            for (int f = 0; f < ndecls; f++) {
-               vlog_node_t fd = vlog_decl(base, f);
-               if (vlog_has_ref(key) ? fd == vlog_ref(key)
-                   : vlog_ident(fd) == vlog_ident(key))
-                  covered[f] = true;
-            }
+            const int f = vlog_find_struct_field(base, vlog_left(item));
+            if (f >= 0)
+               covered[f] = true;
          }
          else if (i < ndecls)
             covered[i] = true;
@@ -13676,13 +13690,8 @@ static mir_value_t vlog_lower_pattern_with_type(vlog_gen_t *g, vlog_node_t v,
          int field = i;
          if (vlog_has_left(item)) {
             vlog_node_t key = vlog_left(item);
-            for (field = 0; field < ndecls; field++) {
-               vlog_node_t fd = vlog_decl(base, field);
-               if (vlog_has_ref(key) ? fd == vlog_ref(key)
-                   : vlog_ident(fd) == vlog_ident(key))
-                  break;
-            }
-            if (field == ndecls)
+            field = vlog_find_struct_field(base, key);
+            if (field < 0)
                fatal_at(vlog_loc(key), "struct or union has no field %pQ",
                         vlog_ident(key));
          }
@@ -13852,16 +13861,9 @@ static mir_value_t vlog_lower_pattern_with_type(vlog_gen_t *g, vlog_node_t v,
             keys[i] = ival;
       }
       else {
-         vlog_node_t key = vlog_left(item);
-         const int ndecls = vlog_decls(dt);
-         for (int j = 0; j < ndecls; j++) {
-            vlog_node_t d = vlog_decl(dt, j);
-            if (vlog_has_ref(key) ? d == vlog_ref(key)
-                : vlog_ident(d) == vlog_ident(key)) {
-               keys[i] = j;
-               break;
-            }
-         }
+         const int f = vlog_find_struct_field(dt, vlog_left(item));
+         if (f >= 0)
+            keys[i] = f;
       }
    }
 

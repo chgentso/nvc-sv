@@ -819,6 +819,8 @@ typedef struct {
    ident_t     tname;    // Name of the data type of a value parameter
    int         ntype;
    tokenq_t   *type;
+   int         nudim;
+   tokenq_t   *udim;
    int         ndef;
    tokenq_t   *def;
 } generic_param_t;
@@ -21168,6 +21170,35 @@ static vlog_node_t replay_param_type(const generic_param_t *p)
    return result;
 }
 
+static void replay_param_dims(vlog_node_t decl, const generic_param_t *p)
+{
+   if (p->nudim == 0)
+      return;
+
+   generic_class_t tokens = {
+      .ntokens = p->nudim,
+      .tokens  = p->udim,
+   };
+
+   parse_state_t *saved = save_parse_state();
+   generic_class_t *saved_class = replay_class;
+   const int saved_pos = replay_pos;
+
+   replay_class = &tokens;
+   replay_pos = 0;
+
+   state.lex_fn = replay_lex;
+   state.tokenq_head = state.tokenq_tail = 0;
+   state.start_loc = LOC_INVALID;
+
+   while (peek() == tLSQUARE)
+      vlog_add_range(decl, p_unpacked_dimension());
+
+   restore_parse_state(saved);
+   replay_class = saved_class;
+   replay_pos = saved_pos;
+}
+
 static bool pfmt_class_member(vlog_node_t d)
 {
    // Whether a property is shown by %p of an object
@@ -21371,6 +21402,7 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
             }
             else
                vlog_set_type(d, replay_param_type(&(g->params[i])));
+            replay_param_dims(d, &(g->params[i]));
             vlog_set_value(d, actuals[i]);
          }
 
@@ -21704,8 +21736,8 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
       }
 
       ident_t tname = NULL, pname = NULL;
-      int ntype = 0;
-      tokenq_t *type_toks = NULL;
+      int ntype = 0, nudim = 0;
+      tokenq_t *type_toks = NULL, *udim_toks = NULL;
       if (optional(tTYPE)) {
          is_type = true;
          pname = p_identifier();
@@ -21752,6 +21784,12 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
             if (ntype == 1 && type_toks[0].token == tID)
                tname = type_toks[0].lval.ident;
          }
+         if (name_pos + 1 < (int)toks.count) {
+            nudim = toks.count - (name_pos + 1);
+            udim_toks = xmalloc_array(nudim, sizeof(tokenq_t));
+            memcpy(udim_toks, toks.items + name_pos + 1,
+                   nudim * sizeof(tokenq_t));
+         }
          is_type = false;
       }
 
@@ -21763,6 +21801,8 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
       p->tname = tname;
       p->ntype = ntype;
       p->type = type_toks;
+      p->nudim = nudim;
+      p->udim = udim_toks;
       p->has_def = false;
       p->ndef = 0;
       p->def = NULL;
@@ -22932,7 +22972,12 @@ static vlog_node_t specialise_class(vlog_node_t generic)
             return logic_type();
          }
 
-         actuals[pos] = g->params[pos].is_type ? p_data_type() : p_expression();
+         if (g->params[pos].is_type)
+            actuals[pos] = p_data_type();
+         else if (peek() == tTICK && peek_nth(2) == tLBRACE)
+            actuals[pos] = p_deferred_pattern_expression();
+         else
+            actuals[pos] = p_expression();
 
          if (named)
             consume(tRPAREN);
@@ -22985,6 +23030,26 @@ static vlog_node_t specialise_class(vlog_node_t generic)
       int64_t ival;
       if (g->params[i].is_type)
          spec_key_for(key, actuals[i]);
+      else if (vlog_kind(actuals[i]) == V_PATTERN_EXPR) {
+         if (!vlog_has_type(actuals[i])) {
+            vlog_node_t pt = replay_param_type_in_scope(
+               generic, g, i, actuals, container);
+            int adepth = 0;
+            for (int t = 0, depth = 0; t < g->params[i].nudim; t++) {
+               const token_t tok = g->params[i].udim[t].token;
+               if (tok == tLSQUARE) {
+                  if (depth++ == 0)
+                     adepth++;
+               }
+               else if (tok == tRSQUARE)
+                  depth--;
+            }
+            if (pt != NULL)
+               resolve_deferred_pattern(actuals[i], vlog_get_type(pt), adepth);
+         }
+         const loc_t *loc = vlog_loc(actuals[i]);
+         tb_printf(key, "p%u_%u", loc->first_line, loc->first_column);
+      }
       else if (vlog_kind(actuals[i]) == V_STRING)
          tb_printf(key, "s%x", number_hash(vlog_number(actuals[i])));
       else if (spec_eval(actuals[i], NULL, 0, &ival)) {
@@ -23587,6 +23652,10 @@ static void save_generic_classes(void)
             tb_cat(tb, "D\n");
             put_generic_tokens(tb, p->type, p->ntype);
          }
+         if (p->nudim > 0) {
+            tb_cat(tb, "U\n");
+            put_generic_tokens(tb, p->udim, p->nudim);
+         }
          put_generic_tokens(tb, p->def, p->ndef);
       }
 
@@ -23729,6 +23798,11 @@ static generic_class_t *load_generic_class(vlog_node_t generic)
       if (p[0] == 'D' && p[1] == '\n') {
          p += 2;
          p = get_generic_tokens(p, base, &gp->type, &gp->ntype);
+      }
+
+      if (p[0] == 'U' && p[1] == '\n') {
+         p += 2;
+         p = get_generic_tokens(p, base, &gp->udim, &gp->nudim);
       }
 
       p = get_generic_tokens(p, base, &gp->def, &gp->ndef);
@@ -29681,7 +29755,10 @@ static vlog_node_t p_defparam_assignment(void)
 
    consume(tEQ);
 
-   vlog_set_value(v, p_constant_mintypmax_expression());
+   if (peek() == tTICK && peek_nth(2) == tLBRACE)
+      vlog_set_value(v, p_deferred_pattern_expression());
+   else
+      vlog_set_value(v, p_constant_mintypmax_expression());
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
