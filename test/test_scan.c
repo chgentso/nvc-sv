@@ -1230,6 +1230,42 @@ START_TEST(test_symbols_members)
 }
 END_TEST
 
+START_TEST(test_symbols_structs)
+{
+   static const char *const parts[] = {
+      // Typedef struct members carry type and detail for chained completion
+      "{\"name\":\"hdr\",\"kind\":\"field\",\"detail\":\"inner_t\","
+      "\"container\":\"WORK.SS_PKG.outer_t\",\"type\":\"inner_t\"",
+      "{\"name\":\"addr\",\"kind\":\"field\",\"detail\":\"logic [7:0]\","
+      "\"container\":\"WORK.SS_PKG.inner_t\",\"type\":\"logic [7:0]\"",
+      "{\"name\":\"valid\",\"kind\":\"field\",\"detail\":\"logic\","
+      "\"container\":\"WORK.SS_PKG.inner_t\",\"type\":\"logic\"",
+      // Variables, nets, ports and tf-ports carry type
+      "{\"name\":\"in_p\",\"kind\":\"port\",\"detail\":\"input ss_pkg::outer_t\","
+      "\"container\":\"WORK.SS_TOP\",\"direction\":\"input\","
+      "\"type\":\"ss_pkg::outer_t\"",
+      "{\"name\":\"pkt\",\"kind\":\"variable\",\"detail\":\"ss_pkg::outer_t\","
+      "\"container\":\"WORK.SS_TOP\",\"type\":\"ss_pkg::outer_t\"",
+      "{\"name\":\"w_hdr\",\"kind\":\"net\",\"detail\":\"wire ss_pkg::inner_t\","
+      "\"container\":\"WORK.SS_TOP\",\"type\":\"ss_pkg::inner_t\"",
+      "{\"name\":\"arg\",\"kind\":\"param\",\"detail\":\"input ss_pkg::inner_t\","
+      "\"container\":\"WORK.SS_TOP.check\",\"type\":\"ss_pkg::inner_t\"",
+      // Inline anonymous structs use <path>.<var> containers recursively
+      "{\"name\":\"anon_s\",\"kind\":\"variable\",\"detail\":\"struct\","
+      "\"container\":\"WORK.SS_TOP\",\"type\":\"struct\"",
+      "{\"name\":\"mode\",\"kind\":\"field\",\"detail\":\"logic [1:0]\","
+      "\"container\":\"WORK.SS_TOP.anon_s\",\"type\":\"logic [1:0]\"",
+      "{\"name\":\"sub\",\"kind\":\"field\",\"detail\":\"struct\","
+      "\"container\":\"WORK.SS_TOP.anon_s\",\"type\":\"struct\"",
+      "{\"name\":\"bit0\",\"kind\":\"field\",\"detail\":\"logic\","
+      "\"container\":\"WORK.SS_TOP.anon_s.sub\",\"type\":\"logic\"",
+   };
+
+   scan_symbols_contain(SCAN_FILE("symstructs.sv"), parts, ARRAY_LEN(parts),
+                        true);
+}
+END_TEST
+
 START_TEST(test_bigarena)
 {
    // An aggregate too large for the default arena must not be fatal
@@ -1423,6 +1459,7 @@ Suite *get_scan_tests(void)
    tcase_add_test(tc, test_symbols_vlog);
    tcase_add_test(tc, test_symbols_ports);
    tcase_add_test(tc, test_symbols_members);
+   tcase_add_test(tc, test_symbols_structs);
    tcase_add_test(tc, test_bigarena);
    tcase_add_test(tc, test_m5_vlog_requires);
    tcase_add_test(tc, test_m5_vlog_generate);

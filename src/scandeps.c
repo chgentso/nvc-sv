@@ -1670,7 +1670,7 @@ static char *vlog_sym_prefix_text(const loc_t *loc, unsigned line,
          depth++;
       else if (ch == '(' && depth > 0)
          depth--;
-      else if (depth == 0 && strchr("(,;", ch))
+      else if (depth == 0 && strchr("(,{;", ch))
          break;
       start--;
    }
@@ -1780,6 +1780,8 @@ static void vlog_sym_fields(sym_ctx_t *sc, vlog_node_t d, const char *name,
 
    const bool is_iface = vlog_kind(d) == V_IFACE_PORT;
    const bool is_port = vlog_kind(d) == V_PORT_DECL || is_iface;
+   const bool is_tf_port = vlog_kind(d) == V_TF_PORT_DECL;
+   const bool is_var = vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_NET_DECL;
    const bool is_param = !strcmp(kind, "parameter")
       || !strcmp(kind, "localparam");
 
@@ -1792,10 +1794,32 @@ static void vlog_sym_fields(sym_ctx_t *sc, vlog_node_t d, const char *name,
       }
    }
 
-   if (is_port || is_param) {
-      char *prefix LOCAL = vlog_sym_prefix_text(loc, l, c);
-      char *type LOCAL = vlog_sym_type_text(prefix, is_port);
-      sym_extra_str(sc, "type", type);
+   if (is_port || is_param || is_tf_port || is_var) {
+      if (!is_iface && vlog_has_type(d)
+          && (vlog_kind(vlog_type(d)) == V_STRUCT_DECL
+              || vlog_kind(vlog_type(d)) == V_UNION_DECL)) {
+         const char *agg = vlog_kind(vlog_type(d)) == V_STRUCT_DECL
+            ? "struct" : "union";
+         sym_extra_str(sc, "type", agg);
+      }
+      else {
+         char *prefix LOCAL = vlog_sym_prefix_text(loc, l, c);
+         if (prefix == NULL && is_var)
+            prefix = sym_shared_type_text(loc, l, c);
+         char *type LOCAL = vlog_sym_type_text(prefix, is_port || is_tf_port);
+         if (type != NULL && vlog_kind(d) == V_NET_DECL) {
+            const char *sp = strchr(type, ' ');
+            if (sp != NULL && sp[1] != '[' && sp[1] != '\0'
+                && (!strncmp(type, "wire ", 5) || !strncmp(type, "tri ", 4)
+                    || !strncmp(type, "uwire ", 6) || !strncmp(type, "wand ", 5)
+                    || !strncmp(type, "wor ", 4))) {
+               char *rest = xstrdup(sp + 1);
+               free(type);
+               type = rest;
+            }
+         }
+         sym_extra_str(sc, "type", type);
+      }
    }
 
    if (is_port && !is_iface) {
@@ -1875,11 +1899,32 @@ static void vlog_sym_type_members(sym_ctx_t *sc, vlog_node_t type,
             if (!vlog_has_ident(m))
                continue;
 
-            sym_add(sc, sym_simple(vlog_ident(m)), "field", NULL, container,
-                    vlog_loc(m));
+            const char *mname = sym_simple(vlog_ident(m));
+            char *mtype LOCAL = NULL;
+            bool inline_agg = false;
+            if (vlog_has_type(m)
+                && (vlog_kind(vlog_type(m)) == V_STRUCT_DECL
+                    || vlog_kind(vlog_type(m)) == V_UNION_DECL)) {
+               mtype = xstrdup(vlog_kind(vlog_type(m)) == V_STRUCT_DECL
+                               ? "struct" : "union");
+               inline_agg = true;
+            }
+            else {
+               unsigned ml, mc, mn;
+               if (sym_name_pos(vlog_loc(m), mname, false, false,
+                                &ml, &mc, &mn)) {
+                  char *prefix LOCAL = sym_prefix_text(vlog_loc(m), ml, mc);
+                  mtype = vlog_sym_type_text(prefix, false);
+               }
+            }
+
+            if (mtype != NULL)
+               sym_extra_str(sc, "type", mtype);
+            sym_add(sc, mname, "field", mtype, container, vlog_loc(m));
 
             if (vlog_has_type(m) && vlog_kind(vlog_type(m)) != V_TYPE_DECL)
-               vlog_sym_type_members(sc, vlog_type(m), NULL, container, NULL);
+               vlog_sym_type_members(sc, vlog_type(m), NULL, container,
+                                     inline_agg ? mname : NULL);
          }
       }
       break;
@@ -1978,6 +2023,15 @@ static void vlog_sym_decl(sym_ctx_t *sc, vlog_node_t d, const char *path)
       return;
 
    const char *name = istr(vlog_ident(d));
+   if (detail == NULL
+       && (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_NET_DECL
+           || vlog_kind(d) == V_PORT_DECL || vlog_kind(d) == V_TF_PORT_DECL)
+       && vlog_has_type(d)) {
+      if (vlog_kind(vlog_type(d)) == V_STRUCT_DECL)
+         detail = "struct";
+      else if (vlog_kind(vlog_type(d)) == V_UNION_DECL)
+         detail = "union";
+   }
    vlog_sym_fields(sc, d, name, kind);
    sym_add(sc, name, kind, detail, path, vlog_loc(d));
 
@@ -1989,10 +2043,11 @@ static void vlog_sym_decl(sym_ctx_t *sc, vlog_node_t d, const char *path)
    case V_VAR_DECL:
    case V_NET_DECL:
    case V_PORT_DECL:
+   case V_TF_PORT_DECL:
       // The members of an enumeration or structure declared with the
       // variable
       if (vlog_has_type(d) && vlog_kind(vlog_type(d)) != V_TYPE_DECL)
-         vlog_sym_type_members(sc, vlog_type(d), NULL, path, NULL);
+         vlog_sym_type_members(sc, vlog_type(d), NULL, path, name);
       break;
    default:
       break;
