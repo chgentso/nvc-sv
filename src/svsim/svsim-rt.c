@@ -4539,6 +4539,28 @@ void svsim_replay_probe(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
    *tab_b_out = tb;
 }
 
+static __attribute__((noinline, cold)) bool
+svsim_t0_z2x_skip_delay(rt_svsim_mgr_t *mgr,
+                        const rt_path_shape_hdr_t *shdr,
+                        const uint32_t *srcs)
+{
+   // Net/interconnect stages always settle z->x immediately at time 0.
+   // Module path stages only bypass their delay at time 0 when all path
+   // sources are unknown (x) (preserves vlog_path_t0 while letting
+   // uninitialized-x SDF chains settle at t=0).
+   if (shdr->kind == RT_PD_KIND_NET)
+      return true;
+   for (uint32_t i = 0; i < shdr->nsrcs; i++) {
+      const uint32_t g = srcs[i];
+      const uint32_t w = mgr->hot[g].width;
+      for (uint32_t b = 0; b < w; b++) {
+         if (svsim_stage_read_bit(mgr, g, b) != 3u)
+            return false;
+      }
+   }
+   return true;
+}
+
 static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
                                   uint64_t now, uint8_t nv)
 {
@@ -4556,8 +4578,10 @@ static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
    const int tr = pd_trans_lut[ov][nv];
    if (shdr->kind == RT_PD_KIND_NET) {
       mgr->n_stage_cb_net++;
-      int64_t d = 0, r = 0;
-      if (likely(now > 0) || ov != 2u || nv != 3u)
+      int64_t d, r;
+      if (unlikely(now == 0) && ov == 2u && nv == 3u)
+         d = r = 0;
+      else
          pd_cval_entry_get(&(mgr->stage_vals), st->val_off, 0, tr, &d, &r);
       svsim_delay_sched_at(mgr, dly_base, nv, now, d, r);
       return;
@@ -4588,8 +4612,13 @@ static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
       stamp_ages[i] = (stamps[i] < 0)
          ? INT64_MAX : (int64_t)now - stamps[i];
 
-   int64_t after = 0, reject = 0;
-   if (likely(now > 0) || ov != 2u || nv != 3u)
+   int64_t after, reject;
+   if (unlikely(now == 0) && ov == 2u && nv == 3u
+       && svsim_t0_z2x_skip_delay(mgr, shdr, srcs)) {
+      after = 0;
+      reject = 0;
+   }
+   else
       pd_select_delay_impl(shdr, sh->insts, &(sh->bits[0]), true,
                            NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
                            enabled, src_ages, stamp_ages,
@@ -4726,8 +4755,12 @@ static void svsim_eval_stage(rt_svsim_mgr_t *mgr, uint32_t s, uint64_t now)
          const uint8_t ov = old_vals[k], nv = prev[b];
          const int tr = pd_trans_lut[ov][nv];
          const rt_path_bit_desc_t *bd = all_full ? &(sh->bits[0]) : &(sh->bits[b]);
-         int64_t after = 0, reject = 0;
-         if (likely(now > 0) || ov != 2u || nv != 3u)
+         int64_t after, reject;
+         if (unlikely(now == 0) && ov == 2u && nv == 3u) {
+            after = 0;
+            reject = 0;
+         }
+         else
             pd_select_delay_impl(shdr, sh->insts, bd, true,
                                  NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
                                  NULL, NULL, NULL, tr, now, &after, &reject);
@@ -4770,17 +4803,26 @@ static void svsim_eval_stage(rt_svsim_mgr_t *mgr, uint32_t s, uint64_t now)
       && !(vflags & RT_PD_VALS_PER_INST);
 
    if (hoist) {
-      int64_t after = 0, reject = 0;
+      int64_t after, reject;
       pd_select_delay_impl(shdr, sh->insts, &(sh->bits[0]), true,
                            NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
                            enabled, src_ages, stamp_ages,
                            0, now, &after, &reject);
-      for (uint32_t k = 0; k < nchg; k++) {
-         const uint32_t b = chg_bits[k];
-         if (unlikely(now == 0) && old_vals[k] == 2u && prev[b] == 3u)
-            svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, 0, 0);
-         else
+      if (unlikely(now == 0)
+          && svsim_t0_z2x_skip_delay(mgr, shdr, srcs)) {
+         for (uint32_t k = 0; k < nchg; k++) {
+            const uint32_t b = chg_bits[k];
+            if (old_vals[k] == 2u && prev[b] == 3u)
+               svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, 0, 0);
+            else
+               svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, after, reject);
+         }
+      }
+      else {
+         for (uint32_t k = 0; k < nchg; k++) {
+            const uint32_t b = chg_bits[k];
             svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, after, reject);
+         }
       }
    }
    else {
@@ -4789,8 +4831,13 @@ static void svsim_eval_stage(rt_svsim_mgr_t *mgr, uint32_t s, uint64_t now)
          const uint8_t ov = old_vals[k], nv = prev[b];
          const int tr = pd_trans_lut[ov][nv];
          const rt_path_bit_desc_t *bd = all_full ? &(sh->bits[0]) : &(sh->bits[b]);
-         int64_t after = 0, reject = 0;
-         if (likely(now > 0) || ov != 2u || nv != 3u)
+         int64_t after, reject;
+         if (unlikely(now == 0) && ov == 2u && nv == 3u
+             && svsim_t0_z2x_skip_delay(mgr, shdr, srcs)) {
+            after = 0;
+            reject = 0;
+         }
+         else
             pd_select_delay_impl(shdr, sh->insts, bd, true,
                                  NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
                                  enabled, src_ages, stamp_ages,
@@ -4905,14 +4952,22 @@ static void svsim_ksrc_watch_cb(uint64_t now, rt_signal_t *signal,
       const int tr = pd_trans_lut[ov][nv];
       const uint64_t before_a0 = mgr->n_dly_after0;
 
-      for (uint32_t i = ks->st_lo; i < ks->st_hi; i++) {
-         const uint32_t s = mgr->ksrc_stages[i];
-         const svsim_stage_t *st = &(mgr->stages[s]);
-         mgr->n_stage_cb_net++;
-         int64_t d = 0, r = 0;
-         if (likely(now > 0) || ov != 2u || nv != 3u)
+      if (unlikely(now == 0) && ov == 2u && nv == 3u) {
+         for (uint32_t i = ks->st_lo; i < ks->st_hi; i++) {
+            const uint32_t s = mgr->ksrc_stages[i];
+            mgr->n_stage_cb_net++;
+            svsim_delay_sched_at(mgr, mgr->stage_dly_base[s], nv, now, 0, 0);
+         }
+      }
+      else {
+         for (uint32_t i = ks->st_lo; i < ks->st_hi; i++) {
+            const uint32_t s = mgr->ksrc_stages[i];
+            const svsim_stage_t *st = &(mgr->stages[s]);
+            mgr->n_stage_cb_net++;
+            int64_t d, r;
             pd_cval_entry_get(&(mgr->stage_vals), st->val_off, 0, tr, &d, &r);
-         svsim_delay_sched_at(mgr, mgr->stage_dly_base[s], nv, now, d, r);
+            svsim_delay_sched_at(mgr, mgr->stage_dly_base[s], nv, now, d, r);
+         }
       }
       any_after0 = (mgr->n_dly_after0 != before_a0);
    }
@@ -4925,6 +4980,13 @@ static void svsim_ksrc_watch_cb(uint64_t now, rt_signal_t *signal,
          if (nv == ov)
             continue;
          prev[b] = nv;
+         if (unlikely(now == 0) && ov == 2u && nv == 3u) {
+            for (uint32_t i = ks->st_lo; i < ks->st_hi; i++) {
+               const uint32_t s = mgr->ksrc_stages[i];
+               svsim_delay_sched_at(mgr, mgr->stage_dly_base[s] + b, nv, now, 0, 0);
+            }
+            continue;
+         }
          const int tr = pd_trans_lut[ov][nv];
          for (uint32_t i = ks->st_lo; i < ks->st_hi; i++) {
             const uint32_t s = mgr->ksrc_stages[i];
@@ -4933,12 +4995,11 @@ static void svsim_ksrc_watch_cb(uint64_t now, rt_signal_t *signal,
             const bool all_full = !!(sh->shdr->flags & RT_PD_SHAPE_ALL_FULL);
             const rt_path_bit_desc_t *bd =
                all_full ? &(sh->bits[0]) : &(sh->bits[b]);
-            int64_t d = 0, r = 0;
-            if (likely(now > 0) || ov != 2u || nv != 3u)
-               pd_select_delay_impl(sh->shdr, sh->insts, bd, true,
-                                    NULL, NULL, NULL, &(mgr->stage_vals),
-                                    st->val_off, NULL, NULL, NULL,
-                                    tr, now, &d, &r);
+            int64_t d, r;
+            pd_select_delay_impl(sh->shdr, sh->insts, bd, true,
+                                 NULL, NULL, NULL, &(mgr->stage_vals),
+                                 st->val_off, NULL, NULL, NULL,
+                                 tr, now, &d, &r);
             svsim_delay_sched_at(mgr, mgr->stage_dly_base[s] + b, nv, now, d, r);
          }
       }

@@ -17808,6 +17808,27 @@ pd_drive_bit(rt_model_t *m, rt_path_stage_t *st,
    }
 }
 
+static __attribute__((noinline, cold)) bool
+pd_t0_z2x_skip_delay(const rt_path_stage_t *st)
+{
+   // Net/interconnect stages always settle z->x immediately at time 0.
+   // Module path stages only bypass their delay at time 0 when all path
+   // sources are unknown (x): uninitialized SDF chains settle at t=0,
+   // whereas cells with a known 0/1/z source keep their IEEE 1800-2017
+   // 30.5.3 path delay (vlog_path_t0).
+   const rt_path_shape_hdr_t *shdr = st->shdr;
+   if (shdr->kind == RT_PD_KIND_NET)
+      return true;
+   for (uint32_t i = 0; i < shdr->nsrcs; i++) {
+      const rt_path_src_t *src = &(st->srcs[i]);
+      for (uint32_t b = 0; b < src->count; b++) {
+         if (pd_read_bit(src->sig, src->offset + b, false) != 3u)
+            return false;
+      }
+   }
+   return true;
+}
+
 static inline __attribute__((always_inline)) void
 path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
                         rt_watch_t *watch, void *user, bool stats)
@@ -17861,8 +17882,13 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
       }
 
       const int tr = pd_trans_lut[ov][nv];
-      int64_t after = 0, reject = 0;
-      if (likely(m->iteration >= 0) || ov != 2u || nv != 3u)
+      int64_t after, reject;
+      if (unlikely(m->iteration < 0) && ov == 2u && nv == 3u
+          && pd_t0_z2x_skip_delay(st)) {
+         after = 0;
+         reject = 0;
+      }
+      else
          pd_select_delay(m, st, &(st->bits[0]), enabled, src_ages, stamp_ages,
                          tr, now, &after, &reject);
       pd_drive_bit(m, st, 0, nv, after, reject, stats);
@@ -17965,16 +17991,24 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
       && !(vflags & RT_PD_VALS_PER_INST);
 
    if (hoist_delay) {
-      int64_t after = 0, reject = 0;
+      int64_t after, reject;
       pd_select_delay(m, st, &(st->bits[0]), enabled, src_ages, stamp_ages,
                       0, now, &after, &reject);
-      for (uint32_t k = 0; k < nchg; k++) {
-         const uint32_t b = chg_bits[k];
-         const uint8_t nv = st->prev[b];
-         if (unlikely(m->iteration < 0) && old_vals[k] == 2u && nv == 3u)
-            pd_drive_bit(m, st, b, nv, 0, 0, stats);
-         else
-            pd_drive_bit(m, st, b, nv, after, reject, stats);
+      if (unlikely(m->iteration < 0) && pd_t0_z2x_skip_delay(st)) {
+         for (uint32_t k = 0; k < nchg; k++) {
+            const uint32_t b = chg_bits[k];
+            const uint8_t nv = st->prev[b];
+            if (old_vals[k] == 2u && nv == 3u)
+               pd_drive_bit(m, st, b, nv, 0, 0, stats);
+            else
+               pd_drive_bit(m, st, b, nv, after, reject, stats);
+         }
+      }
+      else {
+         for (uint32_t k = 0; k < nchg; k++) {
+            const uint32_t b = chg_bits[k];
+            pd_drive_bit(m, st, b, st->prev[b], after, reject, stats);
+         }
       }
    }
    else {
@@ -17984,8 +18018,13 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
          const uint8_t ov = old_vals[k];
          const int tr = pd_trans_lut[ov][nv];
          const rt_path_bit_desc_t *bd = all_full ? &(st->bits[0]) : &(st->bits[b]);
-         int64_t after = 0, reject = 0;
-         if (likely(m->iteration >= 0) || ov != 2u || nv != 3u)
+         int64_t after, reject;
+         if (unlikely(m->iteration < 0) && ov == 2u && nv == 3u
+             && pd_t0_z2x_skip_delay(st)) {
+            after = 0;
+            reject = 0;
+         }
+         else
             pd_select_delay(m, st, bd, enabled, src_ages, stamp_ages,
                             tr, now, &after, &reject);
          pd_drive_bit(m, st, b, nv, after, reject, stats);
