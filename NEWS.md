@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: bit-stream casts now support multi-dimensional fixed-size unpacked arrays and unpacked-array-to-integral casts (IEEE 1800-2017 6.24.3), equivalent unpacked array casts of `real` and class handles no longer enter the bit-stream path, and array query functions (`$left`, `$right`, etc.) accept type-cast expressions.
 - SystemVerilog: virtual interface arrays now accept hierarchical references to whole interface arrays, ascending and descending 1D slices, multi-dimensional interface arrays, and whole interface arrays passed as method or constructor arguments.
 - SystemVerilog: method calls on virtual interfaces whose name matches an array method (such as `sum` or `min`) now parse a single-identifier argument as a normal argument instead of an array iterator variable.
 - SystemVerilog: `$sscanf`/`$fscanf` now exclude underscores from floating-point conversions (IEEE 1800-2017 Table 21-7) and honour maximum field widths and `*` assignment suppression (21.3.4.3).

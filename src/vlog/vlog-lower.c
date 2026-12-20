@@ -5607,6 +5607,86 @@ static mir_value_t vlog_stream_load_value(vlog_gen_t *g, mir_type_t type,
    return vlog_lower_cast(g, type, vec);
 }
 
+static int vlog_unpacked_fixed_bits(vlog_gen_t *g, vlog_node_t type)
+{
+   if (type == NULL)
+      return 0;
+
+   if (vlog_kind(type) == V_DATA_TYPE && vlog_subkind(type) == DT_DYNARRAY
+       && vlog_ranges(type) == 1) {
+      const int eb = vlog_unpacked_fixed_bits(
+         g, vlog_get_type(vlog_type(type)));
+      if (eb <= 0)
+         return 0;
+      return (int)vlog_size(vlog_range(type, 0)) * eb;
+   }
+
+   if (vlog_kind(type) == V_CLASS_DECL)
+      return 0;
+
+   const type_info_t *ti = vlog_type_info(g, type);
+   return vlog_stream_type_bits(g, ti->type);
+}
+
+static void vlog_stream_store_unpacked(vlog_gen_t *g, mir_value_t value,
+                                       vlog_node_t type, mir_value_t out,
+                                       mir_value_t pos, const loc_t *loc)
+{
+   if (type != NULL && vlog_kind(type) == V_DATA_TYPE
+       && vlog_subkind(type) == DT_DYNARRAY && vlog_ranges(type) == 1
+       && mir_is(g->mu, value, MIR_TYPE_UARRAY)) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      vlog_node_t etype = vlog_get_type(vlog_type(type));
+      const int ebits = vlog_unpacked_fixed_bits(g, etype);
+      mir_value_t step = mir_const(g->mu, t_offset, ebits / g->stream_ubits);
+      mir_value_t n = mir_build_uarray_len(g->mu, value, 0);
+      mir_value_t data = mir_build_unwrap(g->mu, value);
+
+      vlog_loop_t l;
+      vlog_loop_begin(g, &l, mir_const(g->mu, t_offset, 0), n);
+      mir_value_t elem = mir_build_load(
+         g->mu, mir_build_array_ref(g->mu, data, l.i));
+      mir_value_t at = mir_build_add(
+         g->mu, t_offset, pos, mir_build_mul(g->mu, t_offset, l.i, step));
+      vlog_stream_store_unpacked(g, elem, etype, out, at, loc);
+      vlog_loop_end(g, &l);
+      return;
+   }
+
+   vlog_stream_store_value(g, value, out, pos, loc);
+}
+
+static mir_value_t vlog_stream_load_unpacked(vlog_gen_t *g, mir_value_t data,
+                                             mir_value_t pos,
+                                             vlog_node_t dtype,
+                                             mir_type_t type)
+{
+   if (dtype != NULL && vlog_kind(dtype) == V_DATA_TYPE
+       && vlog_subkind(dtype) == DT_DYNARRAY && vlog_ranges(dtype) == 1
+       && mir_get_class(g->mu, type) == MIR_TYPE_UARRAY) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      vlog_node_t etype = vlog_get_type(vlog_type(dtype));
+      mir_type_t t_elem = mir_get_elem(g->mu, type);
+      const int nelems = vlog_size(vlog_range(dtype, 0));
+      const int ebits = vlog_unpacked_fixed_bits(g, etype);
+      mir_value_t step = mir_const(g->mu, t_offset, ebits / g->stream_ubits);
+      mir_value_t count = mir_const(g->mu, t_offset, nelems);
+      mir_value_t out = vlog_alloc_array(g, t_elem, count);
+
+      vlog_loop_t l;
+      vlog_loop_begin(g, &l, mir_const(g->mu, t_offset, 0), count);
+      mir_value_t at = mir_build_add(
+         g->mu, t_offset, pos, mir_build_mul(g->mu, t_offset, l.i, step));
+      mir_value_t elem = vlog_stream_load_unpacked(g, data, at, etype, t_elem);
+      mir_build_store(g->mu, mir_build_array_ref(g->mu, out, l.i), elem);
+      vlog_loop_end(g, &l);
+
+      return vlog_wrap_array(g, out, count);
+   }
+
+   return vlog_stream_load_value(g, type, data, pos);
+}
+
 static mir_value_t vlog_stream_to_array(vlog_gen_t *g, mir_value_t data,
                                         mir_value_t from, mir_value_t count,
                                         mir_type_t t_elem)
@@ -10424,6 +10504,30 @@ typedef struct {
 
 #define MAX_QUERY_DIMS 16
 
+static int vlog_query_type_dims(vlog_node_t t, vlog_qdim_t *dims, int n)
+{
+   while (t != NULL && vlog_kind(t) == V_DATA_TYPE
+          && (vlog_subkind(t) == DT_QUEUE
+              || vlog_subkind(t) == DT_DYNARRAY)) {
+      vlog_node_t sized = vlog_sized_dimension(t);
+      if (n < MAX_QUERY_DIMS)
+         dims[n++] = (vlog_qdim_t){ sized, sized == NULL };
+      t = vlog_get_type(vlog_type(t));
+   }
+
+   if (t != NULL && vlog_kind(t) == V_ENUM_DECL && vlog_has_type(t))
+      t = vlog_get_type(vlog_type(t));
+
+   while (t != NULL && vlog_kind(t) == V_DATA_TYPE) {
+      const int nr = vlog_ranges(t);
+      for (int i = 0; i < nr && n < MAX_QUERY_DIMS; i++)
+         dims[n++] = (vlog_qdim_t){ vlog_range(t, i), false };
+      t = vlog_has_type(t) ? vlog_get_type(vlog_type(t)) : NULL;
+   }
+
+   return n;
+}
+
 static int vlog_query_dims(vlog_node_t v, vlog_qdim_t *dims)
 {
    // Dimensions of an array or vector expression with the unpacked
@@ -10463,28 +10567,12 @@ static int vlog_query_dims(vlog_node_t v, vlog_qdim_t *dims)
                dims[n++] = (vlog_qdim_t){ vlog_range(decl, i), false };
          }
 
-         vlog_node_t t = vlog_get_type(vlog_type(decl));
-         while (t != NULL && vlog_kind(t) == V_DATA_TYPE
-                && (vlog_subkind(t) == DT_QUEUE
-                    || vlog_subkind(t) == DT_DYNARRAY)) {
-            vlog_node_t sized = vlog_sized_dimension(t);
-            if (n < MAX_QUERY_DIMS)
-               dims[n++] = (vlog_qdim_t){ sized, sized == NULL };
-            t = vlog_get_type(vlog_type(t));
-         }
-
-         if (t != NULL && vlog_kind(t) == V_ENUM_DECL && vlog_has_type(t))
-            t = vlog_get_type(vlog_type(t));
-
-         while (t != NULL && vlog_kind(t) == V_DATA_TYPE) {
-            const int nr = vlog_ranges(t);
-            for (int i = 0; i < nr && n < MAX_QUERY_DIMS; i++)
-               dims[n++] = (vlog_qdim_t){ vlog_range(t, i), false };
-            t = vlog_has_type(t) ? vlog_get_type(vlog_type(t)) : NULL;
-         }
-
-         return n;
+         return vlog_query_type_dims(vlog_get_type(vlog_type(decl)), dims, n);
       }
+   case V_CAST:
+      if (vlog_subkind(v) == V_CAST_TYPE && vlog_has_type(v))
+         return vlog_query_type_dims(vlog_get_type(vlog_type(v)), dims, 0);
+      return 0;
    case V_BIT_SELECT:
       {
          vlog_qdim_t tmp[MAX_QUERY_DIMS];
@@ -15212,7 +15300,36 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
 
                const int dsize = vlog_type_info(g, vlog_type(dtype))->size;
                mir_type_t t_elem = mir_get_elem(g->mu, ti->type);
-               if (ssize > 0 && dsize > 0 && (fixed || dsize != ssize)
+               if (vlog_is_real_unpacked(g, arg)
+                   && mir_get_class(g->mu, t_elem) == MIR_TYPE_REAL)
+                  return vlog_real_unpacked_to_dynamic(g, arg);
+               const int t_ebits = vlog_stream_type_bits(g, t_elem);
+               if (t_ebits == 0 && mir_get_class(g->mu, t_elem) == MIR_TYPE_UARRAY) {
+                  const int total_d = vlog_unpacked_fixed_bits(g, dtype);
+                  const int total_s = (stype != NULL
+                                       && vlog_kind(stype) == V_DATA_TYPE
+                                       && vlog_subkind(stype) == DT_DYNARRAY
+                                       && vlog_ranges(stype) == 1)
+                     ? vlog_unpacked_fixed_bits(g, stype) : 0;
+                  if (total_d > 0 && total_s > 0 && total_d == total_s) {
+                     mir_type_t t_offset = mir_offset_type(g->mu);
+                     mir_type_t t_char = mir_char_type(g->mu);
+                     const int saved = g->stream_ubits;
+                     g->stream_ubits = 1;
+                     mir_value_t zero = mir_const(g->mu, t_offset, 0);
+                     mir_value_t buf = vlog_alloc_array(
+                        g, t_char, mir_const(g->mu, t_offset, total_s));
+                     vlog_stream_store_unpacked(
+                        g, vlog_lower_rvalue(g, arg), stype, buf, zero,
+                        vlog_loc(v));
+                     mir_value_t result = vlog_stream_load_unpacked(
+                        g, buf, zero, dtype, ti->type);
+                     g->stream_ubits = saved;
+                     return result;
+                  }
+               }
+               if (ssize > 0 && dsize > 0 && t_ebits > 0
+                   && (fixed || dsize != ssize)
                    && !mir_equals(t_elem, mir_char_type(g->mu))) {
                   mir_type_t t_offset = mir_offset_type(g->mu);
                   const int saved = g->stream_ubits;
@@ -15281,9 +15398,41 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
                         "structure and another type is not supported");
             }
 
+            // Fixed-size unpacked array cast to an integral bit-vector (6.24.3)
+            if ((class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4)
+                && stype != NULL && vlog_kind(stype) == V_DATA_TYPE
+                && vlog_subkind(stype) == DT_DYNARRAY
+                && vlog_ranges(stype) == 1) {
+               const int sbits = vlog_unpacked_fixed_bits(g, stype);
+               const int dbits = mir_get_size(g->mu, ti->type);
+               if (sbits > 0 && sbits == dbits) {
+                  mir_value_t src = vlog_lower_rvalue(g, arg);
+                  if (mir_is(g->mu, src, MIR_TYPE_UARRAY)
+                      && !mir_equals(mir_get_elem(g->mu,
+                                                  mir_get_type(g->mu, src)),
+                                     mir_char_type(g->mu))) {
+                     mir_type_t t_offset = mir_offset_type(g->mu);
+                     mir_type_t t_char = mir_char_type(g->mu);
+                     const int saved = g->stream_ubits;
+                     g->stream_ubits = 1;
+                     mir_value_t zero = mir_const(g->mu, t_offset, 0);
+                     mir_value_t buf = vlog_alloc_array(
+                        g, t_char, mir_const(g->mu, t_offset, sbits));
+                     vlog_stream_store_unpacked(
+                        g, src, stype, buf, zero, vlog_loc(v));
+                     mir_value_t vec = vlog_stream_compose(g, buf, zero, sbits);
+                     g->stream_ubits = saved;
+                     return vlog_widen_vector(
+                        g, vlog_lower_cast(g, ti->type, vec), context);
+                  }
+               }
+            }
+
+            mir_value_t val = (class == MIR_TYPE_UARRAY)
+               ? vlog_lower_with_context(g, arg, ti->type)
+               : vlog_lower_rvalue(g, arg);
             return vlog_widen_vector(
-               g, vlog_lower_cast(g, ti->type, vlog_lower_rvalue(g, arg)),
-               context);
+               g, vlog_lower_cast(g, ti->type, val), context);
          }
 
          assert(vlog_subkind(v) == V_CAST_WIDTH);

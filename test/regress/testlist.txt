@@ -4337,3 +4337,4 @@ vlog_stream_cast_nba1 verilog
 vlog_stream_port_bits1 verilog
 vlog_vif_method_arg1 verilog
 vlog_vif_array1 verilog
+vlog_cast_unpacked1 verilog
