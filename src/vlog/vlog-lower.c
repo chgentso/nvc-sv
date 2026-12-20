@@ -45600,6 +45600,161 @@ static mir_value_t vlog_lower_gate_value(vlog_gen_t *g, vlog_node_t v,
    return value;
 }
 
+static mir_value_t vlog_reduce_strength(vlog_gen_t *g, mir_value_t st)
+{
+   // IEEE 1800-2017 Table 28-8 resistive switch strength reduction
+   static const int64_t map[8] = {
+      [V_STRENGTH_HIGHZ]  = V_STRENGTH_HIGHZ,
+      [V_STRENGTH_SMALL]  = V_STRENGTH_SMALL,
+      [V_STRENGTH_MEDIUM] = V_STRENGTH_SMALL,
+      [V_STRENGTH_WEAK]   = V_STRENGTH_MEDIUM,
+      [V_STRENGTH_LARGE]  = V_STRENGTH_MEDIUM,
+      [V_STRENGTH_PULL]   = V_STRENGTH_WEAK,
+      [V_STRENGTH_STRONG] = V_STRENGTH_PULL,
+      [V_STRENGTH_SUPPLY] = V_STRENGTH_PULL,
+   };
+   mir_type_t t_net = mir_int_type(g->mu, 0, 255);
+   mir_type_t t_off = mir_offset_type(g->mu);
+   mir_value_t elems[8];
+   for (int i = 0; i < 8; i++)
+      elems[i] = mir_const(g->mu, t_net, map[i]);
+   mir_value_t tbl = mir_build_address_of(
+      g->mu, mir_const_array(g->mu, mir_carray_type(g->mu, 8, t_net),
+                             elems, 8));
+   mir_value_t idx = mir_build_cast(g->mu, t_off, st);
+   return mir_build_load(g->mu, mir_build_array_ref(g->mu, tbl, idx));
+}
+
+static mir_value_t vlog_lower_enable_net_value(vlog_gen_t *g, vlog_node_t v,
+                                               vlog_gate_kind_t kind,
+                                               int first_term, uint8_t strength,
+                                               mir_value_t *vec_out)
+{
+   mir_type_t t_net = mir_int_type(g->mu, 0, 255);
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+
+   const bool is_mos = kind >= V_GATE_NMOS && kind <= V_GATE_RPMOS;
+   const bool resistive = kind == V_GATE_RNMOS || kind == V_GATE_RPMOS;
+   const bool negate = kind == V_GATE_NOTIF0 || kind == V_GATE_NOTIF1;
+   const bool active_high = kind == V_GATE_BUFIF1 || kind == V_GATE_NOTIF1
+      || kind == V_GATE_NMOS || kind == V_GATE_RNMOS;
+
+   vlog_node_t input_node = vlog_param(v, first_term);
+   mir_value_t raw_l = MIR_NULL_VALUE;
+   mir_value_t s0 = MIR_NULL_VALUE, s1 = MIR_NULL_VALUE;
+   mir_value_t vec_data = MIR_NULL_VALUE;
+
+   if (is_mos && (vlog_kind(input_node) == V_REF
+                  || vlog_kind(input_node) == V_BIT_SELECT)) {
+      vlog_select_t isel = vlog_lower_select(g, input_node);
+      if (mir_is_signal(g->mu, isel.obj)
+          && !vlog_is_packed_signal(g->mu, isel.obj)
+          && isel.size == 1) {
+         mir_type_t base = mir_get_base(g->mu, mir_get_type(g->mu, isel.obj));
+         if (mir_equals(base, t_net)) {
+            mir_value_t nets = mir_build_array_ref(g->mu, isel.obj,
+                                                   isel.dst_offset);
+            mir_value_t raw = mir_build_cast(
+               g->mu, t_net, mir_build_load(g->mu,
+                                            mir_build_resolved(g->mu, nets)));
+            raw_l = mir_build_rem(g->mu, t_net, raw, mir_const(g->mu, t_net, 4));
+            s0 = mir_build_rem(g->mu, t_net,
+                               mir_build_div(g->mu, t_net, raw,
+                                             mir_const(g->mu, t_net, 4)),
+                               mir_const(g->mu, t_net, 8));
+            s1 = mir_build_rem(g->mu, t_net,
+                               mir_build_div(g->mu, t_net, raw,
+                                             mir_const(g->mu, t_net, 32)),
+                               mir_const(g->mu, t_net, 8));
+         }
+      }
+   }
+
+   if (mir_is_null(raw_l)) {
+      mir_value_t input = vlog_lower_rvalue(g, input_node);
+      mir_value_t cast = vlog_lower_cast(g, t_logic, input);
+      if (!is_mos) {
+         if (negate)
+            cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
+         else {
+            // IEEE 1800-2017 Table 28-5: z data on an enabled bufif drives x
+            cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
+            cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
+         }
+      }
+      vec_data = cast;
+      raw_l = mir_build_cast(g->mu, t_net,
+                             mir_build_unpack(g->mu, cast, 0, MIR_NULL_VALUE));
+      const uint8_t d0 = is_mos ? V_STRENGTH_STRONG : STRENGTH0(strength);
+      const uint8_t d1 = is_mos ? V_STRENGTH_STRONG : STRENGTH1(strength);
+      s0 = mir_const(g->mu, t_net, d0);
+      s1 = mir_const(g->mu, t_net, d1);
+   }
+   else {
+      vec_data = vlog_lower_cast(g, t_logic, vlog_lower_rvalue(g, input_node));
+   }
+
+   if (resistive) {
+      s0 = vlog_reduce_strength(g, s0);
+      s1 = vlog_reduce_strength(g, s1);
+   }
+
+   mir_value_t s0_bits = mir_build_mul(g->mu, t_net, s0,
+                                       mir_const(g->mu, t_net, 4));
+   mir_value_t s1_bits = mir_build_mul(g->mu, t_net, s1,
+                                       mir_const(g->mu, t_net, 32));
+   mir_value_t both_bits = mir_build_add(g->mu, t_net, s0_bits, s1_bits);
+
+   mir_value_t is_0 = mir_build_cmp(g->mu, MIR_CMP_EQ, raw_l,
+                                    mir_const(g->mu, t_net, LOGIC_0));
+   mir_value_t is_1 = mir_build_cmp(g->mu, MIR_CMP_EQ, raw_l,
+                                    mir_const(g->mu, t_net, LOGIC_1));
+   mir_value_t is_z = mir_build_cmp(g->mu, MIR_CMP_EQ, raw_l,
+                                    mir_const(g->mu, t_net, LOGIC_Z));
+
+   mir_value_t c_z = mir_const(g->mu, t_net, LOGIC_Z);
+   mir_value_t c_x = mir_const(g->mu, t_net, LOGIC_X);
+
+   // Active output preserves logic and strength (with z -> HiZ)
+   mir_value_t act_0 = mir_build_add(g->mu, t_net, mir_const(g->mu, t_net, LOGIC_0), s0_bits);
+   mir_value_t act_1 = mir_build_add(g->mu, t_net, mir_const(g->mu, t_net, LOGIC_1), s1_bits);
+   mir_value_t act_x = mir_build_add(g->mu, t_net, c_x, both_bits);
+   mir_value_t act_val = mir_build_select(
+      g->mu, t_net, is_z, c_z,
+      mir_build_select(g->mu, t_net, is_0, act_0,
+                       mir_build_select(g->mu, t_net, is_1, act_1, act_x)));
+
+   // Unknown enable output carries ambiguous strength: StL (0/HiZ), StH (HiZ/1), StX
+   mir_value_t unk_0 = mir_build_add(g->mu, t_net, c_x, s0_bits);
+   mir_value_t unk_1 = mir_build_add(g->mu, t_net, c_x, s1_bits);
+   mir_value_t unk_val = mir_build_select(
+      g->mu, t_net, is_z, c_z,
+      mir_build_select(g->mu, t_net, is_0, unk_0,
+                       mir_build_select(g->mu, t_net, is_1, unk_1, act_x)));
+
+   mir_value_t enable = vlog_lower_rvalue(g, vlog_param(v, first_term + 1));
+   mir_value_t enable_cast = vlog_lower_cast(g, t_logic, enable);
+   mir_value_t active = vlog_lower_test(
+      g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, enable_cast,
+                          mir_const_vec(g->mu, t_logic, active_high, 0)));
+   mir_value_t inactive = vlog_lower_test(
+      g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, enable_cast,
+                          mir_const_vec(g->mu, t_logic, !active_high, 0)));
+
+   mir_value_t off = mir_build_select(g->mu, t_net, inactive, c_z, unk_val);
+   mir_value_t net_val = mir_build_select(g->mu, t_net, active, act_val, off);
+
+   if (vec_out != NULL) {
+      mir_value_t highz = mir_const_vec(g->mu, t_logic, 0, 1);
+      mir_value_t unknown = mir_const_vec(g->mu, t_logic, 1, 1);
+      mir_value_t voff = mir_build_select(g->mu, t_logic, inactive, highz,
+                                          unknown);
+      *vec_out = mir_build_select(g->mu, t_logic, active, vec_data, voff);
+   }
+
+   return net_val;
+}
+
 static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
 {
    mir_block_t start_bb = mir_add_block(g->mu);
@@ -45646,24 +45801,44 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
    }
 
    uint8_t strength = ST_STRONG;
-   mir_value_t value = vlog_lower_gate_value(g, v, &strength);
+   const vlog_gate_kind_t gk = vlog_subkind(v);
+   mir_value_t value, unpacked;
+   if (gk == V_GATE_BUFIF0 || gk == V_GATE_BUFIF1
+       || gk == V_GATE_NOTIF0 || gk == V_GATE_NOTIF1
+       || (gk >= V_GATE_NMOS && gk <= V_GATE_RPMOS)) {
+      int first_term = 0;
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(v, i);
+         if (vlog_kind(p) == V_STRENGTH) {
+            first_term = i + 1;
+            strength = vlog_subkind(p);
+         }
+      }
+      unpacked = vlog_lower_enable_net_value(g, v, gk, first_term, strength,
+                                             &value);
+   }
+   else {
+      value = vlog_lower_gate_value(g, v, &strength);
+      unpacked = MIR_NULL_VALUE;
+   }
 
    vlog_select_t lvalue = vlog_lower_select(g, vlog_target(v));
 
-   mir_value_t unpacked;
-   const vlog_gate_kind_t gk = vlog_subkind(v);
-   if ((gk == V_GATE_PULLUP || gk == V_GATE_PULLDOWN) && lvalue.size > 1) {
-      mir_type_t t_vec4 = mir_vec4_type(g->mu, lvalue.size, false);
-      mir_value_t wide = vlog_lower_zero(g, t_vec4);
-      if (gk == V_GATE_PULLUP)
-         wide = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_vec4, wide);
-      mir_type_t t_array = mir_carray_type(g->mu, lvalue.size,
-                                           mir_logic_type(g->mu));
-      mir_value_t tmp = vlog_get_temp(g, t_array);
-      unpacked = mir_build_unpack(g->mu, wide, strength, tmp);
+   if (mir_is_null(unpacked)) {
+      if ((gk == V_GATE_PULLUP || gk == V_GATE_PULLDOWN) && lvalue.size > 1) {
+         mir_type_t t_vec4 = mir_vec4_type(g->mu, lvalue.size, false);
+         mir_value_t wide = vlog_lower_zero(g, t_vec4);
+         if (gk == V_GATE_PULLUP)
+            wide = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_vec4, wide);
+         mir_type_t t_array = mir_carray_type(g->mu, lvalue.size,
+                                              mir_logic_type(g->mu));
+         mir_value_t tmp = vlog_get_temp(g, t_array);
+         unpacked = mir_build_unpack(g->mu, wide, strength, tmp);
+      }
+      else
+         unpacked = mir_build_unpack(g->mu, value, strength, MIR_NULL_VALUE);
    }
-   else
-      unpacked = mir_build_unpack(g->mu, value, strength, MIR_NULL_VALUE);
 
    mir_value_t nets =
       mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);

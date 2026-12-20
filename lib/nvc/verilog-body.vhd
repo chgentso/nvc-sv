@@ -47,9 +47,57 @@ package body verilog is
         variable elem_st0  : t_strength;
         variable elem_st1  : t_strength;
         variable elem_st   : t_strength;
+        variable best0     : t_strength := HiZ;
+        variable best1     : t_strength := HiZ;
+        variable cert0     : t_strength := HiZ;
+        variable cert1     : t_strength := HiZ;
         constant count     : natural := inputs'length;
         alias a_inputs     : t_net_array(1 to count) is inputs;
     begin
+        if conflict = 'X' then
+            -- IEEE 1800-2017 28.11-28.12: track unambiguous (0/1) and
+            -- possible (0/1/X) strengths separately so ambiguous values
+            -- such as StL (0/HiZ) and StH (HiZ/1) resolve accurately.
+            for i in 1 to count loop
+                decode_net(a_inputs(i), elem, elem_st0, elem_st1);
+                case elem is
+                    when '0' =>
+                        if elem_st0 > cert0 then cert0 := elem_st0; end if;
+                        if elem_st0 > best0 then best0 := elem_st0; end if;
+                    when '1' =>
+                        if elem_st1 > cert1 then cert1 := elem_st1; end if;
+                        if elem_st1 > best1 then best1 := elem_st1; end if;
+                    when 'X' =>
+                        if elem_st0 > best0 then best0 := elem_st0; end if;
+                        if elem_st1 > best1 then best1 := elem_st1; end if;
+                    when others => null;
+                end case;
+            end loop;
+
+            if best0 = HiZ and best1 = HiZ then
+                encode_net(result, 'Z', HiZ, HiZ);
+            elsif cert0 > best1 then
+                encode_net(result, '0', best0, HiZ);
+            elsif cert1 > best0 then
+                encode_net(result, '1', HiZ, best1);
+            elsif best1 = HiZ then
+                if cert0 > HiZ then
+                    encode_net(result, '0', best0, HiZ);
+                else
+                    encode_net(result, 'X', best0, HiZ);
+                end if;
+            elsif best0 = HiZ then
+                if cert1 > HiZ then
+                    encode_net(result, '1', HiZ, best1);
+                else
+                    encode_net(result, 'X', HiZ, best1);
+                end if;
+            else
+                encode_net(result, 'X', best0, best1);
+            end if;
+            return result;
+        end if;
+
         if inputs'length > 0 then
             decode_net(a_inputs(1), data, strength0, strength1);
             case data is

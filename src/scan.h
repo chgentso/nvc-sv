@@ -692,5 +692,10 @@ void reset_sdf_parser(void);
 #define tINCLUDEWORD   728
 #define tNVCPROTPUSH   729
 #define tNVCPROTPOP    730
+#define tNMOS          731
+#define tPMOS          732
+#define tRNMOS         733
+#define tRPMOS         734
+#define tRCMOS         735
 
 #endif  // _SCAN_H

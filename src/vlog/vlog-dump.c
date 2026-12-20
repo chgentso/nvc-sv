@@ -786,6 +786,10 @@ static void vlog_dump_gate_inst(vlog_node_t v, int indent)
    case V_GATE_PULLUP: print_syntax("#pullup "); break;
    case V_GATE_PULLDOWN: print_syntax("#pulldown "); break;
    case V_GATE_ALIAS: print_syntax("#alias "); break;
+   case V_GATE_NMOS: print_syntax("nmos "); break;
+   case V_GATE_PMOS: print_syntax("pmos "); break;
+   case V_GATE_RNMOS: print_syntax("rnmos "); break;
+   case V_GATE_RPMOS: print_syntax("rpmos "); break;
    }
 
    const int nparams = vlog_params(v);

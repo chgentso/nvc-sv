@@ -4331,3 +4331,4 @@ svsscanf_width1 verilog
 svfmonitor_mcd1 verilog
 vlog_sdf_ic_out1 shell
 vlog_str_hier1 verilog
+vlog_mos_strength1 verilog
