@@ -20517,6 +20517,16 @@ static bool vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    for (gen_stack_t *it = gs; it != NULL; it = it->up) {
       if (it->block != NULL && it->block->name == name) {
+         if (it->block->has_fork) {
+            mir_type_t t_offset = mir_offset_type(g->mu);
+            mir_value_t bargs[] = {
+               mir_const(g->mu, t_offset, vlog_label_hash(name))
+            };
+            mir_value_t bres = mir_build_fcall(
+               g->mu, ident_new("__sv_fork_disable_block"),
+               t_offset, MIR_NULL_STAMP, bargs, 1);
+            mir_build_consume(g->mu, bres);
+         }
          mir_build_jump(g->mu, it->block->exit_bb);
          return true;
       }
@@ -29281,6 +29291,18 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
                                           t_offset, MIR_NULL_STAMP,
                                           name_args, 2);
       mir_build_consume(g->mu, named);
+   }
+
+   for (gen_stack_t *it = gs; it != NULL; it = it->up) {
+      if (it->block != NULL) {
+         mir_value_t blk_args[] = {
+            group, mir_const(g->mu, t_offset, vlog_label_hash(it->block->name))
+         };
+         mir_value_t br = mir_build_fcall(g->mu, ident_new("__sv_fork_block"),
+                                          t_offset, MIR_NULL_STAMP,
+                                          blk_args, 2);
+         mir_build_consume(g->mu, br);
+      }
    }
 
    const int nstmts = vlog_stmts(v);

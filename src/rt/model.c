@@ -13472,6 +13472,9 @@ typedef struct {
    int        finished;   // Children that ran to completion
    bool       ended;      // Parent has finished with this group
    bool       detached;   // Ignored by disable fork / wait fork (clocking drives)
+   int64_t    name_label; // Hash of named fork label, or 0
+   int        nblocks;    // Enclosing named begin/fork block labels
+   int64_t   *block_labels;
    rt_proc_t *waiter;
    sv_task_t *parent;     // Task that forked the children
 } sv_group_t;
@@ -13488,8 +13491,10 @@ static A(sv_group_t *) sv_all_groups = AINIT;
 static void sv_groups_free(void)
 {
    // Forked children can still be running when the simulation ends
-   for (int i = 0; i < sv_all_groups.count; i++)
+   for (int i = 0; i < sv_all_groups.count; i++) {
+      free(sv_all_groups.items[i]->block_labels);
       free(sv_all_groups.items[i]);
+   }
 
    ACLEAR(sv_all_groups);
    ACLEAR(sv_named_groups);
@@ -13511,6 +13516,7 @@ static void sv_group_free(sv_group_t *g)
       }
    }
 
+   free(g->block_labels);
    free(g);
 }
 
@@ -16671,6 +16677,9 @@ void x_sv_fork_name(void *arg, int64_t label)
    rt_proc_t *proc = get_active_proc();
    assert(proc != NULL);
 
+   sv_group_t *g = arg;
+   g->name_label = label;
+
    const sv_named_t n = { proc->scope, label, arg };
    for (int i = 0; i < sv_named_groups.count; i++) {
       if (sv_named_groups.items[i].scope == n.scope
@@ -16738,6 +16747,43 @@ int64_t x_sv_fork_disable_name(int64_t label)
    }
 
    return self->killed;
+}
+
+void x_sv_fork_block(void *arg, int64_t label)
+{
+   sv_group_t *g = arg;
+   g->block_labels = xrealloc_array(g->block_labels, g->nblocks + 1,
+                                    sizeof(int64_t));
+   g->block_labels[g->nblocks++] = label;
+}
+
+static bool sv_group_in_block(const sv_group_t *g, int64_t label)
+{
+   if (g == NULL)
+      return false;
+   for (int i = 0; i < g->nblocks; i++) {
+      if (g->block_labels[i] == label)
+         return true;
+   }
+   return false;
+}
+
+int64_t x_sv_fork_disable_block(int64_t label)
+{
+   // Stop forked children launched by the caller inside the named block
+   rt_proc_t *proc = get_active_proc();
+   assert(proc != NULL);
+
+   rt_model_t *m = get_model();
+   sv_task_t *self = sv_task_for(proc);
+   for (sv_task_t *c = self->first_child; c != NULL; ) {
+      sv_task_t *next = c->next_sibling;
+      if (!c->done && !c->killed && sv_group_in_block(c->group, label))
+         sv_task_kill_tree(m, c);
+      c = next;
+   }
+
+   return 0;
 }
 
 void x_sv_fork_end(void *arg)
@@ -16906,9 +16952,37 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
    if (label != 0 && (joining || interrupt))
       parent->disabled = label;
 
-   for (sv_task_t *c = parent->first_child; c != NULL; c = c->next_sibling) {
+   for (sv_task_t *c = parent->first_child; c != NULL; ) {
+      sv_task_t *next = c->next_sibling;
       if (c->group == g)
          sv_task_kill_tree(m, c);
+      c = next;
+   }
+
+   // IEEE 1800-2023 9.6.2: disabling a named fork inside an automatic task
+   // disables all concurrent invocations of that fork in the same scope
+   if (label == 0 && g->name_label != 0 && proc->scope != NULL) {
+      const int64_t fname = g->name_label;
+      rt_scope_t *scope = proc->scope;
+      int nmatch = 0;
+      sv_group_t **matches LOCAL = xmalloc_array(sv_all_groups.count,
+                                                 sizeof(sv_group_t *));
+      for (int i = 0; i < sv_all_groups.count; i++) {
+         sv_group_t *og = sv_all_groups.items[i];
+         if (og != g && og->name_label == fname && og->parent != NULL
+             && og->parent->proc != NULL && og->parent->proc->scope == scope)
+            matches[nmatch++] = og;
+      }
+      for (int i = 0; i < nmatch; i++) {
+         sv_group_t *og = matches[i];
+         sv_task_t *op = og->parent;
+         for (sv_task_t *c = op->first_child; c != NULL; ) {
+            sv_task_t *next = c->next_sibling;
+            if (c->group == og && !c->done && !c->killed)
+               sv_task_kill_tree(m, c);
+            c = next;
+         }
+      }
    }
 
    if (interrupt)
