@@ -3516,8 +3516,97 @@ static int vlog_unpacked_dims(vlog_node_t v, vlog_node_t *dims)
    }
 }
 
-static void vlog_array_pattern_slots(vlog_node_t v, vlog_node_t dim,
-                                     vlog_node_t *which, vlog_node_t *def)
+static void vlog_array_pattern_slots_nd(vlog_node_t v, vlog_node_t dim,
+                                        int target_ndims,
+                                        vlog_node_t *which, vlog_node_t *def);
+
+static bool vlog_splice_array_item(vlog_node_t expr, int target_ndims,
+                                   vlog_node_t *which, unsigned *next,
+                                   unsigned nelems, const loc_t *loc)
+{
+   if (vlog_kind(expr) == V_PATTERN_EXPR && vlog_has_type(expr)) {
+      vlog_node_t pt = vlog_get_type(expr);
+      if (pt != NULL && vlog_kind(pt) == V_DATA_TYPE
+          && vlog_subkind(pt) == DT_DYNARRAY && vlog_ranges(pt) == 1
+          && target_ndims == 1) {
+         const int nsub = vlog_params(expr);
+         if (*next + (unsigned)nsub > nelems)
+            fatal_at(loc, "too many elements in assignment pattern");
+         for (int k = 0; k < nsub; k++)
+            which[(*next)++] = vlog_right(vlog_param(expr, k));
+         return true;
+      }
+   }
+
+   vlog_node_t edims[MAX_UNPACKED_DIMS];
+   const int en = vlog_unpacked_dims(expr, edims);
+   if (en == 0 || (target_ndims > 0 && en != target_ndims))
+      return false;
+
+   int64_t left, right;
+   vlog_node_t base = expr;
+   if (vlog_kind(expr) == V_PART_SELECT) {
+      if (vlog_subkind(expr) == V_RANGE_CONST) {
+         if (!vlog_get_const(vlog_left(expr), &left)
+             || !vlog_get_const(vlog_right(expr), &right))
+            return false;
+      }
+      else {
+         int64_t b, w;
+         if (!vlog_get_const(vlog_left(expr), &b)
+             || !vlog_get_const(vlog_right(expr), &w) || w <= 0)
+            return false;
+         if (vlog_subkind(expr) == V_RANGE_POS) {
+            left = b;
+            right = b + w - 1;
+         }
+         else {
+            left = b;
+            right = b - w + 1;
+         }
+      }
+      base = vlog_value(expr);
+   }
+   else if (!vlog_bounds(edims[0], &left, &right))
+      return false;
+
+   // Only splice constant array parameters/localparams here (no AST arena)
+   if (vlog_kind(base) != V_REF || !vlog_has_ref(base))
+      return false;
+   vlog_node_t decl = vlog_ref(base);
+   if ((vlog_kind(decl) != V_LOCALPARAM && vlog_kind(decl) != V_PARAM_DECL)
+       || !vlog_has_value(decl)
+       || vlog_kind(vlog_value(decl)) != V_PATTERN_EXPR)
+      return false;
+
+   vlog_node_t src_dim = vlog_range(decl, 0);
+   int64_t dl, dr;
+   if (!vlog_bounds(src_dim, &dl, &dr))
+      return false;
+   const unsigned src_nelems = vlog_size(src_dim);
+   vlog_node_t *sub LOCAL = xmalloc_array(src_nelems, sizeof(vlog_node_t));
+   vlog_node_t sdef = NULL;
+   vlog_array_pattern_slots_nd(vlog_value(decl), src_dim, en, sub, &sdef);
+
+   const int64_t step = left <= right ? 1 : -1;
+   const uint64_t count =
+      (left <= right ? (uint64_t)(right - left) : (uint64_t)(left - right)) + 1;
+   if (*next + count > nelems)
+      fatal_at(loc, "too many elements in assignment pattern");
+
+   for (uint64_t k = 0; k < count; k++) {
+      const int64_t idx = left + (int64_t)k * step;
+      const int64_t pos = dl <= dr ? idx - dl : dl - idx;
+      if (pos < 0 || pos >= (int64_t)src_nelems)
+         fatal_at(loc, "array slice index %"PRIi64" is out of range", idx);
+      which[(*next)++] = sub[pos] != NULL ? sub[pos] : sdef;
+   }
+   return true;
+}
+
+static void vlog_array_pattern_slots_nd(vlog_node_t v, vlog_node_t dim,
+                                        int target_ndims,
+                                        vlog_node_t *which, vlog_node_t *def)
 {
    // Match the items of an array assignment pattern to elements
 
@@ -3561,7 +3650,12 @@ static void vlog_array_pattern_slots(vlog_node_t v, vlog_node_t dim,
       }
       else if (vlog_subkind(item) == 1)
          *def = vlog_right(item);
-      else if (keyed || next >= nelems)
+      else if (keyed)
+         fatal_at(vlog_loc(item), "too many elements in assignment pattern");
+      else if (vlog_splice_array_item(vlog_right(item), target_ndims, which,
+                                      &next, nelems, vlog_loc(item)))
+         ;
+      else if (next >= nelems)
          fatal_at(vlog_loc(item), "too many elements in assignment pattern");
       else
          which[next++] = vlog_right(item);
@@ -3570,6 +3664,12 @@ static void vlog_array_pattern_slots(vlog_node_t v, vlog_node_t dim,
    if (!keyed && *def == NULL && next != nelems)
       fatal_at(vlog_loc(v), "assignment pattern has %u elements but the "
                "array has %u", next, nelems);
+}
+
+static void vlog_array_pattern_slots(vlog_node_t v, vlog_node_t dim,
+                                     vlog_node_t *which, vlog_node_t *def)
+{
+   vlog_array_pattern_slots_nd(v, dim, 1, which, def);
 }
 
 static unsigned vlog_unpacked_count(vlog_node_t *dims, int ndims);
@@ -4099,7 +4199,7 @@ static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
    mir_type_t t_total = mir_vec4_type(g->mu, total, false);
 
    vlog_node_t *which LOCAL = xmalloc_array(nelems, sizeof(vlog_node_t)), def;
-   vlog_array_pattern_slots(v, dims[0], which, &def);
+   vlog_array_pattern_slots_nd(v, dims[0], ndims, which, &def);
 
    mir_value_t result;
    if (total <= 64)
@@ -4189,7 +4289,7 @@ static void vlog_fill_real_pattern(vlog_gen_t *g, vlog_node_t v,
       stride *= vlog_size(dims[i]);
 
    vlog_node_t *which LOCAL = xmalloc_array(nelems, sizeof(vlog_node_t)), def;
-   vlog_array_pattern_slots(v, dims[0], which, &def);
+   vlog_array_pattern_slots_nd(v, dims[0], ndims, which, &def);
 
    mir_type_t t_offset = mir_offset_type(g->mu);
 
@@ -51481,7 +51581,7 @@ static void vlog_store_local_init(vlog_gen_t *g, vlog_node_t d, mir_value_t var)
 
       vlog_node_t *which LOCAL =
          xmalloc_array(vlog_size(dims[0]), sizeof(vlog_node_t)), def;
-      vlog_array_pattern_slots(vlog_value(d), dims[0], which, &def);
+      vlog_array_pattern_slots_nd(vlog_value(d), dims[0], ndims, which, &def);
 
       if (is_vec && ndims == 1) {
          mir_type_t t_offset = mir_offset_type(g->mu);

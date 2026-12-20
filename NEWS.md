@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: unpacked array concatenations now splice constant array parameters/localparams, slices (ascending, descending, parameter-bounded, package-scoped), and default-filled pattern arrays element by element (IEEE 1800-2017 10.10).
 - SystemVerilog: fill-literal defaults (`'0`, `'1`, etc.) on parameters typed by a dependent type parameter (such as `parameter type T = logic [W4-1:0], parameter T val = '0`) now preserve the declared vector width both inside the module and via hierarchical references.
 - SystemVerilog: `localparam type` and class-scoped typedefs passed to child type parameters now resolve cleanly through `V_REF` in `trans_type()`, `vlog_size64()`, and `vlog_type_info()`.
 - SystemVerilog: parameterized class specialization keys now evaluate dependent vector widths via `spec_type_width()` instead of using an unfolded `vlog_size()` of 0, preventing distinct specializations such as `type_base#(logic [12:0])` and `type_base#(logic [16:0])` from colliding.

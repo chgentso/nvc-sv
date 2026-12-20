@@ -652,6 +652,18 @@ static vlog_node_t fold_pattern_items(vlog_node_t v, fold_ctx_t *ctx)
       vlog_node_t right = vlog_right(item);
       if (vlog_kind(right) == V_PATTERN_EXPR)
          right = fold_pattern_items(right, ctx);
+      else if (vlog_kind(right) == V_PART_SELECT
+               && vlog_kind(vlog_value(right)) == V_REF
+               && vlog_has_ref(vlog_value(right))
+               && vlog_is_fixed_unpacked(vlog_ref(vlog_value(right)))) {
+         // Keep unpacked array slice intact for element splicing; fold bounds
+         vlog_node_t l = fold_const_expr(vlog_left(right), ctx);
+         vlog_node_t r = fold_const_expr(vlog_right(right), ctx);
+         if (l == NULL || r == NULL)
+            return NULL;
+         vlog_set_left(right, l);
+         vlog_set_right(right, r);
+      }
       else {
          vlog_node_t folded = fold_const_expr(right, ctx);
          if (folded == NULL)

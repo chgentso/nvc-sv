@@ -4326,3 +4326,4 @@ vlog_param_override_pat1 verilog
 vlog_class_spec_width1 verilog
 vlog_class_lparam_type1 verilog
 vlog_param_type_fill1 verilog
+vlog_array_concat_splice1 verilog
