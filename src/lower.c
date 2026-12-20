@@ -13957,6 +13957,8 @@ static void lower_force_scan_warn(tree_t force, tree_t port, ident_t key)
 static force_scan_t *lower_force_scan(unit_registry_t *ur,
                                       lower_unit_t *parent, tree_t unit);
 
+static void lower_force_scan_pack(unit_registry_t *ur, tree_t pack, tree_t body);
+
 static void lower_force_scan_record(unit_registry_t *ur, tree_t block,
                                     tree_t port);
 
@@ -14946,6 +14948,7 @@ static void lower_pack_body(lower_unit_t *lu, object_t *obj)
    if (gflags & TREE_GF_EXTERNAL_NAME) {
       tree_visit_only(pack, lower_external_name_cache, lu, T_EXTERNAL_NAME);
       tree_visit_only(body, lower_external_name_cache, lu, T_EXTERNAL_NAME);
+      lower_force_scan_pack(lu->registry, pack, body);
    }
 
    lower_dependencies(lu, body);
@@ -16111,6 +16114,81 @@ static void lower_force_scan_merge(hash_t *to, hash_t *from)
    }
 }
 
+static void lower_force_scan_dep_cb(tree_t dep, void *ctx)
+{
+   force_scan_t *fs = ctx;
+   tree_t body = NULL;
+
+   switch (tree_kind(dep)) {
+   case T_PACK_BODY:
+      body = dep;
+      break;
+   case T_PACK_INST:
+      dep = tree_ref(dep);
+      if (dep == NULL || tree_kind(dep) != T_PACKAGE)
+         return;
+      // Fall-through
+   case T_PACKAGE:
+      {
+         ident_t lname = ident_until(tree_ident(dep), '.');
+         if (lname == well_known(W_STD) || lname == well_known(W_IEEE)
+             || lname == well_known(W_NVC))
+            return;
+
+         if (hash_get(fs->archs, dep) != NULL)
+            return;
+         hash_put(fs->archs, dep, dep);
+
+         if (tree_global_flags(dep) & TREE_GF_EXTERNAL_NAME)
+            tree_visit_only(dep, lower_force_scan_cb, fs, T_FORCE);
+
+         tree_walk_deps(dep, lower_force_scan_dep_cb, fs);
+
+         if (package_needs_body(dep))
+            body = body_of(dep);
+      }
+      break;
+   default:
+      return;
+   }
+
+   if (body == NULL || hash_get(fs->archs, body) != NULL)
+      return;
+
+   hash_put(fs->archs, body, body);
+
+   if (tree_global_flags(body) & TREE_GF_EXTERNAL_NAME)
+      tree_visit_only(body, lower_force_scan_cb, fs, T_FORCE);
+
+   tree_walk_deps(body, lower_force_scan_dep_cb, fs);
+}
+
+static void lower_force_scan_finish(unit_registry_t *ur, force_scan_t *fs)
+{
+   if (lower_force_scan_empty(fs))
+      return;
+
+   // Ports already merged with their actual
+   for (unsigned i = 0; i < ur->collapsed.count; i += 2) {
+      tree_t block = ur->collapsed.items[i];
+      tree_t port = ur->collapsed.items[i + 1];
+      ident_t name = tree_ident(port);
+      ident_t key = ident_prefix(tree_ident(block), name, '.');
+
+      tree_t force = hash_get(fs->keys, key) ?: hash_get(fs->names, name);
+      if (force != NULL)
+         lower_force_scan_warn(force, port, key);
+   }
+
+   if (ur->all_keys == NULL) {
+      ur->all_keys = hash_new(16);
+      ur->all_names = hash_new(16);
+   }
+
+   lower_force_scan_merge(ur->all_keys, fs->keys);
+   lower_force_scan_merge(ur->all_names, fs->names);
+}
+
 static force_scan_t *lower_force_scan_root(unit_registry_t *ur, tree_t unit)
 {
    if (ur->root_scans == NULL) {
@@ -16140,6 +16218,9 @@ static force_scan_t *lower_force_scan_root(unit_registry_t *ur, tree_t unit)
           & TREE_GF_EXTERNAL_NAME)
          tree_visit_only(arch, lower_force_scan_cb, fs, T_FORCE);
 
+      tree_walk_deps(arch, lower_force_scan_dep_cb, fs);
+      tree_walk_deps(entity, lower_force_scan_dep_cb, fs);
+
       lib_t lib = lib_find(ident_until(tree_ident(arch), '.'));
       if (lib != NULL)
          lower_force_scan_stmts(arch, lib, ur->arch_cache, &work);
@@ -16147,30 +16228,40 @@ static force_scan_t *lower_force_scan_root(unit_registry_t *ur, tree_t unit)
 
    ACLEAR(work);
 
-   if (lower_force_scan_empty(fs))
-      return fs;
-
-   // Ports already merged with their actual
-   for (unsigned i = 0; i < ur->collapsed.count; i += 2) {
-      tree_t block = ur->collapsed.items[i];
-      tree_t port = ur->collapsed.items[i + 1];
-      ident_t name = tree_ident(port);
-      ident_t key = ident_prefix(tree_ident(block), name, '.');
-
-      tree_t force = hash_get(fs->keys, key) ?: hash_get(fs->names, name);
-      if (force != NULL)
-         lower_force_scan_warn(force, port, key);
-   }
-
-   if (ur->all_keys == NULL) {
-      ur->all_keys = hash_new(16);
-      ur->all_names = hash_new(16);
-   }
-
-   lower_force_scan_merge(ur->all_keys, fs->keys);
-   lower_force_scan_merge(ur->all_names, fs->names);
-
+   lower_force_scan_finish(ur, fs);
    return fs;
+}
+
+static void lower_force_scan_pack(unit_registry_t *ur, tree_t pack, tree_t body)
+{
+   if (opt_get_int(OPT_NO_COLLAPSE))
+      return;
+
+   if (ur->root_scans == NULL) {
+      ur->root_scans = hash_new(16);
+      ur->arch_cache = hash_new(64);
+   }
+
+   tree_t key_unit = body ?: pack;
+   if (hash_get(ur->root_scans, key_unit) != NULL)
+      return;
+
+   force_scan_t *fs = lower_force_scan_new(ur);
+   hash_put(ur->root_scans, key_unit, fs);
+
+   if (body != NULL) {
+      hash_put(fs->archs, body, body);
+      if (tree_global_flags(body) & TREE_GF_EXTERNAL_NAME)
+         tree_visit_only(body, lower_force_scan_cb, fs, T_FORCE);
+      tree_walk_deps(body, lower_force_scan_dep_cb, fs);
+   }
+
+   hash_put(fs->archs, pack, pack);
+   if (tree_global_flags(pack) & TREE_GF_EXTERNAL_NAME)
+      tree_visit_only(pack, lower_force_scan_cb, fs, T_FORCE);
+   tree_walk_deps(pack, lower_force_scan_dep_cb, fs);
+
+   lower_force_scan_finish(ur, fs);
 }
 
 static force_scan_t *lower_force_scan(unit_registry_t *ur,

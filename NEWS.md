@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: a `force in` through an external name inside a package subprogram now keeps the targeted input port apart from its actual signal during port collapsing, so the force no longer changes the actual signal.
 - VHDL: predefined relational operators (`=`, `/=`, `<`, `<=`, `>`, `>=`) and `minimum`/`maximum` no longer range-check operands against the constrained subtype, matching the base-type semantics of arithmetic operators and IEEE 1076.
 
 ## nvc-sv 0.29.0 - 2026-12-19
