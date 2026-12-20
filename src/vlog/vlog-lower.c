@@ -15594,7 +15594,7 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
             }
 
             mir_value_t off = lvalue.dst_offset;
-            if (packed && lvalue.size > 1) {
+            if (lvalue.size > 1) {
                mir_type_t t_offset = mir_offset_type(g->mu);
                off = mir_build_add(g->mu, t_offset, off,
                                    mir_const(g->mu, t_offset, lvalue.size - 1));
@@ -21395,7 +21395,7 @@ static mir_value_t vlog_lower_edge_test(vlog_gen_t *g, vlog_node_t event)
                 NULL);
 
    mir_value_t off = lvalue.dst_offset;
-   if (packed && lvalue.size > 1) {
+   if (lvalue.size > 1) {
       mir_type_t t_offset = mir_offset_type(g->mu);
       off = mir_build_add(g->mu, t_offset, off,
                           mir_const(g->mu, t_offset, lvalue.size - 1));
