@@ -23,6 +23,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "lib.h"
+#include "protect.h"
 #include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
@@ -1668,6 +1669,13 @@ static bool vlog_cover_walk_unit(vlog_node_t unit, cover_data_t *db,
    else {
       if (!cover_is_null(inst))
          return true;
+
+      if (loc_is_protected(vlog_loc(unit))) {
+         const protect_rights_t *r =
+            protect_get_rights(loc_rights_id(vlog_loc(unit)));
+         if (!protect_rights_allows(r, PROT_VIS_COVER, NULL))
+            return false;
+      }
 
       ident_t lib_name = ident_until(name, '.');
       ident_t short_name = ident_from(name, '.');
