@@ -686,23 +686,25 @@ static void opt_resolve_signal_bit(core_region_t *r, int32_t *net_id,
       if (!net_is_pure_comb(net))
          break;
       int32_t dv = net->driver_v;
+      uint32_t cur_b = b;
       bool advanced = false;
       for (unsigned inner = 0; inner < 16 && dv >= 0; inner++) {
          const core_vert_t *v = &(r->verts.items[dv]);
          if (v->op == CORE_OP_NET_RD && v->a >= 0) {
             const int32_t src_nid = core_net_find(r, v->a);
-            if (src_nid == nid || b >= r->nets.items[src_nid].width)
-               return;
+            if (src_nid == nid || cur_b >= r->nets.items[src_nid].width)
+               break;
             nid = src_nid;
+            b = cur_b;
             advanced = true;
             break;
          }
-         else if (v->op == CORE_OP_EXTRACT && v->a >= 0 && b < v->width) {
-            b += v->bit_lo;
+         else if (v->op == CORE_OP_EXTRACT && v->a >= 0 && cur_b < v->width) {
+            cur_b += v->bit_lo;
             dv = v->a;
          }
          else if (v->op == CORE_OP_ZEXT && v->a >= 0
-                  && b < r->verts.items[v->a].width) {
+                  && cur_b < r->verts.items[v->a].width) {
             dv = v->a;
          }
          else if (v->op == CORE_OP_CONCAT) {
@@ -712,9 +714,9 @@ static void opt_resolve_signal_bit(core_region_t *r, int32_t *net_id,
             for (int k = (int)v->nargs - 1; k >= 0; k--) {
                const int32_t elem = r->arg_pool.items[v->arg_off + (uint32_t)k];
                const uint32_t ew = r->verts.items[elem].width;
-               if (b >= pos && b < pos + ew) {
+               if (cur_b >= pos && cur_b < pos + ew) {
                   hit = elem;
-                  hit_b = b - pos;
+                  hit_b = cur_b - pos;
                   break;
                }
                pos += ew;
@@ -722,11 +724,12 @@ static void opt_resolve_signal_bit(core_region_t *r, int32_t *net_id,
             if (hit < 0)
                break;
             dv = hit;
-            b = hit_b;
+            cur_b = hit_b;
          }
          else if (v->op == CORE_OP_PART_INSERT) {
-            if (b >= v->bit_lo && b < v->bit_lo + v->ins_width && v->b >= 0) {
-               b -= v->bit_lo;
+            if (cur_b >= v->bit_lo && cur_b < v->bit_lo + v->ins_width
+                && v->b >= 0) {
+               cur_b -= v->bit_lo;
                dv = v->b;
             }
             else if (v->a >= 0) {

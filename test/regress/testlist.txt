@@ -4366,3 +4366,4 @@ vlog_disable_block_fork1 verilog
 vlog_mos_z1     verilog
 svcore_prehash_mem1 shell
 vpi_packed_net1 verilog,vpi
+svcore_rst_bit1 shell
