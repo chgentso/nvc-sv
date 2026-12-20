@@ -3851,6 +3851,7 @@ static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset)
       new_p->count = new_p->max = old_p->count;
       new_p->first_free = 0;
       new_p->index_size = new_p->index_used = 0;
+      new_p->n_vlog_proc = old_p->n_vlog_proc;
       new_p->index = NULL;
 
       for (int i = 0; i < old_p->count; i++) {
@@ -5219,10 +5220,21 @@ static inline void pending_shrink_tail(rt_pending_t *p)
       p->first_free = p->count;
 }
 
+static inline bool is_vlog_proc(const rt_wakeable_t *w)
+{
+   return w->kind == W_PROC
+      && container_of(w, const rt_proc_t, wakeable)->verilog;
+}
+
 static void pending_clear(rt_pending_t *p, unsigned slot)
 {
    rt_wakeable_t *obj = p->wake[slot];
    assert(obj != NULL);
+
+   if (is_vlog_proc(obj)) {
+      assert(p->n_vlog_proc > 0);
+      p->n_vlog_proc--;
+   }
 
    if (p->index != NULL) {
       const unsigned mask = p->index_size - 1;
@@ -5269,6 +5281,8 @@ static void sched_event(rt_model_t *m, void **pending, rt_wakeable_t *obj)
       p->count = 2;
       p->first_free = 2;
       p->index_size = p->index_used = 0;
+      p->n_vlog_proc = (unsigned)is_vlog_proc(cur)
+         + (unsigned)is_vlog_proc(obj);
       p->index = NULL;
       p->wake[0] = cur;
       p->wake[1] = obj;
@@ -5324,6 +5338,8 @@ static void sched_event(rt_model_t *m, void **pending, rt_wakeable_t *obj)
       }
 
       p->wake[slot] = obj;
+      if (is_vlog_proc(obj))
+         p->n_vlog_proc++;
 
       if (p->index != NULL) {
          if (p->index_used * 4 >= p->index_size * 3
@@ -5354,6 +5370,10 @@ static void clear_event(rt_model_t *m, void **pending, rt_wakeable_t *obj)
       if (p->index == NULL) {
          for (unsigned i = 0; i < p->count; i++) {
             if (p->wake[i] == obj) {
+               if (is_vlog_proc(obj)) {
+                  assert(p->n_vlog_proc > 0);
+                  p->n_vlog_proc--;
+               }
                if (i + 1 < p->count)
                   memmove(&p->wake[i], &p->wake[i + 1],
                           (p->count - i - 1) * sizeof(rt_wakeable_t *));
@@ -5376,6 +5396,10 @@ static void clear_event(rt_model_t *m, void **pending, rt_wakeable_t *obj)
                return;
             const unsigned slot = e - 1;
             if (p->wake[slot] == obj) {
+               if (is_vlog_proc(obj)) {
+                  assert(p->n_vlog_proc > 0);
+                  p->n_vlog_proc--;
+               }
                pending_index_erase(p, h);
                p->wake[slot] = NULL;
                if (slot < p->first_free)
@@ -6077,6 +6101,19 @@ static void wakeup_all(rt_model_t *m, void **pending)
             rt_wakeable_t *w = p->wake[i];
             if (w != NULL)
                wakeup_one(m, w);
+         }
+      }
+      else if (likely(p->n_vlog_proc == 0)) {
+         for (unsigned i = 0; i < count; i++) {
+            rt_wakeable_t *w = p->wake[i];
+            if (w == NULL)
+               continue;
+            if (unlikely(w->forked && w->zombie)) {
+               proc_unpin(w);
+               pending_clear(p, i);
+               continue;
+            }
+            wakeup_one(m, w);
          }
       }
       else

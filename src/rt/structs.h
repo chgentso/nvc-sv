@@ -141,6 +141,7 @@ typedef struct {
    unsigned       first_free;    // Every slot below this is in use
    unsigned       index_size;    // Zero until the list is long
    unsigned       index_used;    // Entries and tombstones in the index
+   unsigned       n_vlog_proc;   // Number of Verilog W_PROC entries in wake[]
    uint32_t      *index;         // Hash of wakeable to slot + 1
    rt_wakeable_t *wake[];
 } rt_pending_t;
