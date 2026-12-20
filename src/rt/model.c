@@ -348,9 +348,8 @@ typedef struct _rt_model {
    bool               psl_cover_assert;
    bool               has_verilog;
    bool               has_level_trigger;
-   bool               skip_comb;
+   uint8_t            wakeup_filter;
    bool               t0_filter_unknown;
-   bool               t0_suppress_event;
    bool               shuffle;
    bool               liveness;
    bool               sv_poll_mem_dirty;
@@ -468,6 +467,9 @@ typedef struct _rt_model {
 #define WAVEFORM_CHUNK  256
 #define PENDING_MIN     4
 #define PENDING_INDEX_MIN 16
+
+#define WF_SKIP_COMB    (1 << 0)
+#define WF_T0_SUPPRESS  (1 << 1)
 
 static void pending_build_index(rt_pending_t *p);
 static void pending_clear(rt_pending_t *p, unsigned slot);
@@ -5812,10 +5814,13 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
 
    if (likely(obj->kind == W_PROC)) {
       rt_proc_t *proc = container_of(obj, rt_proc_t, wakeable);
-      if (unlikely(m->skip_comb) && proc->comb)
-         return;
-      if (unlikely(m->t0_suppress_event) && !proc->comb && !obj->reschedule)
-         return;
+      if (unlikely(m->wakeup_filter != 0)) {
+         if ((m->wakeup_filter & WF_SKIP_COMB) && proc->comb)
+            return;
+         if ((m->wakeup_filter & WF_T0_SUPPRESS) && !proc->comb
+             && !obj->reschedule)
+            return;
+      }
 
       TRACE("%s %sprocess %s", obj->reschedule ? "reschedule" : "wakeup",
             obj->postponed ? "postponed " : "", istr(proc->name));
@@ -5926,13 +5931,13 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
          TRACE("wakeup trigger %p", t);
 
          if (!m->blocking_update) {
-            if (unlikely(m->t0_suppress_event))
+            if (unlikely(m->wakeup_filter & WF_T0_SUPPRESS))
                break;
             deferq_do(&m->triggerq, async_run_trigger, t);
             set_pending(obj);
          }
          else if (t->level_only) {
-            if (unlikely(m->t0_suppress_event)) {
+            if (unlikely(m->wakeup_filter & WF_T0_SUPPRESS)) {
                wakeup_all(m, &(t->pending));
                break;
             }
@@ -5940,7 +5945,7 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
             t->epoch = m->trigger_epoch;
             wakeup_all(m, &(t->pending));
          }
-         else if (!m->t0_suppress_event && run_trigger(m, t))
+         else if (!(m->wakeup_filter & WF_T0_SUPPRESS) && run_trigger(m, t))
             wakeup_all(m, &(t->pending));
       }
       break;
@@ -6083,7 +6088,7 @@ static inline void set_event_flag(rt_model_t *m, rt_signal_t *s);
 
 static void notify_event(rt_model_t *m, rt_nexus_t *n)
 {
-   if (likely(!m->t0_suppress_event)) {
+   if (likely(!(m->wakeup_filter & WF_T0_SUPPRESS))) {
       n->last_event = m->now;
       n->event_delta = m->iteration;
       if (unlikely(m->has_level_trigger)
@@ -8141,10 +8146,10 @@ static void deposit_notify(rt_model_t *m, rt_nexus_t *n);
 static inline void deposit_packed_notify(rt_model_t *m, rt_signal_t *s)
 {
    if (unlikely(m->t0_filter_unknown) && !packed_t0_known(s)) {
-      const bool prev = m->t0_suppress_event;
-      m->t0_suppress_event = true;
+      const uint8_t prev = m->wakeup_filter;
+      m->wakeup_filter |= WF_T0_SUPPRESS;
       deposit_notify(m, &(s->nexus));
-      m->t0_suppress_event = prev;
+      m->wakeup_filter = prev;
    }
    else
       deposit_notify(m, &(s->nexus));
@@ -9046,7 +9051,7 @@ static void deposit_notify(rt_model_t *m, rt_nexus_t *n)
    // A cached result of a trigger may predate the event
    m->trigger_epoch++;
 
-   if (likely(!m->t0_suppress_event)) {
+   if (likely(!(m->wakeup_filter & WF_T0_SUPPRESS))) {
       n->last_event = m->now;
       n->event_delta = m->iteration;
       if (unlikely(m->has_level_trigger)
@@ -9105,9 +9110,9 @@ static void flush_deferred(rt_model_t *m)
          // assigned and restored still resume an explicit event control or
          // wait (IEEE 1800-2017 9.4.2) but not the always_comb and
          // always_latch processes which see only the final value
-         m->skip_comb = true;
+         m->wakeup_filter |= WF_SKIP_COMB;
          deposit_notify(m, nx);
-         m->skip_comb = false;
+         m->wakeup_filter &= ~WF_SKIP_COMB;
       }
       if (m->deferred[i].init != m->deferred[i].buf)
          free(m->deferred[i].init);
@@ -9179,9 +9184,9 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
 
          const bool suppress = unlikely(m->t0_filter_unknown)
             && !bytes_t0_known(target->signal, eff, valuesz);
-         const bool prev_sup = m->t0_suppress_event;
+         const uint8_t prev_wf = m->wakeup_filter;
          if (suppress)
-            m->t0_suppress_event = true;
+            m->wakeup_filter |= WF_T0_SUPPRESS;
 
          if (!defer)
             deposit_notify(m, target);
@@ -9189,7 +9194,7 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
          if (hub != NULL)
             propagate_inout_effective_now(m, hub);
 
-         m->t0_suppress_event = prev_sup;
+         m->wakeup_filter = prev_wf;
       }
 
       if (target->flags & NET_F_PENDING) {
