@@ -4323,3 +4323,4 @@ vlog_default_disable1 verilog
 vlog_pattern_dtype1 verilog
 vlog_port_array_init1 verilog
 vlog_param_override_pat1 verilog
+vlog_class_spec_width1 verilog

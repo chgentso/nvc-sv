@@ -22758,8 +22758,15 @@ static void spec_key_for(text_buf_t *tb, vlog_node_t type)
          }
          break;
       default:
-         tb_printf(tb, "t%d_%u_%d", vlog_subkind(t), vlog_size(t),
-                   !!(vlog_flags(t) & VLOG_F_SIGNED));
+         {
+            int width;
+            bool is_signed;
+            if (!spec_type_width(t, NULL, 0, &width, &is_signed)) {
+               width = vlog_size(t);
+               is_signed = !!(vlog_flags(t) & VLOG_F_SIGNED);
+            }
+            tb_printf(tb, "t%d_%d_%d", vlog_subkind(t), width, is_signed);
+         }
          break;
       }
       break;
