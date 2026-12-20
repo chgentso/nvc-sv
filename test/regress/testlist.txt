@@ -4328,3 +4328,4 @@ vlog_class_lparam_type1 verilog
 vlog_param_type_fill1 verilog
 vlog_array_concat_splice1 verilog
 svsscanf_width1 verilog
+svfmonitor_mcd1 verilog

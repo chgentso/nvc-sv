@@ -6,6 +6,7 @@ upstream releases up to 1.23.1.
 
 ## Unreleased
 - SystemVerilog: `$sscanf`/`$fscanf` now exclude underscores from floating-point conversions (IEEE 1800-2017 Table 21-7) and honour maximum field widths and `*` assignment suppression (21.3.4.3).
+- SystemVerilog: `$fclose` of a multi-channel descriptor now stops any active `$fmonitor` whose mask includes a closed channel bit, preventing stale output when `$fopen` reuses that bit.
 - SystemVerilog: unpacked array concatenations now splice constant array parameters/localparams, slices (ascending, descending, parameter-bounded, package-scoped), and default-filled pattern arrays element by element (IEEE 1800-2017 10.10).
 - SystemVerilog: fill-literal defaults (`'0`, `'1`, etc.) on parameters typed by a dependent type parameter (such as `parameter type T = logic [W4-1:0], parameter T val = '0`) now preserve the declared vector width both inside the module and via hierarchical references.
 - SystemVerilog: `localparam type` and class-scoped typedefs passed to child type parameters now resolve cleanly through `V_REF` in `trans_type()`, `vlog_size64()`, and `vlog_type_info()`.

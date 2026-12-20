@@ -1861,10 +1861,19 @@ static monitor_t *monitor_find(int n, bool create)
 
 static void monitor_fclose(PLI_INT32 fd)
 {
-   // The descriptor may be reused by a later $fopen
+   // The descriptor may be reused by a later $fopen.  For a
+   // multi-channel descriptor (bit 31 clear), stop any $fmonitor whose
+   // mask includes any closed channel (ignoring stdout bit 0).
+   const uint32_t mcd = ((uint32_t)fd & 0x80000000u) == 0
+      ? ((uint32_t)fd & ~1u) : 0u;
    for (unsigned i = 0; i < monitors.count; i++) {
-      if (monitors.items[i].fmon && monitors.items[i].fd == fd)
-         monitors.items[i].active = false;
+      monitor_t *m = &(monitors.items[i]);
+      if (!m->fmon)
+         continue;
+      if (m->fd == fd
+          || (mcd != 0 && ((uint32_t)m->fd & 0x80000000u) == 0
+              && ((uint32_t)m->fd & mcd) != 0))
+         m->active = false;
    }
 }
 
