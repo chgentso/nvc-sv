@@ -1654,6 +1654,7 @@ bool vlog_is_signed(vlog_node_t v)
    case V_USER_FCALL:
       return vlog_has_ref(v) && vlog_is_signed(vlog_ref(v));
    case V_STD_RANDOMIZE:
+   case V_DOLLAR:
       return true;
    case V_METHOD_CALL:
       {
