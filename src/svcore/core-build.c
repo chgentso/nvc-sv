@@ -4447,6 +4447,13 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
                }
                break;
             }
+            for (unsigned i = 0; i < vlog_params(s); i++) {
+               vlog_node_t p = vlog_param(s, i);
+               if (vlog_kind(p) == V_STRENGTH && vlog_subkind(p) != ST_STRONG) {
+                  blk_disqualify(bn, "assign strength");
+                  return;
+               }
+            }
             const char *err = check_rtl_expr(idx, bn, vlog_value(s), NULL);
             if (err == NULL)
                err = check_rtl_expr(idx, bn, vlog_target(s), NULL);

@@ -4188,6 +4188,7 @@ static bool pull_gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s)
 
    const int idx = find_sig_idx(ctx, decl);
    return idx >= 0 && ctx->sigs[idx].eligible && !ctx->sigs[idx].is_input_port
+      && !ctx->sigs[idx].is_output_port && !ctx->sigs[idx].is_inout
       && ctx->sigs[idx].nelems == 1;
 }
 
@@ -6964,7 +6965,8 @@ static void check_tri_pull_procs(analyze_ctx_t *ctx)
       const uint32_t si = pm->writes.items[0];
       sig_meta_t *sm = &(ctx->sigs[si]);
 
-      if (sm->ext_written || sm->is_input_port || sm->driver_count > 1) {
+      if (sm->ext_written || sm->is_input_port || sm->is_output_port
+          || sm->is_inout || sm->driver_count > 1) {
          pm->eligible = false;
          pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
          ACLEAR(pm->reads);
