@@ -30422,7 +30422,10 @@ static void p_list_of_port_declarations(vlog_node_t mod)
    consume(tLPAREN);
 
    if (peek() != tRPAREN) {
-      v_port_kind_t kind = V_PORT_INOUT;   // Default for first ANSI port (23.2.2.3)
+      // Checker formal arguments are inputs (17.2); the first ANSI port of a
+      // module, interface or program defaults to inout (23.2.2.3)
+      v_port_kind_t kind = (vlog_flags(mod) & VLOG_F_CHECKER)
+         ? V_PORT_INPUT : V_PORT_INOUT;
       vlog_net_kind_t net_kind = V_NET_WIRE;
       vlog_node_t dt = NULL;
       bool is_var = false;
