@@ -615,6 +615,11 @@ typedef struct _svsim_dslot {
    A(svsim_dnba_t) nbas;   // Delayed non-blocking assignments, in order
 } svsim_dslot_t;
 
+typedef struct {
+   uint64_t       key;
+   svsim_dslot_t *val;     // NULL marks an empty slot
+} svsim_dslot_ent_t;
+
 // Deduplicated immutable shape view for hosted stages (D3)
 typedef struct {
    const rt_path_shape_hdr_t  *shdr;
@@ -1018,8 +1023,10 @@ struct _rt_svsim_mgr {
    svsim_dslot_t  **dly_pool;      // Recycled empty time slots
    uint32_t         dly_pool_cnt;
    uint32_t         dly_pool_cap;
-   svsim_dslot_t   *dly_last_slot; // Cached slot for the most recent timestamp
-   ihash_t         *dly_slot_map;  // Optional map when heap_cnt > 16
+   svsim_dslot_t     *dly_last_slot; // Cached slot for the most recent timestamp
+   svsim_dslot_ent_t *dly_slot_map;  // Open-addressed map when heap_cnt > 16
+   uint32_t           dly_slot_cap;  // Power of two (or 0)
+   uint32_t           dly_slot_cnt;  // Live entries in dly_slot_map
    uint64_t         dly_armed_when;// Earliest time armed with kernel timeout
    bool             dly_armed;     // True if a kernel timeout is armed
    uint64_t         n_dly_sched;   // Updates scheduled
@@ -3627,6 +3634,104 @@ static inline uint8_t svsim_delay_cur(rt_svsim_mgr_t *mgr, uint32_t q)
    return dv->sig != NULL ? (dv->sig->shared.data[dv->sig_off] & 3u) : 0u;
 }
 
+static inline svsim_dslot_t *svsim_dmap_get(const rt_svsim_mgr_t *mgr,
+                                            uint64_t key)
+{
+   const svsim_dslot_ent_t *tab = mgr->dly_slot_map;
+   const uint32_t mask = mgr->dly_slot_cap - 1;
+   uint32_t i = (uint32_t)mix_bits_64(key) & mask;
+   for (;;) {
+      svsim_dslot_t *v = tab[i].val;
+      if (v == NULL)
+         return NULL;
+      if (tab[i].key == key)
+         return v;
+      i = (i + 1) & mask;
+   }
+}
+
+static void svsim_dmap_insert_raw(svsim_dslot_ent_t *tab, uint32_t mask,
+                                  uint64_t key, svsim_dslot_t *val)
+{
+   uint32_t i = (uint32_t)mix_bits_64(key) & mask;
+   while (tab[i].val != NULL)
+      i = (i + 1) & mask;
+   tab[i].key = key;
+   tab[i].val = val;
+}
+
+static void svsim_dmap_resize(rt_svsim_mgr_t *mgr, uint32_t new_cap)
+{
+   svsim_dslot_ent_t *old = mgr->dly_slot_map;
+   const uint32_t old_cap = mgr->dly_slot_cap;
+   svsim_dslot_ent_t *tab = xcalloc_array(new_cap, sizeof(svsim_dslot_ent_t));
+   const uint32_t mask = new_cap - 1;
+   if (old != NULL) {
+      for (uint32_t i = 0; i < old_cap; i++) {
+         if (old[i].val != NULL)
+            svsim_dmap_insert_raw(tab, mask, old[i].key, old[i].val);
+      }
+      free(old);
+   }
+   mgr->dly_slot_map = tab;
+   mgr->dly_slot_cap = new_cap;
+}
+
+static inline void svsim_dmap_put(rt_svsim_mgr_t *mgr, uint64_t key,
+                                  svsim_dslot_t *val)
+{
+   if (unlikely((mgr->dly_slot_cnt + 1) * 2 > mgr->dly_slot_cap))
+      svsim_dmap_resize(mgr, MAX(mgr->dly_slot_cap * 2, 64u));
+   svsim_dslot_ent_t *tab = mgr->dly_slot_map;
+   const uint32_t mask = mgr->dly_slot_cap - 1;
+   uint32_t i = (uint32_t)mix_bits_64(key) & mask;
+   for (;;) {
+      if (tab[i].val == NULL) {
+         tab[i].key = key;
+         tab[i].val = val;
+         mgr->dly_slot_cnt++;
+         return;
+      }
+      if (tab[i].key == key) {
+         tab[i].val = val;
+         return;
+      }
+      i = (i + 1) & mask;
+   }
+}
+
+static inline void svsim_dmap_del(rt_svsim_mgr_t *mgr, uint64_t key)
+{
+   svsim_dslot_ent_t *tab = mgr->dly_slot_map;
+   const uint32_t mask = mgr->dly_slot_cap - 1;
+   uint32_t i = (uint32_t)mix_bits_64(key) & mask;
+   for (;;) {
+      svsim_dslot_t *v = tab[i].val;
+      if (v == NULL)
+         return;
+      if (tab[i].key == key)
+         break;
+      i = (i + 1) & mask;
+   }
+   mgr->dly_slot_cnt--;
+   uint32_t j = i;
+   for (;;) {
+      j = (j + 1) & mask;
+      if (tab[j].val == NULL) {
+         tab[i].val = NULL;
+         break;
+      }
+      const uint32_t k = (uint32_t)mix_bits_64(tab[j].key) & mask;
+      if ((i <= j) ? (k <= i || k > j) : (k <= i && k > j)) {
+         tab[i] = tab[j];
+         i = j;
+      }
+   }
+   if (unlikely(mgr->dly_slot_cap > 1024
+                && mgr->dly_slot_cnt * 8 < mgr->dly_slot_cap))
+      svsim_dmap_resize(mgr, mgr->dly_slot_cap >> 2);
+}
+
 static void svsim_dheap_push(rt_svsim_mgr_t *mgr, svsim_dslot_t *ds)
 {
    if (mgr->dly_heap_cnt == mgr->dly_heap_cap) {
@@ -3645,11 +3750,11 @@ static void svsim_dheap_push(rt_svsim_mgr_t *mgr, svsim_dslot_t *ds)
    mgr->dly_heap[i] = ds;
 
    if (mgr->dly_slot_map != NULL)
-      ihash_put(mgr->dly_slot_map, ds->when, ds);
+      svsim_dmap_put(mgr, ds->when, ds);
    else if (mgr->dly_heap_cnt > 16) {
-      mgr->dly_slot_map = ihash_new(64);
+      svsim_dmap_resize(mgr, 64u);
       for (uint32_t k = 0; k < mgr->dly_heap_cnt; k++)
-         ihash_put(mgr->dly_slot_map, mgr->dly_heap[k]->when, mgr->dly_heap[k]);
+         svsim_dmap_put(mgr, mgr->dly_heap[k]->when, mgr->dly_heap[k]);
    }
 }
 
@@ -3658,7 +3763,7 @@ static svsim_dslot_t *svsim_dheap_pop(rt_svsim_mgr_t *mgr)
    assert(mgr->dly_heap_cnt > 0);
    svsim_dslot_t *top = mgr->dly_heap[0];
    if (mgr->dly_slot_map != NULL)
-      ihash_put(mgr->dly_slot_map, top->when, NULL);
+      svsim_dmap_del(mgr, top->when);
 
    const uint32_t n = --mgr->dly_heap_cnt;
    if (n > 0) {
@@ -3782,7 +3887,7 @@ static svsim_dslot_t *svsim_dslot_get(rt_svsim_mgr_t *mgr, uint64_t when)
       return ds;
 
    if (mgr->dly_slot_map != NULL)
-      ds = ihash_get(mgr->dly_slot_map, when);
+      ds = svsim_dmap_get(mgr, when);
    else {
       ds = NULL;
       for (uint32_t i = 0; i < mgr->dly_heap_cnt; i++) {
@@ -4195,8 +4300,10 @@ static void svsim_delay_free(rt_svsim_mgr_t *mgr)
 
    ACLEAR(mgr->dnba_due);
    if (mgr->dly_slot_map != NULL) {
-      ihash_free(mgr->dly_slot_map);
+      free(mgr->dly_slot_map);
       mgr->dly_slot_map = NULL;
+      mgr->dly_slot_cap = 0;
+      mgr->dly_slot_cnt = 0;
    }
 }
 
