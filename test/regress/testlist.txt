@@ -4296,3 +4296,4 @@ vlog_cover_pkgcls shell
 vlog_writemem_assoc1 verilog
 vlog_clocking_inout0 verilog
 vlog_const_fatal1 shell
+predefrel1      normal,2008

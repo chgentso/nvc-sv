@@ -1498,7 +1498,7 @@ static vcode_reg_t lower_signal_array_aggregate(lower_unit_t *lu, tree_t expr)
       return a0_reg;
 }
 
-static bool is_arith_operator(tree_t decl)
+static bool is_base_type_operator(tree_t decl)
 {
    if (!(tree_flags(decl) & TREE_F_PREDEFINED))
       return false;
@@ -1509,6 +1509,9 @@ static bool is_arith_operator(tree_t decl)
    case S_DIV: case S_DIV_PR: case S_DIV_PP: case S_DIV_PI: case S_DIV_RI:
    case S_ADD: case S_SUB: case S_IDENTITY: case S_NEGATE: case S_ABS:
    case S_MOD: case S_REM: case S_EXP:
+   case S_SCALAR_EQ: case S_SCALAR_NEQ: case S_SCALAR_LT: case S_SCALAR_LE:
+   case S_SCALAR_GT: case S_SCALAR_GE:
+   case S_MINIMUM: case S_MAXIMUM:
       return true;
    default:
       return false;
@@ -1673,7 +1676,7 @@ static vcode_reg_t lower_subprogram_arg(lower_unit_t *lu, tree_t fcall,
       return reg;
    else if (mode == PORT_OUT || !type_is_scalar(port_type))
       return reg;
-   else if (is_arith_operator(decl))
+   else if (is_base_type_operator(decl))
       return reg;   // Predefined operators work on the base type
    else if (mode == PORT_INOUT) {
       vcode_reg_t scalar_reg = emit_load_indirect(reg);
