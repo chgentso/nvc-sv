@@ -14318,7 +14318,8 @@ static mir_value_t vlog_queue_concat(vlog_gen_t *g, vlog_node_t v,
 
    int elem_depth = 0;
    for (mir_type_t et = t_elem;
-        mir_get_class(g->mu, et) == MIR_TYPE_UARRAY;
+        mir_get_class(g->mu, et) == MIR_TYPE_UARRAY
+        && mir_get_class(g->mu, mir_get_elem(g->mu, et)) != MIR_TYPE_INT;
         et = mir_get_elem(g->mu, et))
       elem_depth++;
 

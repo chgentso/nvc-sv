@@ -23,6 +23,14 @@ module vlog_queue_nested_concat1;
     if (qq.size() != 1 || qq[0].size() != 2 || qq[0][0] != 10 || qq[0][1] != 20)
       $fatal(1, "int q-of-q");
 
+    begin
+      string sq2[$];
+      sq2 = {"a", "b"};
+      sq2 = {sq2, sq2};
+      if (sq2.size() != 4 || sq2[2] != "a" || sq2[3] != "b")
+        $fatal(1, "string q concat");
+    end
+
     $display("PASS");
   end
 endmodule
