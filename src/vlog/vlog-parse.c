@@ -30422,21 +30422,15 @@ static void p_list_of_port_declarations(vlog_node_t mod)
    consume(tLPAREN);
 
    if (peek() != tRPAREN) {
-      v_port_kind_t kind = V_PORT_INPUT;
+      v_port_kind_t kind = V_PORT_INOUT;   // Default for first ANSI port (23.2.2.3)
       vlog_net_kind_t net_kind = V_NET_WIRE;
       vlog_node_t dt = NULL;
       bool is_var = false;
       ident_t iface = NULL;
-      bool first_port = true;
       pending_attrs.count = 0;
       do {
          const int first = vlog_decls(mod);
          optional_attributes();
-         if (first_port && scan(tSUPPLY0, tSUPPLY1, tTRI, tTRIAND, tTRIOR,
-                                tTRIREG, tTRI0, tTRI1, tUWIRE, tWIRE, tWAND,
-                                tWOR))
-            kind = V_PORT_INOUT;   // Direction omitted on the first port
-         first_port = false;
          p_ansi_port_declaration(mod, &kind, &net_kind, &dt, &is_var, &iface);
 
          if (pending_attrs.count > 0) {

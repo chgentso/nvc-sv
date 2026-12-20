@@ -91,8 +91,6 @@ with a small example.
   extra time-zero event and a different `$display` of the net); differential fuzz S1T under `--2state=all`, seed
   332, present since at least 2026-12-09.
 - Limits found by the front-end crash fuzzer of 2026-12-16, not fixed yet:
-  - The first port of an ANSI port list without a direction is an input, not an inout as IEEE 1800-2017
-    23.2.2.3 says.
   - A top-level module with interface ports is an error (IEEE 1800-2017 23.3.3.4); there is no option to
     create its interfaces implicitly.
 
