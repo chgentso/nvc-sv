@@ -1070,55 +1070,150 @@ static bool vcond_text(vlog_node_t e, text_buf_t *tb)
          const unsigned k = vlog_subkind(e);
          if (k >= ARRAY_LEN(bin) || bin[k] == NULL)
             return false;
+         tb_cat(tb, "( ");
          if (!vcond_text(vlog_left(e), tb))
             return false;
          tb_cat(tb, " ");
          tb_cat(tb, bin[k]);
-         return vcond_text(vlog_right(e), tb);
+         if (!vcond_text(vlog_right(e), tb))
+            return false;
+         tb_cat(tb, " )");
+         return true;
       }
    default:
       return false;
    }
 }
 
+typedef struct {
+   char **tok;
+   int    n;
+   int    pos;
+} cond_cur_t;
+
+static bool is_scalar_ident(const char *t)
+{
+   return t[0] != '\0' && t[0] != '(' && t[0] != ')'
+      && !isdigit((unsigned char)t[0]) && t[0] != '!' && t[0] != '~'
+      && strcmp(t, "&&") != 0 && strcmp(t, "||") != 0
+      && strcmp(t, "==") != 0 && strcmp(t, "!=") != 0
+      && strcmp(t, "===") != 0 && strcmp(t, "!==") != 0;
+}
+
+static bool is_unary_op(const char *t)
+{
+   return strcmp(t, "!") == 0 || strcmp(t, "-") == 0 || strcmp(t, "+") == 0
+      || strcmp(t, "&") == 0 || strcmp(t, "|") == 0 || strcmp(t, "^") == 0
+      || strcmp(t, "~&") == 0 || strcmp(t, "~|") == 0 || strcmp(t, "^~") == 0;
+}
+
+static bool is_cmp_or_bit_op(const char *t)
+{
+   return strcmp(t, "==") == 0 || strcmp(t, "!=") == 0
+      || strcmp(t, "===") == 0 || strcmp(t, "!==") == 0
+      || strcmp(t, "<") == 0 || strcmp(t, ">") == 0
+      || strcmp(t, "<=") == 0 || strcmp(t, ">=") == 0
+      || strcmp(t, "&") == 0 || strcmp(t, "|") == 0
+      || strcmp(t, "^") == 0 || strcmp(t, "^~") == 0
+      || strcmp(t, "+") == 0 || strcmp(t, "-") == 0
+      || strcmp(t, "*") == 0 || strcmp(t, "/") == 0
+      || strcmp(t, "%") == 0 || strcmp(t, "<<") == 0
+      || strcmp(t, ">>") == 0;
+}
+
+static char *parse_cond_or(cond_cur_t *c);
+
+static char *parse_cond_unary(cond_cur_t *c)
+{
+   if (c->pos >= c->n)
+      return xstrdup("");
+
+   const char *t = c->tok[c->pos];
+   if (strcmp(t, "(") == 0) {
+      c->pos++;
+      char *inner = parse_cond_or(c);
+      if (c->pos < c->n && strcmp(c->tok[c->pos], ")") == 0)
+         c->pos++;
+      return inner;
+   }
+   else if (is_unary_op(t) && c->pos + 1 < c->n) {
+      c->pos++;
+      char *rhs LOCAL = parse_cond_unary(c);
+      return xasprintf("%s %s", t, rhs);
+   }
+   else {
+      c->pos++;
+      return xstrdup(t);
+   }
+}
+
+static char *parse_cond_cmp(cond_cur_t *c)
+{
+   char *lhs = parse_cond_unary(c);
+   while (c->pos < c->n && is_cmp_or_bit_op(c->tok[c->pos])) {
+      const char *op = c->tok[c->pos++];
+      char *rhs = parse_cond_unary(c);
+      const bool eq_op = strcmp(op, "==") == 0 || strcmp(op, "===") == 0;
+      const bool ne_op = strcmp(op, "!=") == 0 || strcmp(op, "!==") == 0;
+      const bool zero = strcmp(rhs, "0") == 0;
+      const bool one = strcmp(rhs, "1") == 0;
+      if ((eq_op || ne_op) && (zero || one) && is_scalar_ident(lhs)) {
+         char *next = (eq_op != one) ? xasprintf("! %s", lhs) : xstrdup(lhs);
+         free(lhs);
+         free(rhs);
+         lhs = next;
+      }
+      else {
+         char *next = xasprintf("( %s %s %s )", lhs, op, rhs);
+         free(lhs);
+         free(rhs);
+         lhs = next;
+      }
+   }
+   return lhs;
+}
+
+static char *parse_cond_and(cond_cur_t *c)
+{
+   char *lhs = parse_cond_cmp(c);
+   while (c->pos < c->n && strcmp(c->tok[c->pos], "&&") == 0) {
+      c->pos++;
+      char *rhs = parse_cond_cmp(c);
+      char *next = xasprintf("( %s && %s )", lhs, rhs);
+      free(lhs);
+      free(rhs);
+      lhs = next;
+   }
+   return lhs;
+}
+
+static char *parse_cond_or(cond_cur_t *c)
+{
+   char *lhs = parse_cond_and(c);
+   while (c->pos < c->n && strcmp(c->tok[c->pos], "||") == 0) {
+      c->pos++;
+      char *rhs = parse_cond_and(c);
+      char *next = xasprintf("( %s || %s )", lhs, rhs);
+      free(lhs);
+      free(rhs);
+      lhs = next;
+   }
+   return lhs;
+}
+
 static char *cond_normalise(const char *text)
 {
-   // A scalar compared with 0 or 1 is the scalar or its inversion
+   // Canonicalise scalar comparisons and preserve explicit binary grouping
    char *copy LOCAL = xstrdup(text);
-   char *tok[64];
+   char *tok[128];
    int n = 0;
    char *save = NULL;
-   for (char *p = strtok_r(copy, " ", &save); p != NULL && n < 64;
+   for (char *p = strtok_r(copy, " ", &save); p != NULL && n < 128;
         p = strtok_r(NULL, " ", &save))
       tok[n++] = p;
 
-   text_buf_t *tb = tb_new();
-   for (int i = 0; i < n; i++) {
-      const bool name = isalpha((unsigned char)tok[i][0]) || tok[i][0] == '_'
-         || tok[i][0] == '$';
-      if (name && i + 2 < n + 0 && i + 2 <= n - 1
-          && (!strcmp(tok[i + 1], "==") || !strcmp(tok[i + 1], "===")
-              || !strcmp(tok[i + 1], "!=") || !strcmp(tok[i + 1], "!=="))
-          && (!strcmp(tok[i + 2], "0") || !strcmp(tok[i + 2], "1"))) {
-         const bool eq = tok[i + 1][0] == '=';
-         const bool one = tok[i + 2][0] == '1';
-         if (tb_len(tb) > 0)
-            tb_cat(tb, " ");
-         if (eq != one)
-            tb_cat(tb, "! ");
-         tb_cat(tb, tok[i]);
-         i += 2;
-      }
-      else {
-         if (tb_len(tb) > 0)
-            tb_cat(tb, " ");
-         tb_cat(tb, tok[i]);
-      }
-   }
-
-   char *result = xstrdup(tb_get(tb));
-   tb_free(tb);
-   return result;
+   cond_cur_t cur = { .tok = tok, .n = n, .pos = 0 };
+   return parse_cond_or(&cur);
 }
 
 static bool cond_equal(vlog_node_t expr, ident_t sdf_text)

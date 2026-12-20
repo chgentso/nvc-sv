@@ -841,8 +841,10 @@ static void p_conditional_port_expr(void)
    sdf_unary_expr_kind_t unary_kind = S_UNARY_EXPR_NONE;
 
    if (optional(tLPAREN)) {
+      cond_add("(");
       p_conditional_port_expr();
       consume(tRPAREN);
+      cond_add(")");
    }
    // unary_operator
    else if ((unary_kind = p_unary_operator_optional()) != S_UNARY_EXPR_NONE) {
