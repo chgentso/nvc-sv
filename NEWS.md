@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: method calls on virtual interfaces whose name matches an array method (such as `sum` or `min`) now parse a single-identifier argument as a normal argument instead of an array iterator variable.
 - SystemVerilog: `$sscanf`/`$fscanf` now exclude underscores from floating-point conversions (IEEE 1800-2017 Table 21-7) and honour maximum field widths and `*` assignment suppression (21.3.4.3).
 - SystemVerilog: `$fclose` of a multi-channel descriptor now stops any active `$fmonitor` whose mask includes a closed channel bit, preventing stale output when `$fopen` reuses that bit.
 - SDF: `INTERCONNECT` records whose load is an output port of the enclosing instance (scalar or bit-selected) are now annotated and applied as output net delay stages instead of being rejected as missing input ports.

@@ -4242,7 +4242,9 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
    vlog_node_t saved_iter = iter_decl, saved_index = iter_index;
    vlog_node_t arraytype = NULL, prefix_type = NULL;
    if (is_array_method_name(id) && (type = vlog_get_type(prefix)) != NULL
-       && vlog_kind(type) != V_CLASS_DECL) {
+       && vlog_kind(type) != V_CLASS_DECL
+       && !(vlog_kind(type) == V_DATA_TYPE
+            && vlog_subkind(type) == DT_VIRTUAL)) {
       arraytype = prefix_type = type;
       if (vlog_kind(type) == V_DATA_TYPE
           && (vlog_subkind(type) == DT_DYNARRAY
