@@ -15374,8 +15374,18 @@ static vlog_node_t rs_expand_prod(rs_seq_t *seq, rs_prod_t *prod,
 
    prod->active = true;
 
-   if (prod->nrules == 1)
-      vlog_add_stmt(blk, rs_expand_rule(seq, &(prod->rules[0]), loc));
+   if (prod->nrules == 1) {
+      vlog_node_t body = rs_expand_rule(seq, &(prod->rules[0]), loc);
+      if (prod->rules[0].weight != NULL) {
+         vlog_node_t nz = vlog_new(V_BINARY);
+         vlog_set_subkind(nz, V_BINARY_GT);
+         vlog_set_left(nz, prod->rules[0].weight);
+         vlog_set_right(nz, rs_number(0, loc));
+         vlog_set_loc(nz, loc);
+         body = rs_if(nz, body, NULL, loc);
+      }
+      vlog_add_stmt(blk, body);
+   }
    else if (prod->nrules > 1) {
       // Pick a rule at random with the probability given by its weight
       vlog_node_t total = NULL;
