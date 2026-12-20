@@ -3533,6 +3533,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                      any_changed = true;
                      const uint32_t chg_off = steps[si].chg_off;
                      uint32_t cflags = 0;
+                     bool step_back = false;
                      while (cmask != 0) {
                         const uint32_t g = (uint32_t)__builtin_ctz(cmask);
                         cmask &= cmask - 1u;
@@ -3544,7 +3545,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         mwd |= chg_mw[gi];
                         desc_smask_or(todo, u64_pool, cg->succ);
                         if (unlikely(chg_back[gi]))
-                           any_back = true;
+                           step_back = true;
                      }
                      if (unlikely(cflags != 0)) {
                         if (!wdirty && (cflags & CORE_CHG_FEEDS_OUT)) {
@@ -3556,9 +3557,18 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         if (cflags & CORE_CHG_FEEDS_DARST)
                            reg->deriv_arst_step_chg = true;
                      }
+                     if (unlikely(step_back)) {
+                        // Restart immediately from word 0 so consumers of a
+                        // self-reading latch/UDP never evaluate with mixed
+                        // old/new state from an earlier word.
+                        any_back = true;
+                        break;
+                     }
                   }
                }
             }
+            if (unlikely(any_back))
+               break;
          }
       } while (unlikely(any_back));
       reg->ff_dirty_mask[0] = fd0;
@@ -3611,6 +3621,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         any_changed = true;
                         const uint32_t chg_off = steps[si].chg_off;
                         uint32_t cflags = 0;
+                        bool step_back = false;
                         while (cmask != 0) {
                            const uint32_t g = (uint32_t)__builtin_ctz(cmask);
                            cmask &= cmask - 1u;
@@ -3632,7 +3643,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                               }
                            }
                            if (unlikely(chg_back[gi]))
-                              any_back = true;
+                              step_back = true;
                         }
                         if (unlikely(cflags != 0)) {
                            if (!wdirty && (cflags & CORE_CHG_FEEDS_OUT)) {
@@ -3644,9 +3655,17 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                            if (cflags & CORE_CHG_FEEDS_DARST)
                               reg->deriv_arst_step_chg = true;
                         }
+                        if (unlikely(step_back)) {
+                           if (todo[w] == 0)
+                              todo_sum &= ~(UINT64_C(1) << w);
+                           any_back = true;
+                           break;
+                        }
                      }
                   }
                }
+               if (unlikely(any_back))
+                  break;
                todo_sum &= ~(UINT64_C(1) << w);
                if (++w >= smw)
                   break;
@@ -3669,6 +3688,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         any_changed = true;
                         const uint32_t chg_off = steps[si].chg_off;
                         uint32_t cflags = 0;
+                        bool step_back = false;
                         while (cmask != 0) {
                            const uint32_t g = (uint32_t)__builtin_ctz(cmask);
                            cmask &= cmask - 1u;
@@ -3679,7 +3699,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                            mwd |= chg_mw[gi];
                            desc_smask_or(todo, u64_pool, cg->succ);
                            if (unlikely(chg_back[gi]))
-                              any_back = true;
+                              step_back = true;
                         }
                         if (unlikely(cflags != 0)) {
                            if (!wdirty && (cflags & CORE_CHG_FEEDS_OUT)) {
@@ -3691,9 +3711,15 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                            if (cflags & CORE_CHG_FEEDS_DARST)
                               reg->deriv_arst_step_chg = true;
                         }
+                        if (unlikely(step_back)) {
+                           any_back = true;
+                           break;
+                        }
                      }
                   }
                }
+               if (unlikely(any_back))
+                  break;
             }
          } while (unlikely(any_back));
       }
@@ -3722,6 +3748,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                   const core_desc_step_t *st = &(d->steps[si]);
                   const core_desc_chg_grp_t *grps = d->chg_grps + st->chg_off;
                   uint32_t cflags = 0;
+                  bool step_back = false;
                   while (cmask != 0) {
                      const uint32_t g = (uint32_t)__builtin_ctz(cmask);
                      cmask &= cmask - 1u;
@@ -3740,7 +3767,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                               if (unlikely(wk < w
                                            || (wk == w
                                                && (add & ((UINT64_C(1) << bit) - 1u)) != 0)))
-                                 any_backward = true;
+                                 step_back = true;
                            }
                         }
                      }
@@ -3753,9 +3780,15 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                      reg->deriv_clk_step_chg = true;
                   if (cflags & CORE_CHG_FEEDS_DARST)
                      reg->deriv_arst_step_chg = true;
+                  if (unlikely(step_back)) {
+                     any_backward = true;
+                     break;
+                  }
                }
             }
          }
+         if (unlikely(any_backward))
+            break;
       }
    } while (unlikely(any_backward));
 

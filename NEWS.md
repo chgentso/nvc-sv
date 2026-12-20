@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: restart `svcore` step gating immediately from word 0 when a step sets a backward edge (`chg_back` / `step_back`), preventing self-reading sequential UDPs and latches whose consumers span multiple step-mask words from evaluating with mixed old/new state (`core_udp_stepback`).
 - SystemVerilog: preserve the existing struct/union type of assignment-pattern parameter overrides (including references to packed struct parameters and explicitly typed struct pattern literals) when bound to a parameter of a different type kind such as `logic [Width-1:0]`, preventing elaboration from failing with `missing variable for V_VAR_DECL` (`vlog_param_struct_pat1`).
 - Coverage: skip creating root cover instances and scopes for IEEE 1735 protected SystemVerilog packages/classes unless coverage visibility is granted, preventing empty protected `<scope>` entries from leaking into exported XML (`vlog_cover_expr`).
 - SystemVerilog: keep `tri0`/`tri1` output ports in the kernel in `svsim` so drive strength forwarded through `vlog_lower_net_port_copy()` is preserved, and disqualify continuous assignments with non-strong drive strengths in `svcore` so `%v` retains strengths such as `weak0`/`weak1` (`vlog_tri_resolve1`, `vlog_str_hier1`).
