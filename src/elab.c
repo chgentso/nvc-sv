@@ -4012,6 +4012,68 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
    else if (vlog_subkind(port) != V_PORT_OUTPUT)
       return;
 
+   // Check for SDF INTERCONNECT records targeting this output port from
+   // inside the instance (attached as a net delay stage when no specify
+   // paths drive the port).
+   A(vlog_sdfval_rec_t) out_net_recs = AINIT;
+   bool out_net_nz = false;
+   if (sdf_inst != NULL) {
+      int64_t eff[SDF_NVALS] = { 0 };
+      const char *here = istr(ctx->dotted);
+      const size_t hlen = strlen(here);
+      for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
+         const sdf_rec_t *rec = &(sdf_inst->recs[r]);
+         if (rec->kind != SDF_R_NET || rec->target != port_idx
+             || rec->src_inst == NULL)
+            continue;
+
+         const char *src = istr(rec->src_inst);
+         if (strncmp(src, here, hlen) != 0
+             || (src[hlen] != '.' && src[hlen] != '\0'))
+            continue;
+
+         sdf_annot_applied(ctx->sdf, sdf_inst, r);
+         if (rec->present == 0)
+            continue;
+
+         vlog_sdfval_rec_t vr = {
+            .kind    = VLOG_SDFVAL_NET,
+            .flags   = (uint8_t)(rec->flags & SDF_RF_INCREMENT
+                                 ? VLOG_SDFVAL_F_INCREMENT : 0),
+            .present = rec->present,
+            .target  = -1,
+            .dst_bit = rec->dst_bit,
+            .src_bit = -1,
+         };
+         for (unsigned t = 0; t < rec->nvals && t < VLOG_SDFVAL_MAX_VALS; t++) {
+            if (!(rec->present & (1u << t)))
+               continue;
+            const int64_t v = sdf_inst->vals[rec->vals + t];
+            vr.vals[t] = v;
+            if (rec->dst_bit < 0) {
+               if (rec->flags & SDF_RF_INCREMENT) {
+                  eff[t] += v;
+                  if (eff[t] < 0) eff[t] = 0;
+               }
+               else
+                  eff[t] = v < 0 ? 0 : v;
+            }
+            else if (v > 0)
+               out_net_nz = true;
+         }
+         APUSH(out_net_recs, vr);
+      }
+
+      if (!out_net_nz) {
+         for (unsigned t = 0; t < SDF_NVALS; t++) {
+            if (eff[t] > 0) {
+               out_net_nz = true;
+               break;
+            }
+         }
+      }
+   }
+
    // Check whether any path to this port has a non-zero effective delay
    // (accounting for per-instance SDF IOPATH/DEVICE overrides).
    bool nonzero = false;
@@ -4073,8 +4135,17 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
       }
    }
 
-   if (!nonzero)
+   if (!nonzero) {
+      if (out_net_recs.count > 0 && out_net_nz) {
+         vlog_node_t blob =
+            vlog_sdfval_encode_node(out_net_recs.items, out_net_recs.count);
+         vlog_set_loc(blob, vlog_loc(map));
+         vlog_add_param(map, blob);
+      }
+      ACLEAR(out_net_recs);
       return;
+   }
+   ACLEAR(out_net_recs);
 
    int *vpath_to_local LOCAL = (sdf_inst != NULL && total_vpaths > 0)
       ? xmalloc_array(total_vpaths, sizeof(int)) : NULL;

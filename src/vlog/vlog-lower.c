@@ -57644,6 +57644,11 @@ static bool vlog_const_link_bits(vlog_node_t v, unsigned *width_out,
    }
 }
 
+static bool vlog_port_map_only_net_delay(vlog_node_t map)
+{
+   return vlog_params(map) == 1 && vlog_kind(vlog_param(map, 0)) == V_STRING;
+}
+
 static bool vlog_port_map_has_paths(vlog_node_t v, vlog_node_t port,
                                     int vhdl_nports)
 {
@@ -60041,16 +60046,17 @@ static void vlog_lower_net_stage(vlog_gen_t *g, const path_port_t *pp,
    vlog_node_t map = pp->map;
    vlog_node_t port = pp->port;
    assert(vlog_kind(port) == V_PORT_DECL);
-   assert(vlog_subkind(port) == V_PORT_INPUT);
+   const bool is_output = vlog_subkind(port) == V_PORT_OUTPUT;
+   assert(vlog_subkind(port) == V_PORT_INPUT || is_output);
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(vlog_ref(port)));
    if (mir_get_class(mu, ti->type) == MIR_TYPE_REAL)
-      fatal_at(vlog_loc(map), "sorry, an SDF net delay on a real input port "
-               "is not supported");
+      fatal_at(vlog_loc(map), "sorry, an SDF net delay on a real %s port "
+               "is not supported", is_output ? "output" : "input");
 
    if (vlog_is_packed_signal(mu, pp->nets))
       fatal_at(vlog_loc(map), "sorry, an SDF net delay on a packed variable "
-               "input port is not supported");
+               "%s port is not supported", is_output ? "output" : "input");
 
    const unsigned width = ti->size * vlog_size(port);
    assert(width > 0);
@@ -60179,9 +60185,12 @@ static void vlog_lower_net_stage(vlog_gen_t *g, const path_port_t *pp,
    mir_type_t t_ptr    = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
    mir_type_t t_word   = mir_int_type(mu, INT64_MIN, INT64_MAX);
 
-   // Resolve watched parent actual signal; fall back to a zero-delay staging
-   // net when the actual is an expression, concat, constant, or width mismatch.
+   // Resolve watched source signal and destination signal.
+   // For input ports, watch the parent actual and drive pp->nets.
+   // For output ports (INTERCONNECT to enclosing output), watch pp->nets
+   // and drive the parent actual.
    mir_value_t watched_sig = MIR_NULL_VALUE;
+   mir_value_t dst_sig = is_output ? MIR_NULL_VALUE : pp->nets;
    vlog_node_t actual = vlog_value(map);
    const vlog_kind_t ak = vlog_kind(actual);
    if ((ak == V_REF || ak == V_BIT_SELECT || ak == V_PART_SELECT)
@@ -60199,13 +60208,23 @@ static void vlog_lower_net_stage(vlog_gen_t *g, const path_port_t *pp,
              && lvalue.size == width
              && mir_get_const(mu, lvalue.count, &count_const)
              && count_const == (int64_t)width) {
-            watched_sig = mir_build_array_ref(mu, lvalue.obj,
-                                              lvalue.dst_offset);
+            mir_value_t sig = mir_build_array_ref(mu, lvalue.obj,
+                                                  lvalue.dst_offset);
+            if (is_output)
+               dst_sig = sig;
+            else
+               watched_sig = sig;
          }
       }
    }
 
-   if (mir_is_null(watched_sig)) {
+   if (is_output) {
+      watched_sig = pp->nets;
+      if (mir_is_null(dst_sig))
+         fatal_at(vlog_loc(map), "sorry, an SDF interconnect delay to this "
+                  "output port connection is not supported");
+   }
+   else if (mir_is_null(watched_sig)) {
       mir_type_t t_net_value = mir_int_type(mu, 0, 255);
       mir_value_t cnt  = mir_const(mu, t_offset, width);
       mir_value_t sz   = mir_const(mu, t_offset, 1);
@@ -60250,7 +60269,7 @@ static void vlog_lower_net_stage(vlog_gen_t *g, const path_port_t *pp,
                                        new_args, ARRAY_LEN(new_args));
 
    mir_value_t d_args[] = {
-      stage, mir_const(mu, t_offset, 0), pp->nets,
+      stage, mir_const(mu, t_offset, 0), dst_sig,
       mir_const(mu, t_offset, width),
    };
    mir_value_t dr = mir_build_fcall(mu, ident_new("__nvc_path_stage_add_dst"),
@@ -61382,7 +61401,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    // ports which now have signals.  One which reads nets or variables of
    // the instance is made after the instance.
    for (unsigned i = 0; i < path_ports.count; i++) {
-      if (vlog_subkind(path_ports.items[i].port) == V_PORT_INPUT) {
+      if (vlog_subkind(path_ports.items[i].port) == V_PORT_INPUT
+          || vlog_port_map_only_net_delay(path_ports.items[i].map)) {
          vlog_lower_net_stage(&g, &(path_ports.items[i]), qual, parent,
                               context);
          continue;
@@ -62978,9 +62998,10 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
                break;
             }
 
-            if (!vlog_leaf_build_port_stage(v, port, (uint16_t)i, port_width,
-                                            &sel, decl_to_port, two_state_all,
-                                            &pstage)) {
+            if (vlog_port_map_only_net_delay(v)
+                || !vlog_leaf_build_port_stage(v, port, (uint16_t)i, port_width,
+                                               &sel, decl_to_port, two_state_all,
+                                               &pstage)) {
                ok = false;
                break;
             }

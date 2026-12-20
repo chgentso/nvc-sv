@@ -1579,11 +1579,11 @@ static void resolve_tcheck(resolve_t *rc, const sdf_srec_t *sr)
 }
 
 static int input_port(resolve_t *rc, const sdf_port_t *p, bool load,
-                      const char *what)
+                      bool allow_output, const char *what)
 {
    unsigned dir = 0;
    const int idx = find_port(rc->body, last_component(p->name), &dir);
-   if (idx < 0 || (load && dir == V_PORT_OUTPUT)) {
+   if (idx < 0 || (load && !allow_output && dir == V_PORT_OUTPUT)) {
       annot_diag(rc->annot, D_NOPORT, "%s %s: no input port %s in instance %s",
                  what, istr(p->name), istr(last_component(p->name)),
                  istr(rc->hier));
@@ -1617,8 +1617,9 @@ static void resolve_rec(resolve_t *rc, const sdf_srec_t *sr, ident_t base)
       {
          const bool ic = sr->kind == S_REC_INTERCONNECT;
          const sdf_port_t *load = &(f->ports[ic ? sr->b : sr->a]);
+         const bool allow_output = ic && strchr(istr(load->name), '.') == NULL;
 
-         const int idx = input_port(rc, load, true,
+         const int idx = input_port(rc, load, true, allow_output,
                                     ic ? "INTERCONNECT to"
                                     : sr->kind == S_REC_PORT ? "PORT"
                                     : "NETDELAY");
