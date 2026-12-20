@@ -4352,7 +4352,9 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
          r->desc_blob = svcore_build_desc(r, &r->desc_size);
          r->desc_built = true;
       }
-      svcore_release_region_graph(r);
+      // Keep graph arenas alive under unit_test for test_svcore
+      if (!opt_get_int(OPT_UNIT_TEST))
+         svcore_release_region_graph(r);
    }
 
    free(ptbl.keys);

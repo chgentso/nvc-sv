@@ -978,7 +978,9 @@ static void reheat_lower_eager(tree_t top, unit_registry_t *ur,
    for (int i = 0; i < ntops; i++)
       reheat_block(tree_stmt(top, i), &ctx);
    model_set_preserve_mir(m, false);
-   svcore_reset();
+   // Keep design alive under unit_test so test_svcore can inspect it
+   if (!opt_get_int(OPT_UNIT_TEST))
+      svcore_reset();
 
    vhdl_island_lower_eager_variants(false);
    vlog_island_lower_lazy_gen(false);
