@@ -4862,7 +4862,8 @@ START_TEST(test_svcore_cutout_child_and_persist)
    ck_assert_uint_eq(d0->regions.count, 1);
    core_region_t *r0 = d0->regions.items[0];
    ck_assert(svcore_region_is_active(r0));
-   ck_assert_uint_eq(r0->cutouts.count, 4);
+   // u_delay stays inside core via statement-level cut points; 3 cutout children remain (u_sub child, u_pad0, u_pad1)
+   ck_assert_uint_eq(r0->cutouts.count, 3);
    ck_assert_uint_ge(r0->cutout_shells.count, 1);
 
    lib_put(wlib, e);
