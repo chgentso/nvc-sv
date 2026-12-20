@@ -3332,14 +3332,21 @@ static inline uint8_t *value_ptr(rt_nexus_t *n, rt_value_t *v)
 
 static inline void copy_value_small(rt_value_t *v, const void *p, size_t size)
 {
-   v->qword = 0;
-   switch (size) {
-   case 1: v->bytes[0] = *(const uint8_t *)p; break;
-   case 2: memcpy(v->bytes, p, 2); break;
-   case 4: memcpy(v->bytes, p, 4); break;
-   case 8: memcpy(v->bytes, p, 8); break;
-   default: memcpy(v->bytes, p, size); break;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+   if (likely(size == 1)) {
+      v->qword = *(const uint8_t *)p;
+      return;
    }
+   switch (size) {
+   case 2:  v->qword = unaligned_load(p, uint16_t); return;
+   case 4:  v->qword = unaligned_load(p, uint32_t); return;
+   case 8:  v->qword = unaligned_load(p, uint64_t); return;
+   default: v->qword = 0; memcpy(v->bytes, p, size); return;
+   }
+#else
+   v->qword = 0;
+   memcpy(v->bytes, p, size);
+#endif
 }
 
 static void copy_value_ptr(rt_nexus_t *n, rt_value_t *v, const void *p)
