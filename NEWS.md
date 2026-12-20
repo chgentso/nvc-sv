@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `` `line `` directives now override `` `__FILE__ `` and `` `__LINE__ `` within the current file scope (IEEE 1800-2023 22.12).
 - SystemVerilog: under `--2state=all`/`--2state-time0`, RTL islands now apply blocking deposits at time-zero delta 0 immediately (matching `--rtl-islands=off` when reset-triggered `always_ff` blocks sample kernel `always @*` outputs) and mark fused `vlog_always_time0_2state` `always @*` blocks as reset-late / `RT_ISLAND_RESET_COMB0`.
 - Verilog coverage: free per-declaration `toggle_info_t` entries inside `body_tags_t.toggle` when `vlog_cover_set_db()` resets the cached body map, fixing LeakSanitizer leaks on mixed-language coverage runs (`mixedcover3`, `mixed_assert_cov1`).
 - SystemVerilog: bit-stream casts now support multi-dimensional fixed-size unpacked arrays and unpacked-array-to-integral casts (IEEE 1800-2017 6.24.3), equivalent unpacked array casts of `real` and class handles no longer enter the bit-stream path, and array query functions (`$left`, `$right`, etc.) accept type-cast expressions.

@@ -34,6 +34,62 @@
 
 static int include_depth = 0;
 
+typedef struct {
+   bool  active;
+   int   line_delta;
+   char *file;
+} line_override_t;
+
+static line_override_t line_overrides[MAX_INCLUDE_DEPTH + 1];
+
+static void clear_line_override(int depth)
+{
+   if (depth >= 0 && depth <= MAX_INCLUDE_DEPTH) {
+      free(line_overrides[depth].file);
+      line_overrides[depth].file = NULL;
+      line_overrides[depth].active = false;
+      line_overrides[depth].line_delta = 0;
+   }
+}
+
+static void parse_line_directive(const char *args, const loc_t *loc)
+{
+   const char *p = args;
+   while (*p == ' ' || *p == '\t')
+      p++;
+   if (*p < '0' || *p > '9')
+      return;
+
+   char *end = NULL;
+   long line_no = strtol(p, &end, 10);
+   if (end == p)
+      return;
+   p = end;
+
+   while (*p == ' ' || *p == '\t')
+      p++;
+   if (*p != '"')
+      return;
+   p++;
+
+   LOCAL_TEXT_BUF fb = tb_new();
+   while (*p != '\0' && *p != '"') {
+      if (*p == '\\' && p[1] != '\0')
+         p++;
+      tb_append(fb, *p++);
+   }
+   if (*p != '"')
+      return;
+
+   if (include_depth >= 0 && include_depth <= MAX_INCLUDE_DEPTH) {
+      clear_line_override(include_depth);
+      line_overrides[include_depth].active = true;
+      line_overrides[include_depth].line_delta =
+         (int)line_no - (int)(loc->first_line + 1);
+      line_overrides[include_depth].file = xstrdup(tb_get(fb));
+   }
+}
+
 typedef struct _ifdef_stack ifdef_stack_t;
 
 #define BEGIN(s)                                         \
@@ -1130,16 +1186,24 @@ static void p_text_macro_usage(void)
    if (span.len == 9 && strncmp(span.ptr, "`__LINE__", span.len) == 0) {
       // Line of the outermost macro if this is in a macro or its arguments
       const loc_t *lloc = macro_locs.count > 0 ? &(macro_locs.items[0]) : &yylloc;
-      tb_printf(output, "%d", lloc->first_line);
+      int line = lloc->first_line;
+      if (include_depth >= 0 && include_depth <= MAX_INCLUDE_DEPTH
+          && line_overrides[include_depth].active)
+         line += line_overrides[include_depth].line_delta;
+      tb_printf(output, "%d", line);
       return;
    }
 
    if (span.len == 9 && strncmp(span.ptr, "`__FILE__", span.len) == 0) {
       const loc_t *floc = macro_locs.count > 0 ? &(macro_locs.items[0]) : &yylloc;
+      const char *fname = (include_depth >= 0
+                           && include_depth <= MAX_INCLUDE_DEPTH
+                           && line_overrides[include_depth].active)
+         ? line_overrides[include_depth].file : loc_file_str(floc);
       // IEEE 1800-2017 section 22.13: the expansion is a string literal,
       // so escape the characters a string literal would interpret
       tb_append(output, '"');
-      for (const char *p = loc_file_str(floc); *p; p++) {
+      for (const char *p = fname; *p; p++) {
          if (*p == '\\' || *p == '"')
             tb_append(output, '\\');
          tb_append(output, *p);
@@ -1524,12 +1588,14 @@ static void p_include_compiler_directive(void)
    free(file_name);
 
    include_depth++;
+   clear_line_override(include_depth);
 
    while (not_at_token(tEOF))
       p_block_of_text();
 
    consume(tEOF);
 
+   clear_line_override(include_depth);
    include_depth--;
 
    pop_buffer();
@@ -1647,6 +1713,10 @@ static void p_block_of_text(void)
          if ((is_pragma || is_protect)
              && line_is_protect_kw(dir_name, tb_get(args), "begin_protected"))
             p_protect_envelope(dir_name, tb_get(args), &loc);
+         else if (!is_pragma && !is_protect) {
+            if (ifdefs == NULL || ifdefs->cond)
+               parse_line_directive(tb_get(args), &loc);
+         }
          else if (ifdefs == NULL || ifdefs->cond)
             check_ignored_directive(dir_name, tb_get(args), &loc);
       }
@@ -1730,6 +1800,7 @@ void vlog_preprocess(text_buf_t *tb, bool precise)
    assert(macro_args == NULL);
    assert(macro_locs.count == 0);
 
+   clear_line_override(0);
    emit_locs = precise;
    in_macro_quote = false;
    mode = PP_INITIAL;
@@ -1740,6 +1811,7 @@ void vlog_preprocess(text_buf_t *tb, bool precise)
 
    p_source_text();
 
+   clear_line_override(0);
    assert(ifdefs == NULL);
    assert(macro_args == NULL);
    assert(macro_locs.count == 0);

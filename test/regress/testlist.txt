@@ -4339,3 +4339,4 @@ vlog_vif_method_arg1 verilog
 vlog_vif_array1 verilog
 vlog_cast_unpacked1 verilog
 vlog_2state_t0_island_dep1 shell
+vlog_pp_line1 verilog
