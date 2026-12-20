@@ -4317,3 +4317,4 @@ vhdl_island_direct_slice1 shell
 config26        normal
 vlog_concat_sel1 verilog
 vlog_edge_lsb1 verilog
+vlog_assoc_wildcard1 verilog

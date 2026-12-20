@@ -23886,6 +23886,44 @@ static mir_value_t vlog_assoc_key_cast(vlog_gen_t *g, vlog_node_t aty,
    }
    else if (kt != NULL)
       value = vlog_lower_cast(g, vlog_type_info(g, kt)->type, value);
+   else if (mir_is(g->mu, value, MIR_TYPE_UARRAY)) {
+      // Wildcard associative array: pack string bytes big-endian into key
+      mir_value_t acc = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                    ident_uniq("wkey"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, acc, mir_const(g->mu, t_offset, 0));
+
+      mir_value_t len = mir_build_uarray_len(g->mu, value, 0);
+      mir_value_t data = mir_build_unwrap(g->mu, value);
+      mir_value_t idx = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                    ident_uniq("wi"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, idx, mir_const(g->mu, t_offset, 0));
+
+      mir_block_t loop_bb = mir_add_block(g->mu);
+      mir_block_t body_bb = mir_add_block(g->mu);
+      mir_block_t done_bb = mir_add_block(g->mu);
+      mir_build_jump(g->mu, loop_bb);
+
+      mir_set_cursor(g->mu, loop_bb, MIR_APPEND);
+      mir_value_t i = mir_build_load(g->mu, idx);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, i, len),
+                     body_bb, done_bb);
+
+      mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+      mir_value_t ptr = mir_build_array_ref(g->mu, data, i);
+      mir_value_t ch = mir_build_cast(g->mu, t_offset,
+                                      mir_build_load(g->mu, ptr));
+      mir_value_t cur = mir_build_load(g->mu, acc);
+      mir_value_t sh = mir_build_mul(g->mu, t_offset, cur,
+                                     mir_const(g->mu, t_offset, 256));
+      mir_build_store(g->mu, acc, mir_build_add(g->mu, t_offset, sh, ch));
+      mir_build_store(g->mu, idx,
+                      mir_build_add(g->mu, t_offset, i,
+                                    mir_const(g->mu, t_offset, 1)));
+      mir_build_jump(g->mu, loop_bb);
+
+      mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+      return mir_build_load(g->mu, acc);
+   }
 
    return vlog_lower_cast(g, t_offset, value);
 }

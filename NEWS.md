@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: wildcard associative arrays (`[*]`) now pack string-literal keys big-endian into the offset key instead of failing JIT codegen with an unhandled uarray cast.
 - SystemVerilog: `posedge`/`negedge`/`edge` event triggers on unpacked multi-bit vectors now observe the LSB rather than the MSB (IEEE 1800-2017 9.4.2).
 - SystemVerilog: constant indexed part-selects (`+:`, `-:`) on constant concatenations now lower instead of failing with `sorry, only a constant select can be taken from a constant concatenation`.
 - SystemVerilog: RTL island partitioning (`partition_islands`) now keeps atomic groups together when splitting an oversized connected component (> `NVC_ISLAND_MAX_NODES` = 8000 nodes): generate-template siblings (`from_gen`/`orig_stmt`), co-writers of multi-driver signals, and all users of `is_gen_local` signals stay in the same island instead of being sliced across islands and ejected as `IPROC_EJ_TOO_LARGE` / `IPROC_EJ_MULTI_DRIVER_TARGET`.  Fixes `ibex_pmp` (24,822 nodes across 880 processes), which previously ejected 879/880 processes (`too_large=277`, `multi_driver_target=602`) even though `--dump-islands` (flat mode) showed `880/881`, and now fuses 880/881 into 4 cluster-packed islands per instance (`riscv_arithmetic_basic_test.1`: 340.39G -> 194.32G instructions, 38.76s -> 21.35s task-clock; `riscv_reset_test.1`: 322.65G -> 293.69G instructions, -9.0%).
