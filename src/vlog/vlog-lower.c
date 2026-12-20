@@ -11450,6 +11450,30 @@ static void vlog_typename_of(vlog_node_t where, vlog_node_t e, typename_t *t)
 
    if (vlog_kind(e) == V_METHOD_CALL) {
       vlog_typename_vector(t, false, true, 32);
+      const ident_t mid = vlog_ident(e);
+      const bool returns_elem_q =
+         mid == ident_new("min") || mid == ident_new("max")
+         || mid == ident_new("unique") || mid == ident_new("find")
+         || mid == ident_new("find_first") || mid == ident_new("find_last");
+      if (returns_elem_q && vlog_has_value(e)) {
+         vlog_node_t base = vlog_value(e);
+         vlog_node_t bt = vlog_get_type(base);
+         vlog_node_t et = NULL;
+         if (bt != NULL && vlog_kind(bt) == V_DATA_TYPE
+             && (vlog_subkind(bt) == DT_QUEUE
+                 || vlog_subkind(bt) == DT_ASSOC
+                 || vlog_subkind(bt) == DT_DYNARRAY))
+            et = vlog_type(bt);
+         else if (vlog_has_ref(base) && vlog_ranges(vlog_ref(base)) > 0)
+            et = vlog_type(vlog_ref(base));
+         if (et != NULL) {
+            LOCAL_TEXT_BUF tb = tb_new();
+            vlog_typename_node(where, tb, et);
+            tb_cat(tb, "$[$]");
+            snprintf(t->text, sizeof(t->text), "%s", tb_get(tb));
+            return;
+         }
+      }
       snprintf(t->text, sizeof(t->text), "int");
       t->width = 32;
       return;
