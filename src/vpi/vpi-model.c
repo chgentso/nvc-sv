@@ -10044,6 +10044,85 @@ static bool hdl_scope_named(rt_scope_t *s, const char *name, size_t len)
    return strlen(id) == len && strncmp(id, name, len) == 0;
 }
 
+static vlog_node_t vpi_load_work_module(lib_t work, const char *seg, size_t len)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_catn(tb, seg, len);
+   tb_upcase(tb);
+
+   ident_t qual = ident_prefix(lib_name(work), ident_new(tb_get(tb)), '.');
+   object_t *obj = lib_get_generic(work, qual, NULL);
+   vlog_node_t v = obj != NULL ? vlog_from_object(obj) : NULL;
+   return (v != NULL && vlog_kind(v) == V_MODULE) ? v : NULL;
+}
+
+static bool vpi_work_module_timescale(const char *path, text_buf_t *name,
+                                      int64_t *unit, int64_t *precision)
+{
+   // Resolve a hierarchical instance path rooted at an uninstantiated
+   // top-level module analyzed into work (e.g. $printtimescale(mod0.m)).
+   lib_t work = lib_work();
+   if (work == NULL)
+      return false;
+
+   const char *p = !strncmp(path, "$root.", 6) ? path + 6 : path;
+   if (*p == '\0' || *p == '$')
+      return false;
+
+   const char *dot = strchr(p, '.');
+   size_t len = dot != NULL ? (size_t)(dot - p) : strlen(p);
+   const char *brk = memchr(p, '[', len);
+   if (brk != NULL)
+      len = (size_t)(brk - p);
+
+   vlog_node_t cur = vpi_load_work_module(work, p, len);
+   if (cur == NULL)
+      return false;
+
+   const char *rest = dot != NULL ? dot + 1 : NULL;
+   while (rest != NULL && *rest != '\0') {
+      dot = strchr(rest, '.');
+      len = dot != NULL ? (size_t)(dot - rest) : strlen(rest);
+      brk = memchr(rest, '[', len);
+      const size_t nlen = brk != NULL ? (size_t)(brk - rest) : len;
+
+      ident_t target = NULL;
+      const int nstmts = vlog_stmts(cur);
+      for (int i = 0; i < nstmts && target == NULL; i++) {
+         vlog_node_t st = vlog_stmt(cur, i);
+         if (vlog_kind(st) != V_INST_LIST)
+            continue;
+         const int ninst = vlog_stmts(st);
+         for (int j = 0; j < ninst; j++) {
+            vlog_node_t it = vlog_stmt(st, j);
+            if (vlog_kind(it) == V_MOD_INST) {
+               const char *iname = istr(vlog_ident(it));
+               if (strlen(iname) == nlen && strncmp(iname, rest, nlen) == 0) {
+                  target = vlog_ident(st);
+                  break;
+               }
+            }
+         }
+      }
+
+      if (target == NULL)
+         return false;
+
+      cur = vpi_load_work_module(work, istr(target), strlen(istr(target)));
+      if (cur == NULL)
+         return false;
+
+      rest = dot != NULL ? dot + 1 : NULL;
+   }
+
+   tb_cat(name, p);
+
+   const int64_t ival = vlog_time_resolve(vlog_ival(cur));
+   *unit = MAX(VLOG_TIME_UNIT(ival), 1);
+   *precision = vlog_time_quantum(VLOG_TIME_LOG10(ival));
+   return true;
+}
+
 bool vpi_instance_timescale(const char *path, text_buf_t *name,
                             int64_t *unit, int64_t *precision)
 {
@@ -10069,7 +10148,7 @@ bool vpi_instance_timescale(const char *path, text_buf_t *name,
    }
 
    if (found == NULL)
-      return false;
+      return vpi_work_module_timescale(path, name, unit, precision);
 
    get_verilog_path_name(found, name);
 
