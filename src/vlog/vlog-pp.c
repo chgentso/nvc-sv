@@ -1713,12 +1713,11 @@ static void p_block_of_text(void)
          if ((is_pragma || is_protect)
              && line_is_protect_kw(dir_name, tb_get(args), "begin_protected"))
             p_protect_envelope(dir_name, tb_get(args), &loc);
-         else if (!is_pragma && !is_protect) {
-            if (ifdefs == NULL || ifdefs->cond)
+         else if (ifdefs == NULL || ifdefs->cond) {
+            check_ignored_directive(dir_name, tb_get(args), &loc);
+            if (!is_pragma && !is_protect)
                parse_line_directive(tb_get(args), &loc);
          }
-         else if (ifdefs == NULL || ifdefs->cond)
-            check_ignored_directive(dir_name, tb_get(args), &loc);
       }
       else if (ifdefs == NULL || ifdefs->cond)
          tb_catn(output, state.last_lval.span.ptr, state.last_lval.span.len);
