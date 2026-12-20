@@ -12837,6 +12837,22 @@ static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
                      "taken from a constant concatenation");
          right = left;
       }
+      else if (vlog_subkind(v) == V_RANGE_POS
+               || vlog_subkind(v) == V_RANGE_NEG) {
+         int64_t base, width;
+         if (!vlog_get_const(vlog_left(v), &base)
+             || !vlog_get_const(vlog_right(v), &width) || width <= 0)
+            fatal_at(vlog_loc(v), "sorry, only a constant select can be taken "
+                     "from a constant concatenation");
+         if (vlog_subkind(v) == V_RANGE_POS) {
+            left = base + width - 1;
+            right = base;
+         }
+         else {
+            left = base;
+            right = base - width + 1;
+         }
+      }
       else if (vlog_subkind(v) != V_RANGE_CONST
                || !vlog_get_const(vlog_left(v), &left)
                || !vlog_get_const(vlog_right(v), &right))
