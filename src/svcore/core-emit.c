@@ -3831,7 +3831,15 @@ static uint64_t prehash_vert_d2(const core_region_t *r, int32_t vid)
       return UINT64_C(0x55aa55aa);
    const core_vert_t *v = &(r->verts.items[vid]);
    uint64_t h = prehash_vert_shallow(r, vid);
-   if (v->op != CORE_OP_NET_RD && v->op != CORE_OP_CONST) {
+   if (v->op == CORE_OP_MEM_RD) {
+      if (v->a >= 0) {
+         const core_net_t *mem = &(r->nets.items[v->a]);
+         h = sh_mix(h, ((uint64_t)mem->mem_depth << 32) | mem->width);
+         h = sh_mix(h, mem->is_two_state ? 1u : 0u);
+      }
+      h = sh_mix(h, prehash_vert_shallow(r, v->b));
+   }
+   else if (v->op != CORE_OP_NET_RD && v->op != CORE_OP_CONST) {
       h = sh_mix(h, prehash_vert_shallow(r, v->a));
       h = sh_mix(h, prehash_vert_shallow(r, v->b));
       h = sh_mix(h, prehash_vert_shallow(r, v->c));

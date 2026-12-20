@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: handle `CORE_OP_MEM_RD` in `svcore`'s `prehash_vert_d2()` by hashing the memory's dimensions and address vertex instead of indexing `r->verts` with the memory's net ID (`v->a`), fixing a segmentation fault when elaborating designs such as `HummingbirdV2-E203` (`svcore_prehash_mem1`).
 - SDF: apply delayed `$sdf_annotate` calls (inside `initial` blocks after a delay or event control) when executed instead of at elaboration, persisting resolved path-stage patch records onto the elaborated `V_SYS_TCALL` so separate `-e`/`-r` runs retain unspecified transitions on partial overrides across all four SV engine modes (`vlog_sdf_late`).
 - SDF: settle `z` -> `x` transitions immediately during time-0 initialization in `RT_PD_KIND_NET` and path delay stages, so chained `INTERCONNECT`/`IOPATH` stages driven by uninitialized `reg` values report `x` at `t=0` instead of `z` while still delaying settled `0`/`1` initial values and post-init transitions (`vlog_sdf_ic_x0`).
 - SDF: preserve explicit parenthesis grouping and operator precedence when matching `COND` expressions against Verilog specify conditions, so differently associated expressions such as `(a && b) && c` and `a && (b && c)` no longer overwrite each other (`vlog_sdf_cond_group`).
