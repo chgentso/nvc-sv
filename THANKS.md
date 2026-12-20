@@ -8,6 +8,8 @@ following people:
   reports.
 - David Koontz provided invaluable feedback and testing during early
   development.
+- Johannes Eising (@hannchen) fixed `z` data handling on SystemVerilog MOS
+  switches.
 - KAWAZOME Ichiro (@ikwzm) provided many test cases and high quality bug
   reports.
 - KIMURA Masaru (@hiyuh) contributed the initial Windows/Cygwin port and

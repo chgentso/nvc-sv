@@ -673,6 +673,7 @@ const char *token_str(token_t tok)
          "noshowcancelled", "pulsestyle_onevent", "pulsestyle_ondetect", "cmos",
          "config", "endconfig", "liblist", "incdir", "include",
          "`__nvc_protect_push", "`__nvc_protect_pop",
+         "nmos", "pmos", "rnmos", "rpmos", "rcmos",
       };
 
       if (tok >= 200 && tok - 200 < ARRAY_LEN(token_strs))

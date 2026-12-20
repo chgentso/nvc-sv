@@ -45969,13 +45969,17 @@ static mir_value_t vlog_lower_gate_value(vlog_gen_t *g, vlog_node_t v,
       // Fall-through
    case V_GATE_BUFIF0:
    case V_GATE_BUFIF1:
+   case V_GATE_NMOS:
+   case V_GATE_PMOS:
       {
+         const bool mos = kind == V_GATE_NMOS || kind == V_GATE_PMOS;
+
          mir_value_t input = vlog_lower_rvalue(g, vlog_param(v, first_term));
          mir_value_t cast = vlog_lower_cast(g, t_logic, input);
 
          if (negate)
             cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
-         else {
+         else if (!mos) {
             // IEEE 1800-2017 Table 28-5: z data on an enabled bufif drives x
             cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
             cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
@@ -45985,8 +45989,8 @@ static mir_value_t vlog_lower_gate_value(vlog_gen_t *g, vlog_node_t v,
             vlog_lower_rvalue(g, vlog_param(v, first_term + 1));
          mir_value_t enable_cast = vlog_lower_cast(g, t_logic, enable);
 
-         const bool active_high =
-            kind == V_GATE_BUFIF1 || kind == V_GATE_NOTIF1;
+         const bool active_high = kind == V_GATE_BUFIF1
+            || kind == V_GATE_NOTIF1 || kind == V_GATE_NMOS;
          mir_value_t active_value =
             mir_const_vec(g->mu, t_logic, active_high, 0);
          mir_value_t active_vec =
@@ -46001,6 +46005,15 @@ static mir_value_t vlog_lower_gate_value(vlog_gen_t *g, vlog_node_t v,
          mir_value_t inactive = vlog_lower_test(g, inactive_vec);
          mir_value_t highz = mir_const_vec(g->mu, t_logic, 0, 1);
          mir_value_t unknown = mir_const_vec(g->mu, t_logic, 1, 1);
+
+         if (mos) {
+            // IEEE 1800-2017 28.7 Table 28-6: a MOS switch passes z data
+            // as z whatever its control
+            mir_value_t isz_vec =
+               mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, cast, highz);
+            mir_value_t isz = vlog_lower_test(g, isz_vec);
+            unknown = mir_build_select(g->mu, t_logic, isz, highz, unknown);
+         }
 
          mir_value_t off =
             mir_build_select(g->mu, t_logic, inactive, highz, unknown);
@@ -46163,6 +46176,14 @@ static mir_value_t vlog_lower_enable_net_value(vlog_gen_t *g, vlog_node_t v,
    if (vec_out != NULL) {
       mir_value_t highz = mir_const_vec(g->mu, t_logic, 0, 1);
       mir_value_t unknown = mir_const_vec(g->mu, t_logic, 1, 1);
+      if (is_mos) {
+         // IEEE 1800-2017 28.7 Table 28-6: a MOS switch passes z data
+         // as z whatever its control
+         mir_value_t isz_vec =
+            mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, vec_data, highz);
+         mir_value_t isz = vlog_lower_test(g, isz_vec);
+         unknown = mir_build_select(g->mu, t_logic, isz, highz, unknown);
+      }
       mir_value_t voff = mir_build_select(g->mu, t_logic, inactive, highz,
                                           unknown);
       *vec_out = mir_build_select(g->mu, t_logic, active, vec_data, voff);

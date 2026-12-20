@@ -4350,3 +4350,4 @@ vlog_rs_single_weight1 verilog
 vlog_unconn_drive1 verilog
 vlog_queue_nested_concat1 verilog
 vlog_disable_block_fork1 verilog
+vlog_mos_z1     verilog
