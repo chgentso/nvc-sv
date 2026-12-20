@@ -1564,9 +1564,15 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
    case V_HIER_REF:
       {
          c_operation *op = build_operation(v);
-         if (vlog_has_ref(v) && (vlog_is_fixed_unpacked(vlog_ref(v))
-                                 || vpi_is_dyn_var(vlog_ref(v))))
-            op->hier_scope = &(scope->object);   // A memory found by name
+         if (vlog_has_ref(v)) {
+            vlog_node_t ref = vlog_ref(v);
+            if (vlog_kind(ref) == V_PORT_DECL && vlog_has_ref(ref))
+               ref = vlog_ref(ref);
+            if (vlog_is_fixed_unpacked(vlog_ref(v))
+                || vpi_is_dyn_var(vlog_ref(v))
+                || vlog_kind(ref) == V_NET_DECL)
+               op->hier_scope = &(scope->object);
+         }
          return &(op->expr.object);
       }
    default:
@@ -9103,6 +9109,19 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
    }
 
    c_operation *op = is_operation(obj);
+   if (op != NULL && op->hier_scope != NULL
+       && value_p->format == vpiStrengthVal) {
+      // Resolve a hierarchical reference to a net so %v reports its actual
+      // drive strength rather than the default strong drive of a passed value.
+      c_vpiObject *target = vpi_memory_alias(obj);
+      if (target != obj) {
+         c_port *tp = is_port(target);
+         if (tp != NULL && tp->low != NULL)
+            target = tp->low;
+         obj = target;
+         op = NULL;
+      }
+   }
    if (op != NULL && c->args != NULL && op->subtype != vpiNullOp) {
       const int64_t size = c->args[op->argslot].integer;
       if (size == -2) {
