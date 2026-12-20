@@ -14758,6 +14758,21 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          vlog_set_ref(ref, lp);
          return ref;
       }
+      if (pdecl != NULL && vlog_has_type(pdecl)
+          && vlog_kind(rewritten) == V_NUMBER
+          && (vlog_flags(rewritten) & VLOG_F_FILL)) {
+         vlog_node_t base = vlog_get_type(vlog_type(pdecl));
+         if (base != NULL && vlog_kind(base) == V_DATA_TYPE
+             && (vlog_subkind(base) == DT_LOGIC
+                 || vlog_subkind(base) == DT_BIT)) {
+            vlog_node_t cast = vlog_new(V_CAST);
+            vlog_set_subkind(cast, V_CAST_TYPE);
+            vlog_set_type(cast, base);
+            vlog_set_value(cast, rewritten);
+            vlog_set_loc(cast, vlog_loc(v));
+            return cast;
+         }
+      }
       return rewritten;
    }
 
