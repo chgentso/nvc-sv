@@ -1743,7 +1743,14 @@ void vlog_cover_set_db(cover_data_t *db)
             if (bt->stmt != NULL) hash_free(bt->stmt);
             if (bt->branch != NULL) hash_free(bt->branch);
             if (bt->expr != NULL) hash_free(bt->expr);
-            if (bt->toggle != NULL) hash_free(bt->toggle);
+            if (bt->toggle != NULL) {
+               const void *tk;
+               void *tv;
+               for (hash_iter_t tit = HASH_BEGIN;
+                    hash_iter(bt->toggle, &tit, &tk, &tv); )
+                  free(tv);
+               hash_free(bt->toggle);
+            }
             if (bt->assert != NULL) hash_free(bt->assert);
             if (bt->func != NULL) hash_free(bt->func);
             if (bt->state != NULL) hash_free(bt->state);
