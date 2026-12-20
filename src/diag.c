@@ -128,6 +128,7 @@ static bool        soft_limit = false;
 static bool        scan_filter = false;
 static unsigned    scan_visible = 0;
 static file_list_t loc_files;
+static bool        loc_has_protected = false;
 static nvc_lock_t  diag_lock   = 0;
 static nvc_lock_t  loc_lock    = 0;
 
@@ -226,12 +227,13 @@ file_ref_t loc_file_ref_protected(const loc_t *outer_loc, uint32_t rights_id)
    };
 
    APUSH(loc_files, new);
+   store_release(&loc_has_protected, true);
    return new.ref;
 }
 
 bool loc_file_is_protected(file_ref_t ref)
 {
-   if (ref == FILE_INVALID)
+   if (ref == FILE_INVALID || likely(!load_acquire(&loc_has_protected)))
       return false;
    SCOPED_LOCK(loc_lock);
    if (ref >= loc_files.count)
@@ -241,7 +243,8 @@ bool loc_file_is_protected(file_ref_t ref)
 
 bool loc_is_protected(const loc_t *loc)
 {
-   if (loc == NULL || loc->file_ref == FILE_INVALID)
+   if (loc == NULL || loc->file_ref == FILE_INVALID
+       || likely(!load_acquire(&loc_has_protected)))
       return false;
    return loc_file_is_protected(loc->file_ref);
 }
@@ -250,6 +253,8 @@ loc_t loc_outer_loc(const loc_t *loc)
 {
    if (loc == NULL || loc->file_ref == FILE_INVALID)
       return LOC_INVALID;
+   if (likely(!load_acquire(&loc_has_protected)))
+      return *loc;
    SCOPED_LOCK(loc_lock);
    loc_file_t *f = loc_file_data(loc);
    return f->protected ? f->outer_loc : *loc;
@@ -257,7 +262,8 @@ loc_t loc_outer_loc(const loc_t *loc)
 
 uint32_t loc_rights_id(const loc_t *loc)
 {
-   if (loc == NULL || loc->file_ref == FILE_INVALID)
+   if (loc == NULL || loc->file_ref == FILE_INVALID
+       || likely(!load_acquire(&loc_has_protected)))
       return 0;
    SCOPED_LOCK(loc_lock);
    loc_file_t *f = loc_file_data(loc);
@@ -266,7 +272,7 @@ uint32_t loc_rights_id(const loc_t *loc)
 
 bool loc_path_is_protected(const char *path, uint32_t *rights_id_out)
 {
-   if (path == NULL)
+   if (path == NULL || likely(!load_acquire(&loc_has_protected)))
       return false;
    SCOPED_LOCK(loc_lock);
    for (unsigned i = 0; i < loc_files.count; i++) {
@@ -607,6 +613,7 @@ void loc_read(loc_t *loc, loc_rd_ctx_t *ctx)
                   .rights_id  = rights_id,
                };
                APUSH(loc_files, new);
+               store_release(&loc_has_protected, true);
                ctx->ref_map[ctx->n_files] = new.ref;
                ctx->file_map[ctx->n_files] = NULL;
             }

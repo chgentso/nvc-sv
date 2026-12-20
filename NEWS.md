@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- Performance: add a lock-free fast path in `loc_is_protected()` / `loc_file_is_protected()` / `loc_outer_loc()` / `loc_rights_id()` / `loc_path_is_protected()` when no IEEE 1735 protected files are loaded, eliminating the global `loc_lock` convoy during parallel MIR persistence (~3× faster SystemVerilog elaboration).
 - SystemVerilog: disabling a named `begin` block now kills `join_none` child processes launched by the calling process inside that block (without affecting other instances), and disabling a named `fork` inside an automatic task now disables concurrent invocations of that fork in the same scope (IEEE 1800-2023 9.6.2).
 - SystemVerilog: queue concatenations of nested queues/arrays (such as `Base[$][$]` with `Impl[$]` or `int[$][$]` with `int[2]`) now treat array elements of the element type as single elements instead of flattening them.
 - SystemVerilog: `` `unconnected_drive pull0|pull1 `` and `` `nounconnected_drive `` now apply `pulldown`/`pullup` drivers to unconnected input and inout ports (IEEE 1800-2023 22.9).
