@@ -1362,6 +1362,34 @@ START_TEST(test_m5_vlog_requires)
 }
 END_TEST
 
+START_TEST(test_symbols_ext_and_esc_idents)
+{
+   set_standard(STD_08);
+
+   // VHDL extended identifiers (\0\, \a.b\) including function and refs
+   static const char *const vhdl_parts[] = {
+      "{\"name\":\"\\\\0\\\\\",\"kind\":\"port\",",
+      "{\"name\":\"\\\\a.b\\\\\",\"kind\":\"port\",",
+      "{\"name\":\"\\\\0\\\\\",\"kind\":\"function\",",
+      "{\"name\":\"\\\\0\\\\\",\"kind\":\"name\",",
+   };
+   scan_symbols_contain(SCAN_FILE("ext_esc.vhd"), vhdl_parts,
+                        ARRAY_LEN(vhdl_parts), true);
+
+   // SV escaped numeric port must point to \0 (col 21, len 2), not [7:0]
+   set_standard(STD_19);
+   static const char *const sv_parts[] = {
+      "{\"name\":\"0\",\"kind\":\"port\",\"detail\":\"input logic [7:0]\","
+      "\"container\":\"WORK.ESC_ID\",\"direction\":\"input\","
+      "\"type\":\"logic [7:0]\",\"width\":8,\"line\":2,\"col\":21,\"len\":2,",
+      "{\"name\":\"a.b\",\"kind\":\"port\",",
+      "\"line\":3,\"col\":22,\"len\":4,",
+   };
+   scan_symbols_contain(SCAN_FILE("esc_id.sv"), sv_parts,
+                        ARRAY_LEN(sv_parts), true);
+}
+END_TEST
+
 Suite *get_scan_tests(void)
 {
    Suite *s = suite_create("scan");
@@ -1403,6 +1431,7 @@ Suite *get_scan_tests(void)
    tcase_add_test(tc, test_g0_undefined_macro);
    tcase_add_test(tc, test_fsm_option);
    tcase_add_test(tc, test_symbols_enum_literal_type);
+   tcase_add_test(tc, test_symbols_ext_and_esc_idents);
    tcase_add_test(tc, test_fsm_vhdl_enum);
    tcase_add_test(tc, test_fsm_vhdl_record);
    tcase_add_test(tc, test_fsm_vhdl_constants);

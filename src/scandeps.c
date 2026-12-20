@@ -172,6 +172,19 @@ static bool sym_word_char(char c)
    return isalnum((unsigned char)c) || c == '_' || c == '$';
 }
 
+static bool sym_is_plain_ident(const char *name)
+{
+   if (name[0] == '\0')
+      return false;
+   if (!isalpha((unsigned char)name[0]) && name[0] != '_')
+      return false;
+   for (const char *p = name + 1; *p != '\0'; p++) {
+      if (!sym_word_char(*p))
+         return false;
+   }
+   return true;
+}
+
 // Find NAME as a whole word within the source range of LOC and return
 // its 1-based line and column and length in bytes
 static bool sym_name_pos(const loc_t *loc, const char *name, bool ci,
@@ -189,11 +202,14 @@ static bool sym_name_pos(const loc_t *loc, const char *name, bool ci,
    if (nlen == 0)
       return false;
 
+   const bool vhdl_ext = (name[0] == '\\');
+   const bool plain = sym_is_plain_ident(name);
+
    const unsigned end_line = loc->first_line + loc->line_delta;
    const unsigned end_col = loc->first_column + loc->column_delta;
    const bool single = loc->line_delta == 0;
 
-   bool found = false;
+   bool found = false, found_esc = false;
    unsigned cur = loc->first_line;
    const char *ptr = src;
    while (cur <= end_line && cur < loc->first_line + 40) {
@@ -204,17 +220,32 @@ static bool sym_name_pos(const loc_t *loc, const char *name, bool ci,
       if (single && end_col + 1 < to)
          to = end_col + 1;
       for (size_t i = from; i + nlen <= to; i++) {
+         if (ci ? strncasecmp(ptr + i, name, nlen) : strncmp(ptr + i, name, nlen))
+            continue;
+         // SystemVerilog escaped identifiers strip the leading backslash in
+         // the AST; match \<name> terminated by whitespace or end of line.
+         if (!vhdl_ext && i > 0 && ptr[i - 1] == '\\'
+             && (i + nlen == linelen || isspace((unsigned char)ptr[i + nlen]))) {
+            *line = cur;
+            *col = i;
+            *len = nlen + 1;
+            found = true;
+            found_esc = true;
+            if (!last)
+               return true;
+            continue;
+         }
+         if (found_esc)
+            continue;
          if (i > 0 && sym_word_char(ptr[i - 1]))
             continue;
          if (i + nlen < linelen && sym_word_char(ptr[i + nlen]))
-            continue;
-         if (ci ? strncasecmp(ptr + i, name, nlen) : strncmp(ptr + i, name, nlen))
             continue;
          *line = cur;
          *col = i + 1;
          *len = nlen;
          found = true;
-         if (!last)
+         if (!last && (plain || vhdl_ext))
             return true;
       }
       if (eol == NULL)
@@ -1406,7 +1437,7 @@ static void vhdl_ref_cb(tree_t t, void *context)
          if (!tree_has_ident(t))
             return;
          const char *name = sym_simple(tree_ident(t));
-         if (!isalpha((unsigned char)name[0]))
+         if (!isalpha((unsigned char)name[0]) && name[0] != '\\')
             return;   // Operator
          const loc_t *target = NULL;
          const char *tname = NULL;
@@ -1946,7 +1977,7 @@ static void vlog_sym_decl(sym_ctx_t *sc, vlog_node_t d, const char *path)
    if (!vlog_has_ident(d))
       return;
 
-   const char *name = sym_simple(vlog_ident(d));
+   const char *name = istr(vlog_ident(d));
    vlog_sym_fields(sc, d, name, kind);
    sym_add(sc, name, kind, detail, path, vlog_loc(d));
 
@@ -2183,14 +2214,14 @@ static void vlog_ref_cb(vlog_node_t v, void *context)
       {
          if (!vlog_has_ident(v))
             return;
-         const char *name = sym_simple(vlog_ident(v));
+         const char *name = istr(vlog_ident(v));
          const loc_t *target = NULL;
          const char *tname = NULL;
          if (vlog_has_ref(v)) {
             vlog_node_t d = vlog_ref(v);
             if (vlog_has_ident(d)) {
                target = vlog_loc(d);
-               tname = sym_simple(vlog_ident(d));
+               tname = istr(vlog_ident(d));
             }
          }
          sym_add_ref(sc, name,
