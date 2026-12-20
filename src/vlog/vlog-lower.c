@@ -14316,6 +14316,12 @@ static mir_value_t vlog_queue_concat(vlog_gen_t *g, vlog_node_t v,
    mir_type_t t_elem = mir_get_elem(g->mu, context);
    mir_type_t t_uarray = mir_uarray_type(g->mu, 1, t_elem);
 
+   int elem_depth = 0;
+   for (mir_type_t et = t_elem;
+        mir_get_class(g->mu, et) == MIR_TYPE_UARRAY;
+        et = mir_get_elem(g->mu, et))
+      elem_depth++;
+
    const int nparams = vlog_params(v);
    mir_value_t *parts LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
    bool *isarr LOCAL = xmalloc_array(nparams, sizeof(bool));
@@ -14326,7 +14332,35 @@ static mir_value_t vlog_queue_concat(vlog_gen_t *g, vlog_node_t v,
       isarr[i] = vlog_is_array_value(p);
 
       vlog_node_t dims[MAX_UNPACKED_DIMS];
-      if (!isarr[i] && vlog_unpacked_dims(p, dims) == 1) {
+      const int udims = vlog_unpacked_dims(p, dims);
+
+      if (elem_depth > 0 && isarr[i]) {
+         int p_depth = 0;
+         vlog_node_t pt = vlog_get_type(p);
+         if (pt == NULL && vlog_kind(p) == V_PART_SELECT) {
+            pt = vlog_get_type(vlog_value(p));
+            p_depth = 1;
+         }
+         while (pt != NULL && vlog_kind(pt) == V_DATA_TYPE
+                && (vlog_subkind(pt) == DT_QUEUE
+                    || vlog_subkind(pt) == DT_DYNARRAY)) {
+            p_depth++;
+            pt = vlog_has_type(pt) ? vlog_get_type(vlog_type(pt)) : NULL;
+         }
+         if (p_depth <= elem_depth)
+            isarr[i] = false;
+      }
+
+      if (!isarr[i] && udims == 1) {
+         if (elem_depth > 0) {
+            // Fixed-size array element inside a queue of arrays
+            mir_value_t flat = vlog_lower_rvalue(g, p);
+            parts[i] = vlog_flat_to_dynamic(g, p, vlog_array_elem_info(g, p),
+                                            vlog_unpacked_count(dims, 1), flat);
+            total = mir_build_add(g->mu, t_offset, total,
+                                  mir_const(g->mu, t_offset, 1));
+            continue;
+         }
          // A fixed size array contributes each of its elements
          isarr[i] = true;
          mir_value_t flat = vlog_lower_rvalue(g, p);
