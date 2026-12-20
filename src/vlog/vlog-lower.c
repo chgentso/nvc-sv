@@ -60016,7 +60016,7 @@ static void vlog_lower_path_cond_deferred(mir_unit_t *mu, object_t *obj)
       mir_value_t bit_val = mir_build_select(
          mu, t_word, c, mir_const(mu, t_word, (int64_t)(UINT64_C(1) << bit_idx)),
          mir_const(mu, t_word, 0));
-      mask = mir_build_or(mu, mask, bit_val);
+      mask = mir_build_add(mu, t_word, mask, bit_val);
       bit_idx++;
    }
 
@@ -63129,6 +63129,7 @@ static bool vlog_leaf_build_port_stage(vlog_node_t map, vlog_node_t port,
       for (uint32_t i = 0; i < nsdf_recs; i++) {
          if (sdf_recs[i].kind == VLOG_SDFVAL_PATCH_UID) {
             free(sdf_recs);
+            ACLEAR(path_nodes);
             return false;
          }
          if (sdf_recs[i].kind == VLOG_SDFVAL_IOPATH
