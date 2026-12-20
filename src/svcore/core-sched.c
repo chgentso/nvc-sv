@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "option.h"
+#include "sdf/sdf-util.h"
 #include "svcore/core-ir.h"
 
 #include <assert.h>
@@ -841,6 +842,20 @@ typedef struct {
    size_t      mod_len;
 } ff_sort_item_t;
 
+// Unescape SDF-escaped hierarchy separators ('\.' / '\\') introduced on
+// T_HIER unit names so sorting and module-affinity prefix grouping see the
+// plain dotted path (matching pre-escaping scheduler behavior on flattened
+// netlists).
+static const char *sched_hier_str(ident_t id)
+{
+   if (id == NULL)
+      return "";
+   const char *s = istr(id);
+   if (strchr(s, '\\') == NULL)
+      return s;
+   return istr(sdf_path_unescape(s, strlen(s)));
+}
+
 static size_t ff_mod_prefix_len(const char *hier)
 {
    if (hier == NULL)
@@ -1588,7 +1603,7 @@ bool svcore_schedule_region(core_region_t *r)
       }
 
       // 4b. Assign module affinity ids (depth-6 hierarchy prefix) to vertices
-      const char *root_str = istr(r->root_name);
+      const char *root_str = sched_hier_str(r->root_name);
       const size_t root_len = strlen(root_str);
       shash_t *subsys_map = shash_new(64);
       str_list_t aff_names = AINIT;
@@ -1602,7 +1617,7 @@ bool svcore_schedule_region(core_region_t *r)
             continue;
          const uint32_t aid = subsys_prefix_id(subsys_map, &aff_names,
                                                root_str, root_len,
-                                               istr(net->hier_name));
+                                               sched_hier_str(net->hier_name));
          if (aid == 0)
             continue;
          if (net->driver_v >= 0 && live[net->driver_v] && vert_aff[net->driver_v] == 0)
@@ -1617,13 +1632,13 @@ bool svcore_schedule_region(core_region_t *r)
          if (uv->op == CORE_OP_NET_RD && uv->a >= 0)
             vert_aff[u] = subsys_prefix_id(subsys_map, &aff_names,
                                            root_str, root_len,
-                                           istr(r->nets.items[uv->a].hier_name));
+                                           sched_hier_str(r->nets.items[uv->a].hier_name));
       }
       for (unsigned i = 0; i < r->ffs.count; i++) {
          const core_ff_t *ff = &(r->ffs.items[i]);
          const uint32_t aid = subsys_prefix_id(
             subsys_map, &aff_names, root_str, root_len,
-            istr(r->nets.items[ff->net_id].hier_name));
+            sched_hier_str(r->nets.items[ff->net_id].hier_name));
          if (ff->d_v >= 0 && live[ff->d_v] && vert_aff[ff->d_v] == 0)
             vert_aff[ff->d_v] = aid;
          if (ff->en_v >= 0 && live[ff->en_v] && vert_aff[ff->en_v] == 0)
@@ -1637,7 +1652,7 @@ bool svcore_schedule_region(core_region_t *r)
          const core_latch_t *lt = &(r->latches.items[i]);
          const uint32_t aid = subsys_prefix_id(
             subsys_map, &aff_names, root_str, root_len,
-            istr(r->nets.items[lt->net_id].hier_name));
+            sched_hier_str(r->nets.items[lt->net_id].hier_name));
          if (lt->vert_id >= 0 && live[lt->vert_id] && vert_aff[lt->vert_id] == 0)
             vert_aff[lt->vert_id] = aid;
          if (lt->en_v >= 0 && live[lt->en_v] && vert_aff[lt->en_v] == 0)
@@ -1649,7 +1664,7 @@ bool svcore_schedule_region(core_region_t *r)
          const core_memwr_t *mw = &(r->memwrs.items[i]);
          const uint32_t aid = subsys_prefix_id(
             subsys_map, &aff_names, root_str, root_len,
-            istr(r->nets.items[mw->mem_id].hier_name));
+            sched_hier_str(r->nets.items[mw->mem_id].hier_name));
          if (mw->en_v >= 0 && live[mw->en_v] && vert_aff[mw->en_v] == 0)
             vert_aff[mw->en_v] = aid;
          if (mw->addr_v >= 0 && live[mw->addr_v] && vert_aff[mw->addr_v] == 0)
@@ -2308,7 +2323,7 @@ bool svcore_schedule_region(core_region_t *r)
          for (unsigned i = 0; i < cd->ff_ids.count; i++) {
             const int32_t fi = cd->ff_ids.items[i];
             const core_ff_t *ff = &(r->ffs.items[fi]);
-            const char *hn = istr(r->nets.items[ff->net_id].hier_name);
+            const char *hn = sched_hier_str(r->nets.items[ff->net_id].hier_name);
             items[i].fi             = fi;
             items[i].has_rst        = ff->rst_net >= 0 ? 0 : 1;
             items[i].rst_net        = ff->rst_net;
@@ -2341,7 +2356,7 @@ bool svcore_schedule_region(core_region_t *r)
          const uint32_t w = 24u * nw + (ff->en_v >= 0 ? 10u : 0u)
             + (ff->rst_net >= 0 ? 12u : 0u);
          const bool has_rst = (ff->rst_net >= 0);
-         const char *hn = istr(r->nets.items[ff->net_id].hier_name);
+         const char *hn = sched_hier_str(r->nets.items[ff->net_id].hier_name);
          const size_t mlen = ff_mod_prefix_len(hn);
 
          if (cur_bank >= 0) {
