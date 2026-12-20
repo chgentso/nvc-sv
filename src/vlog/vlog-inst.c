@@ -200,18 +200,20 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
       }
    }
 
+   bool from_localparam = false;
    if (vlog_kind(value) == V_REF) {
-      vlog_node_t decl = vlog_ref(value);
-      if (vlog_kind(decl) == V_LOCALPARAM) {
-         vlog_node_t type = vlog_type(decl);
-         value = vlog_value(decl);
+      vlog_node_t ref_decl = vlog_ref(value);
+      if (vlog_kind(ref_decl) == V_LOCALPARAM) {
+         from_localparam = true;
+         vlog_node_t type = vlog_type(ref_decl);
+         value = vlog_value(ref_decl);
 
          vlog_node_t base = vlog_get_type(type);
          const bool vector = base != NULL && vlog_kind(base) == V_DATA_TYPE
             && (vlog_subkind(base) == DT_LOGIC || vlog_subkind(base) == DT_BIT
                 || vlog_subkind(base) == DT_IMPLICIT);
 
-         if (vector && vlog_ranges(decl) == 0
+         if (vector && vlog_ranges(ref_decl) == 0
              && (vlog_ranges(base) > 0 || !is_implicit_data_type(base)
                  || (vlog_flags(base) & (VLOG_F_SIGNED | VLOG_F_UNSIGNED)))) {
             // The value has the type declared for the parameter
@@ -230,7 +232,7 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
       value = concat_to_array_pattern(value, vlog_type(decl),
                                       decl_unpacked_depth(decl));
    }
-   else if (given && vlog_has_type(decl)
+   else if (given && vlog_has_type(decl) && !from_localparam
        && (vlog_kind(value) == V_PATTERN_EXPR
            || vlog_kind(value) == V_COND_EXPR)) {
       value = clone_pattern_expr(value);
@@ -593,6 +595,17 @@ static void resolve_inst_pattern(vlog_node_t pat, vlog_node_t dt,
    vlog_node_t bt = vlog_get_type(dt);
    if (bt == NULL)
       return;
+
+   if (vlog_has_type(pat)) {
+      vlog_node_t old_bt = vlog_get_type(vlog_type(pat));
+      if (old_bt != NULL && old_bt != bt) {
+         if (vlog_kind(old_bt) != vlog_kind(bt))
+            return;
+         if ((vlog_kind(bt) == V_STRUCT_DECL || vlog_kind(bt) == V_UNION_DECL)
+             && vlog_ident(old_bt) != vlog_ident(bt))
+            return;
+      }
+   }
 
    vlog_set_type(pat, bt);
 

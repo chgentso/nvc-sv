@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: preserve the existing struct/union type of assignment-pattern parameter overrides (including references to packed struct parameters and explicitly typed struct pattern literals) when bound to a parameter of a different type kind such as `logic [Width-1:0]`, preventing elaboration from failing with `missing variable for V_VAR_DECL` (`vlog_param_struct_pat1`).
 - Coverage: skip creating root cover instances and scopes for IEEE 1735 protected SystemVerilog packages/classes unless coverage visibility is granted, preventing empty protected `<scope>` entries from leaking into exported XML (`vlog_cover_expr`).
 - SystemVerilog: keep `tri0`/`tri1` output ports in the kernel in `svsim` so drive strength forwarded through `vlog_lower_net_port_copy()` is preserved, and disqualify continuous assignments with non-strong drive strengths in `svcore` so `%v` retains strengths such as `weak0`/`weak1` (`vlog_tri_resolve1`, `vlog_str_hier1`).
 - Performance: store `svcore` region descriptor blobs directly with a new `MIR_OP_CONST_BYTES` opcode instead of expanding them into per-word `mir_const()` nodes, prebuild descriptors and release `core_region_t` graph/schedule arenas right after emission/precompile, and reset `svcore` design state before persisting `.elab.mir` (cutting `ice40-pico-net` elaboration peak RSS 526 → 442 MB and `ice40-neorv-net` 374 → 333 MB while slightly reducing run instructions and RSS).
