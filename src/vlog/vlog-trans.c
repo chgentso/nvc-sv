@@ -139,6 +139,10 @@ static type_t trans_type(trans_gen_t *g, vlog_node_t decl,
    case V_TYPE_DECL:
    case V_ENUM_DECL:
       return trans_type(g, vlog_type(decl), scalar_type, packed_type);
+   case V_REF:
+      if (vlog_has_ref(decl))
+         return trans_type(g, vlog_ref(decl), scalar_type, packed_type);
+      CANNOT_HANDLE(decl);
    case V_CLASS_DECL:
       return NULL;
    case V_STRUCT_DECL:

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `localparam type` and class-scoped typedefs passed to child type parameters now resolve cleanly through `V_REF` in `trans_type()`, `vlog_size64()`, and `vlog_type_info()`.
 - SystemVerilog: parameterized class specialization keys now evaluate dependent vector widths via `spec_type_width()` instead of using an unfolded `vlog_size()` of 0, preventing distinct specializations such as `type_base#(logic [12:0])` and `type_base#(logic [16:0])` from colliding.
 - SystemVerilog: assignment-pattern parameter overrides now work in `defparam`, parameterized classes (including unpacked array parameter dimensions), and dependent packed struct module parameters.
 - SystemVerilog: ANSI unpacked array module ports now accept untyped assignment-pattern default initializers (such as `input [31:0] x[0:1] = '{1, 2}`).

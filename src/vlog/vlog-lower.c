@@ -1298,6 +1298,8 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    const vlog_kind_t kind = vlog_kind(v);
    if (kind == V_TYPE_DECL || kind == V_ENUM_DECL)
       return vlog_type_info(g, vlog_type(v));
+   if (kind == V_REF && vlog_has_ref(v))
+      return vlog_type_info(g, vlog_ref(v));
 
    type_info_t *ti = mir_get_priv(g->mu, v);
    if (ti != NULL)

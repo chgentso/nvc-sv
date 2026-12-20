@@ -781,6 +781,10 @@ uint64_t vlog_size64(vlog_node_t v)
    case V_TYPE_DECL:
    case V_ENUM_DECL:
       return vlog_size64(vlog_type(v));
+   case V_REF:
+      if (vlog_has_ref(v))
+         return vlog_size64(vlog_ref(v));
+      CANNOT_HANDLE(v);
    case V_UNION_DECL:
       if (vlog_flags(v) & VLOG_F_PACKED) {
          uint64_t width = 0;
