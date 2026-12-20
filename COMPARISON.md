@@ -9,82 +9,89 @@ orderings that hold by a wide margin, not small differences.
 
 ## Open-source simulators on open designs
 
-Run time in seconds of thirteen test benches of open-source designs,
-measured on 2026-12-17: VHDL processors and verification libraries,
-SystemVerilog processors (CV32E40P, and VeeR-EH1 and the XuanTie cores
-of the RTLMeter collection) and two gate-level netlists placed and
-routed for an iCE40 FPGA with the open flow (Yosys, nextpnr), simulated
-on the Yosys cell models.  Medians of three runs; lower is better.
+Run time in seconds of fifteen test benches of open-source designs,
+measured on a quiet Linux host on 2026-12-20: VHDL processors and
+verification libraries, SystemVerilog processors (CV32E40P, and VeeR-EH1
+and the XuanTie cores of the RTLMeter collection), and gate-level
+netlists (with and without full SDF + timing checks) placed and routed
+for an iCE40 FPGA with the open flow (Yosys, nextpnr) and simulated on
+the Yosys cell models.  Best of three runs; lower is better.
 
-| Design and workload                         | nvc-sv | upstream nvc | GHDL | Icarus Verilog |     xezim |
-|---------------------------------------------|-------:|-------------:|-----:|---------------:|----------:|
-| NEORV32, VHDL, 2 ms                         |    3.5 |         13.8 | 36.2 |              - |         - |
-| Microwatt, VHDL, 500 µs                     |    2.8 |          5.9 | 21.5 |              - |         - |
-| hdl-modules divider, VHDL, VUnit bench      |    2.0 |          2.3 |  7.3 |              - |         - |
-| UVVM UART VVC demo, VHDL, 250 repetitions   |   10.6 |         12.2 | 23.3 |              - |         - |
-| general-cores CORDIC, VHDL, OSVVM bench     |    3.9 |          6.1 | 40.0 |              - |         - |
-| NEORV32 (iCE40 configuration), VHDL         |    0.4 |          0.6 |  1.5 |              - |         - |
-| CV32E40P, SystemVerilog, 200k cycles        |    0.7 |        fails |    - |          fails |       4.8 |
-| VeeR-EH1, SystemVerilog, hello              |    0.1 |        fails |    - |          fails |       1.2 |
-| XuanTie C906, Verilog, hello                |    0.6 |        fails |    - |            3.7 |       1.8 |
-| XuanTie C906, Verilog, CoreMark (1 run)     |   11.2 |        fails |    - |          > 300 |      40.5 |
-| XuanTie C910, Verilog, hello                |    1.5 |        fails |    - |           51.9 |      10.9 |
-| PicoRV32 netlist, 100k cycles               |    7.8 |        fails |    - |          wrong |     wrong |
-| NEORV32 netlist, 40k cycles                 |    2.5 |        fails |    - |          wrong |     wrong |
+| Design and workload                            | nvc-sv 0.30.0 | upstream nvc | GHDL | Icarus Verilog | xezim | JanusHDL |
+|------------------------------------------------|--------------:|-------------:|-----:|---------------:|------:|---------:|
+| NEORV32, VHDL, 2 ms                            |           3.5 |         13.7 | 34.3 |              - |     - |     77.6 |
+| Microwatt, VHDL, 500 µs                        |           2.8 |         5.6≠ | 21.3 |              - |     - |    51.9≠ |
+| CV32E40P, SV, 200k cycles                      |           0.7 |        fails |    - |          fails |   4.8 |   111.7≠ |
+| XuanTie C906, SV, hello                        |           0.5 |        fails |    - |            3.7 |   1.6 |   119.6≠ |
+| XuanTie C906, SV, CoreMark                     |          11.4 |        fails |    - |          > 300 |  39.9 |    > 300 |
+| XuanTie C910, SV, hello                        |           1.6 |        fails |    - |           48.8 |   9.1 |    > 300 |
+| VeeR-EH1, SV, hello                            |           0.1 |        fails |    - |          fails |   1.0 |    fails |
+| hdl-modules divider, VHDL, exhaustive check    |           1.7 |          2.2 |  6.9 |              - |     - |    16.4≠ |
+| UVVM UART VVC demo, VHDL, 250 repetitions      |          10.6 |        11.8≠ | 23.1 |              - |     - |    83.1≠ |
+| OHWR CORDIC, VHDL, 300k samples, OSVVM         |           3.6 |         5.9≠ | 38.4 |              - |     - |  100.9≠† |
+| PicoRV32 netlist, no SDF, 100k cycles          |           7.6 |        fails |    - |          wrong | wrong |    > 300 |
+| PicoRV32 netlist, full SDF, 100k cycles        |         105.2 |       no SDF |    - |         no SDF | no SDF|    > 300 |
+| NEORV32 (iCE40 config), RTL, VHDL, 40k cycles  |           0.4 |         0.6≠ |  1.4 |              - |     - |     2.4≠ |
+| NEORV32 (iCE40 config), netlist, no SDF, 40k   |           2.4 |        fails |    - |          wrong | wrong |    > 300 |
+| NEORV32 (iCE40 config), netlist + SDF, 40k     |          24.1 |       no SDF |    - |         no SDF | no SDF|    > 300 |
 
-Versions: nvc-sv 0.27.0 (default options, its compiled code cache
-primed by one earlier run), upstream nvc 1.24-devel (71e0e043), GHDL
-7.0.0-dev with the LLVM code generator, Icarus Verilog 13.0, xezim
-0.11.7.  "-": the language is not supported; "fails": the tool stops
-with an error in analysis or elaboration; "wrong": the run ends with `x`
-where the other simulators read defined values.  Every simulator that
-completed a row reached the same result (the same pass message, trace
-or checksum).
+Versions: nvc-sv 0.30.0 (`629bd4fd`, `--sv-engine=auto`, primed JIT
+cache), upstream nvc 1.24-dev (`71e0e043`), GHDL 7.0.0-dev with the LLVM
+code generator (`--std=08 -frelaxed --ieee-asserts=disable
+--max-stack-alloc=0`), Icarus Verilog 13.0 (`-g2012`, `vvp -n`), xezim
+0.11.7, and JanusHDL 0.24.0.  "-": the language is not supported;
+"fails": analysis, elaboration, or compile error; "wrong": ends with
+`x` where the other simulators read defined values; "no SDF": no SDF
+reader; "≠": output differs from nvc-sv 0.30.0 (extra or missing
+messages, or different order; design results agree); "†": exits with
+status 1 (ARCTANH domain error at start-up) although the testbench
+verdict reports a pass.
 
-The times are of the simulation alone.  Analysis and elaboration took
-nvc-sv 0.2 to 1.9 s per design (6.6 s for the C910), GHDL 6 to 16 s and
-Icarus 1 to 13 s.  xezim reads the sources at the start of each run, so
-its times include that step: counting the analysis and elaboration of
-nvc-sv too, the two are level on the C906 hello and nvc-sv is 1.3 to 6
-times as fast on the other rows.
+The times above are simulation run time alone (xezim reads sources at
+start-up, so its times include that step).  Compile plus elaboration
+took nvc-sv 0.2 to 1.9 s per design (6.8 s for C910), upstream nvc 0.2
+to 0.7 s, GHDL 5.6 to 16.1 s, Icarus 1.2 to 12.5 s, and JanusHDL 0.1 to
+3.0 s.  Peak memory across phases was 89 to 573 MB for nvc-sv (1.7 GB
+for C910).
 
-Upstream nvc is the base of nvc-sv; on the VHDL library benches the two
-are close (1.1 to 1.6 times), on the VHDL processors nvc-sv is 1.4 to 4
-times as fast.  Against GHDL and Icarus Verilog the margin is 2.2 to 35
-times.  Verilator was not run on these benches; it is compared below on
-two of the larger cores.
+Against upstream nvc, nvc-sv is 1.1 to 3.9 times as fast on the VHDL
+benches.  Against GHDL it is 2.2 to 10.7 times as fast, against Icarus
+Verilog 7.4 to 30.5 times (Icarus times out at 300 s on C906 CoreMark),
+against xezim 3.2 to 10 times, and against JanusHDL 6 to 239 times (with
+five timeouts).  Verilator is compared separately below in two-state
+mode.
 
-## Verilator on two RISC-V cores
+## Verilator (2-state SV) comparison
 
-CoreMark on two RISC-V cores of the RTLMeter collection, measured on
-2026-12-16 with nvc-sv 0.27.0 and Verilator 5.055, the reference for
-speed among open simulators.  Wall-clock seconds, medians of three runs;
-every simulation runs on one thread and all print the same CoreMark
-result.
+Single-threaded simulation run time on seven SystemVerilog designs,
+measured on a quiet Linux host on 2026-12-20 with nvc-sv 0.30.0
+(`629bd4fd`) and Verilator 5.055-dev (`12ce8608`).  Best of three runs;
+lower is better.  Parentheses show `build/elab time · peak memory`.
 
-| XuanTie C906, 2.6 million clock cycles | build | first run | later runs |
-|----------------------------------------|------:|----------:|-----------:|
-| nvc-sv, four-state (default)           |     1 |       100 |         89 |
-| nvc-sv, `--2state=all`                 |     1 |        42 |         39 |
-| Verilator, two-state                   |    47 |        27 |         27 |
+| Design                                  | nvc-sv 0.30.0 4-state | nvc-sv 0.30.0 `--2state=all` | Verilator 5.055-dev 2-state |
+|-----------------------------------------|----------------------:|-----------------------------:|----------------------------:|
+| CV32E40P, SV, 200k cycles               |  0.7 s (0.2 s · 89 MB)|        0.7 s (0.2 s · 86 MB) |       0.2 s (3.8 s · 389 MB)|
+| XuanTie C906, SV, hello                 | 0.5 s (1.4 s · 565 MB)|       0.4 s (1.3 s · 537 MB) |      0.1 s (45.9 s · 755 MB)|
+| XuanTie C906, SV, CoreMark              |11.4 s (1.4 s · 573 MB)|       5.3 s (1.3 s · 537 MB) |      3.7 s (45.8 s · 754 MB)|
+| XuanTie C910, SV, hello                 | 1.6 s (6.8 s · 1.7 GB)|       0.9 s (6.1 s · 1.4 GB) |     1.0 s (119.3 s · 2.8 GB)|
+| VeeR-EH1, SV, hello                     | 0.1 s (0.7 s · 197 MB)|       0.1 s (0.6 s · 180 MB) |       0.1 s (8.8 s · 415 MB)|
+| PicoRV32 netlist, no SDF, 100k cycles   | 7.6 s (1.9 s · 461 MB)|                 wrong result |               compile error |
+| NEORV32 (iCE40 config), netlist, no SDF | 2.4 s (1.2 s · 350 MB)|                 wrong result |               compile error |
 
-| XuanTie C910, 0.2 million clock cycles | build | first run | later runs |
-|----------------------------------------|------:|----------:|-----------:|
-| nvc-sv, four-state (default)           |     7 |        90 |         48 |
-| nvc-sv, `--2state=all`                 |     6 |        44 |         26 |
-| Verilator, two-state                   |   120 |        45 |         45 |
+For nvc-sv, build time is single-job analysis and elaboration with the
+JIT cache primed by one `NVC_JIT_CACHE_DRAIN` run; all five RTL rows
+match four-state outputs bit-for-bit.  On the two iCE40 netlist rows,
+`--2state=all` collapses X/uninitialised state and produces wrong empty
+hashes.  For Verilator (`--cc --main --exe --timing --quiet-stats
+-Wno-fatal`, `g++ -Os -j4`, `+verilator+quiet`), peak RSS shown is the
+build peak (simulation RSS is 24 to 51 MB); both iCE40 netlists fail to
+compile (`top-module`/`ASSIGNIN` errors).
 
-"Build" is analysis and elaboration for nvc-sv; for Verilator it is the
-translation and the C++ compilation with four compiler jobs (101 s and
-386 s with one job, 49 s and 89 s with fifteen), with the options of
-RTLMeter (`--timing`) and the default compiler flags.  nvc-sv compiles
-the design to native code during the first run, here on up to four
-cores, and keeps the code for later runs.
-
-Once built, Verilator runs the C906 1.5 times as fast as nvc-sv in
-two-state mode; on the C910, two-state nvc-sv is 1.7 times as fast as
-Verilator.  Four-state simulation takes nvc-sv 2.3 times as long as
-two-state on the C906 and 1.8 times on the C910; what it buys is below.
+On C906 CoreMark, Verilator runs 1.4 times as fast as nvc-sv in
+two-state mode (3.7 s vs 5.3 s) and 3.1 times as fast as four-state
+(11.4 s), after a 45.8 s build vs 1.3 to 1.4 s for nvc-sv.  On C910
+hello, two-state nvc-sv is slightly faster than Verilator (0.9 s vs
+1.0 s) with a 6.1 s build vs 119.3 s.
 
 ## Constrained random
 
@@ -127,7 +134,7 @@ to `rand`.  nvc-sv repeated it in 11.4% of calls.
 From the Verilator manual and our measurements:
 
 - Speed on some designs: once built, Verilator runs the C906 CoreMark
-  1.5 times as fast as nvc-sv in two-state mode and 3.3 times as fast as
+  1.4 times as fast as nvc-sv in two-state mode and 3.1 times as fast as
   nvc-sv in four-state mode (tables above).
 - Multithreaded simulation: `--threads` splits a design over several
   threads, which pays off on large designs.  The `--threads` option of

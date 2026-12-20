@@ -74,17 +74,18 @@ all free software.
 
 **Speed.**  Of the free and open-source simulators we know, only
 Verilator was faster than nvc-sv on any of the designs we tested.  On
-thirteen test benches of open-source VHDL and SystemVerilog processors,
-verification libraries and gate-level netlists, nvc-sv simulated 2.2 to
-35 times as fast as GHDL and Icarus Verilog, 3 to 11 times as fast as
-xezim, and as fast as or up to 4 times as fast as upstream nvc, on which
-it is based.  Verilator builds a two-state C++ model of the design: for
-CoreMark on two RISC-V cores of the RTLMeter collection that took it 47
-and 120 s with four compiler jobs, against 1 and 7 s for nvc-sv.  Once
-built, Verilator ran the XuanTie C906 1.5 times as fast as nvc-sv with
-`--2state=all`, and nvc-sv ran the C910 1.7 times as fast as Verilator;
-the four-state default takes nvc-sv about twice as long.  The tables,
-versions and conditions are in [COMPARISON.md](COMPARISON.md).
+fifteen test benches of open-source VHDL and SystemVerilog processors,
+verification libraries and gate-level netlists (with and without full
+SDF), nvc-sv 0.30.0 simulated 2.2 to 10.7 times as fast as GHDL, 7.4
+to 30.5 times as fast as Icarus Verilog, 3.2 to 10 times as fast as
+xezim, 6 to 239 times as fast as JanusHDL, and 1.1 to 3.9 times as fast
+as upstream nvc, on which it is based.  Verilator builds a two-state C++
+model of the design: on XuanTie C906 CoreMark that took it 45.8 s with
+four compiler jobs against 1.3 s for nvc-sv, and once built Verilator
+ran 1.4 times as fast as nvc-sv with `--2state=all` (3.7 s vs 5.3 s;
+11.4 s in four-state mode).  On XuanTie C910 hello, two-state nvc-sv
+ran in 0.9 s vs 1.0 s for Verilator after a 6.1 s build vs 119.3 s.
+The tables, versions and conditions are in [COMPARISON.md](COMPARISON.md).
 
 **Uniform constrained random.**  Constrained random follows IEEE 1800
 (18.4.1, 18.5.10): each call to `randomize()` draws every legal

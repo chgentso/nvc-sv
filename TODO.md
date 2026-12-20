@@ -1,13 +1,13 @@
 # TODO
 
-Known limits of nvc-sv 0.29.0.  In each section the limits that can give a wrong result come first, then the
+Known limits of nvc-sv 0.30.0.  In each section the limits that can give a wrong result come first, then the
 features that stop with a "sorry" message or are ignored with a warning.  Please report anything else you find
 with a small example.
 
 ## SystemVerilog
 
 - IEEE 1735 encrypted IP: only user-supplied keys are supported (no built-in keys or external license-server checkouts). Legacy ciphers absent from mbedTLS 3.x (`blowfish-cbc`, `cast128-cbc`, `serpent-cbc`, `twofish-cbc`, `elgamal`) stop with a `"sorry"` diagnostic. External `rights_block` `license` directives stop with a `"sorry"` diagnostic.
-- Sparse unpacked arrays (`--sparse-threshold` / `NVC_SPARSE_THRESHOLD`) support one- and multi-dimensional fixed-size unpacked arrays of integral elements (including >64-bit wide vectors and packed structs) and `real`/`shortreal` elements, constant `'{default: c}` declaration initialisers, procedural code, continuous assignments (RHS and undelayed LHS), `always_comb`/`always_latch`, `input` port actuals, `@(mem[i])`/`wait`, hierarchical element reads/writes, `$readmem*`/`$writemem*`, VPI by-index/lazy-iterator access, and UVM HDL backdoor check/read/deposit. Remaining disqualifiers (whole-array operations, partial slices, non-default initialisers, delayed continuous assigns, output/inout/ref ports and subroutine arguments, `force`/`release`/`assign`/`deassign`/`$deposit`, SVA/constraints, virtual interface members, dynamic/unpacked-struct/class elements) fall back to dense storage below 2^31 bits or stop with a "sorry" above it. Sparse arrays are not dumped to waveforms (`--wave` prints a warning), and VPI `cbValueChange` callbacks and force/release (`vpiForceFlag`/`vpiReleaseFlag`, `uvm_hdl_force`/`uvm_hdl_release`) on sparse arrays return a "sorry" error.
+- Sparse unpacked arrays (`--sparse-threshold` / `NVC_SPARSE_THRESHOLD`) support one- and multi-dimensional fixed-size unpacked arrays of integral elements (including >64-bit wide vectors and packed structs) and `real`/`shortreal` elements, `package` and `$unit` scope variables, constant `'{default: c}` declaration initialisers, procedural code, continuous assignments (RHS and undelayed LHS), `always_comb`/`always_latch`, `input` port actuals, `@(mem[i])`/`wait`, hierarchical element reads/writes, `$readmem*`/`$writemem*`, VPI by-index/lazy-iterator access, and UVM HDL backdoor check/read/deposit. Remaining disqualifiers (whole-array operations, partial slices, non-default initialisers, delayed continuous assigns, output/inout/ref ports and subroutine arguments, `force`/`release`/`assign`/`deassign`/`$deposit`, SVA/constraints, virtual interface members, dynamic/unpacked-struct/class elements) fall back to dense storage below 2^31 bits or stop with a "sorry" above it. Sparse arrays are not dumped to waveforms (`--wave` prints a warning), and VPI `cbValueChange` callbacks and force/release (`vpiForceFlag`/`vpiReleaseFlag`, `uvm_hdl_force`/`uvm_hdl_release`) on sparse arrays return a "sorry" error.
 - A method or constraint of a class defined outside of the class must come before the next module, interface, program or
   package that follows the class at compilation-unit scope: the class is stored when that description begins, so a later
   definition is rejected with a sorry.
@@ -64,8 +64,7 @@ with a small example.
 - `--sv-engine=core` remaining follow-ups:
   - compile pipeline and portability: cold compilation still uses the existing per-unit MIR/LLVM pipeline and
     has not yet been tuned for Windows targets;
-  - statement-level cut points for `#delay` / `assign`/`deassign` GSR blocks inside vendor netlist FF and DSP
-    cells (see Gate level and SDF below);
+  - remaining whole-cell cut-outs for vendor netlist cells with mixed `initial` blocks (`SRL16E`, `DSP48E1`), `inout` pads, or unsupported gates (`OBUF`) (see Gate level and SDF below);
   - waveform dumping of ports connected to expression actuals (such as concatenations or slices): core regions
     currently dump extra expression-port names compared with the common dumper path.
 - An associative array with a struct or wide (>64-bit) key is still a sorted array; inserting a non-ascending key or deleting copies the array (integral, class, wildcard and string keys use a pool-indexed AVL tree with O(log n) insert/delete/lookup).
@@ -142,9 +141,8 @@ See GATE-LEVEL.md.
     this is unchecked.
   - `RETAIN` entries and pulse limits given with delay values (`PATHPULSE` inside a delay list) are ignored
     (one message with the counts); `PATHPULSE` entries of their own are applied.
-  - `$sdf_annotate` is collected at elaboration only (a call after a delay or event control is annotated at
-    time zero, with a warning): a call outside an `initial` block or with a file name
-    that is not a constant string is ignored with a warning (use `--sdf`).  Its `config_file` argument is not
+  - `$sdf_annotate` calls outside an `initial` block or with a file name
+    that is not a constant string are ignored with a warning (use `--sdf`).  Its `config_file` argument is not
     supported (a warning), one log is written for the whole run (`--sdf-log`, else the first `log_file`), and
     the instance is a hierarchical name looked up from the calling module outwards (a name starting with the
     calling module or an enclosing instance denotes it); a name that starts at another top level is not found.
