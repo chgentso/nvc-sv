@@ -3,7 +3,7 @@ CELL lut u1.g[3].x
   IOPATH posedge clk q[2] : 1000000 - -
   IOPATH 01 b y : 800000
   IOPATH 0z c y : 100000 200000 300000
-  IOPATH d y COND(en == 1 && ! rst) : 600000
+  IOPATH d y COND(( en == 1 ) && ! rst) : 600000
   IOPATH ELSE d y : 900000
   IOPATH INCR a y : 100000 100000
   IOPATH INCR z1 a y : 100000
