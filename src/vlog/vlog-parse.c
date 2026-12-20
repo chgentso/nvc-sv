@@ -58,6 +58,7 @@ static void restore_parse_state(parse_state_t *saved)
 static vlog_kind_t      param_kind;
 static int              systf_depth;
 static vlog_net_kind_t  implicit_kind;
+static int              unconnected_drive;
 static vlog_symtab_t   *symtab;
 static vlog_node_t      last_attr;
 typedef struct {
@@ -3579,6 +3580,9 @@ static void p_list_of_port_identifiers(vlog_node_t mod, v_port_kind_t kind,
       vlog_set_loc(v, &state.last_loc);
       if (is_var)
          vlog_set_flags(v, VLOG_F_VAR_PORT);
+      if ((kind == V_PORT_INPUT || kind == V_PORT_INOUT)
+          && unconnected_drive != 0)
+         vlog_set_flags(v, unconnected_drive < 0 ? VLOG_F_PULL0 : VLOG_F_PULL1);
 
       while (peek() == tLSQUARE)
          vlog_add_range(v, p_unpacked_dimension());
@@ -30748,6 +30752,9 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    vlog_set_loc(v, &state.last_loc);
    if (*is_var)
       vlog_set_flags(v, VLOG_F_VAR_PORT);
+   if ((*kind == V_PORT_INPUT || *kind == V_PORT_INOUT)
+       && unconnected_drive != 0)
+      vlog_set_flags(v, unconnected_drive < 0 ? VLOG_F_PULL0 : VLOG_F_PULL1);
 
    // An unpacked array of elements which are not held in signals is a
    // dynamic array with a fixed size like a variable of that type
@@ -34469,8 +34476,10 @@ static void p_unconnected_drive_directive(void)
 
    consume(tUNCTDRIVE);
 
-   // TODO set default drive for unconnected nets
-   one_of(tPULL0, tPULL1);
+   switch (one_of(tPULL0, tPULL1)) {
+   case tPULL0: unconnected_drive = -1; break;
+   case tPULL1: unconnected_drive = 1; break;
+   }
 }
 
 static void p_nounconnected_drive_directive(void)
@@ -34481,7 +34490,7 @@ static void p_nounconnected_drive_directive(void)
 
    consume(tNOUNCTDRIVE);
 
-   // TODO reset default drive for unconnected nets
+   unconnected_drive = 0;
 }
 
 static void p_keywords_directive(void)
@@ -34526,6 +34535,7 @@ static void p_resetall_directive(void)
    consume(tRESETALL);
 
    implicit_kind = V_NET_WIRE;
+   unconnected_drive = 0;
    time_scale = default_time_scale;
    time_precision_log10 = default_precision_log10;
    time_unscaled = default_unscaled;
@@ -34839,6 +34849,7 @@ void reset_verilog_parser(void)
    const bool keep_unit = opt_get_int(OPT_SINGLE_UNIT) && error_count() == 0;
 
    implicit_kind = V_NET_WIRE;
+   unconnected_drive = 0;
    last_attr = NULL;
    ACLEAR(pending_attrs);
    if (!keep_unit) {

@@ -5,6 +5,10 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: disabling a named `begin` block now kills `join_none` child processes launched by the calling process inside that block (without affecting other instances), and disabling a named `fork` inside an automatic task now disables concurrent invocations of that fork in the same scope (IEEE 1800-2023 9.6.2).
+- SystemVerilog: queue concatenations of nested queues/arrays (such as `Base[$][$]` with `Impl[$]` or `int[$][$]` with `int[2]`) now treat array elements of the element type as single elements instead of flattening them.
+- SystemVerilog: `` `unconnected_drive pull0|pull1 `` and `` `nounconnected_drive `` now apply `pulldown`/`pullup` drivers to unconnected input and inout ports (IEEE 1800-2023 22.9).
+- SystemVerilog: `$isunbounded` now returns a 1-bit unsigned `bit`, `type(type(...))` parses cleanly, `V_CAST_TYPEREF` defers folding on type parameters, `vlog_type_signature()` canonicalizes predefined integer types and associative array key types, array locator methods return `<elem>$[$]` from `$typename`, `$dimensions` counts associative array dimensions, `$` is signed in queue slice bounds, and single-rule `randsequence` productions honour zero weights.
 - SystemVerilog: `` `line `` directives now override `` `__FILE__ `` and `` `__LINE__ `` within the current file scope (IEEE 1800-2023 22.12).
 - SystemVerilog: under `--2state=all`/`--2state-time0`, RTL islands now apply blocking deposits at time-zero delta 0 immediately (matching `--rtl-islands=off` when reset-triggered `always_ff` blocks sample kernel `always @*` outputs) and mark fused `vlog_always_time0_2state` `always @*` blocks as reset-late / `RT_ISLAND_RESET_COMB0`.
 - Verilog coverage: free per-declaration `toggle_info_t` entries inside `body_tags_t.toggle` when `vlog_cover_set_db()` resets the cached body map, fixing LeakSanitizer leaks on mixed-language coverage runs (`mixedcover3`, `mixed_assert_cov1`).

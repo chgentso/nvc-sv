@@ -670,6 +670,8 @@ typedef enum {
    VLOG_F_DETACHED = VLOG_F_DISABLE,    // On a V_FORK ignored by disable/wait fork
                                         // that differ only in runtime data
                                         // parameters (VLOG_F_RUNTIME_PARAM)
+   VLOG_F_PULL0 = VLOG_F_TIMELIT,       // On a port under `unconnected_drive pull0
+   VLOG_F_PULL1 = VLOG_F_ONESTEP,       // On a port under `unconnected_drive pull1
    VLOG_F_RUNTIME_PARAM = VLOG_F_UNIQUE, // On a V_LOCALPARAM in a shared body
                                          // passed per instance at creation
    VLOG_F_REALVIEW = VLOG_F_ONESTEP, // On a real member of a union held as bits

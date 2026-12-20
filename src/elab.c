@@ -4578,6 +4578,30 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       }
 
       if (value == NULL) {
+         if ((vlog_subkind(port) == V_PORT_INPUT
+              || vlog_subkind(port) == V_PORT_INOUT)
+             && (vlog_flags(port) & (VLOG_F_PULL0 | VLOG_F_PULL1))) {
+            vlog_node_t pull = vlog_new(V_GATE_INST);
+            vlog_set_loc(pull, vlog_loc(port));
+            vlog_set_ident(pull, ident_prefix(port_name,
+                                              ident_new("unconn_pull"), '#'));
+            vlog_set_subkind(pull, (vlog_flags(port) & VLOG_F_PULL0)
+                             ? V_GATE_PULLDOWN : V_GATE_PULLUP);
+
+            vlog_node_t s = vlog_new(V_STRENGTH);
+            vlog_set_subkind(s, ST_PULLUP);
+            vlog_add_param(pull, s);
+
+            vlog_node_t target = vlog_new(V_REF);
+            vlog_set_loc(target, vlog_loc(port));
+            vlog_set_ident(target, port_name);
+            vlog_set_ref(target, port);
+            vlog_set_target(pull, target);
+
+            vlog_add_stmt(ei->body, pull);
+            continue;
+         }
+
          diag_t *d = diag_new(DIAG_WARN, vlog_loc(inst));
          diag_printf(d, "missing port connection for %pQ", port_name);
          diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
