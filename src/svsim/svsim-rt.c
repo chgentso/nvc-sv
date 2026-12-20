@@ -1179,7 +1179,7 @@ static void svsim_stages_reset(rt_svsim_mgr_t *mgr);
 static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now);
 static __attribute__((noinline, cold))
 bool svsim_flush_stages_loop(rt_svsim_mgr_t *mgr, bool finishing);
-static __attribute__((noinline, cold)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g);
+static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g);
 // Iterates over the global nets on a kernel signal
 #define FOR_SIG_NETS(mgr, sig, g)                                        \
    for (uint32_t g = (uint32_t)(uintptr_t)hash_get((mgr)->sig_map, (sig)); \
@@ -3620,20 +3620,6 @@ static void svsim_delay_store(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits)
    }
 }
 
-static inline uint8_t svsim_delay_cur(rt_svsim_mgr_t *mgr, uint32_t q)
-{
-   if (likely(q < mgr->nnets))
-      return (uint8_t)((net_a(mgr, q)[0] & 1u)
-                       | ((net_b(mgr, q)[0] & 1u) << 1));
-   const svsim_dly_vec_t *dv = &(mgr->dly_vec[q - mgr->nnets]);
-   if (dv->net != SVSIM_NONE) {
-      const uint32_t w = dv->bit >> 6, sh = dv->bit & 63;
-      return (uint8_t)(((net_a(mgr, dv->net)[w] >> sh) & 1u)
-                       | (((net_b(mgr, dv->net)[w] >> sh) & 1u) << 1));
-   }
-   return dv->sig != NULL ? (dv->sig->shared.data[dv->sig_off] & 3u) : 0u;
-}
-
 static inline svsim_dslot_t *svsim_dmap_get(const rt_svsim_mgr_t *mgr,
                                             uint64_t key)
 {
@@ -3834,8 +3820,19 @@ void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now)
 
       if (mgr->finished) {
          const uint64_t slot_when = ds->when;
-         for (unsigned i = 0; i < ds->nets.count; i++) {
-            const uint32_t q = ds->nets.items[i];
+         const unsigned n = ds->nets.count;
+         const uint32_t *items = ds->nets.items;
+         for (unsigned i = 0; i < n; i++) {
+            if (i + 4 < n)
+               __builtin_prefetch(&(mgr->dly[items[i + 4]]));
+            if (i + 2 < n) {
+               const uint32_t q2 = items[i + 2];
+               if (q2 < mgr->nnets) {
+                  __builtin_prefetch(&(mgr->hot[q2]));
+                  __builtin_prefetch(net_a(mgr, q2));
+               }
+            }
+            const uint32_t q = items[i];
             svsim_delay_t *d = &(mgr->dly[q]);
             if (!(d->flags & SVSIM_DLY_VALID) || d->due != slot_when)
                continue;   // Replaced, cancelled or made already
@@ -3947,7 +3944,7 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
 
    // Fast path: empty queue
    if (!(d->flags & SVSIM_DLY_VALID)) {
-      if ((d->flags & SVSIM_DLY_DRIVEN) && bits == svsim_delay_cur(mgr, q))
+      if ((d->flags & SVSIM_DLY_DRIVEN) && bits == d->drv_bits)
          return;
       d->due   = when;
       d->bits  = bits;
@@ -3964,7 +3961,7 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
       if (d->due >= when || (d->due >= cut && d->bits != bits)) {
          // Existing entry is dropped or pulse-rejected
          mgr->n_dly_cancel++;
-         if ((d->flags & SVSIM_DLY_DRIVEN) && bits == svsim_delay_cur(mgr, q)) {
+         if ((d->flags & SVSIM_DLY_DRIVEN) && bits == d->drv_bits) {
             d->flags &= ~SVSIM_DLY_VALID;
             return;
          }
@@ -4057,7 +4054,7 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
 
    if (!head_kept) {
       d->flags &= ~(SVSIM_DLY_VALID | SVSIM_DLY_DEEP);
-      if ((d->flags & SVSIM_DLY_DRIVEN) && bits == svsim_delay_cur(mgr, q))
+      if ((d->flags & SVSIM_DLY_DRIVEN) && bits == d->drv_bits)
          return;
       d->due   = when;
       d->bits  = bits;
@@ -4332,13 +4329,17 @@ static inline uint8_t svsim_stage_read_bit0(rt_svsim_mgr_t *mgr,
    return (uint8_t)((b << 1) | a);
 }
 
-static __attribute__((noinline, cold)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g)
+static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    if (unlikely(!mgr->stages_inited))
       return;
    svsim_hotrec_t *h = &(mgr->hot[g]);
-   if (h->aux & SVSIM_HAUX_STAGE_SRC) {
-      const uint64_t now = mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
+   const uint32_t aux = h->aux;
+   uint64_t now = 0;
+   bool have_now = false;
+   if (aux & SVSIM_HAUX_STAGE_SRC) {
+      now = mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
+      have_now = true;
       const uint32_t slot = mgr->stage_src_slot[g];
       mgr->stage_src_last[slot] = now;
       const uint32_t lo = mgr->stage_stamp_net_lo[slot];
@@ -4355,15 +4356,16 @@ static __attribute__((noinline, cold)) void svsim_mark_stage_net(rt_svsim_mgr_t 
          }
       }
    }
-   if ((h->aux & SVSIM_HAUX_STAGE_P) && !(h->aux & SVSIM_HAUX_STAGE_QUEUED)
+   if ((aux & SVSIM_HAUX_STAGE_P) && !(aux & SVSIM_HAUX_STAGE_QUEUED)
        && likely(!mgr->in_reset)) {
-      h->aux |= SVSIM_HAUX_STAGE_QUEUED;
+      h->aux = aux | SVSIM_HAUX_STAGE_QUEUED;
       APUSH(mgr->stage_q, g);
    }
-   if (unlikely(h->aux & SVSIM_HAUX_REPLAY_IN)) {
+   if (unlikely(aux & SVSIM_HAUX_REPLAY_IN)) {
       const uint32_t slot = mgr->replay_in_slot[g];
       const uint8_t cur = svsim_stage_read_bit0(mgr, g);
-      const uint64_t now = mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
+      if (!have_now)
+         now = mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
       if (unlikely(now == 0 || mgr->in_reset || mgr->t0_pending)) {
          mgr->replay_in_cur[slot] = cur;
       }
