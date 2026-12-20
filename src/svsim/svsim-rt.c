@@ -4556,8 +4556,9 @@ static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
    const int tr = pd_trans_lut[ov][nv];
    if (shdr->kind == RT_PD_KIND_NET) {
       mgr->n_stage_cb_net++;
-      int64_t d, r;
-      pd_cval_entry_get(&(mgr->stage_vals), st->val_off, 0, tr, &d, &r);
+      int64_t d = 0, r = 0;
+      if (likely(now > 0) || ov != 2u || nv != 3u)
+         pd_cval_entry_get(&(mgr->stage_vals), st->val_off, 0, tr, &d, &r);
       svsim_delay_sched_at(mgr, dly_base, nv, now, d, r);
       return;
    }
@@ -4588,10 +4589,11 @@ static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
          ? INT64_MAX : (int64_t)now - stamps[i];
 
    int64_t after = 0, reject = 0;
-   pd_select_delay_impl(shdr, sh->insts, &(sh->bits[0]), true,
-                        NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
-                        enabled, src_ages, stamp_ages,
-                        tr, now, &after, &reject);
+   if (likely(now > 0) || ov != 2u || nv != 3u)
+      pd_select_delay_impl(shdr, sh->insts, &(sh->bits[0]), true,
+                           NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
+                           enabled, src_ages, stamp_ages,
+                           tr, now, &after, &reject);
    svsim_delay_sched_at(mgr, dly_base, nv, now, after, reject);
 
    if (enabled != NULL && enabled != en_stack) free(enabled);
@@ -4721,13 +4723,15 @@ static void svsim_eval_stage(rt_svsim_mgr_t *mgr, uint32_t s, uint64_t now)
       const bool all_full = !!(shdr->flags & RT_PD_SHAPE_ALL_FULL);
       for (uint32_t k = 0; k < nchg; k++) {
          const uint32_t b = chg_bits[k];
-         const int tr = pd_trans_lut[old_vals[k]][prev[b]];
+         const uint8_t ov = old_vals[k], nv = prev[b];
+         const int tr = pd_trans_lut[ov][nv];
          const rt_path_bit_desc_t *bd = all_full ? &(sh->bits[0]) : &(sh->bits[b]);
          int64_t after = 0, reject = 0;
-         pd_select_delay_impl(shdr, sh->insts, bd, true,
-                              NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
-                              NULL, NULL, NULL, tr, now, &after, &reject);
-         svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, after, reject);
+         if (likely(now > 0) || ov != 2u || nv != 3u)
+            pd_select_delay_impl(shdr, sh->insts, bd, true,
+                                 NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
+                                 NULL, NULL, NULL, tr, now, &after, &reject);
+         svsim_delay_sched_at(mgr, dly_base + b, nv, now, after, reject);
       }
       if (chg_bits != chg_idx_stack) free(chg_bits);
       if (old_vals != old_val_stack) free(old_vals);
@@ -4773,20 +4777,25 @@ static void svsim_eval_stage(rt_svsim_mgr_t *mgr, uint32_t s, uint64_t now)
                            0, now, &after, &reject);
       for (uint32_t k = 0; k < nchg; k++) {
          const uint32_t b = chg_bits[k];
-         svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, after, reject);
+         if (unlikely(now == 0) && old_vals[k] == 2u && prev[b] == 3u)
+            svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, 0, 0);
+         else
+            svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, after, reject);
       }
    }
    else {
       for (uint32_t k = 0; k < nchg; k++) {
          const uint32_t b = chg_bits[k];
-         const int tr = pd_trans_lut[old_vals[k]][prev[b]];
+         const uint8_t ov = old_vals[k], nv = prev[b];
+         const int tr = pd_trans_lut[ov][nv];
          const rt_path_bit_desc_t *bd = all_full ? &(sh->bits[0]) : &(sh->bits[b]);
          int64_t after = 0, reject = 0;
-         pd_select_delay_impl(shdr, sh->insts, bd, true,
-                              NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
-                              enabled, src_ages, stamp_ages,
-                              tr, now, &after, &reject);
-         svsim_delay_sched_at(mgr, dly_base + b, prev[b], now, after, reject);
+         if (likely(now > 0) || ov != 2u || nv != 3u)
+            pd_select_delay_impl(shdr, sh->insts, bd, true,
+                                 NULL, NULL, NULL, &(mgr->stage_vals), st->val_off,
+                                 enabled, src_ages, stamp_ages,
+                                 tr, now, &after, &reject);
+         svsim_delay_sched_at(mgr, dly_base + b, nv, now, after, reject);
       }
    }
 
@@ -4900,8 +4909,9 @@ static void svsim_ksrc_watch_cb(uint64_t now, rt_signal_t *signal,
          const uint32_t s = mgr->ksrc_stages[i];
          const svsim_stage_t *st = &(mgr->stages[s]);
          mgr->n_stage_cb_net++;
-         int64_t d, r;
-         pd_cval_entry_get(&(mgr->stage_vals), st->val_off, 0, tr, &d, &r);
+         int64_t d = 0, r = 0;
+         if (likely(now > 0) || ov != 2u || nv != 3u)
+            pd_cval_entry_get(&(mgr->stage_vals), st->val_off, 0, tr, &d, &r);
          svsim_delay_sched_at(mgr, mgr->stage_dly_base[s], nv, now, d, r);
       }
       any_after0 = (mgr->n_dly_after0 != before_a0);
@@ -4924,10 +4934,11 @@ static void svsim_ksrc_watch_cb(uint64_t now, rt_signal_t *signal,
             const rt_path_bit_desc_t *bd =
                all_full ? &(sh->bits[0]) : &(sh->bits[b]);
             int64_t d = 0, r = 0;
-            pd_select_delay_impl(sh->shdr, sh->insts, bd, true,
-                                 NULL, NULL, NULL, &(mgr->stage_vals),
-                                 st->val_off, NULL, NULL, NULL,
-                                 tr, now, &d, &r);
+            if (likely(now > 0) || ov != 2u || nv != 3u)
+               pd_select_delay_impl(sh->shdr, sh->insts, bd, true,
+                                    NULL, NULL, NULL, &(mgr->stage_vals),
+                                    st->val_off, NULL, NULL, NULL,
+                                    tr, now, &d, &r);
             svsim_delay_sched_at(mgr, mgr->stage_dly_base[s] + b, nv, now, d, r);
          }
       }
@@ -6015,7 +6026,8 @@ static void svsim_stages_reset(rt_svsim_mgr_t *mgr)
       const bool is_ksrc = !!(st->p_net & SVSIM_STAGE_P_KSRC);
 
       if (sh->shdr->kind == RT_PD_KIND_NET) {
-         // Start dst at z (a=0, b=1) and schedule settled t0 value != z
+         // Start dst at x when the source is already unknown (x) at time 0,
+         // and at z otherwise (scheduling settled 0/1 values through z->v).
          if (dst_g != SVSIM_NONE) {
             const uint32_t nw = mgr->hot[dst_g].nwords;
             uint64_t *da = net_a(mgr, dst_g), *db = net_b(mgr, dst_g);
@@ -6046,7 +6058,15 @@ static void svsim_stages_reset(rt_svsim_mgr_t *mgr)
                v = svsim_stage_read_bit(mgr, st->p_net, b);
                mgr->stage_prev[mgr->stage_prev_off[s] + b] = v;
             }
-            if (v != 2u) {
+            if (v == 3u) {
+               if (dst_g != SVSIM_NONE) {
+                  net_a(mgr, dst_g)[b >> 6] |= UINT64_C(1) << (b & 63);
+                  mgr->dly[dly_base + b].drv_bits = 3u;
+               }
+               else
+                  svsim_delay_store(mgr, dly_base + b, 3u);
+            }
+            else if (v != 2u) {
                const int tr = pd_trans_lut[2u][v];
                const rt_path_bit_desc_t *bd =
                   all_full ? &(sh->bits[0]) : &(sh->bits[b]);

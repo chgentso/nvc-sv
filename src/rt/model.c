@@ -17858,8 +17858,9 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
 
       const int tr = pd_trans_lut[ov][nv];
       int64_t after = 0, reject = 0;
-      pd_select_delay(m, st, &(st->bits[0]), enabled, src_ages, stamp_ages,
-                      tr, now, &after, &reject);
+      if (likely(m->iteration >= 0) || ov != 2u || nv != 3u)
+         pd_select_delay(m, st, &(st->bits[0]), enabled, src_ages, stamp_ages,
+                         tr, now, &after, &reject);
       pd_drive_bit(m, st, 0, nv, after, reject, stats);
 
       if (enabled != NULL && enabled != en_stack) free(enabled);
@@ -17965,7 +17966,11 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
                       0, now, &after, &reject);
       for (uint32_t k = 0; k < nchg; k++) {
          const uint32_t b = chg_bits[k];
-         pd_drive_bit(m, st, b, st->prev[b], after, reject, stats);
+         const uint8_t nv = st->prev[b];
+         if (unlikely(m->iteration < 0) && old_vals[k] == 2u && nv == 3u)
+            pd_drive_bit(m, st, b, nv, 0, 0, stats);
+         else
+            pd_drive_bit(m, st, b, nv, after, reject, stats);
       }
    }
    else {
@@ -17976,8 +17981,9 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
          const int tr = pd_trans_lut[ov][nv];
          const rt_path_bit_desc_t *bd = all_full ? &(st->bits[0]) : &(st->bits[b]);
          int64_t after = 0, reject = 0;
-         pd_select_delay(m, st, bd, enabled, src_ages, stamp_ages,
-                         tr, now, &after, &reject);
+         if (likely(m->iteration >= 0) || ov != 2u || nv != 3u)
+            pd_select_delay(m, st, bd, enabled, src_ages, stamp_ages,
+                            tr, now, &after, &reject);
          pd_drive_bit(m, st, b, nv, after, reject, stats);
       }
    }
@@ -18023,9 +18029,16 @@ static void path_stage_reset_all(rt_model_t *m, bool late)
       const bool is_net = (st->shdr->kind == RT_PD_KIND_NET);
 
       if (is_net) {
-         // A NET stage starts from z (like a one-path buffer cell) and
-         // schedules any already-settled time-0 value through its z->v delay.
-         memset(buf, (uint8_t)(2u | RT_PD_ST_STRONG), width);
+         // A NET stage starts from x when its source is already unknown (x)
+         // at time 0, and from z otherwise (scheduling settled 0/1 values
+         // through the stage's z->v delay).
+         for (uint32_t b = 0; b < width; b++) {
+            const uint8_t v = packed
+               ? packed_read_sv_bit(st->port_sig, st->port_offset + b)
+               : (st->port_sig->shared.data[st->port_offset + b] & 3u);
+            st->prev[b] = v;
+            buf[b] = (uint8_t)((v == 3u ? 3u : 2u) | RT_PD_ST_STRONG);
+         }
          for (uint32_t d = 0; d < st->shdr->ndsts; d++) {
             const rt_path_dst_t *dst = &(st->dsts[d]);
             put_driver_proc(m, &st->driver_id, dst->sig, dst->offset,
@@ -18034,11 +18047,8 @@ static void path_stage_reset_all(rt_model_t *m, bool late)
 
          const bool all_full = !!(st->shdr->flags & RT_PD_SHAPE_ALL_FULL);
          for (uint32_t b = 0; b < width; b++) {
-            const uint8_t v = packed
-               ? packed_read_sv_bit(st->port_sig, st->port_offset + b)
-               : (st->port_sig->shared.data[st->port_offset + b] & 3u);
-            st->prev[b] = v;
-            if (v != 2u) {
+            const uint8_t v = st->prev[b];
+            if (v != 2u && v != 3u) {
                const int tr = pd_trans_lut[2u][v];
                const rt_path_bit_desc_t *bd =
                   all_full ? &(st->bits[0]) : &(st->bits[b]);
