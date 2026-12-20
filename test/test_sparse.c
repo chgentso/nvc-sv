@@ -84,22 +84,61 @@ START_TEST(test_defaults_and_kinds)
    ck_assert_double_eq(*(const double *)x_sv_sparse_ref(vr, 6, 0), 0.0);
    rt_sparse_destroy(vr);
 
-   // 5. WIDE4 (100-bit) default 'x': 2 words abits + 2 words bbits
-   sv_sparse_t *vw4 = x_sv_sparse_new(2048, 32, SV_SPARSE_WIDE4, 100, NULL, NULL);
-   const uint64_t *dcw = rt_sparse_default_cell(vw4);
+   // 5. WIDE4 (100-bit) default 'x': cell is [abits*, bbits*] pointing to
+   //    page-owned 2-word planes
+   sv_sparse_t *vw4 = x_sv_sparse_new(2048, 16, SV_SPARSE_WIDE4, 100, NULL, NULL);
+   ck_assert_uint_eq(rt_sparse_nwords(vw4), 2);
+   uint64_t *const *dcw = rt_sparse_default_cell(vw4);
    const uint64_t top_mask = (UINT64_C(1) << 36) - 1;
-   ck_assert_uint_eq(dcw[0], ~UINT64_C(0));
-   ck_assert_uint_eq(dcw[1], top_mask);
-   ck_assert_uint_eq(dcw[2], ~UINT64_C(0));
-   ck_assert_uint_eq(dcw[3], top_mask);
-   uint64_t *ww = x_sv_sparse_ref(vw4, 1024, 1);
-   ck_assert_mem_eq(ww, dcw, 32);
-   ww[0] = UINT64_C(0x1122334455667788);
-   ww[2] = 0;
-   ck_assert_uint_eq(((const uint64_t *)x_sv_sparse_ref(vw4, 1024, 0))[0],
-                     UINT64_C(0x1122334455667788));
-   ck_assert_mem_eq(x_sv_sparse_ref(vw4, 1025, 0), dcw, 32);
+   ck_assert_uint_eq(dcw[0][0], ~UINT64_C(0));
+   ck_assert_uint_eq(dcw[0][1], top_mask);
+   ck_assert_uint_eq(dcw[1][0], ~UINT64_C(0));
+   ck_assert_uint_eq(dcw[1][1], top_mask);
+   uint64_t *const *ww = x_sv_sparse_ref(vw4, 1024, 1);
+   ck_assert_ptr_ne(ww[0], dcw[0]);
+   ck_assert_ptr_ne(ww[1], dcw[1]);
+   ck_assert_mem_eq(ww[0], dcw[0], 16);
+   ck_assert_mem_eq(ww[1], dcw[1], 16);
+   ww[0][0] = UINT64_C(0x1122334455667788);
+   ww[1][0] = 0;
+   uint64_t *const *rw = x_sv_sparse_ref(vw4, 1024, 0);
+   ck_assert_uint_eq(rw[0][0], UINT64_C(0x1122334455667788));
+   ck_assert_uint_eq(rw[1][0], 0);
+   uint64_t *const *rws = x_sv_sparse_ref(vw4, 1025, 0);
+   ck_assert_mem_eq(rws[0], dcw[0], 16);
+   ck_assert_mem_eq(rws[1], dcw[1], 16);
+
+   // Test x_sv_sparse_store_wide and custom non-zero wide default
+   const uint64_t src_a[2] = { UINT64_C(0x0123456789abcdef), UINT64_C(0x0f) };
+   const uint64_t src_b[2] = { 0, UINT64_C(0x01) };
+   const uint64_t *src_ptrs[2] = { src_a, src_b };
+   x_sv_sparse_store_wide(x_sv_sparse_ref(vw4, 1026, 1), src_ptrs, 2, 1);
+   uint64_t *const *r26 = x_sv_sparse_ref(vw4, 1026, 0);
+   ck_assert_uint_eq(r26[0][0], src_a[0]);
+   ck_assert_uint_eq(r26[0][1], src_a[1]);
+   ck_assert_uint_eq(r26[1][0], src_b[0]);
+   ck_assert_uint_eq(r26[1][1], src_b[1]);
+   // Self-overlapping store is safe
+   x_sv_sparse_store_wide((void *)r26, (const void *)r26, 2, 1);
+   ck_assert_uint_eq(r26[0][0], src_a[0]);
    rt_sparse_destroy(vw4);
+
+   sv_sparse_t *vw4_def = x_sv_sparse_new(2048, 16, SV_SPARSE_WIDE4, 100,
+                                          src_ptrs, NULL);
+   uint64_t *const *rdef = x_sv_sparse_ref(vw4_def, 10, 0);
+   ck_assert(!rt_sparse_page_present(vw4_def, 10));
+   ck_assert_uint_eq(rdef[0][0], src_a[0]);
+   ck_assert_uint_eq(rdef[0][1], src_a[1]);
+   ck_assert_uint_eq(rdef[1][0], src_b[0]);
+   ck_assert_uint_eq(rdef[1][1], src_b[1]);
+   // Write sibling and verify default propagates on newly allocated page
+   uint64_t *const *wdef = x_sv_sparse_ref(vw4_def, 11, 1);
+   ck_assert_ptr_ne(wdef[0], rdef[0]);
+   wdef[0][0] = UINT64_C(0xdead);
+   uint64_t *const *rdef_sib = x_sv_sparse_ref(vw4_def, 12, 0);
+   ck_assert_uint_eq(rdef_sib[0][0], src_a[0]);
+   ck_assert_uint_eq(rdef_sib[1][1], src_b[1]);
+   rt_sparse_destroy(vw4_def);
 
    // 6. Custom non-zero default_cell
    const uint64_t custom_v2 = UINT64_C(0xdeadbeefcafebabe);
@@ -218,15 +257,21 @@ START_TEST(test_invalid_indices)
 
    rt_sparse_destroy(s);
 
-   // Huge wide cell (> 64 bytes) uses per-array sink_cell fallback safely
-   sv_sparse_t *big = x_sv_sparse_new(1024, 128, SV_SPARSE_WIDE4, 512,
+   // Wide cell (512-bit) uses per-array sink_cell with valid sink_words
+   sv_sparse_t *big = x_sv_sparse_new(1024, 16, SV_SPARSE_WIDE4, 512,
                                       NULL, NULL);
-   uint8_t *bw = x_sv_sparse_ref(big, -1, 1);
-   ck_assert_ptr_ne(bw, rt_sparse_default_cell(big));
-   memset(bw, 0x55, 128);
-   const uint64_t *br = x_sv_sparse_ref(big, 1024, 0);
-   for (int i = 0; i < 16; i++)
-      ck_assert_uint_eq(br[i], ~UINT64_C(0));
+   uint64_t *const *bw = x_sv_sparse_ref(big, -1, 1);
+   uint64_t *const *bd = rt_sparse_default_cell(big);
+   ck_assert_ptr_ne(bw, bd);
+   ck_assert_ptr_ne(bw[0], bd[0]);
+   ck_assert_ptr_ne(bw[1], bd[1]);
+   memset(bw[0], 0x55, 64);
+   memset(bw[1], 0xaa, 64);
+   uint64_t *const *br = x_sv_sparse_ref(big, 1024, 0);
+   for (int i = 0; i < 8; i++) {
+      ck_assert_uint_eq(br[0][i], ~UINT64_C(0));
+      ck_assert_uint_eq(br[1][i], ~UINT64_C(0));
+   }
    ck_assert(!rt_sparse_page_present(big, 0));
    rt_sparse_destroy(big);
 }
@@ -409,8 +454,12 @@ START_TEST(test_model_integration_and_intrinsics)
    // Verify unconditional intrinsic binding
    jit_entry_fn_t fn_new = jit_bind_intrinsic(ident_new("__sv_sparse_new"));
    jit_entry_fn_t fn_ref = jit_bind_intrinsic(ident_new("__sv_sparse_ref"));
+   jit_entry_fn_t fn_sw  = jit_bind_intrinsic(ident_new("__sv_sparse_store_wide"));
+   jit_entry_fn_t fn_nw  = jit_bind_intrinsic(ident_new("__sv_sparse_nba_wide"));
    ck_assert_ptr_nonnull(fn_new);
    ck_assert_ptr_nonnull(fn_ref);
+   ck_assert_ptr_nonnull(fn_sw);
+   ck_assert_ptr_nonnull(fn_nw);
 
    rt_model_t *m = model_new(get_jit(), NULL);
 

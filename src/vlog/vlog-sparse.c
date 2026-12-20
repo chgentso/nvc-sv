@@ -62,15 +62,16 @@ struct _vlog_sparse_plan {
 };
 
 typedef enum {
-   CTX_PROC,     // Normal procedural statement / expression
-   CTX_CONT,     // Continuous assignment / port connection / gate / net init
-   CTX_EVENT,    // Event control (@(...)) or wait condition
-   CTX_FORCE,    // Target of force / release / procedural assign / deassign / $deposit
-   CTX_SVA,      // Assertion / property / sequence / constraint expression
-   CTX_QUERY,    // $bits / $size / $left / ... query argument
-   CTX_READMEM,  // Memory argument of $readmem* / $writemem*
-   CTX_FOREACH,  // Array target of foreach
-   CTX_OUT_ARG,  // Actual for output / inout / ref subroutine argument
+   CTX_PROC,       // Normal procedural statement / expression
+   CTX_CONT,       // Continuous assignment / always_comb / input port actual
+   CTX_CONT_UNSUP, // Unsupported continuous context (gate, delay assign, out port)
+   CTX_EVENT,      // Event control (@(...)) or wait condition
+   CTX_FORCE,      // Target of force / release / procedural assign / deassign / $deposit
+   CTX_SVA,        // Assertion / property / sequence / constraint expression
+   CTX_QUERY,      // $bits / $size / $left / ... query argument
+   CTX_READMEM,    // Memory argument of $readmem* / $writemem*
+   CTX_FOREACH,    // Array target of foreach
+   CTX_OUT_ARG,    // Actual for output / inout / ref subroutine argument
 } use_ctx_t;
 
 static vlog_sparse_plan_t *current_sparse_plan = NULL;
@@ -86,7 +87,8 @@ static inline uint64_t sat_mul_u64(uint64_t a, uint64_t b)
 
 static inline use_ctx_t index_ctx(use_ctx_t outer)
 {
-   return (outer == CTX_OUT_ARG || outer == CTX_FORCE) ? CTX_PROC : outer;
+   return (outer == CTX_OUT_ARG || outer == CTX_FORCE
+           || outer == CTX_CONT_UNSUP) ? CTX_PROC : outer;
 }
 
 static bool sparse_verbose(void)
@@ -239,6 +241,83 @@ static bool iface_name_matches(vlog_node_t body, ident_t iface_name)
    return strcasecmp(bshort, ishort) == 0;
 }
 
+static bool is_const_default_scalar_expr(vlog_node_t e)
+{
+   if (e == NULL)
+      return false;
+
+   switch (vlog_kind(e)) {
+   case V_NUMBER:
+   case V_REAL:
+      return true;
+   case V_REF:
+      if (!vlog_has_ref(e))
+         return false;
+      switch (vlog_kind(vlog_ref(e))) {
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+      case V_ENUM_NAME:
+         return true;
+      default:
+         return false;
+      }
+   case V_UNARY:
+      return vlog_has_value(e) && is_const_default_scalar_expr(vlog_value(e));
+   case V_BINARY:
+      return is_const_default_scalar_expr(vlog_left(e))
+         && is_const_default_scalar_expr(vlog_right(e));
+   case V_COND_EXPR:
+      return is_const_default_scalar_expr(vlog_value(e))
+         && is_const_default_scalar_expr(vlog_left(e))
+         && is_const_default_scalar_expr(vlog_right(e));
+   case V_CAST:
+      return vlog_has_value(e) && is_const_default_scalar_expr(vlog_value(e));
+   case V_CONCAT:
+      {
+         if (vlog_has_value(e) && !is_const_default_scalar_expr(vlog_value(e)))
+            return false;
+         const int nparams = vlog_params(e);
+         if (nparams == 0)
+            return false;
+         for (int i = 0; i < nparams; i++) {
+            if (!is_const_default_scalar_expr(vlog_param(e, i)))
+               return false;
+         }
+         return true;
+      }
+   default:
+      return false;
+   }
+}
+
+bool vlog_sparse_const_default_expr(vlog_node_t decl, vlog_node_t *expr_out)
+{
+   if (decl == NULL || !vlog_has_value(decl))
+      return false;
+
+   vlog_node_t v = vlog_value(decl);
+   // Allow single-item '{default: c} (and nested '{default: '{default: c}}
+   // for multi-dimensional unpacked arrays)
+   bool saw_pattern = false;
+   while (v != NULL && vlog_kind(v) == V_PATTERN_EXPR) {
+      if (vlog_params(v) != 1)
+         return false;
+      vlog_node_t item = vlog_param(v, 0);
+      if (vlog_kind(item) != V_PATTERN_ITEM || vlog_subkind(item) != 1
+          || !vlog_has_right(item))
+         return false;
+      saw_pattern = true;
+      v = vlog_right(item);
+   }
+
+   if (!saw_pattern || !is_const_default_scalar_expr(v))
+      return false;
+
+   if (expr_out != NULL)
+      *expr_out = v;
+   return true;
+}
+
 static void check_elem_type_eligibility(sparse_cand_t *cand)
 {
    vlog_node_t d = cand->decl;
@@ -248,15 +327,15 @@ static void check_elem_type_eligibility(sparse_cand_t *cand)
       return;
    }
 
+   bool is_real = false;
    switch (vlog_kind(et)) {
    case V_DATA_TYPE:
       switch (vlog_subkind(et)) {
       case DT_REAL:
       case DT_SHORTREAL:
       case DT_REALTIME:
-         disqualify(cand, vlog_loc(d),
-                    "real element type not yet supported for sparse arrays");
-         return;
+         is_real = true;
+         break;
       case DT_STRING:
       case DT_DYNARRAY:
       case DT_QUEUE:
@@ -298,17 +377,12 @@ static void check_elem_type_eligibility(sparse_cand_t *cand)
       return;
    }
 
-   if (cand->elem_bits == 0)
+   if (!is_real && cand->elem_bits == 0)
       disqualify(cand, vlog_loc(d), "element width is not constant");
-   else if (cand->elem_bits > 64)
-      disqualify(cand, vlog_loc(d),
-                 "element width > 64 bits not yet supported for sparse arrays");
-   else if (vlog_ranges(d) > 1)
-      disqualify(cand, vlog_loc(d),
-                 "multi-dimensional unpacked array not yet supported for sparse arrays");
-   else if (vlog_has_value(d))
+   else if (vlog_has_value(d) && !vlog_sparse_const_default_expr(d, NULL))
       disqualify(cand, vlog_loc(vlog_value(d)),
-                 "declaration initialiser not yet supported for sparse arrays");
+                 "non-default declaration initialiser not supported for "
+                 "sparse arrays");
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -669,6 +743,7 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
                           "whole-array event control or wait");
                break;
             case CTX_CONT:
+            case CTX_CONT_UNSUP:
                disqualify(cand, vlog_loc(v),
                           "whole-array continuous assignment or port connection");
                break;
@@ -712,6 +787,7 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
                           "hierarchical reference in event control or wait");
                break;
             case CTX_CONT:
+            case CTX_CONT_UNSUP:
                disqualify(cand, vlog_loc(v),
                           "hierarchical reference in continuous assignment or "
                           "port connection");
@@ -794,14 +870,12 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
                switch (ctx) {
                case CTX_PROC:
                case CTX_QUERY:
-                  break;
                case CTX_CONT:
-                  disqualify(cand, vlog_loc(v),
-                             "element used in continuous assignment or port connection");
-                  break;
                case CTX_EVENT:
+                  break;
+               case CTX_CONT_UNSUP:
                   disqualify(cand, vlog_loc(v),
-                             "element used in event control or wait");
+                             "element used in unsupported continuous context");
                   break;
                case CTX_FORCE:
                   disqualify(cand, vlog_loc(v),
@@ -829,10 +903,45 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
             if (cand != NULL) {
                if (vlog_has_value(base))
                   walk_node(p, vlog_value(base), ictx);
-               if (ctx != CTX_QUERY)
+               if (nparams < (int)vlog_ranges(cand->decl)) {
+                  if (ctx != CTX_QUERY)
+                     disqualify(cand, vlog_loc(v),
+                                "partial array slice not supported for sparse arrays");
+                  break;
+               }
+               switch (ctx) {
+               case CTX_PROC:
+               case CTX_QUERY:
+               case CTX_CONT:
+               case CTX_EVENT:
+                  break;
+               case CTX_CONT_UNSUP:
                   disqualify(cand, vlog_loc(v),
-                             "hierarchical element reference not yet supported "
-                             "for sparse arrays");
+                             "hierarchical element used in unsupported "
+                             "continuous context");
+                  break;
+               case CTX_FORCE:
+                  disqualify(cand, vlog_loc(v),
+                             "hierarchical element used in "
+                             "force/release/assign/deassign");
+                  break;
+               case CTX_SVA:
+                  disqualify(cand, vlog_loc(v),
+                             "hierarchical element used in assertion, property, "
+                             "or constraint");
+                  break;
+               case CTX_OUT_ARG:
+                  disqualify(cand, vlog_loc(v),
+                             "hierarchical element passed to "
+                             "output/inout/ref subroutine argument");
+                  break;
+               case CTX_READMEM:
+               case CTX_FOREACH:
+                  disqualify(cand, vlog_loc(v),
+                             "hierarchical element used where whole array is "
+                             "expected");
+                  break;
+               }
                break;
             }
          }
@@ -955,10 +1064,20 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
    case V_ALWAYS:
       {
          const vlog_always_kind_t ak = vlog_subkind(v);
-         const use_ctx_t sctx =
-            (ak == V_ALWAYS_COMB || ak == V_ALWAYS_LATCH)
-            ? CTX_CONT : CTX_PROC;
+         const bool is_comb = (ak == V_ALWAYS_COMB || ak == V_ALWAYS_LATCH
+                               || ak == V_ALWAYS_COMB_DONE
+                               || ak == V_ALWAYS_LATCH_DONE);
+         const use_ctx_t sctx = is_comb ? CTX_CONT : CTX_PROC;
          const int nstmts = vlog_stmts(v);
+         if ((ak == V_ALWAYS_COMB_DONE || ak == V_ALWAYS_LATCH_DONE)
+             && nstmts == 1 && vlog_kind(vlog_stmt(v, 0)) == V_SEQ_BLOCK
+             && vlog_stmts(vlog_stmt(v, 0)) == 2
+             && vlog_kind(vlog_stmt(vlog_stmt(v, 0), 1)) == V_TIMING) {
+            // Skip synthetic trailing @(mem, ...) generated by simp_always;
+            // every actual element read/write in the body is walked in CTX_CONT.
+            walk_node(p, vlog_stmt(vlog_stmt(v, 0), 0), sctx);
+            break;
+         }
          for (int i = 0; i < nstmts; i++)
             walk_node(p, vlog_stmt(v, i), sctx);
       }
@@ -1016,7 +1135,8 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
          walk_node(p, vlog_value(v), CTX_CONT);
       }
       else {
-         walk_node(p, vlog_target(v), CTX_CONT);
+         const bool has_delay = vlog_has_delay(v);
+         walk_node(p, vlog_target(v), has_delay ? CTX_CONT_UNSUP : CTX_CONT);
          walk_node(p, vlog_value(v), CTX_CONT);
       }
       if (vlog_has_delay(v))
@@ -1028,7 +1148,7 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
       if (vlog_has_target(v))
          walk_node(p, vlog_target(v), CTX_FORCE);
       if (vlog_has_value(v))
-         walk_node(p, vlog_value(v), CTX_CONT);
+         walk_node(p, vlog_value(v), CTX_CONT_UNSUP);
       break;
 
    case V_DEASSIGN:
@@ -1075,18 +1195,25 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
       break;
 
    case V_PORT_MAP:
-      if (vlog_has_value(v)) {
-         vlog_node_t val = vlog_value(v);
-         sparse_cand_t *cand = bare_cand_ref(p, val);
-         if (cand != NULL)
-            disqualify(cand, vlog_loc(v), "whole-array port connection");
-         else
-            walk_node(p, val, CTX_CONT);
-      }
       {
+         use_ctx_t pctx = CTX_CONT_UNSUP;
+         if (vlog_has_ref(v)) {
+            vlog_node_t port = vlog_ref(v);
+            if (vlog_kind(port) == V_PORT_DECL
+                && vlog_subkind(port) == V_PORT_INPUT)
+               pctx = CTX_CONT;
+         }
+         if (vlog_has_value(v)) {
+            vlog_node_t val = vlog_value(v);
+            sparse_cand_t *cand = bare_cand_ref(p, val);
+            if (cand != NULL)
+               disqualify(cand, vlog_loc(v), "whole-array port connection");
+            else
+               walk_node(p, val, pctx);
+         }
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
-            walk_node(p, vlog_param(v, i), CTX_CONT);
+            walk_node(p, vlog_param(v, i), pctx);
       }
       break;
 
@@ -1112,13 +1239,13 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
 
    case V_GATE_INST:
       if (vlog_has_target(v))
-         walk_node(p, vlog_target(v), CTX_CONT);
+         walk_node(p, vlog_target(v), CTX_CONT_UNSUP);
       if (vlog_has_delay(v))
          walk_node(p, vlog_delay(v), CTX_PROC);
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
-            walk_node(p, vlog_param(v, i), CTX_CONT);
+            walk_node(p, vlog_param(v, i), CTX_CONT_UNSUP);
       }
       break;
 
@@ -1126,19 +1253,19 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
       {
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
-            walk_node(p, vlog_stmt(v, i), CTX_CONT);
+            walk_node(p, vlog_stmt(v, i), CTX_CONT_UNSUP);
       }
       break;
 
    case V_TCHECK:
       if (vlog_has_left(v))
-         walk_node(p, vlog_left(v), CTX_CONT);
+         walk_node(p, vlog_left(v), CTX_CONT_UNSUP);
       if (vlog_has_right(v))
-         walk_node(p, vlog_right(v), CTX_CONT);
+         walk_node(p, vlog_right(v), CTX_CONT_UNSUP);
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
-            walk_node(p, vlog_param(v, i), CTX_CONT);
+            walk_node(p, vlog_param(v, i), CTX_CONT_UNSUP);
       }
       break;
 
@@ -1147,25 +1274,25 @@ static void walk_node(vlog_sparse_plan_t *p, vlog_node_t v, use_ctx_t ctx)
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
-            walk_node(p, vlog_param(v, i), CTX_CONT);
+            walk_node(p, vlog_param(v, i), CTX_CONT_UNSUP);
       }
       break;
 
    case V_PATH:
       if (vlog_has_value(v))
-         walk_node(p, vlog_value(v), CTX_CONT);
+         walk_node(p, vlog_value(v), CTX_CONT_UNSUP);
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
-            walk_node(p, vlog_param(v, i), CTX_CONT);
+            walk_node(p, vlog_param(v, i), CTX_CONT_UNSUP);
       }
       break;
 
    case V_DEFPARAM:
       if (vlog_has_target(v))
-         walk_node(p, vlog_target(v), CTX_CONT);
+         walk_node(p, vlog_target(v), CTX_CONT_UNSUP);
       if (vlog_has_value(v))
-         walk_node(p, vlog_value(v), CTX_CONT);
+         walk_node(p, vlog_value(v), CTX_CONT_UNSUP);
       break;
 
    case V_ASSERT:

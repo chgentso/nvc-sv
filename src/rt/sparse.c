@@ -40,12 +40,16 @@ struct _sv_sparse {
    uint64_t          num_pages;
    uint32_t          cell_bytes;
    uint32_t          width;
+   uint32_t          nwords;
+   uint32_t          words_per_cell;
    sv_sparse_kind_t  kind;
    bool              use_flat;
    bool              default_is_zero;
 
    void             *default_cell;
+   uint64_t         *default_words;
    void             *sink_cell;
+   uint64_t         *sink_words;
 
    void            **flat_dir;
    ihash_t          *hash_dir;
@@ -110,9 +114,59 @@ static rt_sparse_mgr_t *sparse_mgr_get_or_create(rt_model_t *m)
    return load_acquire(slot);
 }
 
+static inline bool sparse_is_wide(sv_sparse_kind_t kind)
+{
+   return kind == SV_SPARSE_WIDE2 || kind == SV_SPARSE_WIDE4;
+}
+
 static void init_default_cell(sv_sparse_t *s, const void *default_cell)
 {
    s->default_cell = xcalloc(s->cell_bytes);
+
+   if (sparse_is_wide(s->kind)) {
+      const bool four = (s->kind == SV_SPARSE_WIDE4);
+      const uint32_t nwords = (s->width + 63u) / 64u;
+      const uint32_t nplanes = four ? 2u : 1u;
+      s->nwords = nwords;
+      s->words_per_cell = nplanes * nwords;
+      s->default_words = xcalloc_array(s->words_per_cell, sizeof(uint64_t));
+
+      if (default_cell != NULL) {
+         const uint64_t *const *ptrs = default_cell;
+         if (ptrs[0] != NULL)
+            memcpy(s->default_words, ptrs[0], (size_t)nwords * sizeof(uint64_t));
+         if (four && ptrs[1] != NULL)
+            memcpy(s->default_words + nwords, ptrs[1],
+                   (size_t)nwords * sizeof(uint64_t));
+      }
+      else if (four) {
+         uint64_t *abits = s->default_words;
+         uint64_t *bbits = s->default_words + nwords;
+         for (uint32_t i = 0; i < nwords; i++) {
+            const uint32_t rem = s->width - i * 64u;
+            const uint64_t mask = rem >= 64u
+               ? ~UINT64_C(0)
+               : (~UINT64_C(0) >> (64u - rem));
+            abits[i] = mask;
+            bbits[i] = mask;
+         }
+      }
+
+      uint64_t **dptrs = s->default_cell;
+      dptrs[0] = s->default_words;
+      if (four)
+         dptrs[1] = s->default_words + nwords;
+
+      bool all_zero = true;
+      for (uint32_t i = 0; i < s->words_per_cell; i++) {
+         if (s->default_words[i] != 0) {
+            all_zero = false;
+            break;
+         }
+      }
+      s->default_is_zero = all_zero;
+      return;
+   }
 
    if (default_cell != NULL)
       memcpy(s->default_cell, default_cell, s->cell_bytes);
@@ -120,7 +174,6 @@ static void init_default_cell(sv_sparse_t *s, const void *default_cell)
       switch (s->kind) {
       case SV_SPARSE_VEC2:
       case SV_SPARSE_REAL:
-      case SV_SPARSE_WIDE2:
          // Zero bits: 0 for 2-state integral, +0.0 for IEEE-754 real
          break;
 
@@ -136,23 +189,6 @@ static void init_default_cell(sv_sparse_t *s, const void *default_cell)
 
             const uint64_t words[2] = { mask, mask };
             memcpy(s->default_cell, words, sizeof(words));
-         }
-         break;
-
-      case SV_SPARSE_WIDE4:
-         {
-            const uint32_t nwords = (s->width + 63u) / 64u;
-            assert(s->cell_bytes >= (size_t)2 * nwords * sizeof(uint64_t));
-            uint64_t *abits = (uint64_t *)s->default_cell;
-            uint64_t *bbits = abits + nwords;
-            for (uint32_t i = 0; i < nwords; i++) {
-               const uint32_t rem = s->width - i * 64u;
-               const uint64_t mask = rem >= 64u
-                  ? ~UINT64_C(0)
-                  : (~UINT64_C(0) >> (64u - rem));
-               abits[i] = mask;
-               bbits[i] = mask;
-            }
          }
          break;
 
@@ -172,8 +208,40 @@ static void init_default_cell(sv_sparse_t *s, const void *default_cell)
    s->default_is_zero = all_zero;
 }
 
+static size_t sparse_page_bytes(const sv_sparse_t *s)
+{
+   size_t bytes = (size_t)SV_SPARSE_PAGE_SIZE * s->cell_bytes;
+   if (sparse_is_wide(s->kind))
+      bytes += (size_t)SV_SPARSE_PAGE_SIZE * s->words_per_cell
+         * sizeof(uint64_t);
+   return bytes;
+}
+
 static void *alloc_page(const sv_sparse_t *s)
 {
+   if (sparse_is_wide(s->kind)) {
+      const bool four = (s->kind == SV_SPARSE_WIDE4);
+      const size_t cell_area = (size_t)SV_SPARSE_PAGE_SIZE * s->cell_bytes;
+      const size_t total = sparse_page_bytes(s);
+      const size_t word_bytes = (size_t)s->words_per_cell * sizeof(uint64_t);
+
+      uint8_t *page = s->default_is_zero ? xcalloc(total) : xmalloc(total);
+      uint64_t *words = (uint64_t *)(page + cell_area);
+
+      for (uint32_t i = 0; i < SV_SPARSE_PAGE_SIZE; i++) {
+         uint64_t *slot = words + (size_t)i * s->words_per_cell;
+         if (!s->default_is_zero)
+            memcpy(slot, s->default_words, word_bytes);
+
+         uint64_t **ptrs = (uint64_t **)(page + (size_t)i * s->cell_bytes);
+         ptrs[0] = slot;
+         if (four)
+            ptrs[1] = slot + s->nwords;
+      }
+
+      return page;
+   }
+
    const size_t page_bytes = (size_t)SV_SPARSE_PAGE_SIZE * s->cell_bytes;
 
    if (s->default_is_zero)
@@ -244,6 +312,13 @@ sv_sparse_t *x_sv_sparse_new(int64_t count, uint32_t cell_bytes, uint32_t kind,
 
    init_default_cell(s, default_cell);
    s->sink_cell = xcalloc(cell_bytes);
+   if (sparse_is_wide(s->kind)) {
+      s->sink_words = xcalloc_array(s->words_per_cell, sizeof(uint64_t));
+      uint64_t **sptrs = s->sink_cell;
+      sptrs[0] = s->sink_words;
+      if (s->kind == SV_SPARSE_WIDE4)
+         sptrs[1] = s->sink_words + s->nwords;
+   }
 
    rt_model_t *m = get_model_or_null();
    if (m != NULL) {
@@ -271,7 +346,8 @@ void *x_sv_sparse_ref(sv_sparse_t *s, int64_t index, int32_t for_write)
    if (unlikely((uint64_t)index >= (uint64_t)s->count)) {
       if (!for_write)
          return s->default_cell;
-      else if (likely(s->cell_bytes <= sizeof(tls_sink)))
+      else if (likely(!sparse_is_wide(s->kind)
+                      && s->cell_bytes <= sizeof(tls_sink)))
          return tls_sink;
       else
          return s->sink_cell;
@@ -362,6 +438,32 @@ void *x_sv_sparse_ref(sv_sparse_t *s, int64_t index, int32_t for_write)
    return (uint8_t *)page + (size_t)elem_off * s->cell_bytes;
 }
 
+void x_sv_sparse_store_wide(void *dst_cell, const void *src_val,
+                            uint32_t nwords, uint32_t is_4state)
+{
+   uint64_t *const *dst = dst_cell;
+   const uint64_t *const *src = src_val;
+   const size_t nbytes = (size_t)nwords * sizeof(uint64_t);
+
+   if (dst[0] != NULL) {
+      if (src[0] != NULL) {
+         if (dst[0] != src[0])
+            memmove(dst[0], src[0], nbytes);
+      }
+      else
+         memset(dst[0], 0, nbytes);
+   }
+
+   if (is_4state && dst[1] != NULL) {
+      if (src[1] != NULL) {
+         if (dst[1] != src[1])
+            memmove(dst[1], src[1], nbytes);
+      }
+      else
+         memset(dst[1], 0, nbytes);
+   }
+}
+
 sv_sparse_t *rt_sparse_find(rt_scope_t *scope, vlog_node_t decl)
 {
    if (decl == NULL)
@@ -428,8 +530,7 @@ void rt_sparse_stats(rt_model_t *m, uint64_t *arrays, uint64_t *pages,
             sv_sparse_t *s = mgr->arrays.items[i];
             SCOPED_LOCK(s->lock);
             n_pages += s->n_alloc_pages;
-            n_bytes += s->n_alloc_pages * (uint64_t)SV_SPARSE_PAGE_SIZE
-               * (uint64_t)s->cell_bytes;
+            n_bytes += s->n_alloc_pages * (uint64_t)sparse_page_bytes(s);
             if (s->use_flat && load_acquire(&s->flat_dir) != NULL)
                n_bytes += s->num_pages * sizeof(void *);
          }
@@ -453,7 +554,9 @@ void rt_sparse_destroy(sv_sparse_t *s)
    if (s->hash_dir != NULL)
       ihash_free(s->hash_dir);
    free(s->default_cell);
+   free(s->default_words);
    free(s->sink_cell);
+   free(s->sink_words);
    free(s);
 }
 
@@ -500,6 +603,11 @@ sv_sparse_kind_t rt_sparse_kind(const sv_sparse_t *s)
 uint32_t rt_sparse_width(const sv_sparse_t *s)
 {
    return s->width;
+}
+
+uint32_t rt_sparse_nwords(const sv_sparse_t *s)
+{
+   return s->nwords;
 }
 
 const void *rt_sparse_default_cell(const sv_sparse_t *s)

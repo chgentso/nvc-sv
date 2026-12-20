@@ -293,10 +293,12 @@ struct _c_regArray {
    uint32_t        esize;    // Bytes in memory of an element (or record)
    uint32_t        valoff;   // Offset of the value in an associative record
    uint32_t        metaoff;  // Offset of AVL meta[4] (0 when flat sorted)
-   int64_t         count64;  // Full 64-bit element count (STORE_SPARSE)
-   int64_t         left64;   // Full 64-bit left bound (STORE_SPARSE)
-   int64_t         right64;  // Full 64-bit right bound (STORE_SPARSE)
-   sv_sparse_t    *sparse;   // Sparse storage handle when STORE_SPARSE
+   int64_t         count64;       // Full 64-bit element count in this dim (STORE_SPARSE)
+   int64_t         left64;        // Full 64-bit left bound (STORE_SPARSE)
+   int64_t         right64;       // Full 64-bit right bound (STORE_SPARSE)
+   int64_t         sparse_base;   // Linear offset accumulated from outer dims
+   int64_t         sparse_stride; // Product of sizes of inner dims
+   sv_sparse_t    *sparse;        // Sparse storage handle when STORE_SPARSE
 };
 
 typedef struct {
@@ -1272,6 +1274,50 @@ static void vpi_array_bounds(c_regArray *arr, int64_t *left, int64_t *right)
       *left = *right = 0;
 }
 
+static void vpi_sparse_init_dim(c_regArray *arr, sv_sparse_t *sp,
+                                int dim, int64_t base)
+{
+   arr->decl.dim = dim;
+
+   int64_t left = 0, right = 0;
+   vpi_array_bounds(arr, &left, &right);
+
+   const uint64_t span = left > right
+      ? (uint64_t)left - (uint64_t)right + 1
+      : (uint64_t)right - (uint64_t)left + 1;
+
+   int64_t stride = 1;
+   vlog_node_t where = arr->decl.rnode ?: arr->decl.where;
+   const int nranges = where != NULL ? vlog_ranges(where) : 0;
+   for (int d = dim + 1; d < nranges; d++) {
+      int64_t dl = 0, dr = 0;
+      if (vlog_bounds(vlog_range(where, d), &dl, &dr)) {
+         const uint64_t dspan = dl > dr
+            ? (uint64_t)dl - (uint64_t)dr + 1
+            : (uint64_t)dr - (uint64_t)dl + 1;
+         stride *= (int64_t)dspan;
+      }
+   }
+
+   arr->decl.storage  = STORE_SPARSE;
+   arr->decl.elems.fn = NULL;   // Never materialise all elements
+   arr->decl.dim      = dim;
+   arr->sparse        = sp;
+   arr->sparse_base   = base;
+   arr->sparse_stride = stride;
+   arr->count64       = (int64_t)span;
+   arr->left64        = left;
+   arr->right64       = right;
+   arr->count         = arr->count64 <= UINT32_MAX
+      ? (uint32_t)arr->count64 : UINT32_MAX;
+   arr->elemsz        = rt_sparse_cell_bytes(sp);
+   arr->decl.size     = arr->count64 <= INT32_MAX
+      ? (uint32_t)arr->count64 : 0;
+
+   arr->left  = &(build_int_constant(left)->expr.object);
+   arr->right = &(build_int_constant(right)->expr.object);
+}
+
 static c_abstractDecl *build_array(vlog_node_t where, c_abstractScope *scope,
                                    int dim, uint32_t offset, c_vpiObject *parent)
 {
@@ -1291,26 +1337,13 @@ static c_abstractDecl *build_array(vlog_node_t where, c_abstractScope *scope,
                       && scope->rtscope != NULL)
       ? rt_sparse_find(scope->rtscope, where) : NULL;
 
-   int64_t left, right;
-   vpi_array_bounds(arr, &left, &right);
-
    if (sp != NULL) {
-      arr->decl.storage  = STORE_SPARSE;
-      arr->decl.elems.fn = NULL;   // Never materialise all elements
-      arr->sparse        = sp;
-      arr->count64       = rt_sparse_count(sp);
-      arr->left64        = left;
-      arr->right64       = right;
-      arr->count         = arr->count64 <= UINT32_MAX
-         ? (uint32_t)arr->count64 : UINT32_MAX;
-      arr->elemsz        = rt_sparse_cell_bytes(sp);
-      arr->decl.size     = arr->count64 <= INT32_MAX
-         ? (uint32_t)arr->count64 : 0;
-
-      arr->left  = &(build_int_constant(left)->expr.object);
-      arr->right = &(build_int_constant(right)->expr.object);
+      vpi_sparse_init_dim(arr, sp, 0, 0);
       return &(arr->decl);
    }
+
+   int64_t left, right;
+   vpi_array_bounds(arr, &left, &right);
 
    arr->decl.elems.fn = vpi_lazy_elems;
 
@@ -2500,6 +2533,19 @@ static c_abstractDecl *build_select(c_abstractDecl *base, int64_t index)
          if (arr->sparse == NULL)
             return NULL;
 
+         if (base->dim + 1 < vlog_ranges(base->where)) {
+            c_regArray *sub = new_object(sizeof(c_regArray), vpiRegArray);
+            init_abstractDecl(&(sub->decl), base->where, base->scope);
+            sub->decl.dtype  = base->dtype;
+            sub->decl.is_net = false;
+            sub->decl.offset = 0;
+            sub->decl.parent = &(base->object);
+            sub->decl.index  = index;
+            vpi_sparse_init_dim(sub, arr->sparse, base->dim + 1,
+                                arr->sparse_base + pos * arr->sparse_stride);
+            return &(sub->decl);
+         }
+
          c_abstractDecl *e = build_value(base->where, base->scope, base->dtype,
                                          false);
          if (e == NULL)
@@ -2508,7 +2554,8 @@ static c_abstractDecl *build_select(c_abstractDecl *base, int64_t index)
          e->storage = STORE_SPARSE;
          e->parent  = &(base->object);
          e->offset  = 0;
-         e->size    = rt_sparse_width(arr->sparse);
+         e->size    = rt_sparse_kind(arr->sparse) == SV_SPARSE_REAL
+            ? 1 : rt_sparse_width(arr->sparse);
          e->index   = index;
          return e;
       }
@@ -4598,7 +4645,45 @@ typedef struct {
    int       width;   // Of the whole value in memory
    int       lsb;     // Of this part of it
    bool      four;
+   bool      sparse_owned; // Wide planes owned by sparse page (no mspace_alloc)
 } vpi_vec_t;
+
+static bool vpi_sparse_elem_resolve(c_abstractDecl *d, c_regArray **arr_out,
+                                    int64_t *pos_out)
+{
+   c_abstractDecl *root = d;
+   for (c_abstractDecl *p; root->parent != NULL
+           && (p = is_valueDecl(root->parent)) != NULL
+           && p->storage == STORE_SPARSE; )
+      root = p;
+
+   c_regArray *arr = root->parent != NULL ? is_regArray(root->parent) : NULL;
+   if (arr == NULL || arr->sparse == NULL)
+      return false;
+
+   const int64_t rel = arr->left64 > arr->right64
+      ? arr->left64 - root->index : root->index - arr->left64;
+   if (rel < 0 || rel >= arr->count64)
+      return false;
+
+   const int64_t pos = arr->sparse_base + rel;
+   if (pos < 0 || pos >= rt_sparse_count(arr->sparse))
+      return false;
+
+   *arr_out = arr;
+   *pos_out = pos;
+   return true;
+}
+
+static bool vpi_sparse_is_real_decl(c_abstractDecl *d)
+{
+   if (d->storage != STORE_SPARSE || is_regArray(&(d->object)) != NULL)
+      return false;
+   c_regArray *arr = NULL;
+   int64_t pos = 0;
+   return vpi_sparse_elem_resolve(d, &arr, &pos)
+      && rt_sparse_kind(arr->sparse) == SV_SPARSE_REAL;
+}
 
 static bool vpi_mem_vec(c_abstractDecl *d, vpi_vec_t *v, bool for_write)
 {
@@ -4608,26 +4693,33 @@ static bool vpi_mem_vec(c_abstractDecl *d, vpi_vec_t *v, bool for_write)
 
    c_abstractDecl *root = d;
    if (d->storage == STORE_SPARSE) {
+      c_regArray *arr = NULL;
+      int64_t pos = 0;
+      if (!vpi_sparse_elem_resolve(d, &arr, &pos))
+         return false;
+
+      const sv_sparse_kind_t sk = rt_sparse_kind(arr->sparse);
+      if (sk == SV_SPARSE_REAL)
+         return false;
+
       for (c_abstractDecl *p; root->parent != NULL
               && (p = is_valueDecl(root->parent)) != NULL
               && p->storage == STORE_SPARSE; )
          root = p;
 
-      c_regArray *arr = root->parent != NULL ? is_regArray(root->parent) : NULL;
-      if (arr == NULL || arr->sparse == NULL)
-         return false;
-
-      const int64_t pos = arr->left64 > arr->right64
-         ? arr->left64 - root->index : root->index - arr->left64;
-      if (pos < 0 || pos >= arr->count64)
-         return false;
-
       v->cell  = (uint64_t *)x_sv_sparse_ref(arr->sparse, pos, for_write ? 1 : 0);
       v->width = rt_sparse_width(arr->sparse);
-      v->four  = rt_sparse_kind(arr->sparse) == SV_SPARSE_VEC4;
+      v->four  = (sk == SV_SPARSE_VEC4 || sk == SV_SPARSE_WIDE4);
       v->lsb   = v->width - (d->offset - root->offset) - d->size;
-      v->abits = v->cell;
-      v->bbits = v->four ? v->cell + 1 : NULL;
+      v->sparse_owned = (sk == SV_SPARSE_WIDE2 || sk == SV_SPARSE_WIDE4);
+      if (v->width <= 64) {
+         v->abits = v->cell;
+         v->bbits = v->four ? v->cell + 1 : NULL;
+      }
+      else {
+         v->abits = (uint64_t *)v->cell[0];
+         v->bbits = v->four ? (uint64_t *)v->cell[1] : NULL;
+      }
       return true;
    }
    else if (d->storage == STORE_FVEC2 || d->storage == STORE_FVEC4) {
@@ -4638,6 +4730,7 @@ static bool vpi_mem_vec(c_abstractDecl *d, vpi_vec_t *v, bool for_write)
          root = p;
 
       v->cell  = vpi_field_ptr(root);
+      v->sparse_owned = false;
       v->width = root->size;
    }
    else {
@@ -4667,7 +4760,7 @@ static void vpi_mem_vec_write(vpi_vec_t *v, const uint8_t *unpacked, int size)
 {
    // A wide value may be shared so the words are copied before they change
 
-   if (v->width > 64) {
+   if (v->width > 64 && !v->sparse_owned) {
       const int nwords = (v->width + 63) / 64;
       mspace_t *mspace = jit_get_mspace(vpi_get_jit(vpi_context()));
       for (int n = 0; n < (v->four ? 2 : 1); n++) {
@@ -4815,6 +4908,17 @@ static bool vpi_read_real(c_abstractDecl *d, double *value)
       *value = *ptr;
       return true;
    }
+   else if (d->storage == STORE_SPARSE) {
+      c_regArray *arr = NULL;
+      int64_t pos = 0;
+      if (!vpi_sparse_elem_resolve(d, &arr, &pos)
+          || rt_sparse_kind(arr->sparse) != SV_SPARSE_REAL)
+         return false;
+
+      const double *ptr = (const double *)x_sv_sparse_ref(arr->sparse, pos, 0);
+      *value = *ptr;
+      return true;
+   }
 
    return false;
 }
@@ -4939,6 +5043,18 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
    case STORE_FVEC4:
    case STORE_SPARSE:
       {
+         if (vpi_sparse_is_real_decl(d)) {
+            double value;
+            if (!vpi_read_real(d, &value))
+               return false;
+
+            if (value_p->format == vpiObjTypeVal)
+               value_p->format = vpiRealVal;
+
+            vpi_format_real(value, value_p, c->valuestr);
+            return true;
+         }
+
          if (d->storage == STORE_SIGNAL && value_p->format == vpiStrengthVal
              && d->size >= 1) {
             uint32_t off;
@@ -5736,6 +5852,36 @@ static bool vpi_put_decl(c_abstractDecl *d, p_vpi_value value_p,
    case STORE_FVEC4:
    case STORE_SPARSE:
       {
+         if (vpi_sparse_is_real_decl(d)) {
+            double value;
+            switch (value_p->format) {
+            case vpiRealVal:
+               value = value_p->value.real;
+               break;
+            case vpiIntVal:
+               value = value_p->value.integer;
+               break;
+            default:
+               {
+                  uint8_t bits[64];
+                  if (!unpack_value(value_p, bits, 64, &(d->object.loc)))
+                     return false;
+                  int64_t ival = 0;
+                  for (int i = 0; i < 64; i++)
+                     ival = (ival << 1) | (bits[i] & 1);
+                  value = ival;
+               }
+               break;
+            }
+            c_regArray *arr = NULL;
+            int64_t pos = 0;
+            if (!vpi_sparse_elem_resolve(d, &arr, &pos))
+               return false;
+            double *ptr = (double *)x_sv_sparse_ref(arr->sparse, pos, 1);
+            *ptr = value;
+            return true;
+         }
+
          vpi_vec_t v;
          if (!vpi_mem_vec(d, &v, true))
             return false;
@@ -8404,7 +8550,8 @@ static PLI_INT32 vpi_get_decl(PLI_INT32 property, c_abstractDecl *d)
       }
       else if (arr != NULL)
          return arr->count;
-      else if (d->storage == STORE_REAL || d->storage == STORE_PREAL)
+      else if (d->storage == STORE_REAL || d->storage == STORE_PREAL
+               || vpi_sparse_is_real_decl(d))
          return d->object.type == vpiShortRealVar ? 32 : 64;
       else if (d->storage == STORE_STRING || d->storage == STORE_FSTRING) {
          const ffi_uarray_t *u = d->storage == STORE_FSTRING
@@ -8420,6 +8567,7 @@ static PLI_INT32 vpi_get_decl(PLI_INT32 property, c_abstractDecl *d)
          int64_t left, right;
          return arr == NULL && d->storage != STORE_REAL
             && d->storage != STORE_PREAL && d->storage != STORE_STRING
+            && !vpi_sparse_is_real_decl(d)
             && vpi_vector_bounds(d, &left, &right);
       }
    case vpiScalar:
@@ -10226,28 +10374,42 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
          if (*end != '[' || !hdl_parse_select(&end, &hi, &lo) || hi != lo)
             return false;
 
-         if (arr->decl.storage == STORE_SPARSE) {
-            if (arr->sparse == NULL)
-               return false;
+          if (arr->decl.storage == STORE_SPARSE) {
+             if (arr->sparse == NULL)
+                return false;
 
-            const int64_t aleft = arr->left64, aright = arr->right64;
-            const int64_t pos = aleft > aright ? aleft - hi : hi - aleft;
-            if (pos < 0 || pos >= arr->count64)
-               return false;
+             const int nunpacked = vlog_ranges(decl->where);
+             int64_t pos = 0;
+             int dim = 0;
+             for (;;) {
+                int64_t dl = 0, dr = 0;
+                if (!vlog_bounds(vlog_range(decl->where, dim), &dl, &dr))
+                   return false;
+                const int64_t dspan = dl > dr ? dl - dr + 1 : dr - dl + 1;
+                const int64_t rel = dl > dr ? dl - hi : hi - dl;
+                if (rel < 0 || rel >= dspan)
+                   return false;
+                pos = pos * dspan + rel;
+                dim++;
+                if (dim >= nunpacked)
+                   break;
+                if (*end != '[' || !hdl_parse_select(&end, &hi, &lo) || hi != lo)
+                   return false;
+             }
 
-            const int size = (int)rt_sparse_width(arr->sparse);
-            t->sparse     = arr->sparse;
-            t->sparse_pos = pos;
-            t->offset     = 0;
-            t->count      = size;
-            ss            = NULL;
+             const int size = (int)rt_sparse_width(arr->sparse);
+             t->sparse     = arr->sparse;
+             t->sparse_pos = pos;
+             t->offset     = 0;
+             t->count      = size;
+             ss            = NULL;
 
-            if (*end == '[') {
-               if (!hdl_parse_select(&end, &hi, &lo)
-                   || !hdl_select(t, decl->where, size, hi, lo))
-                  return false;
-            }
-         }
+             if (*end == '[') {
+                if (!hdl_parse_select(&end, &hi, &lo)
+                    || !hdl_select(t, decl->where, size, hi, lo))
+                   return false;
+             }
+          }
          else if (arr->decl.storage == STORE_SIGNAL) {
             int64_t aleft, aright;
             vpi_array_bounds(arr, &aleft, &aright);
@@ -10413,10 +10575,13 @@ static int hdl_read(hdl_target_t *t, svLogicVecVal *value)
    if (t->sparse != NULL) {
       const uint64_t *cell =
          (const uint64_t *)x_sv_sparse_ref(t->sparse, t->sparse_pos, 0);
+      const sv_sparse_kind_t sk = rt_sparse_kind(t->sparse);
       const int width = (int)rt_sparse_width(t->sparse);
-      const bool four = rt_sparse_kind(t->sparse) == SV_SPARSE_VEC4;
-      const uint64_t abits = cell[0];
-      const uint64_t bbits = four ? cell[1] : 0;
+      const bool four = (sk == SV_SPARSE_VEC4 || sk == SV_SPARSE_WIDE4);
+      const bool wide = (sk == SV_SPARSE_WIDE2 || sk == SV_SPARSE_WIDE4);
+      const uint64_t *abits = wide ? (const uint64_t *)cell[0] : &cell[0];
+      const uint64_t *bbits = four
+         ? (wide ? (const uint64_t *)cell[1] : &cell[1]) : NULL;
 
       const int nwords = (t->count + 31) / 32;
       for (int i = 0; i < nwords; i++)
@@ -10425,8 +10590,10 @@ static int hdl_read(hdl_target_t *t, svLogicVecVal *value)
       for (int i = 0; i < t->count; i++) {
          const int pos = t->count - 1 - i;
          const int bit = width - 1 - (t->offset + i);
-         value[pos / 32].aval |= (uint32_t)((abits >> bit) & 1) << (pos % 32);
-         value[pos / 32].bval |= (uint32_t)((bbits >> bit) & 1) << (pos % 32);
+         const uint32_t a = abits != NULL ? (uint32_t)((abits[bit / 64] >> (bit % 64)) & 1) : 0;
+         const uint32_t b = bbits != NULL ? (uint32_t)((bbits[bit / 64] >> (bit % 64)) & 1) : 0;
+         value[pos / 32].aval |= a << (pos % 32);
+         value[pos / 32].bval |= b << (pos % 32);
       }
 
       return 1;
@@ -10498,22 +10665,26 @@ static int hdl_write(hdl_target_t *t, const svLogicVecVal *value, bool force)
 
       uint64_t *cell =
          (uint64_t *)x_sv_sparse_ref(t->sparse, t->sparse_pos, 1);
+      const sv_sparse_kind_t sk = rt_sparse_kind(t->sparse);
       const int width = (int)rt_sparse_width(t->sparse);
-      const bool four = rt_sparse_kind(t->sparse) == SV_SPARSE_VEC4;
+      const bool four = (sk == SV_SPARSE_VEC4 || sk == SV_SPARSE_WIDE4);
+      const bool wide = (sk == SV_SPARSE_WIDE2 || sk == SV_SPARSE_WIDE4);
+      uint64_t *abits = wide ? (uint64_t *)cell[0] : &cell[0];
+      uint64_t *bbits = four ? (wide ? (uint64_t *)cell[1] : &cell[1]) : NULL;
 
       for (int i = 0; i < t->count; i++) {
          const int pos = t->count - 1 - i;
          const uint32_t a = (value[pos / 32].aval >> (pos % 32)) & 1;
          const uint32_t b = (value[pos / 32].bval >> (pos % 32)) & 1;
          const int bit = width - 1 - (t->offset + i);
-         const uint64_t mask = UINT64_C(1) << bit;
+         const uint64_t mask = UINT64_C(1) << (bit % 64);
          if (four) {
-            cell[0] = (cell[0] & ~mask) | (a ? mask : 0);
-            cell[1] = (cell[1] & ~mask) | (b ? mask : 0);
+            abits[bit / 64] = (abits[bit / 64] & ~mask) | (a ? mask : 0);
+            bbits[bit / 64] = (bbits[bit / 64] & ~mask) | (b ? mask : 0);
          }
          else {
             const uint32_t bit2 = (a && !b) ? 1 : 0;
-            cell[0] = (cell[0] & ~mask) | (bit2 ? mask : 0);
+            abits[bit / 64] = (abits[bit / 64] & ~mask) | (bit2 ? mask : 0);
          }
       }
 
@@ -10643,6 +10814,7 @@ struct _vpi_mem_bulk {
    int           key_width;
    c_regArray   *assoc;
    sv_sparse_t  *sparse;
+   int64_t       sparse_base;
    vpi_assoc_load_t *loads;
    uint32_t      nloads;
    uint32_t      maxloads;
@@ -10950,25 +11122,31 @@ vpi_mem_bulk_t *vpi_mem_bulk_open(vpiHandle mem, int64_t *low, int64_t *high,
       if (sp == NULL || arr->count64 == 0)
          return NULL;
 
+      vlog_node_t rnode = arr->decl.rnode ?: arr->decl.where;
+      if (rnode == NULL || arr->decl.dim + 1 != vlog_ranges(rnode))
+         return NULL;
+
       const sv_sparse_kind_t sk = rt_sparse_kind(sp);
-      if (sk != SV_SPARSE_VEC2 && sk != SV_SPARSE_VEC4)
+      if (sk != SV_SPARSE_VEC2 && sk != SV_SPARSE_VEC4
+          && sk != SV_SPARSE_WIDE2 && sk != SV_SPARSE_WIDE4)
          return NULL;
 
       const int w = (int)rt_sparse_width(sp);
-      if (w <= 0 || w > 64)
+      if (w <= 0)
          return NULL;
 
       vpi_mem_bulk_t *b = xcalloc(sizeof(vpi_mem_bulk_t));
-      b->is_signal = false;
-      b->is_sparse = true;
-      b->sparse    = sp;
-      b->four      = (sk == SV_SPARSE_VEC4);
-      b->left      = arr->left64;
-      b->right     = arr->right64;
-      b->count     = arr->count64;
-      b->width     = w;
-      b->loc       = arr->decl.object.loc;
-      b->stage     = xmalloc(w);
+      b->is_signal   = false;
+      b->is_sparse   = true;
+      b->sparse      = sp;
+      b->sparse_base = arr->sparse_base;
+      b->four        = (sk == SV_SPARSE_VEC4 || sk == SV_SPARSE_WIDE4);
+      b->left        = arr->left64;
+      b->right       = arr->right64;
+      b->count       = arr->count64;
+      b->width       = w;
+      b->loc         = arr->decl.object.loc;
+      b->stage       = xmalloc(w);
 
       *low   = MIN(arr->left64, arr->right64);
       *high  = MAX(arr->left64, arr->right64);
@@ -11120,13 +11298,14 @@ bool vpi_mem_bulk_write(vpi_mem_bulk_t *b, int64_t addr, const char *word,
       return false;
 
    uint64_t *cell = b->is_sparse
-      ? (uint64_t *)x_sv_sparse_ref(b->sparse, pos, 1)
+      ? (uint64_t *)x_sv_sparse_ref(b->sparse, b->sparse_base + pos, 1)
       : (uint64_t *)(b->base_ptr + (size_t)pos * b->elemsz);
    vpi_vec_t v = {
-      .cell  = cell,
-      .width = b->width,
-      .lsb   = 0,
-      .four  = b->four,
+      .cell         = cell,
+      .width        = b->width,
+      .lsb          = 0,
+      .four         = b->four,
+      .sparse_owned = b->is_sparse && b->width > 64,
    };
    if (v.width <= 64) {
       v.abits = cell;
@@ -11211,21 +11390,36 @@ bool vpi_mem_read_sparse(vpiHandle mem, int64_t addr, bool binary,
    if (arr == NULL || arr->decl.storage != STORE_SPARSE || arr->sparse == NULL)
       return false;
 
-   const int64_t pos = arr->left64 > arr->right64
+   const int64_t rel = arr->left64 > arr->right64
       ? arr->left64 - addr : addr - arr->left64;
-   if (pos < 0 || pos >= arr->count64)
+   if (rel < 0 || rel >= arr->count64)
       return false;
 
    sv_sparse_t *sp = arr->sparse;
+   const sv_sparse_kind_t sk = rt_sparse_kind(sp);
+   if (sk == SV_SPARSE_REAL)
+      return false;
+
+   const int64_t pos = arr->sparse_base + rel;
+   if (pos < 0 || pos >= rt_sparse_count(sp))
+      return false;
+
    const uint64_t *cell = (const uint64_t *)x_sv_sparse_ref(sp, pos, 0);
    const int width = (int)rt_sparse_width(sp);
-   const bool four = rt_sparse_kind(sp) == SV_SPARSE_VEC4;
-   const uint64_t abits = cell[0];
-   const uint64_t bbits = four ? cell[1] : 0;
+   const bool four = (sk == SV_SPARSE_VEC4 || sk == SV_SPARSE_WIDE4);
+   const bool wide = (sk == SV_SPARSE_WIDE2 || sk == SV_SPARSE_WIDE4);
+   const uint64_t *abits = wide ? (const uint64_t *)cell[0] : &cell[0];
+   const int nwords = (width + 63) / 64;
+   uint64_t *zero_buf LOCAL = (!four && wide)
+      ? xcalloc_array(nwords, sizeof(uint64_t)) : NULL;
+   const uint64_t zero_word = 0;
+   const uint64_t *bbits = four
+      ? (wide ? (const uint64_t *)cell[1] : &cell[1])
+      : (wide ? zero_buf : &zero_word);
 
    tb_rewind(tb);
    s_vpi_value val = { .format = binary ? vpiBinStrVal : vpiHexStrVal };
-   vpi_format_number(width, false, &abits, &bbits, &val, tb);
+   vpi_format_number(width, false, abits, bbits, &val, tb);
    return true;
 }
 

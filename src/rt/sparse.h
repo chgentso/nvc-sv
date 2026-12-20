@@ -40,6 +40,8 @@ sv_sparse_t *x_sv_sparse_new(int64_t count, uint32_t cell_bytes, uint32_t kind,
                              uint32_t width, const void *default_cell,
                              object_t *where);
 void *x_sv_sparse_ref(sv_sparse_t *s, int64_t index, int32_t for_write);
+void x_sv_sparse_store_wide(void *dst_cell, const void *src_val,
+                            uint32_t nwords, uint32_t is_4state);
 
 sv_sparse_t *rt_sparse_find(rt_scope_t *scope, vlog_node_t decl);
 bool rt_sparse_page_present(sv_sparse_t *s, int64_t index);
@@ -51,6 +53,7 @@ int64_t rt_sparse_count(const sv_sparse_t *s);
 uint32_t rt_sparse_cell_bytes(const sv_sparse_t *s);
 sv_sparse_kind_t rt_sparse_kind(const sv_sparse_t *s);
 uint32_t rt_sparse_width(const sv_sparse_t *s);
+uint32_t rt_sparse_nwords(const sv_sparse_t *s);
 const void *rt_sparse_default_cell(const sv_sparse_t *s);
 
 rt_sparse_mgr_t **rt_sparse_model_ref(rt_model_t *m);

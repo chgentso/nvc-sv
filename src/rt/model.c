@@ -15746,6 +15746,7 @@ typedef struct _sv_nba {
    int64_t          count;
    int64_t          wide;     // Size of a vector held in separate planes
    bool             trigger;  // Trigger an event rather than store
+   bool             sparse_wide; // Copy raw words into page-owned buffers
 } sv_nba_t;
 
 static sv_nba_t *sv_nba_pending = NULL;
@@ -15761,6 +15762,32 @@ static void async_sv_nba_store(rt_model_t *m, void *arg)
 
    if (n->trigger)
       x_sv_event_trigger(dest);
+   else if (n->sparse_wide) {
+      const bool four = n->wide > 0;
+      const uint32_t nwords = (uint32_t)(four ? n->wide : -n->wide);
+      const size_t plane_bytes = (size_t)nwords * sizeof(uint64_t);
+      const uint64_t *src_base = (const uint64_t *)value;
+
+      for (int p = 0; p < (four ? 2 : 1); p++) {
+         uint64_t *old;
+         memcpy(&old, dest + p * sizeof(uint64_t), sizeof(uint64_t *));
+         if (old == NULL)
+            continue;
+
+         const uint64_t *src = src_base + (size_t)p * nwords;
+         if (n->count < 0)
+            memcpy(old, src, plane_bytes);
+         else if (n->count > 0) {
+            const int lsb = (int)n->offset;
+            for (int64_t i = 0; i < n->count; i++) {
+               const uint64_t bit = (src[i / 64] >> (i % 64)) & 1;
+               const int at = lsb + (int)i;
+               old[at / 64] &= ~(UINT64_C(1) << (at % 64));
+               old[at / 64] |= bit << (at % 64);
+            }
+         }
+      }
+   }
    else if (n->count < 0)
       memcpy(dest, value, n->bytes);
    else if (n->wide != 0) {
@@ -15845,11 +15872,56 @@ void x_sv_nba_store(void *dest, const void *value, int64_t bytes,
    n->count  = count;
    n->wide   = wide;
    n->trigger = false;
+   n->sparse_wide = false;
    n->root   = mptr_new(m->mspace, "non-blocking store");
 
    void **block = mspace_alloc(m->mspace, sizeof(void *) + bytes);
    block[0] = dest;
    memcpy(block + 1, value, bytes);
+
+   *mptr_get(n->root) = block;
+
+   n->next  = sv_nba_pending;
+   n->pprev = &sv_nba_pending;
+   if (n->next != NULL)
+      n->next->pprev = &n->next;
+   sv_nba_pending = n;
+
+   if (after == 0)
+      deferq_do(&m->nonblockq, async_sv_nba_store, n);
+   else
+      model_set_timeout_cb(m, m->now + after, sv_nba_timeout_cb, n);
+}
+
+void x_sv_sparse_nba_wide(void *dest, const void *value, int64_t nwords,
+                          int64_t is_4state, int64_t offset, int64_t count,
+                          int64_t after)
+{
+   rt_model_t *m = get_model();
+
+   const int nplanes = is_4state ? 2 : 1;
+   const size_t plane_bytes = (size_t)nwords * sizeof(uint64_t);
+   const size_t total_bytes = (size_t)nplanes * plane_bytes;
+
+   sv_nba_t *n = xmalloc(sizeof(sv_nba_t));
+   n->bytes       = total_bytes;
+   n->offset      = offset;
+   n->count       = count;
+   n->wide        = is_4state ? nwords : -nwords;
+   n->trigger     = false;
+   n->sparse_wide = true;
+   n->root        = mptr_new(m->mspace, "non-blocking sparse wide store");
+
+   void **block = mspace_alloc(m->mspace, sizeof(void *) + total_bytes);
+   block[0] = dest;
+   uint64_t *dst_words = (uint64_t *)(block + 1);
+   const uint64_t *const *src_ptrs = value;
+   for (int p = 0; p < nplanes; p++) {
+      if (src_ptrs[p] != NULL)
+         memcpy(dst_words + (size_t)p * nwords, src_ptrs[p], plane_bytes);
+      else
+         memset(dst_words + (size_t)p * nwords, 0, plane_bytes);
+   }
 
    *mptr_get(n->root) = block;
 
@@ -15876,8 +15948,9 @@ void x_sv_event_trigger_nba(void *event, int64_t after)
    n->offset  = 0;
    n->count   = 0;
    n->wide    = 0;
-   n->trigger = true;
-   n->root    = mptr_new(m->mspace, "non-blocking trigger");
+   n->trigger     = true;
+   n->sparse_wide = false;
+   n->root        = mptr_new(m->mspace, "non-blocking trigger");
 
    void **block = mspace_alloc(m->mspace, sizeof(void *));
    block[0] = event;

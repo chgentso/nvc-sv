@@ -26,6 +26,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -2264,6 +2265,7 @@ bool vlog_needs_polling(vlog_node_t v)
             // rather than signals; module/generate static locals are signals
             return (vlog_flags(d) & VLOG_F_PROPERTY)
                || vlog_is_dynamic_type(vlog_type(d))
+               || vlog_sparse_is(d)
                || vlog_has_ident2(d)
                || ((vlog_flags(d) & VLOG_F_STATIC)
                    && !(vlog_flags(d) & VLOG_F_SIGNAL_STATIC));

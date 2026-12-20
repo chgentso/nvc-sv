@@ -270,6 +270,9 @@ int64_t x_sv_event_triggered(void *event);
 void x_sv_nba_store(void *dest, const void *value, int64_t bytes,
                     int64_t offset, int64_t count, int64_t after,
                     int64_t wide);
+void x_sv_sparse_nba_wide(void *dest, const void *value, int64_t nwords,
+                          int64_t is_4state, int64_t offset, int64_t count,
+                          int64_t after);
 void x_sv_mforce_path(void *ptr, void *base, int64_t op);
 void x_sv_mforce_region(void *ptr, void *end, const void *maskp, int64_t op,
                         int64_t is_net);
@@ -317,5 +320,7 @@ sv_sparse_t *x_sv_sparse_new(int64_t count, uint32_t cell_bytes, uint32_t kind,
                              uint32_t width, const void *default_cell,
                              object_t *where);
 void *x_sv_sparse_ref(sv_sparse_t *s, int64_t index, int32_t for_write);
+void x_sv_sparse_store_wide(void *dst_cell, const void *src_val,
+                            uint32_t nwords, uint32_t is_4state);
 
 #endif  // _JIT_EXITS_H

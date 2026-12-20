@@ -4274,9 +4274,15 @@ vlog_sparse2 shell,verilog
 vlog_sparse3 shell,verilog,gold
 vlog_sparse4 shell,verilog
 vlog_sparse_vpi1 verilog,vpi
+vlog_sparse_vpi2 verilog,vpi
 vlog_sparse_wave1 shell,verilog
 vlog_sparse_disqual2 shell,verilog
 vlog_sparse_hdl1 shell,verilog
+vlog_sparse_m2_multid shell,verilog
+vlog_sparse_m2_init shell,verilog
+vlog_sparse_m2_uses shell,verilog
+vlog_sparse_m3_wide shell,verilog
+vlog_sparse_m3_real shell,verilog
 vlog_sem_kill1  verilog,gold
 vlog_bufif1     verilog,gold
 crv_randmode_many1 verilog

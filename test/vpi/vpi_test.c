@@ -76,6 +76,7 @@ static const vpi_test_t tests[] = {
    { "vpi_alias2", vpi_alias2_startup },
    { "vpi_t0sched1", vpi_t0sched1_startup },
    { "vlog_sparse_vpi1", vlog_sparse_vpi1_startup },
+   { "vlog_sparse_vpi2", vlog_sparse_vpi2_startup },
    { NULL,    NULL },
 };
 

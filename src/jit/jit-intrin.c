@@ -5984,6 +5984,25 @@ static void sv_sparse_ref(jit_func_t *func, jit_anchor_t *caller,
                                      (int32_t)args[2].integer);
 }
 
+static void sv_sparse_store_wide(jit_func_t *func, jit_anchor_t *caller,
+                                 jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_sparse_store_wide(args[0].pointer,
+                          args[1].pointer,
+                          (uint32_t)args[2].integer,
+                          (uint32_t)args[3].integer);
+   args[0].integer = 0;
+}
+
+static void sv_sparse_nba_wide(jit_func_t *func, jit_anchor_t *caller,
+                               jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_sparse_nba_wide(args[0].pointer, args[1].pointer, args[2].integer,
+                        args[3].integer, args[4].integer, args[5].integer,
+                        args[6].integer);
+   args[0].integer = 0;
+}
+
 static void sv_event_triggered(jit_func_t *func, jit_anchor_t *caller,
                                jit_scalar_t *args, tlab_t *tlab)
 {
@@ -8291,7 +8310,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       pair_inout_conv_i = NULL,
       island_bind_gen_rec_i = NULL, island_add_mirror_i = NULL,
       island_set_proc_i = NULL, island_set_dom_bits_i = NULL,
-      sparse_new_i = NULL, sparse_ref_i = NULL;
+      sparse_new_i = NULL, sparse_ref_i = NULL,
+      sparse_store_wide_i = NULL, sparse_nba_wide_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -8376,6 +8396,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          pair_inout_conv_i        = ident_new("__nvc_pair_inout_conv");
          sparse_new_i             = ident_new("__sv_sparse_new");
          sparse_ref_i             = ident_new("__sv_sparse_ref");
+         sparse_store_wide_i      = ident_new("__sv_sparse_store_wide");
+         sparse_nba_wide_i        = ident_new("__sv_sparse_nba_wide");
 
          const bool want_intrinsics = !!opt_get_int(OPT_JIT_INTRINSICS);
 
@@ -8580,6 +8602,10 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_sparse_new;
    else if (name == sparse_ref_i)
       return sv_sparse_ref;
+   else if (name == sparse_store_wide_i)
+      return sv_sparse_store_wide;
+   else if (name == sparse_nba_wide_i)
+      return sv_sparse_nba_wide;
 
    for (const jit_intrinsic_t *it = intrinsic_list; it->name; it++) {
       if (it->ident == name)

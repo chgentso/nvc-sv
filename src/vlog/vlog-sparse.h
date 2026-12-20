@@ -31,5 +31,6 @@ tree_t vlog_sparse_plan_top(const vlog_sparse_plan_t *p);
 bool vlog_sparse_is(vlog_node_t decl);
 bool vlog_sparse_disqualified(vlog_node_t decl, const loc_t **use_loc,
                               const char **reason);
+bool vlog_sparse_const_default_expr(vlog_node_t decl, vlog_node_t *expr_out);
 
 #endif  // _VLOG_SPARSE_H
