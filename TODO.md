@@ -110,8 +110,8 @@ Own tests are in test/regress/svcrv* and test/regress/crv*.
 
 ## Gate level and SDF
 
-- `--sv-engine=core` on netlists: a cell with a delayed assign (`assign #100`), procedural assign/deassign or force/release (the `glblGSR` blocks of the vendor FF, SRL and DSP models), an intra-assignment delay (RAM64M), a `tri0` net or an `inout` pad is cut out of its core region as a whole, so the flip-flops of a vendor netlist stay in svsim and a netlist made only of such cells (nl-dsp) has no region at all. Keeping those cells in a region needs statement-level cut points: the `assign`/`deassign` process as a writable cut point on the FF variable and the delayed assign as a kernel driver of the port.
-- Forced `--sv-engine=core` on a vendor-cell netlist where every FF is a cut-out cell (such as the picorv32 LUT netlist) still crosses the region boundary on every clock edge for thousands of LUT outputs; under default `--sv-engine=auto` such 0-FF combinational-only regions are skipped so the netlist stays in `--sv-engine=fast`.
+- `--sv-engine=core` on netlists: statement-level cut points now keep cells with delayed continuous assigns (`assign #100`), procedural `assign`/`deassign` or `force`/`release` (such as `glblGSR` blocks), or intra-assignment delays (`RAM64M`) inside their core region, ejecting only those statements to the kernel.  Cells with `initial` blocks that mix procedural assignments with delays or tasks (`SRL16E`, `DSP48E1`), `inout` pads, or unsupported gates (`OBUF`) are still cut out as a whole; in addition, per-instance kernel processes emitted for ejected `assign #100` / `glblGSR` statements still cross the boundary on every FF toggle and are not yet shared across identical primitive instances.
+- Forced `--sv-engine=core` on a vendor-cell netlist where every remaining FF is a cut-out cell still crosses the region boundary on every clock edge for thousands of LUT outputs; under default `--sv-engine=auto` such 0-FF combinational-only regions are skipped so the netlist stays in `--sv-engine=fast`.
 
 See GATE-LEVEL.md.
 

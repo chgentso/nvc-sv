@@ -658,13 +658,15 @@ struct _blk_node {
    hset_t           *mat_decls;      // Hierarchically read from outside region
    hset_t           *nd_decls;       // Those of mat_decls read by more than a dump
    hset_t           *wr_decls;       // Writable cut-point decls (force/uvm_hdl/access/VHDL)
+   hset_t           *cut_assign_decls; // Decls driven solely by ejected delayed/cut-point stmts
    hset_t           *ext_wr_decls;   // Hierarchically written from outside
    hset_t           *forced_decls;   // Local decls targeted by force/release
    hset_t           *inout_passthru_ports; // Ports of bn aliased to cut-out inout children
-   A(vlog_node_t)    obs_stmts;      // Coexisting read-only observer processes
+   A(vlog_node_t)    obs_stmts;      // Coexisting read-only observer & cut-point processes
    hset_t           *obs_stmt_set;   // Fast membership set for obs_stmts
-   A(vlog_node_t)    obs_sva_decls;  // Synthetic SVA helper vars in bn->body
+   A(vlog_node_t)    obs_sva_decls;  // Synthetic SVA / PCA helper vars in bn->body
    A(obs_ref_t)      obs_refs;       // Module nets/vars read by obs_stmts
+   A(obs_ref_t)      obs_wr_refs;    // Module nets/vars written by cut-point stmts
    A(vlog_node_t)    obs_funcs;      // Pure local V_FUNC_DECLs called by obs_stmts
    int32_t           region_id;      // -1 if not in any region
 };
@@ -1689,6 +1691,7 @@ static void scan_vhdl_enames(build_index_t *idx)
 }
 
 static bool is_synth_sva_decl(vlog_node_t d);
+static bool is_pca_decl(vlog_node_t d);
 
 static void scan_plan_observability(build_index_t *idx, bool include_wave)
 {
@@ -1712,7 +1715,7 @@ static void scan_plan_observability(build_index_t *idx, bool include_wave)
          const vlog_kind_t dk = vlog_kind(d);
          if (dk != V_NET_DECL && dk != V_VAR_DECL)
             continue;
-         if (is_synth_sva_decl(d))
+         if (is_synth_sva_decl(d) || is_pca_decl(d))
             continue;
          const access_level_t lvl =
             svsim_plan_ext_level(plan, bn->block, d, include_wave);
@@ -2441,6 +2444,35 @@ static bool is_synth_sva_decl(vlog_node_t d)
    return false;
 }
 
+static bool is_pca_decl(vlog_node_t d)
+{
+   if (d == NULL || vlog_kind(d) != V_VAR_DECL || !vlog_has_ident(d))
+      return false;
+   const char *s = istr(vlog_ident(d));
+   if (strncmp(s, "$pca", 4) != 0 || s[4] < '0' || s[4] > '9')
+      return false;
+   for (const char *p = s + 4; *p != '\0'; p++) {
+      if (*p < '0' || *p > '9')
+         return false;
+   }
+   return true;
+}
+
+static bool cutpoint_decl_supported(vlog_node_t d)
+{
+   if (d == NULL)
+      return false;
+   const vlog_kind_t dk = vlog_kind(d);
+   if (dk != V_NET_DECL && dk != V_VAR_DECL)
+      return false;
+   if (decl_is_user_nettype(d))
+      return false;
+   uint32_t w = 1, md = 0;
+   int64_t mlo = 0;
+   bool sg = false, ts = false, im = false, mu = true;
+   return decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu) && !im;
+}
+
 static bool is_synth_sva_proc(vlog_node_t s)
 {
    if (s == NULL || vlog_kind(s) != V_ALWAYS || !vlog_has_ident(s))
@@ -2520,9 +2552,14 @@ typedef struct {
    hset_t         *locals;
    hset_t         *seen_funcs;
    A(obs_ref_t)    refs;
+   A(obs_ref_t)    wr_refs;
+   A(obs_ref_t)    cut_assign_refs;
    A(vlog_node_t)  funcs;
    bool            in_func;
    bool            allow_delay;
+   bool            allow_cutpoint;
+   bool            allow_cut_assign_lhs;
+   bool            saw_cutpoint;
    bool            ok;
 } obs_check_ctx_t;
 
@@ -2549,6 +2586,32 @@ static void obs_add_ref(obs_check_ctx_t *oc, blk_node_t *owner,
    APUSH(oc->refs, r);
 }
 
+static void obs_add_wr_ref(obs_check_ctx_t *oc, blk_node_t *owner,
+                           vlog_node_t decl, bool is_cut_assign)
+{
+   bool dup = false;
+   for (unsigned i = 0; i < oc->wr_refs.count; i++) {
+      if (oc->wr_refs.items[i].owner == owner
+          && oc->wr_refs.items[i].decl == decl) {
+         dup = true;
+         break;
+      }
+   }
+   if (!dup) {
+      obs_ref_t r = { .owner = owner, .decl = decl };
+      APUSH(oc->wr_refs, r);
+   }
+   if (is_cut_assign) {
+      for (unsigned i = 0; i < oc->cut_assign_refs.count; i++) {
+         if (oc->cut_assign_refs.items[i].owner == owner
+             && oc->cut_assign_refs.items[i].decl == decl)
+            return;
+      }
+      obs_ref_t r = { .owner = owner, .decl = decl };
+      APUSH(oc->cut_assign_refs, r);
+   }
+}
+
 static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
 {
    if (v == NULL || !oc->ok)
@@ -2566,10 +2629,25 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
             vlog_node_t d = canonical_decl(vlog_ref(v));
             if (hset_contains(oc->locals, d))
                return true;
-            if (!oc->in_func && is_synth_sva_decl(d)) {
+            if (!oc->in_func
+                && (is_synth_sva_decl(d)
+                    || (oc->allow_cutpoint && is_pca_decl(d)))) {
                blk_node_t *owner = blk_find_decl_owner(oc->bn, d);
-               if (owner != NULL && obs_owner_in_same_module(oc->bn, owner))
+               if (owner != NULL && obs_owner_in_same_module(oc->bn, owner)) {
+                  if (is_pca_decl(d))
+                     oc->saw_cutpoint = true;
                   return true;
+               }
+            }
+            if (!oc->in_func && oc->allow_cut_assign_lhs
+                && cutpoint_decl_supported(d)
+                && !(vlog_kind(d) == V_VAR_DECL && vlog_has_value(d))) {
+               blk_node_t *owner = blk_find_decl_owner(oc->bn, d);
+               if (owner != NULL && owner == oc->bn) {
+                  obs_add_wr_ref(oc, owner, d, true);
+                  obs_add_ref(oc, owner, d);
+                  return true;
+               }
             }
             oc->ok = false;
             return false;
@@ -2620,10 +2698,14 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
             return true;
          const vlog_kind_t dk = vlog_kind(d);
          if (dk == V_NET_DECL || dk == V_VAR_DECL) {
-            if (is_synth_sva_decl(d)) {
+            if (is_synth_sva_decl(d)
+                || (oc->allow_cutpoint && is_pca_decl(d))) {
                blk_node_t *owner = blk_find_decl_owner(oc->bn, d);
-               if (owner != NULL && obs_owner_in_same_module(oc->bn, owner))
+               if (owner != NULL && obs_owner_in_same_module(oc->bn, owner)) {
+                  if (is_pca_decl(d))
+                     oc->saw_cutpoint = true;
                   return true;
+               }
                oc->ok = false;
                return false;
             }
@@ -2742,11 +2824,44 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
    case V_NBASSIGN:
    case V_OP_ASSIGN:
       if (k != V_OP_ASSIGN && vlog_has_delay(v)) {
-         oc->ok = false;
-         return false;
+         if (!oc->allow_cutpoint || !oc->allow_delay) {
+            oc->ok = false;
+            return false;
+         }
+         oc->saw_cutpoint = true;
+         if (!obs_check_node(oc, vlog_delay(v), false))
+            return false;
       }
       return obs_check_node(oc, vlog_target(v), true)
          && obs_check_node(oc, vlog_value(v), false);
+
+   case V_FORCE:
+   case V_RELEASE:
+      if (!oc->allow_cutpoint || oc->in_func || !vlog_has_target(v)) {
+         oc->ok = false;
+         return false;
+      }
+      {
+         vlog_node_t tgt = vlog_target(v);
+         if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt)) {
+            oc->ok = false;
+            return false;
+         }
+         vlog_node_t d = canonical_decl(vlog_ref(tgt));
+         blk_node_t *owner = blk_find_decl_owner(oc->bn, d);
+         if (owner == NULL || !obs_owner_in_same_module(oc->bn, owner)
+             || !cutpoint_decl_supported(d)) {
+            oc->ok = false;
+            return false;
+         }
+         obs_add_wr_ref(oc, owner, d, false);
+         obs_add_ref(oc, owner, d);
+         oc->saw_cutpoint = true;
+      }
+      if (k == V_FORCE && vlog_has_value(v)
+          && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      return true;
 
    case V_PREFIX:
    case V_POSTFIX:
@@ -2812,7 +2927,13 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
          oc->ok = false;
          return false;
       }
-      return !vlog_has_value(v) || obs_check_node(oc, vlog_value(v), false);
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
 
    case V_TIMING:
       if (!oc->allow_delay || vlog_kind(vlog_value(v)) != V_DELAY_CONTROL) {
@@ -3079,6 +3200,185 @@ static bool stmt_is_coexisting_observer(build_index_t *idx, blk_node_t *bn,
    }
 
    ACLEAR(oc.refs);
+   ACLEAR(oc.wr_refs);
+   ACLEAR(oc.cut_assign_refs);
+   ACLEAR(oc.funcs);
+   hset_free(oc.locals);
+   hset_free(oc.seen_funcs);
+   return ok;
+}
+
+static bool stmt_is_cutpoint(build_index_t *idx, blk_node_t *bn, vlog_node_t s)
+{
+   const vlog_kind_t sk = vlog_kind(s);
+   obs_check_ctx_t oc = {
+      .idx                  = idx,
+      .bn                   = bn,
+      .locals               = hset_new(16),
+      .seen_funcs           = hset_new(8),
+      .refs                 = AINIT,
+      .wr_refs              = AINIT,
+      .cut_assign_refs      = AINIT,
+      .funcs                = AINIT,
+      .allow_delay          = true,
+      .allow_cutpoint       = true,
+      .allow_cut_assign_lhs = false,
+      .saw_cutpoint         = false,
+      .ok                   = true,
+   };
+
+   if (sk == V_ASSIGN) {
+      if (!vlog_has_delay(s) || !vlog_has_target(s) || !vlog_has_value(s)) {
+         oc.ok = false;
+      }
+      else {
+         vlog_node_t tgt = vlog_target(s);
+         if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt)) {
+            oc.ok = false;
+         }
+         else {
+            vlog_node_t d = canonical_decl(vlog_ref(tgt));
+            blk_node_t *owner = blk_find_decl_owner(bn, d);
+            if (owner == NULL || owner != bn || !cutpoint_decl_supported(d)
+                || (vlog_kind(d) == V_VAR_DECL && vlog_has_value(d))) {
+               oc.ok = false;
+            }
+            else {
+               obs_add_wr_ref(&oc, owner, d, true);
+               obs_add_ref(&oc, owner, d);
+               oc.saw_cutpoint = true;
+               if (vlog_has_delay(s))
+                  obs_check_node(&oc, vlog_delay(s), false);
+               obs_check_node(&oc, vlog_value(s), false);
+            }
+         }
+      }
+   }
+   else if (sk == V_ALWAYS) {
+      const unsigned nst = vlog_stmts(s);
+      vlog_node_t top = nst > 0 ? vlog_stmt(s, 0) : NULL;
+      vlog_node_t timing = top;
+      if (nst == 1 && top != NULL && vlog_kind(top) == V_SEQ_BLOCK
+          && vlog_stmts(top) > 0) {
+         for (unsigned i = 0; i < vlog_decls(top) && oc.ok; i++) {
+            vlog_node_t ld = vlog_decl(top, i);
+            if (vlog_kind(ld) == V_VAR_DECL || vlog_kind(ld) == V_LOCAL_DECL) {
+               hset_insert(oc.locals, ld);
+               if (vlog_has_value(ld))
+                  obs_check_node(&oc, vlog_value(ld), false);
+            }
+         }
+         timing = vlog_stmt(top, 0);
+      }
+      if (nst == 1 && timing != NULL && vlog_kind(timing) == V_TIMING) {
+         if (!vlog_has_value(timing))
+            oc.ok = false;
+         else {
+            const vlog_kind_t ck = vlog_kind(vlog_value(timing));
+            if (ck == V_DELAY_CONTROL) {
+               oc.saw_cutpoint = true;
+               oc.allow_cut_assign_lhs = true;
+               obs_check_node(&oc, vlog_value(timing), false);
+            }
+            else if (ck == V_EVENT_CONTROL) {
+               obs_check_node(&oc, vlog_value(timing), false);
+               // If the body contains any intra-assignment delay, allow
+               // module-var LHS targets (disjointness verified below).
+               for (unsigned i = 0; i < vlog_stmts(timing) && oc.ok; i++)
+                  obs_check_node(&oc, vlog_stmt(timing, i), false);
+               if (!oc.ok) {
+                  // Retry allowing cut-assign LHS only if a delay appears
+                  oc.ok = true;
+                  oc.saw_cutpoint = false;
+                  oc.allow_cut_assign_lhs = true;
+                  oc.refs.count = 0;
+                  oc.wr_refs.count = 0;
+                  oc.cut_assign_refs.count = 0;
+                  oc.funcs.count = 0;
+                  obs_check_node(&oc, vlog_value(timing), false);
+                  for (unsigned i = 0; i < vlog_stmts(timing) && oc.ok; i++)
+                     obs_check_node(&oc, vlog_stmt(timing, i), false);
+                  if (oc.cut_assign_refs.count > 0 && !oc.saw_cutpoint)
+                     oc.ok = false;
+               }
+               goto finish_always_timing;
+            }
+            else
+               oc.ok = false;
+            for (unsigned i = 0; i < vlog_stmts(timing) && oc.ok; i++)
+               obs_check_node(&oc, vlog_stmt(timing, i), false);
+         }
+finish_always_timing:;
+      }
+      else if (vlog_subkind(s) == V_ALWAYS_COMB
+               || vlog_subkind(s) == V_ALWAYS_LATCH) {
+         for (unsigned i = 0; i < nst && oc.ok; i++)
+            obs_check_node(&oc, vlog_stmt(s, i), false);
+      }
+      else if ((vlog_subkind(s) == V_ALWAYS_COMB_DONE
+                || vlog_subkind(s) == V_ALWAYS_LATCH_DONE)
+               && nst == 1 && top != NULL && vlog_kind(top) == V_SEQ_BLOCK) {
+         for (unsigned i = 0; i < vlog_decls(top) && oc.ok; i++) {
+            vlog_node_t ld = vlog_decl(top, i);
+            if (vlog_kind(ld) == V_VAR_DECL || vlog_kind(ld) == V_LOCAL_DECL) {
+               hset_insert(oc.locals, ld);
+               if (vlog_has_value(ld))
+                  obs_check_node(&oc, vlog_value(ld), false);
+            }
+         }
+         const unsigned sbn = vlog_stmts(top);
+         for (unsigned i = 0; i < sbn && oc.ok; i++) {
+            vlog_node_t st = vlog_stmt(top, i);
+            if (i + 1 == sbn && vlog_kind(st) == V_TIMING
+                && vlog_stmts(st) == 0 && vlog_has_value(st)
+                && vlog_kind(vlog_value(st)) == V_EVENT_CONTROL)
+               obs_check_node(&oc, vlog_value(st), false);
+            else
+               obs_check_node(&oc, st, false);
+         }
+      }
+      else
+         oc.ok = false;
+   }
+   else if (sk == V_INITIAL && bn->parent != NULL) {
+      for (unsigned i = 0; i < vlog_stmts(s) && oc.ok; i++)
+         obs_check_node(&oc, vlog_stmt(s, i), false);
+   }
+   else
+      oc.ok = false;
+
+   const bool ok = oc.ok && oc.saw_cutpoint;
+   if (ok) {
+      for (unsigned i = 0; i < oc.refs.count; i++)
+         APUSH(bn->obs_refs, oc.refs.items[i]);
+      for (unsigned i = 0; i < oc.wr_refs.count; i++)
+         APUSH(bn->obs_wr_refs, oc.wr_refs.items[i]);
+      for (unsigned i = 0; i < oc.cut_assign_refs.count; i++) {
+         const obs_ref_t wr = oc.cut_assign_refs.items[i];
+         if (wr.owner->cut_assign_decls == NULL)
+            wr.owner->cut_assign_decls = hset_new(8);
+         hset_insert(wr.owner->cut_assign_decls, wr.decl);
+      }
+      for (unsigned i = 0; i < oc.funcs.count; i++) {
+         bool dup = false;
+         for (unsigned j = 0; j < bn->obs_funcs.count; j++) {
+            if (bn->obs_funcs.items[j] == oc.funcs.items[i]) {
+               dup = true;
+               break;
+            }
+         }
+         if (!dup)
+            APUSH(bn->obs_funcs, oc.funcs.items[i]);
+      }
+      APUSH(bn->obs_stmts, s);
+      if (bn->obs_stmt_set == NULL)
+         bn->obs_stmt_set = hset_new(8);
+      hset_insert(bn->obs_stmt_set, s);
+   }
+
+   ACLEAR(oc.refs);
+   ACLEAR(oc.wr_refs);
+   ACLEAR(oc.cut_assign_refs);
    ACLEAR(oc.funcs);
    hset_free(oc.locals);
    hset_free(oc.seen_funcs);
@@ -3107,6 +3407,8 @@ static const char *check_rtl_expr(build_index_t *idx, blk_node_t *bn,
          vlog_node_t d = vlog_ref(e);
          if (is_synth_sva_decl(canonical_decl(d)))
             return "sva helper ref";
+         if (is_pca_decl(canonical_decl(d)))
+            return "pca helper ref";
          if (vlog_kind(d) == V_PARAM_DECL || vlog_kind(d) == V_LOCALPARAM) {
             if (vlog_ranges(d) > 0)
                return "unpacked param";
@@ -3946,7 +4248,7 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          break;
 
       case V_VAR_DECL:
-         if (is_synth_sva_decl(d)) {
+         if (is_synth_sva_decl(d) || is_pca_decl(d)) {
             if (vlog_has_value(d)) {
                obs_check_ctx_t oc = {
                   .idx        = idx,
@@ -3954,6 +4256,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
                   .locals     = hset_new(8),
                   .seen_funcs = hset_new(4),
                   .refs       = AINIT,
+                  .wr_refs    = AINIT,
+                  .cut_assign_refs = AINIT,
                   .funcs      = AINIT,
                   .ok         = true,
                };
@@ -3964,6 +4268,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
                      APUSH(bn->obs_refs, oc.refs.items[k]);
                }
                ACLEAR(oc.refs);
+               ACLEAR(oc.wr_refs);
+               ACLEAR(oc.cut_assign_refs);
                ACLEAR(oc.funcs);
                hset_free(oc.locals);
                hset_free(oc.seen_funcs);
@@ -4097,8 +4403,11 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
       case V_ASSIGN:
          {
             if (vlog_has_delay(s)) {
-               blk_disqualify(bn, "assign delay");
-               return;
+               if (!stmt_is_cutpoint(idx, bn, s)) {
+                  blk_disqualify(bn, "assign delay");
+                  return;
+               }
+               break;
             }
             const char *err = check_rtl_expr(idx, bn, vlog_value(s), NULL);
             if (err == NULL)
@@ -4134,7 +4443,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          {
             const char *err = check_always_stmt(idx, bn, s);
             if (err != NULL) {
-               if (stmt_is_coexisting_observer(idx, bn, s))
+               if (stmt_is_coexisting_observer(idx, bn, s)
+                   || stmt_is_cutpoint(idx, bn, s))
                   break;
                blk_disqualify(bn, err);
                return;
@@ -4153,7 +4463,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
                ok = initial_is_pure_const(bn, vlog_stmt(s, j), locals);
             hset_free(locals);
             if (!ok) {
-               if (stmt_is_coexisting_observer(idx, bn, s))
+               if (stmt_is_coexisting_observer(idx, bn, s)
+                   || stmt_is_cutpoint(idx, bn, s))
                   break;
                blk_disqualify(bn, "initial block");
                return;
@@ -4198,6 +4509,26 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
       default:
          blk_disqualify(bn, "unsupported top stmt");
          return;
+      }
+   }
+
+   // Verify cut-point continuous/delayed-assign targets have no core drivers
+   if (bn->eligible && bn->cut_assign_decls != NULL && bn->drv_map != NULL) {
+      for (unsigned i = 0; i < ndecls; i++) {
+         vlog_node_t d = canonical_decl(vlog_decl(bn->body, i));
+         if (d == NULL || !hset_contains(bn->cut_assign_decls, d))
+            continue;
+         drv_list_t *dl = hash_get(bn->drv_map, d);
+         if (dl == NULL)
+            continue;
+         for (unsigned k = 0; k < dl->ranges.count; k++) {
+            void *did = dl->ranges.items[k].driver_id;
+            if (bn->obs_stmt_set == NULL
+                || !hset_contains(bn->obs_stmt_set, did)) {
+               blk_disqualify(bn, "cut point multi-driver");
+               return;
+            }
+         }
       }
    }
 }
@@ -4394,13 +4725,17 @@ static void check_boundary_output_drivers(build_index_t *idx, blk_node_t *p)
             if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm)
                 || !vlog_has_value(pm))
                continue;
-            if (vlog_subkind(vlog_ref(pm)) != V_PORT_INPUT
-                && ch->drv_map != NULL
-                && hash_get(ch->drv_map, canonical_decl(vlog_ref(pm))) != NULL
-                && lhs_overlaps_other_driver(p, vlog_value(pm), pm)) {
-               blk_disqualify(ch, "multi-driver boundary output");
-               ch->subtree_eligible = false;
-               break;
+            if (vlog_subkind(vlog_ref(pm)) != V_PORT_INPUT) {
+               vlog_node_t fd = canonical_decl(vlog_ref(pm));
+               const bool has_drv = (ch->drv_map != NULL
+                                     && hash_get(ch->drv_map, fd) != NULL)
+                  || (ch->cut_assign_decls != NULL
+                      && hset_contains(ch->cut_assign_decls, fd));
+               if (has_drv && lhs_overlaps_other_driver(p, vlog_value(pm), pm)) {
+                  blk_disqualify(ch, "multi-driver boundary output");
+                  ch->subtree_eligible = false;
+                  break;
+               }
             }
          }
       }
@@ -10552,7 +10887,7 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
       const vlog_kind_t dk = vlog_kind(d);
       if (dk != V_NET_DECL && dk != V_VAR_DECL)
          continue;
-      if (is_synth_sva_decl(d))
+      if (is_synth_sva_decl(d) || is_pca_decl(d))
          continue;
 
       uint32_t w = 1, md = 0;
@@ -10824,8 +11159,11 @@ static void collapse_port_maps(flat_ctx_t *fc, blk_node_t *bn, bool is_root)
                        || vlog_subkind(cnet->decl) == V_NET_TRI1));
             const bool wr_no_collapse =
                (vlog_subkind(formal) == V_PORT_OUTPUT
-                && cnet->decl != NULL && vlog_kind(cnet->decl) == V_VAR_DECL
-                && ((pnet->flags | cnet->flags) & CORE_NET_WRITABLE) != 0)
+                && ((pnet->flags | cnet->flags) & CORE_NET_WRITABLE) != 0
+                && ((cnet->decl != NULL && vlog_kind(cnet->decl) == V_VAR_DECL)
+                    || (bn->cut_assign_decls != NULL
+                        && hset_contains(bn->cut_assign_decls,
+                                         canonical_decl(formal)))))
                || (vlog_subkind(formal) == V_PORT_INPUT
                    && (cnet->flags & CORE_NET_WRITABLE) != 0
                    && !(pnet->flags & CORE_NET_WRITABLE));
@@ -11369,6 +11707,9 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
             fc->r->nets.items[nid].flags |= CORE_NET_CONST;
       }
       else if (vlog_kind(d) == V_VAR_DECL && vlog_has_value(d)) {
+         if (bn->cut_assign_decls != NULL
+             && hset_contains(bn->cut_assign_decls, d))
+            continue;
          const int32_t raw_nid = env_lookup_net(env, d);
          if (raw_nid >= 0) {
             const int32_t nid = core_net_find(fc->r, raw_nid);
@@ -11857,17 +12198,19 @@ static void split_writable_nets(flat_ctx_t *fc)
          || r->nets.items[i].driver_v >= 0 || r->nets.items[i].init_v >= 0;
 
       uint32_t out_idx = UINT32_MAX;
-      for (unsigned k = 0; k < r->outputs.count; k++) {
-         if (core_net_find(r, r->outputs.items[k]) == (int32_t)i) {
-            out_idx = k;
-            break;
+      if (has_int_driver) {
+         for (unsigned k = 0; k < r->outputs.count; k++) {
+            if (core_net_find(r, r->outputs.items[k]) == (int32_t)i) {
+               out_idx = k;
+               break;
+            }
          }
-      }
-      if (out_idx == UINT32_MAX && has_int_driver) {
-         out_idx = r->outputs.count;
-         r->nets.items[i].flags |= CORE_NET_OUTPUT;
-         APUSH(r->outputs, (int32_t)i);
-         APUSH(r->output_ports, NULL);
+         if (out_idx == UINT32_MAX) {
+            out_idx = r->outputs.count;
+            r->nets.items[i].flags |= CORE_NET_OUTPUT;
+            APUSH(r->outputs, (int32_t)i);
+            APUSH(r->output_ports, NULL);
+         }
       }
 
       const bool is_undriven_var = r->nets.items[i].driver_v < 0
@@ -12823,7 +13166,7 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
       if (nk != V_NET_TRI0 && nk != V_NET_TRI1)
          continue;
       if (net->driver_v < 0) {
-         if (!(net->flags & CORE_NET_INPUT)) {
+         if (!(net->flags & (CORE_NET_INPUT | CORE_NET_WRITABLE))) {
             net->driver_v = (nk == V_NET_TRI0)
                ? emit_const_fill(&fc, net->width, 0, 0)
                : emit_const_fill(&fc, net->width, UINT64_MAX, 0);
@@ -13201,6 +13544,24 @@ core_design_t *svcore_build_regions(tree_t top)
       }
    }
 
+   // Mark nets written by ejected statement-level cut points as writable + mat
+   for (unsigned i = 0; i < idx.all_blocks.count; i++) {
+      const blk_node_t *bn = idx.all_blocks.items[i];
+      if (bn->region_id < 0 || bn->obs_wr_refs.count == 0)
+         continue;
+      for (unsigned j = 0; j < bn->obs_wr_refs.count; j++) {
+         const obs_ref_t ref = bn->obs_wr_refs.items[j];
+         if (ref.owner != NULL && ref.owner->region_id >= 0
+             && ref.decl != NULL) {
+            blk_add_wr_decl(ref.owner, ref.decl);
+            if (ref.owner->mat_decls == NULL)
+               ref.owner->mat_decls = hset_new(8);
+            hset_insert(ref.owner->mat_decls, ref.decl);
+            mat_decl_not_dump_only(ref.owner, ref.decl);
+         }
+      }
+   }
+
    // Every writable cut-point decl must also be MATERIALISED
    for (unsigned i = 0; i < idx.all_blocks.count; i++) {
       blk_node_t *bn = idx.all_blocks.items[i];
@@ -13285,6 +13646,7 @@ core_design_t *svcore_build_regions(tree_t top)
       if (bn->mat_decls != NULL) hset_free(bn->mat_decls);
       if (bn->nd_decls != NULL) hset_free(bn->nd_decls);
       if (bn->wr_decls != NULL) hset_free(bn->wr_decls);
+      if (bn->cut_assign_decls != NULL) hset_free(bn->cut_assign_decls);
       if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
       if (bn->forced_decls != NULL) hset_free(bn->forced_decls);
       if (bn->inout_passthru_ports != NULL) hset_free(bn->inout_passthru_ports);
@@ -13292,6 +13654,7 @@ core_design_t *svcore_build_regions(tree_t top)
       if (bn->obs_stmt_set != NULL) hset_free(bn->obs_stmt_set);
       ACLEAR(bn->obs_sva_decls);
       ACLEAR(bn->obs_refs);
+      ACLEAR(bn->obs_wr_refs);
       ACLEAR(bn->obs_funcs);
       free(bn);
    }

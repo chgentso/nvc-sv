@@ -1366,6 +1366,29 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
             // continuous assignment has a delay
             kind = CORE_INIT_NET_X;
          }
+         else if (!(sn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT))
+                  && sn->driver_v >= 0) {
+            // A variable driven purely by a direct copy of a writable
+            // cut-point net input (e.g. `logic a; mod_dly u(.q(a));` where
+            // u's delayed assign was ejected as a statement-level cut point)
+            // behaves like a boundary net input at time zero.
+            int32_t cur = snid;
+            for (int hop = 0; hop < 8 && cur >= 0; hop++) {
+               const core_net_t *cn = &(r->nets.items[cur]);
+               if ((cn->flags & CORE_NET_INPUT)
+                   && (cn->flags & CORE_NET_WRITABLE)
+                   && cn->decl != NULL && vlog_kind(cn->decl) == V_NET_DECL) {
+                  kind = CORE_INIT_NET_X;
+                  break;
+               }
+               if (cn->driver_v < 0
+                   || r->verts.items[cn->driver_v].op != CORE_OP_NET_RD)
+                  break;
+               cur = r->verts.items[cn->driver_v].a;
+               while (cur >= 0 && r->nets.items[cur].alias_to >= 0)
+                  cur = r->nets.items[cur].alias_to;
+            }
+         }
          uint32_t mnba_bk = CORE_NO_SLOT;
          if (sn->flags & CORE_NET_MULTI_NBA) {
             for (unsigned b = 0; b < s->ff_banks.count && mnba_bk == CORE_NO_SLOT; b++) {
