@@ -1868,20 +1868,28 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
    }
    const bool dis_expr_hit = unlikely(s->is_ccone_dis && isl->has_ccone_dis_expr);
    if (unlikely(defer_comb) && !isl->is_vhdl && isl->ndomains != 0) {
-      // A blocking assignment of a process outside the island, in the
-      // process phase of this delta cycle: the flip-flops sampled at the
-      // end of it see the old value, as the processes they replace do
-      // (the nets, continuous assignments and ports behind the input
-      // update in the next delta cycle).  An island without flip-flops
-      // only reads its inputs when its combinational code runs, which is
-      // deferred below
-      if (!s->in_defer_in) {
-         s->in_defer_in = true;
-         APUSH(isl->mgr->defer_in_q, s);
+      unsigned deltas = 0;
+      const uint64_t now = model_now(m, &deltas);
+      if (likely(now > 0 || deltas > 0)) {
+         // A blocking assignment of a process outside the island, in the
+         // process phase of this delta cycle: the flip-flops sampled at the
+         // end of it see the old value, as the processes they replace do
+         // (the nets, continuous assignments and ports behind the input
+         // update in the next delta cycle).  An island without flip-flops
+         // only reads its inputs when its combinational code runs, which is
+         // deferred below.
+         if (!s->in_defer_in) {
+            s->in_defer_in = true;
+            APUSH(isl->mgr->defer_in_q, s);
+         }
+         if ((s->flags & RT_ISIG_COMB_READ) || dis_expr_hit)
+            rt_island_request_delta(m);
+         return;
       }
-      if ((s->flags & RT_ISIG_COMB_READ) || dis_expr_hit)
-         rt_island_request_delta(m);
-      return;
+      // At time-zero delta 0 (e.g. --2state-time0 always @* blocks),
+      // non-island processes see blocking deposits immediately in the
+      // same delta as reset-triggered FF edges.
+      defer_comb = false;
    }
    island_input_dirty(isl, s);
    if (dis_expr_hit) {

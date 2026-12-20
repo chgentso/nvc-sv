@@ -857,6 +857,8 @@ static void m2_compute_boundaries(vlog_island_m2_t *m2)
    // always @* block does not run at time zero unless an input has an event,
    // so continuous assignments reading its variables still settle before time
    // zero.
+   const bool two_state_t0 = opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS
+      && vlog_two_state_time0();
    memset(m2->sig_proc_w, 0, MAX(1u, nsigs) * sizeof(bool));
    memset(m2->sig_late, 0, MAX(1u, nsigs) * sizeof(bool));
    for (uint32_t p = 0; p < isl->nprocs; p++) {
@@ -865,7 +867,8 @@ static void m2_compute_boundaries(vlog_island_m2_t *m2)
          continue;
       const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
       const bool late = ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
-         || ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE;
+         || ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE
+         || (two_state_t0 && vlog_always_time0_2state(ip->stmt));
       for (uint32_t j = 0; j < ip->nwrites; j++) {
          m2->sig_proc_w[ip->writes[j]] = true;
          if (late)
@@ -3141,6 +3144,9 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
          // always @(...) or always @* block also needs the time-zero pass in
          // case its reset snapshot saw an initial event on an internal or
          // direct-linked signal (ISLAND_ARM_PENDING / ISLAND_GUARD_RUN).
+         const bool two_state_t0 =
+            opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS
+            && vlog_two_state_time0();
          bool has_comb0 = false;
          for (uint32_t p = 0; p < isl->nprocs && !has_comb0; p++) {
             const island_proc_t *ip = &(isl->procs[p]);
@@ -3148,13 +3154,15 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
                const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
                has_comb0 = ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
                   || ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE
-                  || ip->arm_off != 0 || ip->guard_off != 0;
+                  || ip->arm_off != 0 || ip->guard_off != 0
+                  || (two_state_t0 && vlog_always_time0_2state(ip->stmt));
             }
             else if (m2->report_proc[p] && ip->report_comb
                      && !ip->report_dead) {
                const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
                has_comb0 = ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
-                  || ip->arm_off != 0 || ip->guard_off != 0;
+                  || ip->arm_off != 0 || ip->guard_off != 0
+                  || (two_state_t0 && vlog_always_time0_2state(ip->stmt));
             }
          }
          const unsigned rflags = (m2->skip_sv_reset ? RT_ISLAND_RESET_SKIP : 0)
