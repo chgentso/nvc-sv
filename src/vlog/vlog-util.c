@@ -1596,7 +1596,8 @@ unsigned vlog_width(vlog_node_t v)
             return 1;
          if (vlog_ident(v) == ident_new("$onehot")
              || vlog_ident(v) == ident_new("$onehot0")
-             || vlog_ident(v) == ident_new("$isunknown"))
+             || vlog_ident(v) == ident_new("$isunknown")
+             || vlog_ident(v) == ident_new("$isunbounded"))
             return 1;
          return 32;  // TODO: call VPI
       }

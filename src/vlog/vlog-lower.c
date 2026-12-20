@@ -11531,8 +11531,8 @@ static mir_value_t vlog_lower_isunbounded(vlog_gen_t *g, vlog_node_t v)
       arg = vlog_value(decl);
    }
 
-   mir_type_t t_integer = mir_vec4_type(g->mu, 32, true);
-   return mir_const_vec(g->mu, t_integer, vlog_kind(arg) == V_DOLLAR, 0);
+   mir_type_t t_bit = mir_vec2_type(g->mu, 1, false);
+   return mir_const_vec(g->mu, t_bit, vlog_kind(arg) == V_DOLLAR, 0);
 }
 
 typedef enum {
