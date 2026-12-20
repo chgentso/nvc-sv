@@ -442,6 +442,98 @@ static void vlog_cover_toggle_signal(vlog_gen_t *g, vlog_node_t v,
                                     count | COVER_TOGGLE_VERILOG), tag);
 }
 
+static mir_value_t vlog_lower_test(vlog_gen_t *g, mir_value_t value);
+
+static void vlog_cover_truth(vlog_gen_t *g, mir_value_t val,
+                             mir_value_t *is_true, mir_value_t *is_false)
+{
+   mir_value_t test = vlog_lower_test(g, val);
+   if (mir_is(g->mu, val, MIR_TYPE_VEC4)) {
+      mir_value_t known = mir_build_defined(g->mu, val);
+      *is_true = mir_build_and(g->mu, known, test);
+      *is_false = mir_build_and(g->mu, known, mir_build_not(g->mu, test));
+   }
+   else {
+      *is_true = test;
+      *is_false = mir_build_not(g->mu, test);
+   }
+}
+
+static void vlog_cover_expr_hit(vlog_gen_t *g, mir_value_t counters,
+                                mir_value_t cond, uint32_t tag)
+{
+   mir_block_t match_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, cond, match_bb, next_bb);
+   mir_set_cursor(g->mu, match_bb, MIR_APPEND);
+   mir_build_cover_expr(g->mu, counters, tag);
+   mir_build_jump(g->mu, next_bb);
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+}
+
+static void vlog_cover_expr_bool(vlog_gen_t *g, vlog_node_t v,
+                                 mir_value_t result)
+{
+   uint32_t tag;
+   if (!vlog_cover_get_tag(g, v, COV_ITEM_EXPRESSION, &tag))
+      return;
+
+   mir_value_t counters = vlog_cover_counters(g);
+   if (mir_is_null(counters))
+      return;
+
+   mir_value_t t, f;
+   vlog_cover_truth(g, result, &t, &f);
+   vlog_cover_expr_hit(g, counters, f, tag + 0);
+   vlog_cover_expr_hit(g, counters, t, tag + 1);
+}
+
+static void vlog_cover_expr_binary(vlog_gen_t *g, vlog_node_t v,
+                                   mir_value_t left, mir_value_t right,
+                                   mir_value_t result)
+{
+   uint32_t tag;
+   if (!vlog_cover_get_tag(g, v, COV_ITEM_EXPRESSION, &tag))
+      return;
+
+   mir_value_t counters = vlog_cover_counters(g);
+   if (mir_is_null(counters))
+      return;
+
+   cover_flags_t bin_flags[4] = {};
+   int nbins = 0;
+   const char *name = NULL;
+   if (!vlog_cover_expr_bins(v, bin_flags, &nbins, &name))
+      return;
+
+   if (nbins == 2) {
+      mir_value_t t, f;
+      vlog_cover_truth(g, result, &t, &f);
+      vlog_cover_expr_hit(g, counters, f, tag + 0);
+      vlog_cover_expr_hit(g, counters, t, tag + 1);
+      return;
+   }
+
+   if (mir_is_null(left) || mir_is_null(right))
+      return;
+
+   mir_value_t lt, lf, rt, rf;
+   vlog_cover_truth(g, left, &lt, &lf);
+   vlog_cover_truth(g, right, &rt, &rf);
+
+   for (int i = 0; i < nbins; i++) {
+      mir_value_t cond;
+      switch (bin_flags[i]) {
+      case COV_FLAG_00: cond = mir_build_and(g->mu, lf, rf); break;
+      case COV_FLAG_01: cond = mir_build_and(g->mu, lf, rt); break;
+      case COV_FLAG_10: cond = mir_build_and(g->mu, lt, rf); break;
+      case COV_FLAG_11: cond = mir_build_and(g->mu, lt, rt); break;
+      default: continue;
+      }
+      vlog_cover_expr_hit(g, counters, cond, tag + i);
+   }
+}
+
 static void vlog_cover_state_signal(vlog_gen_t *g, vlog_node_t v,
                                     mir_value_t signal)
 {
@@ -7586,6 +7678,7 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
       // The one-bit result of a reduction or logical negation is extended
       // to the width of the context before an operator such as a shift
       // uses it (11.6.1)
+      vlog_cover_expr_bool(g, v, result);
       return vlog_widen_vector(g, result, context);
    }
    else {
@@ -7597,18 +7690,25 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
       {
          mir_value_t is_null = mir_build_cmp(g->mu, MIR_CMP_EQ, input,
                                              mir_build_null(g->mu, type));
-         return vlog_lower_cast(g, mir_vec4_type(g->mu, 1, false), is_null);
+         mir_value_t res = vlog_lower_cast(g, mir_vec4_type(g->mu, 1, false),
+                                           is_null);
+         vlog_cover_expr_bool(g, v, res);
+         return res;
       }
 
       switch (vlog_subkind(v)) {
       case V_UNARY_NEG:
          return mir_build_neg(g->mu, type, input);
       case V_UNARY_NOT:
-         // The result is a one bit value like the logical negation of a
-         // vector so that a reduction or comparison of it is valid
-         return vlog_lower_cast(
-            g, mir_vec4_type(g->mu, 1, false),
-            mir_build_not(g->mu, vlog_lower_test(g, input)));
+         {
+            // The result is a one bit value like the logical negation of a
+            // vector so that a reduction or comparison of it is valid
+            mir_value_t res = vlog_lower_cast(
+               g, mir_vec4_type(g->mu, 1, false),
+               mir_build_not(g->mu, vlog_lower_test(g, input)));
+            vlog_cover_expr_bool(g, v, res);
+            return res;
+         }
       default:
          CANNOT_HANDLE(v);
       }
@@ -8557,6 +8657,7 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
             mir_build_select(g->mu, t_bit, mir_build_cmp(g->mu, cmp, sc, zero),
                              mir_const_vec(g->mu, t_bit, 1, 0),
                              mir_const_vec(g->mu, t_bit, 0, 0));
+         vlog_cover_expr_bool(g, v, sel);
          return vlog_widen_vector(g, sel, context);
       }
       else if (op == V_BINARY_LOG_EQ || op == V_BINARY_LOG_NEQ
@@ -8583,13 +8684,17 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
             mir_build_select(g->mu, t_bit, test,
                              mir_const_vec(g->mu, t_bit, 1, 0),
                              mir_const_vec(g->mu, t_bit, 0, 0));
+         vlog_cover_expr_bool(g, v, sel);
          return vlog_widen_vector(g, sel, context);
       }
    }
 
    if (vlog_subkind(v) == V_BINARY_WILD_EQ
-       || vlog_subkind(v) == V_BINARY_WILD_NEQ)
-      return vlog_widen_vector(g, vlog_lower_wildcard_eq(g, v), context);
+       || vlog_subkind(v) == V_BINARY_WILD_NEQ) {
+      mir_value_t res = vlog_lower_wildcard_eq(g, v);
+      vlog_cover_expr_bool(g, v, res);
+      return vlog_widen_vector(g, res, context);
+   }
 
    vlog_node_t ltype = vlog_get_type(vlog_left(v));
    if (ltype != NULL && (vlog_kind(ltype) == V_STRUCT_DECL
@@ -8598,9 +8703,11 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
        && !(vlog_flags(ltype) & VLOG_F_PACKED)) {
       const vlog_binary_t sop = vlog_subkind(v);
       if (sop == V_BINARY_LOG_EQ || sop == V_BINARY_LOG_NEQ
-          || sop == V_BINARY_CASE_EQ || sop == V_BINARY_CASE_NEQ)
-         return vlog_widen_vector(g, vlog_lower_struct_compare(g, v, ltype),
-                                  context);
+          || sop == V_BINARY_CASE_EQ || sop == V_BINARY_CASE_NEQ) {
+         mir_value_t res = vlog_lower_struct_compare(g, v, ltype);
+         vlog_cover_expr_bool(g, v, res);
+         return vlog_widen_vector(g, res, context);
+      }
    }
 
    if (ltype != NULL && vlog_kind(ltype) == V_DATA_TYPE
@@ -8610,8 +8717,9 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
           && aop != V_BINARY_CASE_EQ && aop != V_BINARY_CASE_NEQ)
          fatal_at(vlog_loc(v), "sorry, this operator is not supported for "
                   "associative arrays");
-      return vlog_widen_vector(g, vlog_lower_assoc_compare(g, v, ltype),
-                               context);
+      mir_value_t res = vlog_lower_assoc_compare(g, v, ltype);
+      vlog_cover_expr_bool(g, v, res);
+      return vlog_widen_vector(g, res, context);
    }
 
    if (ltype != NULL && vlog_kind(ltype) == V_DATA_TYPE
@@ -8622,8 +8730,9 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
           && aop != V_BINARY_CASE_EQ && aop != V_BINARY_CASE_NEQ)
          fatal_at(vlog_loc(v), "sorry, this operator is not supported for "
                   "arrays");
-      return vlog_widen_vector(g, vlog_lower_array_compare(g, v, ltype),
-                               context);
+      mir_value_t res = vlog_lower_array_compare(g, v, ltype);
+      vlog_cover_expr_bool(g, v, res);
+      return vlog_widen_vector(g, res, context);
    }
 
    const vlog_binary_t op = vlog_subkind(v);
@@ -8644,7 +8753,9 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
          mir_value_t pval = vlog_lower_array_pattern(g, pat, dims, ndims, eti);
          mir_value_t left = nl > 0 ? aval : pval;
          mir_value_t right = nl > 0 ? pval : aval;
-         return vlog_lower_vector_binary(g, op, left, right, context);
+         mir_value_t res = vlog_lower_vector_binary(g, op, left, right, context);
+         vlog_cover_expr_bool(g, v, res);
+         return res;
       }
    }
 
@@ -8672,6 +8783,7 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
             mir_build_select(g->mu, t_bit, test,
                              mir_const_vec(g->mu, t_bit, 1, 0),
                              mir_const_vec(g->mu, t_bit, 0, 0));
+         vlog_cover_expr_bool(g, v, sel);
          return vlog_widen_vector(g, sel, context);
       }
    }
@@ -8686,8 +8798,9 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
 
       const bool equal = op == V_BINARY_LOG_EQ || op == V_BINARY_CASE_EQ;
       mir_type_t t_bit = mir_vec2_type(g->mu, 1, false);
-      return vlog_widen_vector(g, mir_const_vec(g->mu, t_bit, equal, 0),
-                               context);
+      mir_value_t res = mir_const_vec(g->mu, t_bit, equal, 0);
+      vlog_cover_expr_bool(g, v, res);
+      return vlog_widen_vector(g, res, context);
    }
 
    const bool propagate_context =
@@ -8911,6 +9024,9 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    // The result of comparing reals or class handles is not a vector
    if (mir_get_class(g->mu, mir_get_type(g->mu, result)) == MIR_TYPE_INT)
       result = mir_build_cast(g->mu, vlog_vec_type(g, 1, false), result);
+
+   // Inside guard_bb when short-circuiting so skipped RHS is not counted
+   vlog_cover_expr_binary(g, v, left, right, result);
 
    mir_value_t loaded;
    if (mir_is_null(var))
@@ -52841,8 +52957,9 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
    // The tags of the items are needed to lower the declarations
    if (!sv_elab_only && cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
-                      | COVER_MASK_TOGGLE | COVER_MASK_ASSERTION
-                      | COVER_MASK_FUNCTIONAL | COVER_MASK_STATE)
+                      | COVER_MASK_EXPRESSION | COVER_MASK_TOGGLE
+                      | COVER_MASK_ASSERTION | COVER_MASK_FUNCTIONAL
+                      | COVER_MASK_STATE)
        && !cover_is_null(cscope))
       vlog_cover_bind(body, cover, cscope);
 
@@ -52949,7 +53066,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
    const bool cover_counts =
       cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
-                    | COVER_MASK_ASSERTION | COVER_MASK_FUNCTIONAL);
+                    | COVER_MASK_EXPRESSION | COVER_MASK_ASSERTION
+                    | COVER_MASK_FUNCTIONAL);
 
    if (cover_counts && !cover_is_null(cscope)) {
       // The counters of the instance are passed by the block which

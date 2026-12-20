@@ -61,11 +61,12 @@ typedef struct _lazy_cscope {
 typedef struct {
    hash_t *stmt;
    hash_t *branch;
+   hash_t *expr;
    hash_t *toggle;
    hash_t *assert;
    hash_t *func;
    hash_t *state;
-   hset_t *subrs;   // Subroutines with at least one bound stmt/branch tag
+   hset_t *subrs;   // Subroutines with at least one bound stmt/branch/expr tag
 } body_tags_t;
 
 typedef struct {
@@ -977,6 +978,201 @@ static void vlog_cover_ternaries(vlog_cover_t *g, vlog_node_t s,
    ACLEAR(all);
 }
 
+static bool vlog_expr_is_string(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_STRING)
+      return true;
+   vlog_node_t t = vlog_get_type(v);
+   return t != NULL && vlog_kind(t) == V_DATA_TYPE
+      && vlog_subkind(t) == DT_STRING;
+}
+
+static bool vlog_expr_is_1bit_logic(vlog_node_t v)
+{
+   vlog_node_t l = vlog_left(v), r = vlog_right(v);
+   return !vlog_is_real(l) && !vlog_is_real(r)
+      && !vlog_expr_is_string(l) && !vlog_expr_is_string(r)
+      && vlog_width(l) == 1 && vlog_width(r) == 1;
+}
+
+bool vlog_cover_expr_bins(vlog_node_t v, cover_flags_t bin_flags[4],
+                          int *nbins, const char **name)
+{
+   switch (vlog_kind(v)) {
+   case V_BINARY:
+      switch (vlog_subkind(v)) {
+      case V_BINARY_LOG_EQ:   *name = "==";  goto bool2;
+      case V_BINARY_LOG_NEQ:  *name = "!=";  goto bool2;
+      case V_BINARY_CASE_EQ:  *name = "==="; goto bool2;
+      case V_BINARY_CASE_NEQ: *name = "!=="; goto bool2;
+      case V_BINARY_WILD_EQ:  *name = "==?"; goto bool2;
+      case V_BINARY_WILD_NEQ: *name = "!=?"; goto bool2;
+      case V_BINARY_LT:       *name = "<";   goto bool2;
+      case V_BINARY_LEQ:      *name = "<=";  goto bool2;
+      case V_BINARY_GT:       *name = ">";   goto bool2;
+      case V_BINARY_GEQ:      *name = ">=";  goto bool2;
+
+      case V_BINARY_LOG_AND:
+         *name = "&&";
+         goto and3;
+
+      case V_BINARY_LOG_OR:
+         *name = "||";
+         goto or3;
+
+      case V_BINARY_AND:
+      case V_BINARY_NAND:
+         if (!vlog_expr_is_1bit_logic(v))
+            return false;
+         *name = vlog_subkind(v) == V_BINARY_AND ? "&" : "~&";
+         goto and3;
+
+      case V_BINARY_OR:
+      case V_BINARY_NOR:
+         if (!vlog_expr_is_1bit_logic(v))
+            return false;
+         *name = vlog_subkind(v) == V_BINARY_OR ? "|" : "~|";
+         goto or3;
+
+      case V_BINARY_XOR:
+      case V_BINARY_XNOR:
+         if (!vlog_expr_is_1bit_logic(v))
+            return false;
+         *name = vlog_subkind(v) == V_BINARY_XOR ? "^" : "~^";
+         *nbins = 4;
+         bin_flags[0] = COV_FLAG_00;
+         bin_flags[1] = COV_FLAG_01;
+         bin_flags[2] = COV_FLAG_10;
+         bin_flags[3] = COV_FLAG_11;
+         return true;
+
+      default:
+         return false;
+      }
+
+   case V_UNARY:
+      switch (vlog_subkind(v)) {
+      case V_UNARY_NOT:  *name = "!";  goto bool2;
+      case V_UNARY_AND:  *name = "&";  goto bool2;
+      case V_UNARY_OR:   *name = "|";  goto bool2;
+      case V_UNARY_XOR:  *name = "^";  goto bool2;
+      case V_UNARY_NAND: *name = "~&"; goto bool2;
+      case V_UNARY_NOR:  *name = "~|"; goto bool2;
+      case V_UNARY_XNOR: *name = "~^"; goto bool2;
+      default:           return false;
+      }
+
+   default:
+      return false;
+   }
+
+bool2:
+   *nbins = 2;
+   bin_flags[0] = COV_FLAG_FALSE;
+   bin_flags[1] = COV_FLAG_TRUE;
+   return true;
+
+and3:
+   *nbins = 3;
+   bin_flags[0] = COV_FLAG_01;
+   bin_flags[1] = COV_FLAG_10;
+   bin_flags[2] = COV_FLAG_11;
+   return true;
+
+or3:
+   *nbins = 3;
+   bin_flags[0] = COV_FLAG_00;
+   bin_flags[1] = COV_FLAG_01;
+   bin_flags[2] = COV_FLAG_10;
+   return true;
+}
+
+static void vlog_cover_expr(vlog_cover_t *g, vlog_node_t e,
+                            lazy_cscope_t *lcs)
+{
+   if (e == NULL || !cover_enabled(g->db, COVER_MASK_EXPRESSION))
+      return;
+
+   const vlog_kind_t k = vlog_kind(e);
+   switch (k) {
+   case V_BINARY:
+   case V_UNARY:
+      {
+         cover_flags_t bin_flags[4] = {};
+         int nbins = 0;
+         const char *op_name = NULL;
+         if (vlog_cover_expr_bins(e, bin_flags, &nbins, &op_name)) {
+            const loc_t *loc = vlog_loc(e);
+            if (!loc_invalid_p(loc) && !vlog_cover_is_off(g, loc)) {
+               cover_obj_t item =
+                  vlog_cover_item(g, lcs, COV_ITEM_EXPRESSION, loc, nbins);
+               if (!cover_is_null(item)) {
+                  const int expr_num = lcs->nexpr++;
+                  cover_obj_t bins[4];
+                  cover_rel(g->db, item, COV_REL_BINS, 0, bins, nbins);
+
+                  if (g->bind) {
+                     vlog_cover_remember(&g->tags->expr, e,
+                                         cover_get_tag(g->db, bins[0]));
+                     vlog_cover_note_subr(g);
+                  }
+                  else {
+                     g->item_count++;
+                     if (bin_flags[0] & COVER_FLAGS_LHS_RHS_BINS) {
+                        const loc_t *lloc = vlog_loc(vlog_left(e));
+                        const loc_t *rloc = vlog_loc(vlog_right(e));
+                        if (!loc_invalid_p(lloc))
+                           cover_put_loc(g->db, item, COV_ATTR_LHS_LOC, *lloc);
+                        if (!loc_invalid_p(rloc))
+                           cover_put_loc(g->db, item, COV_ATTR_RHS_LOC, *rloc);
+                     }
+
+                     cover_put_ident(g->db, item, COV_ATTR_FUNC_NAME,
+                                     ident_new(op_name));
+
+                     for (int i = 0; i < nbins; i++) {
+                        cover_put_flags(g->db, bins[i], bin_flags[i]);
+                        ident_t prefix =
+                           cover_get_ident(g->db, bins[i], COV_ATTR_HIER);
+                        ident_t hier =
+                           ident_sprintf("%s._E%d.%s", istr(prefix), expr_num,
+                                         cover_bmask_to_bin_str(bin_flags[i]));
+                        cover_put_ident(g->db, bins[i], COV_ATTR_HIER, hier);
+                     }
+                  }
+               }
+            }
+         }
+
+         if (k == V_BINARY) {
+            vlog_cover_expr(g, vlog_left(e), lcs);
+            vlog_cover_expr(g, vlog_right(e), lcs);
+         }
+         else
+            vlog_cover_expr(g, vlog_value(e), lcs);
+      }
+      break;
+   case V_COND_EXPR:
+      vlog_cover_expr(g, vlog_value(e), lcs);
+      vlog_cover_expr(g, vlog_left(e), lcs);
+      vlog_cover_expr(g, vlog_right(e), lcs);
+      break;
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(e);
+         for (int i = 0; i < nparams; i++)
+            vlog_cover_expr(g, vlog_param(e, i), lcs);
+      }
+      break;
+   case V_CAST:
+      if (vlog_subkind(e) != V_CAST_TYPEREF && vlog_has_value(e))
+         vlog_cover_expr(g, vlog_value(e), lcs);
+      break;
+   default:
+      break;
+   }
+}
+
 static void vlog_cover_if(vlog_cover_t *g, vlog_node_t s, lazy_cscope_t *lcs)
 {
    const int nconds = vlog_conds(s);
@@ -985,10 +1181,12 @@ static void vlog_cover_if(vlog_cover_t *g, vlog_node_t s, lazy_cscope_t *lcs)
       lazy_cscope_t cl =
          lazy_cover_scope(c, lcs, vlog_cover_scope_name(c, i));
 
-      if (vlog_has_value(c))
-         vlog_cover_branch(g, &g->tags->branch, c, &cl,
-                           vlog_loc(vlog_value(c)), false,
+      if (vlog_has_value(c)) {
+         vlog_node_t val = vlog_value(c);
+         vlog_cover_branch(g, &g->tags->branch, c, &cl, vlog_loc(val), false,
                            COV_SRC_IF_CONDITION, false);
+         vlog_cover_expr(g, val, &cl);
+      }
 
       vlog_cover_stmt_list(g, c, &cl);
    }
@@ -997,7 +1195,11 @@ static void vlog_cover_if(vlog_cover_t *g, vlog_node_t s, lazy_cscope_t *lcs)
 static void vlog_cover_case(vlog_cover_t *g, vlog_node_t s,
                             lazy_cscope_t *lcs)
 {
+   if (vlog_has_value(s))
+      vlog_cover_expr(g, vlog_value(s), lcs);
+
    bool has_default = false;
+   const bool is_inside = vlog_subkind(s) == V_CASE_INSIDE;
 
    const int nitems = vlog_stmts(s);
    for (int i = 0; i < nitems; i++) {
@@ -1007,10 +1209,16 @@ static void vlog_cover_case(vlog_cover_t *g, vlog_node_t s,
       lazy_cscope_t il =
          lazy_cover_scope(item, lcs, vlog_cover_scope_name(item, i));
 
-      has_default |= vlog_params(item) == 0;
+      const int nparams = vlog_params(item);
+      has_default |= nparams == 0;
 
       vlog_cover_branch(g, &g->tags->branch, item, &il, vlog_loc(item), true,
                         COV_SRC_CASE_CHOICE, false);
+
+      if (!is_inside) {
+         for (int j = 0; j < nparams; j++)
+            vlog_cover_expr(g, vlog_param(item, j), &il);
+      }
 
       vlog_cover_stmt_list(g, item, &il);
    }
@@ -1047,6 +1255,47 @@ static void vlog_cover_stmt_one(vlog_cover_t *g, vlog_node_t s,
 
    vlog_cover_stmt(g, s, &lcs);
    vlog_cover_ternaries(g, s, &lcs);
+
+   switch (kind) {
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_OP_ASSIGN:
+      if (!vlog_cover_is_made_up(vlog_target(s)) && vlog_has_value(s))
+         vlog_cover_expr(g, vlog_value(s), &lcs);
+      break;
+   case V_RETURN:
+      if (vlog_has_value(s))
+         vlog_cover_expr(g, vlog_value(s), &lcs);
+      break;
+   case V_WHILE:
+   case V_DO_WHILE:
+   case V_FOR_LOOP:
+   case V_WAIT:
+      if (vlog_has_value(s))
+         vlog_cover_expr(g, vlog_value(s), &lcs);
+      break;
+   case V_SYS_TCALL:
+   case V_USER_TCALL:
+      if (!(vlog_has_ident(s)
+            && ident_starts_with(vlog_ident(s), ident_new("$__")))) {
+         const int nparams = vlog_params(s);
+         for (int i = 0; i < nparams; i++)
+            vlog_cover_expr(g, vlog_param(s, i), &lcs);
+      }
+      break;
+   case V_VOID_CALL:
+      if (vlog_has_value(s))
+         vlog_cover_expr(g, vlog_value(s), &lcs);
+      break;
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      if (vlog_has_value(s) && vlog_kind(vlog_value(s)) != V_PROP_SPEC)
+         vlog_cover_expr(g, vlog_value(s), &lcs);
+      break;
+   default:
+      break;
+   }
 
    switch (kind) {
    case V_SEQ_BLOCK:
@@ -1126,6 +1375,7 @@ static void vlog_cover_process(vlog_cover_t *g, vlog_node_t p, int nth,
    if (vlog_kind(p) == V_ASSIGN) {
       vlog_cover_stmt(g, p, &pl);
       vlog_cover_ternaries(g, p, &pl);
+      vlog_cover_expr(g, vlog_value(p), &pl);
       return;
    }
 
@@ -1287,8 +1537,9 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
       return;
 
    if (!cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH
-                      | COVER_MASK_TOGGLE | COVER_MASK_ASSERTION
-                      | COVER_MASK_FUNCTIONAL | COVER_MASK_STATE))
+                      | COVER_MASK_EXPRESSION | COVER_MASK_TOGGLE
+                      | COVER_MASK_ASSERTION | COVER_MASK_FUNCTIONAL
+                      | COVER_MASK_STATE))
       return;
 
    body_tags_t *tags = NULL;
@@ -1345,6 +1596,7 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
                lazy_cover_scope(d, &root, vlog_cover_scope_name(d, i));
             vlog_cover_stmt(&g, d, &dl);
             vlog_cover_ternaries(&g, d, &dl);
+            vlog_cover_expr(&g, vlog_value(d), &dl);
          }
          break;
       default:
@@ -1355,6 +1607,7 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
    hset_free(port_decls);
 
    const int nstmts = cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH
+                                    | COVER_MASK_EXPRESSION
                                     | COVER_MASK_ASSERTION
                                     | COVER_MASK_FUNCTIONAL)
       ? vlog_stmts(body) : 0;
@@ -1397,7 +1650,8 @@ static bool vlog_cover_walk_unit(vlog_node_t unit, cover_data_t *db,
    if (db == NULL || unit == NULL || name == NULL)
       return false;
 
-   if (!cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH))
+   if (!cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH
+                      | COVER_MASK_EXPRESSION))
       return false;
 
    cover_obj_t inst = cover_find(db, name);
@@ -1433,7 +1687,7 @@ static bool vlog_cover_walk_unit(vlog_node_t unit, cover_data_t *db,
       SCOPED_LOCK(cover_lock);
       tags = vlog_cover_body_tags(name, false);
       if (tags != NULL)
-         return tags->stmt != NULL || tags->branch != NULL;
+         return tags->stmt != NULL || tags->branch != NULL || tags->expr != NULL;
       tags = vlog_cover_body_tags(name, true);
    }
 
@@ -1488,6 +1742,7 @@ void vlog_cover_set_db(cover_data_t *db)
             body_tags_t *bt = val;
             if (bt->stmt != NULL) hash_free(bt->stmt);
             if (bt->branch != NULL) hash_free(bt->branch);
+            if (bt->expr != NULL) hash_free(bt->expr);
             if (bt->toggle != NULL) hash_free(bt->toggle);
             if (bt->assert != NULL) hash_free(bt->assert);
             if (bt->func != NULL) hash_free(bt->func);
@@ -1666,7 +1921,8 @@ static void vlog_cover_collect_blocks(tree_t t, cover_discover_t *dc)
 void vlog_cover_design_units(tree_t top, cover_data_t *db)
 {
    if (db == NULL || top == NULL
-       || !cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH))
+       || !cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH
+                         | COVER_MASK_EXPRESSION))
       return;
 
    cover_discover_t dc = {
@@ -1724,6 +1980,8 @@ bool vlog_cover_tag(ident_t body, vlog_node_t v, cover_item_kind_t kind,
       return vlog_cover_lookup(bt->stmt, v, tag);
    case COV_ITEM_BRANCH:
       return vlog_cover_lookup(bt->branch, v, tag);
+   case COV_ITEM_EXPRESSION:
+      return vlog_cover_lookup(bt->expr, v, tag);
    case COV_ITEM_ASSERTION:
       return vlog_cover_lookup(bt->assert, v, tag);
    case COV_ITEM_FUNCTIONAL:

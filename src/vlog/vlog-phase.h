@@ -213,6 +213,8 @@ bool vlog_cover_bind_unit(vlog_node_t unit, ident_t name);
 bool vlog_cover_unit_has_subr(ident_t name, vlog_node_t subr);
 bool vlog_cover_tag(ident_t body, vlog_node_t v, cover_item_kind_t kind,
                     uint32_t *tag);
+bool vlog_cover_expr_bins(vlog_node_t v, cover_flags_t bin_flags[4],
+                          int *nbins, const char **name);
 bool vlog_cover_toggle(ident_t body, vlog_node_t decl, uint32_t *tag,
                        unsigned *count);
 bool vlog_cover_is_body(ident_t name);

@@ -228,11 +228,14 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   and the HTML report work on Verilog names, which are compared without
   regard to case.  `// coverage off` and `// coverage on` turn coverage
   off and on for the lines between them.
+- Expression and condition coverage (`--cover=expression`) covers
+  Verilog/SystemVerilog logical, relational, equality, 1-bit bitwise, and
+  reduction expressions across all simulation engines, respecting
+  short-circuiting and 4-state `x`/`z` operands.
 - Statement and branch coverage covers SystemVerilog packages, `$unit`, and
   class methods (including parameterised class specialisations) as well as
   modules and generate blocks, across all simulation engines.
   `covergroup` functional coverage works everywhere.
-- Not covered yet: expression and condition coverage for Verilog/SystemVerilog.
 
 ## Netlist, scan and tool interfaces
 
