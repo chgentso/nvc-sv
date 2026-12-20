@@ -4289,6 +4289,7 @@ vlog_sparse_m2_init shell,verilog
 vlog_sparse_m2_uses shell,verilog
 vlog_sparse_m3_wide shell,verilog
 vlog_sparse_m3_real shell,verilog
+vlog_sparse_m6_pkg shell,verilog
 vlog_sem_kill1  verilog,gold
 vlog_bufif1     verilog,gold
 crv_randmode_many1 verilog

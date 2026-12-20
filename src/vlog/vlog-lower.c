@@ -23957,8 +23957,12 @@ static mir_value_t vlog_lower_decl_ptr(vlog_gen_t *g, vlog_node_t decl)
       if (vlog_has_ref(decl))
          name = vlog_static_name(vlog_ref(decl), name);
 
+      mir_type_t vtype = vlog_sparse_is(decl)
+         ? mir_pointer_type(g->mu, mir_offset_type(g->mu))
+         : ti->type;
+
       mir_value_t pkg = mir_build_package_init(g->mu, scope, MIR_NULL_VALUE);
-      return mir_build_link_var(g->mu, pkg, name, ti->type);
+      return mir_build_link_var(g->mu, pkg, name, vtype);
    }
    else if (kind == V_VAR_DECL && !mir_is_null(g->this_val))
       return vlog_link_property(g, g->this_val, decl, vlog_ident(decl), ti);
@@ -42705,6 +42709,60 @@ static void vlog_lower_func_ret_storage(vlog_gen_t *g, vlog_node_t d,
    mir_put_object(g->mu, d, var);
 }
 
+static void vlog_lower_sparse_var(vlog_gen_t *g, vlog_node_t v,
+                                  const type_info_t *ti, ident_t name)
+{
+   uint64_t count64 = 0, elem_bits = 0;
+   if (!vlog_unpacked_count64(v, &count64, &elem_bits))
+      should_not_reach_here();
+
+   const mir_class_t eclass = mir_get_class(g->mu, ti->type);
+   uint32_t skind, cell_bytes;
+   if (eclass == MIR_TYPE_REAL) {
+      skind = SV_SPARSE_REAL;
+      cell_bytes = sizeof(double);
+   }
+   else if (eclass == MIR_TYPE_VEC2) {
+      skind = ti->size > 64 ? SV_SPARSE_WIDE2 : SV_SPARSE_VEC2;
+      cell_bytes = sizeof(uint64_t);
+   }
+   else {
+      assert(eclass == MIR_TYPE_VEC4);
+      skind = ti->size > 64 ? SV_SPARSE_WIDE4 : SV_SPARSE_VEC4;
+      cell_bytes = 2 * sizeof(uint64_t);
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_handle = mir_pointer_type(g->mu, t_offset);
+   mir_value_t def_ptr = mir_build_null(g->mu, t_handle);
+   vlog_node_t def_expr = NULL;
+   if (vlog_sparse_const_default_expr(v, &def_expr)) {
+      mir_value_t dv = vlog_lower_with_context(
+         g, def_expr, vlog_assign_context(g, ti->type, def_expr));
+      dv = vlog_lower_cast(g, ti->type, dv);
+      mir_value_t dvar = mir_add_var(g->mu, ti->type, MIR_NULL_STAMP,
+                                     ident_uniq("spdef"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, dvar, dv);
+      def_ptr = dvar;
+   }
+
+   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_value_t args[] = {
+      mir_const(g->mu, t_offset, (int64_t)count64),
+      mir_const(g->mu, t_offset, cell_bytes),
+      mir_const(g->mu, t_offset, skind),
+      mir_const(g->mu, t_offset, ti->size),
+      def_ptr,
+      locus,
+   };
+   mir_value_t handle = mir_build_fcall(g->mu, ident_new("__sv_sparse_new"),
+                                        t_handle, MIR_NULL_STAMP,
+                                        args, ARRAY_LEN(args));
+   mir_value_t var = mir_add_var(g->mu, t_handle, MIR_NULL_STAMP, name, 0);
+   mir_build_store(g->mu, var, handle);
+   mir_put_object(g->mu, v, var);
+}
+
 static void vlog_lower_namespace_vars(vlog_gen_t *g, vlog_node_t container)
 {
    // Every variable has its default value before any initial value is
@@ -42721,6 +42779,11 @@ static void vlog_lower_namespace_vars(vlog_gen_t *g, vlog_node_t container)
                if (!(vlog_flags(d) & VLOG_F_STATIC))
                   break;
                name = vlog_static_name(container, name);
+            }
+            else if (vlog_sparse_is(d)) {
+               const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+               vlog_lower_sparse_var(g, d, ti, name);
+               break;
             }
             vlog_store_local_default(g, d, vlog_add_local_var(g, d, name));
          }
@@ -42746,6 +42809,8 @@ static void vlog_lower_namespace_statics(vlog_gen_t *g, vlog_node_t container)
       vlog_node_t d = vlog_decl(container, i);
       switch (vlog_kind(d)) {
       case V_VAR_DECL:
+         if (vlog_kind(container) != V_CLASS_DECL && vlog_sparse_is(d))
+            break;   // Constant '{default: c} already handled by __sv_sparse_new
          if (vlog_has_value(d)
              && (vlog_kind(container) != V_CLASS_DECL
                  || (vlog_flags(d) & VLOG_F_STATIC))) {
@@ -51782,55 +51847,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    mir_type_t t_offset = mir_offset_type(g->mu);
 
    if (!sv_elaborating && vlog_sparse_is(v)) {
-      uint64_t count64 = 0, elem_bits = 0;
-      if (!vlog_unpacked_count64(v, &count64, &elem_bits))
-         should_not_reach_here();
-
-      const mir_class_t eclass = mir_get_class(g->mu, ti->type);
-      uint32_t skind, cell_bytes;
-      if (eclass == MIR_TYPE_REAL) {
-         skind = SV_SPARSE_REAL;
-         cell_bytes = sizeof(double);
-      }
-      else if (eclass == MIR_TYPE_VEC2) {
-         skind = ti->size > 64 ? SV_SPARSE_WIDE2 : SV_SPARSE_VEC2;
-         cell_bytes = sizeof(uint64_t);
-      }
-      else {
-         assert(eclass == MIR_TYPE_VEC4);
-         skind = ti->size > 64 ? SV_SPARSE_WIDE4 : SV_SPARSE_VEC4;
-         cell_bytes = 2 * sizeof(uint64_t);
-      }
-
-      mir_type_t t_handle = mir_pointer_type(g->mu, t_offset);
-      mir_value_t def_ptr = mir_build_null(g->mu, t_handle);
-      vlog_node_t def_expr = NULL;
-      if (vlog_sparse_const_default_expr(v, &def_expr)) {
-         mir_value_t dv = vlog_lower_with_context(
-            g, def_expr, vlog_assign_context(g, ti->type, def_expr));
-         dv = vlog_lower_cast(g, ti->type, dv);
-         mir_value_t dvar = mir_add_var(g->mu, ti->type, MIR_NULL_STAMP,
-                                        ident_uniq("spdef"), MIR_VAR_TEMP);
-         mir_build_store(g->mu, dvar, dv);
-         def_ptr = dvar;
-      }
-
-      mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
-      mir_value_t args[] = {
-         mir_const(g->mu, t_offset, (int64_t)count64),
-         mir_const(g->mu, t_offset, cell_bytes),
-         mir_const(g->mu, t_offset, skind),
-         mir_const(g->mu, t_offset, ti->size),
-         def_ptr,
-         locus,
-      };
-      mir_value_t handle = mir_build_fcall(g->mu, ident_new("__sv_sparse_new"),
-                                           t_handle, MIR_NULL_STAMP,
-                                           args, ARRAY_LEN(args));
-      mir_value_t var = mir_add_var(g->mu, t_handle, MIR_NULL_STAMP,
-                                    vlog_ident(v), 0);
-      mir_build_store(g->mu, var, handle);
-      mir_put_object(g->mu, v, var);
+      vlog_lower_sparse_var(g, v, ti, vlog_ident(v));
       return;
    }
 
@@ -52048,9 +52065,10 @@ static mir_value_t vlog_add_local_var(vlog_gen_t *g, vlog_node_t d,
 {
    const type_info_t *ti = vlog_type_info(g, vlog_type(d));
 
-   const int nelems = vlog_ranges(d) > 0 ? vlog_size(d) : 1;
+   const uint64_t count64 = vlog_ranges(d) > 0 ? vlog_size64(d) : 1;
+   const int nelems = count64 > 1 ? (int)MIN(count64, (uint64_t)INT32_MAX) : 1;
    mir_type_t type = ti->type;
-   if (nelems > 1) {
+   if (count64 > 1) {
       const mir_class_t eclass = mir_get_class(g->mu, ti->type);
       vlog_node_t etype = vlog_get_type(vlog_type(d));
       const bool is_string = etype != NULL && vlog_kind(etype) == V_DATA_TYPE
@@ -52061,6 +52079,54 @@ static mir_value_t vlog_add_local_var(vlog_gen_t *g, vlog_node_t d,
           || is_string)
          fatal_at(vlog_loc(d), "sorry, unpacked arrays of this element type "
                   "are not supported");
+
+      uint64_t elem_bytes;
+      switch (eclass) {
+      case MIR_TYPE_VEC2:
+         elem_bytes = sizeof(uint64_t);
+         break;
+      case MIR_TYPE_VEC4:
+         elem_bytes = 2 * sizeof(uint64_t);
+         break;
+      case MIR_TYPE_REAL:
+         elem_bytes = sizeof(double);
+         break;
+      default:
+         {
+            const int ndims = mir_get_dims(g->mu, ti->type);
+            const mir_class_t uelem =
+               mir_get_class(g->mu, mir_get_elem(g->mu, ti->type));
+            const uint64_t hdr = (uelem == MIR_TYPE_SIGNAL ? 2 : 1)
+               * sizeof(void *);
+            elem_bytes = hdr + 2 * sizeof(int64_t) * (uint64_t)ndims;
+         }
+         break;
+      }
+
+      if (count64 > (uint64_t)INT32_MAX / elem_bytes) {
+         const loc_t *use_loc = NULL;
+         const char *reason = NULL;
+         if (vlog_sparse_disqualified(d, &use_loc, &reason)) {
+            diag_t *diag = diag_new(DIAG_FATAL, vlog_loc(d));
+            diag_suppress(diag, false);
+            diag_printf(diag, "sorry, %pQ is too large for dense storage "
+                        "(%"PRIu64" elements x %"PRIu64" bytes exceeds %d "
+                        "bytes) and cannot use sparse storage (%s)",
+                        vlog_ident(d), count64, elem_bytes, INT32_MAX, reason);
+            if (use_loc != NULL && !loc_invalid_p(use_loc)
+                && !loc_eq(use_loc, vlog_loc(d)))
+               diag_hint(diag, use_loc, "sparse storage prevented here: %s",
+                         reason);
+            diag_set_consumer(NULL, NULL);
+            diag_emit(diag);
+            fatal_exit(EXIT_FAILURE);
+         }
+
+         fatal_at(vlog_loc(d), "sorry, unpacked array %pQ is too large "
+                  "(%"PRIu64" elements x %"PRIu64" bytes exceeds the maximum "
+                  "supported %d bytes)",
+                  vlog_ident(d), count64, elem_bytes, INT32_MAX);
+      }
 
       type = mir_carray_type(g->mu, nelems, ti->type);
    }

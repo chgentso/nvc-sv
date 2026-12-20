@@ -49,12 +49,17 @@ typedef struct {
 struct _vlog_sparse_plan {
    tree_t              top;
    hash_t             *cands;      // V_VAR_DECL -> sparse_cand_t *
+   hash_t             *pkg_cands;  // scope.name -> sparse_cand_t * (pkg/$unit)
+   hash_t             *ns_scopes;  // ident -> rewritten V_NAMESPACE on top
    A(sparse_cand_t *)  order;      // Deterministic declaration order
    A(sparse_cand_t *)  iface_cands;
    A(vlog_node_t)      bodies;     // Unique Verilog instance bodies
+   A(vlog_node_t)      pkgs;       // Unique reachable V_PACKAGE / V_NAMESPACE
    A(tree_t)           blocks;     // Elaborated Verilog T_BLOCKs (for V_PORT_MAP)
    hset_t             *seen_bodies;
    hset_t             *seen_pkgs;
+   hset_t             *seen_collect_pkgs;
+   hset_t             *seen_discover;
    hset_t             *seen_ext;
    hset_t             *port_vars;
    vlog_node_t         cur_ctor;
@@ -122,7 +127,11 @@ static sparse_cand_t *find_cand(vlog_sparse_plan_t *p, vlog_node_t d)
    if (vlog_kind(d) != V_VAR_DECL)
       return NULL;
 
-   return hash_get(p->cands, d);
+   sparse_cand_t *cand = hash_get(p->cands, d);
+   if (cand == NULL && vlog_has_ident2(d) && !vlog_has_ref(d))
+      cand = hash_get(p->pkg_cands,
+                      ident_prefix(vlog_ident2(d), vlog_ident(d), '.'));
+   return cand;
 }
 
 static sparse_cand_t *bare_cand_ref(vlog_sparse_plan_t *p, vlog_node_t v)
@@ -388,6 +397,71 @@ static void check_elem_type_eligibility(sparse_cand_t *cand)
 ////////////////////////////////////////////////////////////////////////////////
 // Pass 1: collect unique bodies and candidate declarations
 
+static void try_add_cand(vlog_sparse_plan_t *p, vlog_node_t scope,
+                         vlog_node_t d, bool is_iface, bool is_pkg)
+{
+   if (vlog_kind(d) != V_VAR_DECL)
+      return;
+
+   const vlog_flags_t flags = vlog_flags(d);
+   if (flags & (VLOG_F_VHDL | VLOG_F_USERNET | VLOG_F_STRUCT_NET
+                | VLOG_F_SIGNAL_STATIC | VLOG_F_NESTED_INST))
+      return;
+
+   if (is_pkg) {
+      if (!vlog_has_ident2(d) || vlog_has_ref(d))
+         return;   // Only top-level package / $unit variables
+   }
+   else {
+      if (vlog_has_ident2(d))
+         return;   // Package or $unit variable (collected from its scope)
+
+      if (hset_contains(p->port_vars, d))
+         return;   // Port variable
+   }
+
+   if (!vlog_is_fixed_unpacked(d))
+      return;
+
+   uint64_t count = 0, elem_bits = 0;
+   if (!vlog_unpacked_count64(d, &count, &elem_bits))
+      return;
+
+   // For real/shortreal, vlog_size64 returns 1 scalar element; count total
+   // bits for the threshold check using 64/32 bits while still allowing
+   // required-band detection.
+   uint64_t eff_bits = elem_bits;
+   vlog_node_t et = unwrap_type(vlog_type(d));
+   if (et != NULL && vlog_kind(et) == V_DATA_TYPE) {
+      if (vlog_subkind(et) == DT_REAL || vlog_subkind(et) == DT_REALTIME)
+         eff_bits = 64;
+      else if (vlog_subkind(et) == DT_SHORTREAL)
+         eff_bits = 32;
+   }
+
+   const uint64_t total_bits = sat_mul_u64(count, eff_bits);
+   const uint64_t scalar_total = sat_mul_u64(count, elem_bits);
+   if (total_bits < p->threshold && scalar_total <= (uint64_t)INT32_MAX)
+      return;
+
+   sparse_cand_t *cand = xcalloc(sizeof(sparse_cand_t));
+   cand->decl       = d;
+   cand->body       = scope;
+   cand->count      = count;
+   cand->elem_bits  = eff_bits;
+   cand->total_bits = total_bits;
+
+   check_elem_type_eligibility(cand);
+
+   hash_put(p->cands, d, cand);
+   if (is_pkg)
+      hash_put(p->pkg_cands,
+               ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), cand);
+   APUSH(p->order, cand);
+   if (is_iface)
+      APUSH(p->iface_cands, cand);
+}
+
 static void collect_body_cands(vlog_sparse_plan_t *p, vlog_node_t body)
 {
    const int nports = vlog_ports(body);
@@ -402,60 +476,113 @@ static void collect_body_cands(vlog_sparse_plan_t *p, vlog_node_t body)
 
    const bool is_iface = !!(vlog_flags(body) & VLOG_F_INTERFACE);
    const int ndecls = vlog_decls(body);
-   for (int i = 0; i < ndecls; i++) {
-      vlog_node_t d = vlog_decl(body, i);
-      if (vlog_kind(d) != V_VAR_DECL)
-         continue;
+   for (int i = 0; i < ndecls; i++)
+      try_add_cand(p, body, vlog_decl(body, i), is_iface, false);
+}
 
-      const vlog_flags_t flags = vlog_flags(d);
-      if (flags & (VLOG_F_VHDL | VLOG_F_USERNET | VLOG_F_STRUCT_NET
-                   | VLOG_F_SIGNAL_STATIC | VLOG_F_NESTED_INST))
-         continue;
+static vlog_node_t find_scope_by_name(vlog_sparse_plan_t *p, ident_t name)
+{
+   if (name == NULL)
+      return NULL;
 
-      if (vlog_has_ident2(d))
-         continue;   // Package or $unit variable
+   for (ident_t prefix = name; prefix != NULL; ) {
+      vlog_node_t ns = hash_get(p->ns_scopes, prefix);
+      if (ns != NULL)
+         return ns;
 
-      if (hset_contains(p->port_vars, d))
-         continue;   // Port variable
-
-      if (!vlog_is_fixed_unpacked(d))
-         continue;
-
-      uint64_t count = 0, elem_bits = 0;
-      if (!vlog_unpacked_count64(d, &count, &elem_bits))
-         continue;
-
-      // For real/shortreal, vlog_size64 returns 1 scalar element; count total
-      // bits for the threshold check using 64/32 bits while still allowing
-      // required-band detection.
-      uint64_t eff_bits = elem_bits;
-      vlog_node_t et = unwrap_type(vlog_type(d));
-      if (et != NULL && vlog_kind(et) == V_DATA_TYPE) {
-         if (vlog_subkind(et) == DT_REAL || vlog_subkind(et) == DT_REALTIME)
-            eff_bits = 64;
-         else if (vlog_subkind(et) == DT_SHORTREAL)
-            eff_bits = 32;
+      lib_t lib = lib_find(ident_until(prefix, '.'));
+      if (lib != NULL) {
+         object_t *obj = lib_get_generic(lib, prefix, NULL);
+         vlog_node_t scope = obj != NULL ? vlog_from_object(obj) : NULL;
+         if (scope != NULL && (vlog_kind(scope) == V_PACKAGE
+                               || vlog_kind(scope) == V_NAMESPACE))
+            return scope;
       }
 
-      const uint64_t total_bits = sat_mul_u64(count, eff_bits);
-      const uint64_t scalar_total = sat_mul_u64(count, elem_bits);
-      if (total_bits < p->threshold && scalar_total <= (uint64_t)INT32_MAX)
-         continue;
-
-      sparse_cand_t *cand = xcalloc(sizeof(sparse_cand_t));
-      cand->decl       = d;
-      cand->body       = body;
-      cand->count      = count;
-      cand->elem_bits  = eff_bits;
-      cand->total_bits = total_bits;
-
-      check_elem_type_eligibility(cand);
-
-      hash_put(p->cands, d, cand);
-      APUSH(p->order, cand);
-      if (is_iface)
-         APUSH(p->iface_cands, cand);
+      ident_t next = ident_runtil(prefix, '.');
+      if (next == prefix)
+         break;
+      prefix = next;
    }
+
+   return NULL;
+}
+
+static void discover_pkg_scope(vlog_sparse_plan_t *p, vlog_node_t scope);
+
+static void discover_scope_by_name(vlog_sparse_plan_t *p, ident_t name)
+{
+   if (name == NULL || hset_contains(p->seen_discover, name))
+      return;
+   hset_insert(p->seen_discover, name);
+
+   vlog_node_t scope = find_scope_by_name(p, name);
+   if (scope != NULL)
+      discover_pkg_scope(p, scope);
+}
+
+static void discover_pkg_cb(vlog_node_t v, void *ctx)
+{
+   vlog_sparse_plan_t *p = ctx;
+
+   switch (vlog_kind(v)) {
+   case V_IMPORT_DECL:
+      if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_PACKAGE)
+         discover_pkg_scope(p, vlog_ref(v));
+      break;
+   case V_SYS_TCALL:
+      if (vlog_has_ident(v)) {
+         const char *s = istr(vlog_ident(v));
+         if (strncmp(s, "$__init:", 8) == 0)
+            discover_scope_by_name(p, ident_new(s + 8));
+      }
+      break;
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         if ((vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_CLASS_DECL)
+             && vlog_has_ident2(d))
+            discover_scope_by_name(p, vlog_ident2(d));
+      }
+      break;
+   case V_DATA_TYPE:
+      if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_CLASS_DECL
+          && vlog_has_ident2(vlog_ref(v)))
+         discover_scope_by_name(p, vlog_ident2(vlog_ref(v)));
+      break;
+   case V_TYPE_DECL:
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+   case V_CLASS_DECL:
+      if (vlog_has_ident2(v))
+         discover_scope_by_name(p, vlog_ident2(v));
+      break;
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+   case V_METHOD_CALL:
+      if (vlog_has_ref(v)) {
+         vlog_node_t r = vlog_ref(v);
+         if (vlog_kind_has_ident2(vlog_kind(r)) && vlog_has_ident2(r))
+            discover_scope_by_name(p, vlog_ident2(r));
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static void discover_pkg_scope(vlog_sparse_plan_t *p, vlog_node_t scope)
+{
+   if (scope == NULL || hset_contains(p->seen_collect_pkgs, scope))
+      return;
+   hset_insert(p->seen_collect_pkgs, scope);
+   APUSH(p->pkgs, scope);
+
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++)
+      try_add_cand(p, scope, vlog_decl(scope, i), false, true);
+
+   vlog_visit(scope, discover_pkg_cb, p);
 }
 
 static void collect_blocks(vlog_sparse_plan_t *p, tree_t b)
@@ -589,23 +716,9 @@ static void walk_scope_by_name(vlog_sparse_plan_t *p, ident_t name)
       return;
    hset_insert(p->seen_ext, name);
 
-   for (ident_t prefix = name; prefix != NULL; ) {
-      lib_t lib = lib_find(ident_until(prefix, '.'));
-      if (lib != NULL) {
-         object_t *obj = lib_get_generic(lib, prefix, NULL);
-         vlog_node_t scope = obj != NULL ? vlog_from_object(obj) : NULL;
-         if (scope != NULL && (vlog_kind(scope) == V_PACKAGE
-                               || vlog_kind(scope) == V_NAMESPACE)) {
-            walk_package(p, scope);
-            return;
-         }
-      }
-
-      ident_t next = ident_runtil(prefix, '.');
-      if (next == prefix)
-         break;
-      prefix = next;
-   }
+   vlog_node_t scope = find_scope_by_name(p, name);
+   if (scope != NULL)
+      walk_package(p, scope);
 }
 
 static void walk_type(vlog_sparse_plan_t *p, vlog_node_t t)
@@ -1728,23 +1841,57 @@ vlog_sparse_plan_t *vlog_sparse_plan_build(tree_t top)
    vlog_sparse_plan_t *p = xcalloc(sizeof(vlog_sparse_plan_t));
    p->top         = top;
    p->threshold   = (uint64_t)opt_get_size(OPT_SPARSE_THRESHOLD);
-   p->cands       = hash_new(64);
-   p->seen_bodies = hset_new(64);
-   p->seen_pkgs   = hset_new(16);
-   p->seen_ext    = hset_new(64);
-   p->port_vars   = hset_new(64);
+   p->cands             = hash_new(64);
+   p->pkg_cands         = hash_new(16);
+   p->ns_scopes         = hash_new(16);
+   p->seen_bodies       = hset_new(64);
+   p->seen_pkgs         = hset_new(16);
+   p->seen_collect_pkgs = hset_new(16);
+   p->seen_discover     = hset_new(32);
+   p->seen_ext          = hset_new(64);
+   p->port_vars         = hset_new(64);
 
    // Threshold 0 disables sparse arrays completely (today's behaviour)
    if (p->threshold == 0)
       return p;
 
+   const int ntop_decls = tree_decls(top);
+   for (int i = 0; i < ntop_decls; i++) {
+      tree_t td = tree_decl(top, i);
+      if (tree_kind(td) == T_VERILOG
+          && vlog_kind(tree_vlog(td)) == V_NAMESPACE) {
+         vlog_node_t ns = tree_vlog(td);
+         hash_put(p->ns_scopes, tree_ident(td), ns);
+         discover_pkg_scope(p, ns);
+      }
+   }
+
    const int ntops = tree_stmts(top);
    for (int i = 0; i < ntops; i++)
       collect_blocks(p, tree_stmt(top, i));
 
+   for (unsigned i = 0; i < p->bodies.count; i++)
+      vlog_visit(p->bodies.items[i], discover_pkg_cb, p);
+
+   for (unsigned i = 0; i < p->blocks.count; i++) {
+      tree_t b = p->blocks.items[i];
+      const int ndecls = tree_decls(b);
+      for (int j = 1; j < ndecls; j++) {
+         tree_t td = tree_decl(b, j);
+         if (tree_kind(td) == T_VERILOG) {
+            vlog_node_t vn = tree_vlog(td);
+            if (vlog_kind(vn) == V_PORT_MAP)
+               vlog_visit(vn, discover_pkg_cb, p);
+         }
+      }
+   }
+
    if (p->order.count > 0) {
       for (unsigned i = 0; i < p->bodies.count; i++)
          scan_body(p, p->bodies.items[i]);
+
+      for (unsigned i = 0; i < p->pkgs.count; i++)
+         walk_package(p, p->pkgs.items[i]);
 
       for (unsigned i = 0; i < p->blocks.count; i++) {
          tree_t b = p->blocks.items[i];
@@ -1807,10 +1954,15 @@ void vlog_sparse_plan_free(vlog_sparse_plan_t *p)
    ACLEAR(p->order);
    ACLEAR(p->iface_cands);
    ACLEAR(p->bodies);
+   ACLEAR(p->pkgs);
    ACLEAR(p->blocks);
    hash_free(p->cands);
+   hash_free(p->pkg_cands);
+   hash_free(p->ns_scopes);
    hset_free(p->seen_bodies);
    hset_free(p->seen_pkgs);
+   hset_free(p->seen_collect_pkgs);
+   hset_free(p->seen_discover);
    hset_free(p->seen_ext);
    hset_free(p->port_vars);
    free(p);
