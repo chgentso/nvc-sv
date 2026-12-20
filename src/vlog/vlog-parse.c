@@ -5422,7 +5422,9 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
                                      symtab, peek_ident_nth(1)))
                        & VLOG_F_TYPEPARAM)
                   && type_has_const_size(vlog_symtab_query(
-                                            symtab, peek_ident_nth(1)))))) {
+                                            symtab, peek_ident_nth(1)))
+                  && vlog_size(vlog_symtab_query(
+                                  symtab, peek_ident_nth(1))) > 0))) {
          // A built-in type
          vlog_node_t dt = p_data_type();
          vlog_add_param(v, foreach_number(vlog_size(dt), &state.last_loc));
@@ -5481,7 +5483,8 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
             }
 
             consume(tRPAREN);
-            if (!(vlog_flags(td) & VLOG_F_TYPEPARAM) && type_has_const_size(dt))
+            if (!(vlog_flags(td) & VLOG_F_TYPEPARAM) && type_has_const_size(dt)
+                && vlog_size(dt) > 0)
                return foreach_number(vlog_size(dt), &state.last_loc);
 
             vlog_node_t decl = vlog_new(V_VAR_DECL);
@@ -5540,7 +5543,8 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
             }
          }
 
-         if (subk == V_SYSTF_BITS && type_has_const_size(dt))
+         if (subk == V_SYSTF_BITS && type_has_const_size(dt)
+             && vlog_size(dt) > 0)
             return foreach_number(vlog_size(dt), &state.last_loc);
 
          vlog_node_t decl = vlog_new(V_VAR_DECL);

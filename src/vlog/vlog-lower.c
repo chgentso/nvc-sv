@@ -12227,6 +12227,8 @@ static bool vlog_decl_bits(vlog_gen_t *g, vlog_node_t decl, uint64_t *bits)
 static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, uint64_t *bits)
 {
    switch (vlog_kind(type)) {
+   case V_REF:
+      return vlog_has_ref(type) && vlog_type_bits(g, vlog_ref(type), bits);
    case V_TYPE_DECL:
    case V_ENUM_DECL:
       return vlog_type_bits(g, vlog_type(type), bits);
@@ -46272,7 +46274,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
          break;
       case V_PORT_OUTPUT:
          {
-            if (!in_memory)
+            if (!in_memory && vlog_kind(vlog_value(v)) != V_STREAM)
                vlog_lower_driver(g, vlog_value(v));
 
             mir_value_t count = mir_const(g->mu, t_offset, osize);
@@ -46329,6 +46331,17 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    case V_PORT_OUTPUT:
       {
          vlog_node_t target = vlog_value(v);
+
+         if (vlog_kind(target) == V_STREAM) {
+            mir_value_t resolved = mir_build_resolved(g->mu, signal);
+            mir_type_t t_pack = mir_vec4_type(
+               g->mu, ti->size * vlog_size(port),
+               mir_get_signed(g->mu, ti->type));
+            mir_value_t value = mir_build_pack(g->mu, t_pack, resolved);
+            vlog_assign_stream(g, target, value);
+            mir_build_wait(g->mu, start_bb);
+            return;
+         }
 
          if (in_memory) {
             mir_value_t resolved = mir_build_resolved(g->mu, signal);

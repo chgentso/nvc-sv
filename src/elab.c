@@ -1527,6 +1527,17 @@ static bool elab_port_value_is_variable(vlog_node_t value)
 
          return nparams > 0 && !vlog_has_value(value);
       }
+   case V_STREAM:
+      {
+         const int nparams = vlog_params(value);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t p = vlog_param(value, i);
+            if (!elab_port_value_is_variable(p) && !vlog_is_net(p))
+               return false;
+         }
+
+         return nparams > 0;
+      }
    case V_REF:
    case V_HIER_REF:
       {
