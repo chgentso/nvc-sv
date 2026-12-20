@@ -4178,7 +4178,7 @@ config24        normal,2008
 textio_bool1    normal
 textio_bool2    normal,2008
 matchmsg1       shell,2008
-sigassoc1       shell
+sigassoc1       normal
 svcore_cold1    shell
 svcore_cold2    shell
 elabvar1        shell
@@ -4298,3 +4298,4 @@ vlog_clocking_inout0 verilog
 vlog_const_fatal1 shell
 predefrel1      normal,2008
 vhdl_force_in5  normal,2008
+sigassoc2       normal,2008

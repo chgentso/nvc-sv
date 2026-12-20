@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: individual association of several elements of a homogeneous 1-D array signal parameter in a subprogram call (such as `asgn(o(1) => a, o(0) => b)`) is now supported in processes, concurrent procedure calls and concurrent signal assignments, for constrained and unconstrained arrays and `in`/`out`/`inout` modes.
 - VHDL: a `force in` through an external name inside a package subprogram now keeps the targeted input port apart from its actual signal during port collapsing, so the force no longer changes the actual signal.
 - VHDL: predefined relational operators (`=`, `/=`, `<`, `<=`, `>`, `>=`) and `minimum`/`maximum` no longer range-check operands against the constrained subtype, matching the base-type semantics of arithmetic operators and IEEE 1076.
 

@@ -181,7 +181,7 @@ See GATE-LEVEL.md.
   VHDL ports and signals are only visible through VHPI.
 
 ## VHDL
-- A signal parameter of array type given by individual association of several elements is not supported (reported at analysis).
+- A signal parameter of array type given by individual association of several elements inside a subprogram body, with non-static choices, with gaps in an unconstrained range, or with an unresolved `out`/`inout` actual also driven directly by the same process is not supported.
 
 - VHDL-1987 (`--std=1987`) is not supported.
 - No sparse or large-object storage for VHDL arrays: a variable, constant or protected type member above 2 GiB is a "sorry" error, a signal is limited to 2^31 sub-elements, and a dense array variable is allocated and initialised in full in the simulation heap (`-H`). Use a sparse memory model such as the OSVVM MemoryPkg for large address spaces. Storing large objects outside the heap in demand-zero memory would lift the 2 GiB limit and keep untouched pages free.

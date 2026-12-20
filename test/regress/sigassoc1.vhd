@@ -14,6 +14,8 @@ begin
     process is
     begin
         asgn (o(1) => a, o(0) => b, a1 => '1', a0 => '0');
+        wait for 0 ns;
+        assert a = '1' and b = '0';
         wait;
     end process;
 end architecture;

@@ -11937,6 +11937,409 @@ static void elab_case_generate(tree_t t, const elab_ctx_t *ctx)
    elab_finish_gen_block(b, &new_ctx);
 }
 
+typedef struct {
+   tree_t      agg;
+   tree_t      port;
+   type_t      proxy_type;
+   port_mode_t mode;
+   tree_t      proxy_port;
+} sigassoc_item_t;
+
+typedef A(sigassoc_item_t) sigassoc_list_t;
+
+static bool elab_sigassoc_is_signal_ref(tree_t t)
+{
+   for (;;) {
+      switch (tree_kind(t)) {
+      case T_ARRAY_REF:
+      case T_ARRAY_SLICE:
+      case T_RECORD_REF:
+         t = tree_value(t);
+         break;
+      case T_REF:
+         if (!tree_has_ref(t))
+            return false;
+         else {
+            tree_t d = tree_ref(t);
+            const tree_kind_t dk = tree_kind(d);
+            if (dk == T_SIGNAL_DECL)
+               return true;
+            else if (dk == T_PORT_DECL)
+               return tree_class(d) == C_SIGNAL;
+            else if (dk == T_ALIAS && tree_has_value(d))
+               t = tree_value(d);
+            else
+               return false;
+         }
+         break;
+      default:
+         return false;
+      }
+   }
+}
+
+static tree_t elab_sigassoc_base_decl(tree_t t)
+{
+   for (;;) {
+      switch (tree_kind(t)) {
+      case T_ARRAY_REF:
+      case T_ARRAY_SLICE:
+      case T_RECORD_REF:
+         t = tree_value(t);
+         break;
+      case T_REF:
+         if (!tree_has_ref(t))
+            return NULL;
+         else {
+            tree_t d = tree_ref(t);
+            if (tree_kind(d) == T_ALIAS && tree_has_value(d))
+               t = tree_value(d);
+            else
+               return d;
+         }
+         break;
+      default:
+         return NULL;
+      }
+   }
+}
+
+static void elab_sigassoc_collect_cb(tree_t t, void *ctx)
+{
+   sigassoc_list_t *list = ctx;
+   const tree_kind_t kind = tree_kind(t);
+   if (kind != T_PCALL && kind != T_FCALL
+       && kind != T_PROT_PCALL && kind != T_PROT_FCALL)
+      return;
+
+   if (!tree_has_ref(t))
+      return;
+
+   tree_t decl = tree_ref(t);
+   const int nparams = tree_params(t);
+   const int nports = tree_ports(decl);
+   for (int i = 0; i < nparams && i < nports; i++) {
+      tree_t p = tree_param(t, i);
+      tree_t v = tree_value(p);
+      if (tree_kind(v) != T_AGGREGATE || tree_assocs(v) <= 1)
+         continue;
+
+      tree_t port = tree_port(decl, i);
+      if (tree_class(port) == C_SIGNAL && type_is_array(tree_type(port))) {
+         sigassoc_item_t item = {
+            .agg  = v,
+            .port = port,
+            .mode = tree_subkind(port),
+         };
+         APUSH(*list, item);
+      }
+   }
+}
+
+static bool elab_process_has_sigassoc(tree_t proc)
+{
+   sigassoc_list_t list = AINIT;
+   tree_visit(proc, elab_sigassoc_collect_cb, &list);
+   const bool found = list.count > 0;
+   ACLEAR(list);
+   return found;
+}
+
+static void elab_sigassoc_collect_drivers_cb(tree_t t, void *ctx)
+{
+   hset_t *drivers = ctx;
+   const tree_kind_t kind = tree_kind(t);
+   if (kind == T_SIGNAL_ASSIGN || kind == T_DUMMY_DRIVER) {
+      tree_t d = elab_sigassoc_base_decl(tree_target(t));
+      if (d != NULL)
+         hset_insert(drivers, d);
+   }
+}
+
+static tree_t elab_sigassoc_index_lit(type_t idx_type, int64_t val)
+{
+   if (type_is_enum(idx_type)) {
+      type_t base = type_base_recur(idx_type);
+      return make_ref(type_enum_literal(base, (unsigned)val));
+   }
+   else {
+      tree_t lit = tree_new(T_LITERAL);
+      tree_set_subkind(lit, L_INT);
+      tree_set_ival(lit, val);
+      tree_set_type(lit, idx_type);
+      return lit;
+   }
+}
+
+static int elab_cmp_int64(const void *a, const void *b)
+{
+   int64_t x = *(const int64_t *)a;
+   int64_t y = *(const int64_t *)b;
+   return (x > y) - (x < y);
+}
+
+static bool elab_sigassoc_validate(tree_t proc, sigassoc_list_t *list)
+{
+   hset_t *drivers = NULL;
+
+   for (unsigned i = 0; i < list->count; i++) {
+      sigassoc_item_t *it = &(list->items[i]);
+      type_t ptype = tree_type(it->port);
+      tree_t agg = it->agg;
+      const int nassocs = tree_assocs(agg);
+
+      if (!type_is_homogeneous(ptype) || dimension_of(ptype) != 1)
+         return false;
+
+      int64_t *indices LOCAL = xmalloc_array(nassocs, sizeof(int64_t));
+      for (int j = 0; j < nassocs; j++) {
+         tree_t a = tree_assoc(agg, j);
+         if (tree_subkind(a) != A_NAMED || !tree_has_name(a))
+            return false;
+         if (!folded_int(tree_name(a), &indices[j]))
+            return false;
+         tree_t actual = tree_value(a);
+         if (!elab_sigassoc_is_signal_ref(actual))
+            return false;
+
+         if (it->mode != PORT_IN && !type_is_resolved(tree_type(actual))) {
+            if (drivers == NULL) {
+               drivers = hset_new(16);
+               tree_visit(proc, elab_sigassoc_collect_drivers_cb, drivers);
+            }
+            tree_t d = elab_sigassoc_base_decl(actual);
+            if (d != NULL && hset_contains(drivers, d)) {
+               hset_free(drivers);
+               return false;
+            }
+         }
+      }
+
+      if (!type_is_unconstrained(ptype) && type_const_bounds(ptype)) {
+         it->proxy_type = ptype;
+      }
+      else if (type_is_unconstrained(ptype)) {
+         qsort(indices, nassocs, sizeof(int64_t), elab_cmp_int64);
+         for (int j = 1; j < nassocs; j++) {
+            if (indices[j] != indices[j - 1] + 1) {
+               if (drivers != NULL) hset_free(drivers);
+               return false;   // Duplicate or gap in unconstrained range
+            }
+         }
+
+         const int64_t min_i = indices[0];
+         const int64_t max_i = indices[nassocs - 1];
+         type_t idx_type = index_type_of(ptype, 0);
+         const range_kind_t dir = direction_of(idx_type, 0);
+
+         tree_t r = tree_new(T_RANGE);
+         tree_set_loc(r, tree_loc(agg));
+         tree_set_subkind(r, dir);
+         tree_set_type(r, idx_type);
+         tree_set_left(r, elab_sigassoc_index_lit(
+                          idx_type, dir == RANGE_TO ? min_i : max_i));
+         tree_set_right(r, elab_sigassoc_index_lit(
+                           idx_type, dir == RANGE_TO ? max_i : min_i));
+
+         tree_t c = tree_new(T_CONSTRAINT);
+         tree_set_loc(c, tree_loc(agg));
+         tree_set_subkind(c, C_INDEX);
+         tree_add_range(c, r);
+
+         type_t sub = type_new(T_SUBTYPE);
+         type_set_base(sub, ptype);
+         type_set_constraint(sub, c);
+         it->proxy_type = sub;
+      }
+      else {
+         if (drivers != NULL) hset_free(drivers);
+         return false;
+      }
+   }
+
+   if (drivers != NULL)
+      hset_free(drivers);
+
+   return true;
+}
+
+static void elab_sigassoc_collect_nodes_cb(tree_t t, void *ctx)
+{
+   APUSH(*(tree_list_t *)ctx, t);
+}
+
+static bool elab_sigassoc_copy_pred(tree_t t, void *ctx)
+{
+   return false;
+}
+
+typedef struct {
+   sigassoc_list_t *list;
+   unsigned         pos;
+} sigassoc_replace_t;
+
+static void elab_sigassoc_replace_cb(tree_t t, void *ctx)
+{
+   sigassoc_replace_t *r = ctx;
+   const tree_kind_t kind = tree_kind(t);
+   if (kind != T_PCALL && kind != T_FCALL
+       && kind != T_PROT_PCALL && kind != T_PROT_FCALL)
+      return;
+
+   if (!tree_has_ref(t))
+      return;
+
+   tree_t decl = tree_ref(t);
+   const int nparams = tree_params(t);
+   const int nports = tree_ports(decl);
+   for (int i = 0; i < nparams && i < nports; i++) {
+      tree_t p = tree_param(t, i);
+      tree_t v = tree_value(p);
+      if (tree_kind(v) != T_AGGREGATE || tree_assocs(v) <= 1)
+         continue;
+
+      tree_t port = tree_port(decl, i);
+      if (tree_class(port) == C_SIGNAL && type_is_array(tree_type(port))) {
+         assert(r->pos < r->list->count);
+         tree_t ref = make_ref(r->list->items[r->pos++].proxy_port);
+         tree_set_loc(ref, tree_loc(v));
+         tree_set_value(p, ref);
+      }
+   }
+}
+
+static void elab_sigassoc_process(tree_t proc, const elab_ctx_t *ctx)
+{
+   sigassoc_list_t list = AINIT;
+   tree_visit(proc, elab_sigassoc_collect_cb, &list);
+   assert(list.count > 0);
+
+   if (!elab_sigassoc_validate(proc, &list)) {
+      sigassoc_item_t *first = &(list.items[0]);
+      error_at(tree_loc(first->agg), "sorry, individual association of several "
+               "elements of signal parameter %pI is not yet supported",
+               tree_ident(first->port));
+      ACLEAR(list);
+      return;
+   }
+
+   ident_t id = ident_prefix(tree_ident(proc), ident_new("sigassoc"), '$');
+   ident_t ndotted = ident_prefix(ctx->dotted, id, '.');
+
+   tree_t b = tree_new(T_BLOCK);
+   tree_set_ident(b, id);
+   tree_set_loc(b, tree_loc(proc));
+
+   tree_t h = tree_new(T_HIER);
+   tree_set_loc(h, tree_loc(proc));
+   tree_set_subkind(h, T_BLOCK);
+   tree_set_ref(h, b);
+   tree_set_ident(h, ndotted);
+   tree_set_ident2(h, ndotted);
+   tree_add_decl(b, h);
+
+   for (unsigned i = 0; i < list.count; i++) {
+      sigassoc_item_t *it = &(list.items[i]);
+      ident_t pname = ident_sprintf("sig_%u", i);
+
+      tree_t pport = tree_new(T_PORT_DECL);
+      tree_set_loc(pport, tree_loc(it->agg));
+      tree_set_ident(pport, pname);
+      tree_set_type(pport, it->proxy_type);
+      tree_set_class(pport, C_SIGNAL);
+      tree_set_subkind(pport, it->mode);
+      tree_add_port(b, pport);
+      it->proxy_port = pport;
+
+      type_t elem_type = type_elem(it->proxy_type);
+      const int nassocs = tree_assocs(it->agg);
+      bool any_init = false, init_ok = (it->mode != PORT_IN);
+      for (int j = 0; j < nassocs; j++) {
+         tree_t a = tree_assoc(it->agg, j);
+
+         tree_t aref = tree_new(T_ARRAY_REF);
+         tree_set_loc(aref, tree_loc(a));
+         tree_set_value(aref, make_ref(pport));
+         tree_set_type(aref, elem_type);
+         add_param(aref, tree_name(a), P_POS, NULL);
+
+         tree_t pm = tree_new(T_PARAM);
+         tree_set_loc(pm, tree_loc(a));
+         tree_set_subkind(pm, P_NAMED);
+         tree_set_name(pm, aref);
+         tree_set_value(pm, tree_value(a));
+         tree_add_param(b, pm);
+
+         if (init_ok) {
+            tree_t actual = tree_value(a);
+            if (tree_kind(actual) == T_REF && tree_has_ref(actual)) {
+               tree_t d = tree_ref(actual);
+               if ((tree_kind(d) == T_SIGNAL_DECL
+                    || tree_kind(d) == T_PORT_DECL)
+                   && tree_has_value(d)) {
+                  if (is_literal(tree_value(d)))
+                     any_init = true;
+                  else
+                     init_ok = false;
+               }
+            }
+            else
+               init_ok = false;
+         }
+      }
+
+      if (any_init && init_ok) {
+         tree_t init_agg = tree_new(T_AGGREGATE);
+         tree_set_loc(init_agg, tree_loc(it->agg));
+         tree_set_type(init_agg, it->proxy_type);
+         for (int j = 0; j < nassocs; j++) {
+            tree_t a = tree_assoc(it->agg, j);
+            tree_t d = tree_ref(tree_value(a));
+            tree_t iv = tree_has_value(d)
+               ? tree_value(d)
+               : tree_left(range_of(elem_type, 0));
+
+            tree_t ia = tree_new(T_ASSOC);
+            tree_set_loc(ia, tree_loc(a));
+            tree_set_subkind(ia, A_NAMED);
+            tree_set_name(ia, tree_name(a));
+            tree_set_value(ia, iv);
+            tree_add_assoc(init_agg, ia);
+         }
+         tree_set_value(pport, init_agg);
+      }
+   }
+
+   tree_list_t nodes = AINIT;
+   tree_visit(proc, elab_sigassoc_collect_nodes_cb, &nodes);
+
+   tree_t roots[] = { proc };
+   object_copy_ctx_t *cctx = tree_copy_begin(roots, 1, elab_sigassoc_copy_pred,
+                                             NULL, NULL, NULL, NULL, NULL);
+   for (unsigned i = 0; i < nodes.count; i++)
+      tree_copy_mark(nodes.items[i], cctx);
+   tree_copy_finish(roots, 1, cctx);
+   ACLEAR(nodes);
+
+   tree_t proc_copy = roots[0];
+   sigassoc_replace_t rep = { .list = &list, .pos = 0 };
+   tree_visit(proc_copy, elab_sigassoc_replace_cb, &rep);
+   assert(rep.pos == list.count);
+
+   tree_add_stmt(b, proc_copy);
+   tree_add_stmt(ctx->out, b);
+
+   ACLEAR(list);
+
+   elab_ctx_t new_ctx = {
+      .out    = b,
+      .dotted = ndotted,
+   };
+   elab_inherit_context(&new_ctx, ctx);
+   elab_lower(b, &new_ctx);
+   elab_finish_gen_block(b, &new_ctx);
+}
+
 static void elab_vhdl_processes(tree_t t, const elab_ctx_t *ctx)
 {
    const int nstmts = tree_stmts(t);
@@ -11945,6 +12348,9 @@ static void elab_vhdl_processes(tree_t t, const elab_ctx_t *ctx)
 
       switch (tree_kind(s)) {
       case T_PROCESS:
+         if (!elab_process_has_sigassoc(s))
+            tree_add_stmt(ctx->out, s);
+         break;
       case T_PSL_DIRECT:
          tree_add_stmt(ctx->out, s);
          break;
@@ -11977,6 +12383,9 @@ static void elab_vhdl_sub_blocks(tree_t t, const elab_ctx_t *ctx)
          elab_case_generate(s, ctx);
          break;
       case T_PROCESS:
+         if (elab_process_has_sigassoc(s))
+            elab_sigassoc_process(s, ctx);
+         break;
       case T_PSL_DIRECT:
          break;
       default:

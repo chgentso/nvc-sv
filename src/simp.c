@@ -245,14 +245,6 @@ static tree_t simp_call_args(tree_t t)
          }
       }
 
-      if (agg != NULL && tree_class(port) == C_SIGNAL
-          && type_is_array(tree_type(port)) && tree_assocs(agg) > 1) {
-         // The elements would have to be gathered into a single signal
-         error_at(tree_loc(agg), "sorry, individual association of several "
-                  "elements of signal parameter %pI is not yet supported",
-                  tree_ident(port));
-      }
-
       if (!found) {
          assert(tree_has_value(port));  // Checked by sem
 
