@@ -13303,6 +13303,37 @@ static bool elab_hier_ref_vhdl_path(vlog_node_t v, tree_t obj,
    return true;
 }
 
+static vlog_node_t elab_hier_ref_inst_array(tree_t b, ident_t id)
+{
+   if (tree_decls(b) == 0)
+      return NULL;
+
+   tree_t h = tree_decl(b, 0);
+   if (tree_kind(h) != T_HIER || !tree_has_ref(h)
+       || tree_kind(tree_ref(h)) != T_VERILOG)
+      return NULL;
+
+   vlog_node_t body = tree_vlog(tree_ref(h));
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) == V_INST_LIST) {
+         const int ninst = vlog_stmts(s);
+         for (int j = 0; j < ninst; j++) {
+            vlog_node_t inst = vlog_stmt(s, j);
+            if (vlog_kind(inst) == V_MOD_INST && vlog_has_ident(inst)
+                && vlog_ident(inst) == id && vlog_ranges(inst) > 0)
+               return inst;
+         }
+      }
+      else if (vlog_kind(s) == V_MOD_INST && vlog_has_ident(s)
+               && vlog_ident(s) == id && vlog_ranges(s) > 0)
+         return s;
+   }
+
+   return NULL;
+}
+
 static vlog_node_t elab_hier_ref_modport(tree_t b, ident_t id)
 {
    if (tree_decls(b) == 0)
@@ -13801,62 +13832,108 @@ static void elab_check_array_copy(vlog_node_t value, vlog_node_t target_type,
 
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg);
 
-static void elab_expand_instance_array(vlog_node_t v,
-                                       const elab_href_ctx_t *hctx)
+static vlog_node_t elab_expand_inst_array_dim(vlog_node_t mr, vlog_node_t decl,
+                                              vlog_node_t ttype,
+                                              vlog_node_t *indices,
+                                              int dim, int ndims,
+                                              const loc_t *loc,
+                                              const elab_href_ctx_t *hctx)
 {
-   // An array of virtual interfaces takes the elements of an array of
-   // instances or interface ports
+   if (dim == ndims) {
+      vlog_node_t emr = vlog_new(V_MOD_REF);
+      vlog_set_ident(emr, vlog_ident(mr));
+      vlog_set_ref(emr, decl);
+      vlog_set_loc(emr, vlog_loc(mr));
+      if (vlog_has_value(mr))
+         vlog_set_value(emr, vlog_value(mr));
+      for (int k = 0; k < ndims; k++)
+         vlog_add_param(emr, indices[k]);
 
-   vlog_node_t value = vlog_value(v), ttype = vlog_get_type(vlog_target(v));
-   if (vlog_kind(value) != V_HIER_REF || vlog_ident(value) != ident_new("$self"))
-      return;
-   else if (elab_virtual_element(ttype) == NULL
-            || elab_virtual_element(ttype) == ttype)
-      return;
-
-   vlog_node_t mr = vlog_value(value);
-   if (vlog_kind(mr) != V_MOD_REF || vlog_params(mr) != 0 || !vlog_has_ref(mr)
-       || vlog_has_value(mr))
-      return;
-
-   vlog_node_t decl = vlog_ref(mr);
-   if ((vlog_kind(decl) != V_MOD_INST && vlog_kind(decl) != V_IFACE_PORT)
-       || vlog_ranges(decl) != 1)
-      return;
+      vlog_node_t elem = vlog_new(V_HIER_REF);
+      vlog_set_value(elem, emr);
+      vlog_set_ident(elem, ident_new("$self"));
+      vlog_set_loc(elem, loc);
+      vlog_set_global_flags(elem, VLOG_GF_HIER_REF);
+      return elab_rewrite_hier_ref_cb(elem, (void *)hctx);
+   }
 
    int64_t left, right;
-   if (!vlog_bounds(vlog_range(decl, 0), &left, &right))
-      return;
+   vlog_node_t range = (dim == 0 && vlog_params(mr) == 1
+                        && vlog_kind(vlog_param(mr, 0)) == V_DIMENSION)
+      ? vlog_param(mr, 0) : vlog_range(decl, dim);
+   if (!vlog_bounds(range, &left, &right))
+      return NULL;
 
    const int step = left <= right ? 1 : -1;
 
    vlog_node_t pattern = vlog_new(V_PATTERN_EXPR);
    vlog_set_type(pattern, ttype);
-   vlog_set_loc(pattern, vlog_loc(value));
+   vlog_set_loc(pattern, loc);
+
+   vlog_node_t elem_type = (vlog_kind(ttype) == V_DATA_TYPE
+                            && vlog_has_type(ttype))
+      ? vlog_get_type(vlog_type(ttype)) : ttype;
 
    for (int64_t i = left; step > 0 ? i <= right : i >= right; i += step) {
       vlog_node_t index = vlog_new(V_NUMBER);
       vlog_set_number(index, number_from_int(i));
-      vlog_set_loc(index, vlog_loc(value));
+      vlog_set_loc(index, loc);
+      indices[dim] = index;
 
-      vlog_node_t emr = vlog_new(V_MOD_REF);
-      vlog_set_ident(emr, vlog_ident(mr));
-      vlog_set_ref(emr, decl);
-      vlog_set_loc(emr, vlog_loc(mr));
-      vlog_add_param(emr, index);
-
-      vlog_node_t elem = vlog_new(V_HIER_REF);
-      vlog_set_value(elem, emr);
-      vlog_set_ident(elem, ident_new("$self"));
-      vlog_set_loc(elem, vlog_loc(value));
-      vlog_set_global_flags(elem, VLOG_GF_HIER_REF);
+      vlog_node_t elem = elab_expand_inst_array_dim(
+         mr, decl, elem_type, indices, dim + 1, ndims, loc, hctx);
+      if (elem == NULL)
+         return NULL;
 
       vlog_node_t item = vlog_new(V_PATTERN_ITEM);
-      vlog_set_right(item, elab_rewrite_hier_ref_cb(elem, (void *)hctx));
+      vlog_set_right(item, elem);
       vlog_add_param(pattern, item);
    }
 
-   vlog_set_value(v, pattern);
+   return pattern;
+}
+
+static vlog_node_t elab_expand_instance_array_expr(vlog_node_t value,
+                                                   vlog_node_t ttype,
+                                                   const elab_href_ctx_t *hctx)
+{
+   // An array of virtual interfaces takes the elements of an array of
+   // instances or interface ports
+
+   if (vlog_kind(value) != V_HIER_REF || vlog_ident(value) != ident_new("$self"))
+      return value;
+   else if (elab_virtual_element(ttype) == NULL
+            || elab_virtual_element(ttype) == ttype)
+      return value;
+
+   vlog_node_t mr = vlog_value(value);
+   if (vlog_kind(mr) != V_MOD_REF || !vlog_has_ref(mr))
+      return value;
+
+   const bool is_slice = vlog_params(mr) == 1
+      && vlog_kind(vlog_param(mr, 0)) == V_DIMENSION;
+   if (vlog_params(mr) != 0 && !is_slice)
+      return value;
+
+   vlog_node_t decl = vlog_ref(mr);
+   const int ndims = vlog_ranges(decl);
+   if ((vlog_kind(decl) != V_MOD_INST && vlog_kind(decl) != V_IFACE_PORT)
+       || ndims < 1 || ndims > 16 || (is_slice && ndims != 1))
+      return value;
+
+   vlog_node_t indices[16];
+   vlog_node_t pattern = elab_expand_inst_array_dim(
+      mr, decl, ttype, indices, 0, ndims, vlog_loc(value), hctx);
+   return pattern != NULL ? pattern : value;
+}
+
+static void elab_expand_instance_array(vlog_node_t v,
+                                       const elab_href_ctx_t *hctx)
+{
+   vlog_node_t value = vlog_value(v), ttype = vlog_get_type(vlog_target(v));
+   vlog_node_t expanded = elab_expand_instance_array_expr(value, ttype, hctx);
+   if (expanded != value)
+      vlog_set_value(v, expanded);
 }
 
 static void elab_check_handle_assign(vlog_node_t v,
@@ -13958,8 +14035,18 @@ static void elab_check_handle_call(vlog_node_t v, const elab_href_ctx_t *hctx)
           && vlog_kind(formal) != V_VAR_DECL)
          continue;
 
-      elab_check_handle_value(actual, vlog_get_type(formal), hctx);
-      elab_check_array_copy(actual, vlog_get_type(formal), hctx);
+      vlog_node_t ftype = vlog_get_type(formal);
+      vlog_node_t expanded = elab_expand_instance_array_expr(actual, ftype, hctx);
+      if (expanded != actual) {
+         if (vlog_kind(vlog_param(v, i)) == V_NAMED_ARG)
+            vlog_set_value(vlog_param(v, i), expanded);
+         else
+            vlog_set_param(v, i, expanded);
+         actual = expanded;
+      }
+
+      elab_check_handle_value(actual, ftype, hctx);
+      elab_check_array_copy(actual, ftype, hctx);
    }
 }
 
@@ -14791,13 +14878,17 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       return v;
    }
 
-   if (vlog_iface_port_target(b, NULL, id) != NULL
+   vlog_node_t inst_arr = elab_hier_ref_inst_array(b, id);
+   if (inst_arr != NULL
+       || vlog_iface_port_target(b, NULL, id) != NULL
        || elab_has_child_block(b, id)) {
       // An instance or interface port used as a value
       vlog_node_t next = vlog_new(V_MOD_REF);
       vlog_set_ident(next, id);
       vlog_set_value(next, prefix);
       vlog_set_loc(next, vlog_loc(v));
+      if (inst_arr != NULL)
+         vlog_set_ref(next, inst_arr);
 
       vlog_set_value(v, next);
       vlog_set_ident(v, ident_new("$self"));
