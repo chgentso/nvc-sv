@@ -17038,6 +17038,9 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
    if (g == NULL || parent == NULL)
       return 0;
 
+   // Capture before sv_task_kill_tree may free g via sv_group_child_gone
+   const int64_t fname = g->name_label;
+
    // The parent only unwinds if it is still waiting inside the block
    const bool joining = parent->proc == g->waiter;
    const bool interrupt = label != 0 && !joining && sv_task_in_block(parent, label);
@@ -17054,8 +17057,8 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
 
    // IEEE 1800-2023 9.6.2: disabling a named fork inside an automatic task
    // disables all concurrent invocations of that fork in the same scope
-   if (label == 0 && g->name_label != 0 && proc->scope != NULL) {
-      const int64_t fname = g->name_label;
+   if (label == 0 && fname != 0 && proc->scope != NULL
+       && sv_all_groups.count > 0) {
       rt_scope_t *scope = proc->scope;
       int nmatch = 0;
       sv_group_t **matches LOCAL = xmalloc_array(sv_all_groups.count,
@@ -17068,6 +17071,15 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
       }
       for (int i = 0; i < nmatch; i++) {
          sv_group_t *og = matches[i];
+         bool alive = false;
+         for (int j = 0; j < sv_all_groups.count; j++) {
+            if (sv_all_groups.items[j] == og) {
+               alive = true;
+               break;
+            }
+         }
+         if (!alive)
+            continue;
          sv_task_t *op = og->parent;
          for (sv_task_t *c = op->first_child; c != NULL; ) {
             sv_task_t *next = c->next_sibling;
