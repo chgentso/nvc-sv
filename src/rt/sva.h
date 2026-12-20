@@ -70,6 +70,7 @@ typedef enum {
 #define SVA_LEAF       1000
 #define SVA_DLEAF      1001    // Leaf expression which reads local variables
 #define SVA_MAX_LEAVES 64
+#define SVA_MAX_CLOCKS 16
 #define SVA_MAX_LOCALS 16
 #define SVA_MAX_SLOTS  64
 #define SVA_MAX_FCALLS 32      // Function calls in expressions with locals
@@ -107,6 +108,8 @@ sva_t *sva_new(sva_kind_t kind, unsigned flags);
 void sva_set_callfn(sva_t *s, int idx, int handle, void *ctx);
 void sva_set_caller(sva_call_fn_t fn, void *jit);
 void sva_config(sva_t *s, int nlocals, int nslots, unsigned unknown);
+void sva_mc_config(sva_t *s, int nclks, int root_clk);
+void sva_set_node_clk(sva_t *s, int node, int clk);
 int sva_expr(sva_t *s, int op, int a, int b, int c, int width, int flags,
              int64_t value);
 int sva_item(sva_t *s, int kind, int local, int expr, int width, int flags);
@@ -120,6 +123,8 @@ bool sva_wanted(sva_t *s, int leaf);
 bool sva_slot_wanted(sva_t *s, int slot, uint64_t leaves);
 bool sva_is_mt_safe(const sva_t *s);
 unsigned sva_tick(sva_t *s, uint64_t leaves, int disable);
+unsigned sva_tick_mc(sva_t *s, uint64_t leaves, int disable,
+                     uint32_t clkmask, int64_t time_now);
 unsigned sva_result(const sva_t *s, sva_result_t which);
 unsigned sva_nevents(const sva_t *s);
 int sva_event_call(const sva_t *s, unsigned k);

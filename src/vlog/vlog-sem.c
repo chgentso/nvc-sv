@@ -4105,24 +4105,231 @@ static void vlog_check_sva_decl(vlog_node_t v)
    }
 }
 
-static void sva_multi_clock_cb(vlog_node_t v, void *ctx)
+static bool sva_const_bound(vlog_node_t v, int64_t *val)
 {
-   // The clocking event at the root of a property has been moved into the
-   // specification by the parser so any other one is a second clock
-   bool *reported = ctx;
-   if (*reported || vlog_kind(v) != V_SVA_OP
-       || vlog_subkind(v) != V_SVA_CLOCKED)
+   if (v == NULL || vlog_kind(v) != V_NUMBER)
+      return false;
+   if (!number_is_defined(vlog_number(v)))
+      return false;
+   *val = number_integer(vlog_number(v));
+   return true;
+}
+
+static bool sva_can_match_empty(vlog_node_t v)
+{
+   if (v == NULL || vlog_kind(v) != V_SVA_OP)
+      return false;
+
+   const int np = vlog_params(v);
+   switch (vlog_subkind(v)) {
+   case V_SVA_CLOCKED:
+   case V_SVA_MATCH:
+   case V_SVA_FIRST_MATCH:
+      return np > 0 && sva_can_match_empty(vlog_param(v, 0));
+   case V_SVA_REPEAT:
+      {
+         int64_t lo = -1;
+         return vlog_has_left(v) && sva_const_bound(vlog_left(v), &lo)
+            && lo == 0;
+      }
+   case V_SVA_DELAY:
+      {
+         int64_t lo = -1;
+         if (!vlog_has_left(v) || !sva_const_bound(vlog_left(v), &lo) || lo != 0)
+            return false;
+         if (np == 2)
+            return sva_can_match_empty(vlog_param(v, 0))
+               && sva_can_match_empty(vlog_param(v, 1));
+         return np == 1 && sva_can_match_empty(vlog_param(v, 0));
+      }
+   case V_SVA_OR:
+      return np == 2 && (sva_can_match_empty(vlog_param(v, 0))
+                         || sva_can_match_empty(vlog_param(v, 1)));
+   case V_SVA_AND:
+   case V_SVA_INTERSECT:
+      return np == 2 && sva_can_match_empty(vlog_param(v, 0))
+         && sva_can_match_empty(vlog_param(v, 1));
+   case V_SVA_THROUGHOUT:
+      return np == 2 && sva_can_match_empty(vlog_param(v, 1));
+   case V_SVA_WITHIN:
+      return np == 2 && sva_can_match_empty(vlog_param(v, 1));
+   default:
+      return false;
+   }
+}
+
+static vlog_node_t sva_first_clock(vlog_node_t v, vlog_node_t cur_clk)
+{
+   if (v == NULL || vlog_kind(v) != V_SVA_OP)
+      return cur_clk;
+   if (vlog_subkind(v) == V_SVA_CLOCKED && vlog_has_value(v))
+      return vlog_value(v);
+   if (vlog_params(v) > 0)
+      return sva_first_clock(vlog_param(v, 0), cur_clk);
+   return cur_clk;
+}
+
+static void vlog_check_multiclock(vlog_node_t v, vlog_node_t cur_clk,
+                                  bool in_prop, vlog_node_t *end_clk)
+{
+   if (end_clk != NULL)
+      *end_clk = cur_clk;
+   if (v == NULL || vlog_kind(v) != V_SVA_OP)
       return;
 
-   error_at(vlog_loc(v), "sorry, assertions with multiple clocks are not "
-            "supported");
-   *reported = true;
+   const vlog_sva_op_t op = vlog_subkind(v);
+   const int np = vlog_params(v);
+
+   if (op == V_SVA_CLOCKED) {
+      vlog_node_t c = vlog_has_value(v) ? vlog_value(v) : cur_clk;
+      if (np > 0)
+         vlog_check_multiclock(vlog_param(v, 0), c, in_prop, end_clk);
+      return;
+   }
+
+   if (op == V_SVA_DISABLE) {
+      if (np > 0)
+         vlog_check_multiclock(vlog_param(v, 0), cur_clk, in_prop, end_clk);
+      return;
+   }
+
+   if (op == V_SVA_DELAY) {
+      if (np == 1) {
+         vlog_check_multiclock(vlog_param(v, 0), cur_clk, false, end_clk);
+         return;
+      }
+      vlog_node_t lhs = vlog_param(v, 0), rhs = vlog_param(v, 1);
+      vlog_node_t lhs_end = cur_clk, rhs_end = cur_clk;
+      vlog_check_multiclock(lhs, cur_clk, false, &lhs_end);
+      vlog_node_t rhs_start = sva_first_clock(rhs, lhs_end);
+      vlog_check_multiclock(rhs, lhs_end, false, &rhs_end);
+
+      if (lhs_end != NULL && rhs_start != NULL
+          && !vlog_sva_clock_eq(lhs_end, rhs_start)) {
+         int64_t lo = -1, hi = -1;
+         const bool ok_dly = vlog_has_left(v) && vlog_has_right(v)
+            && sva_const_bound(vlog_left(v), &lo)
+            && sva_const_bound(vlog_right(v), &hi)
+            && ((lo == 0 && hi == 0) || (lo == 1 && hi == 1));
+         if (!ok_dly)
+            error_at(vlog_loc(v), "multi-clock sequence concatenation requires "
+                     "##0 or ##1 (IEEE 1800-2017 16.13.1)");
+         else if (sva_can_match_empty(lhs) || sva_can_match_empty(rhs))
+            error_at(vlog_loc(v), "sequence concatenated across different "
+                     "clocks cannot match the empty word "
+                     "(IEEE 1800-2017 16.13.1)");
+      }
+      if (end_clk != NULL)
+         *end_clk = rhs_end;
+      return;
+   }
+
+   switch (op) {
+   case V_SVA_IMPL_OVER:
+   case V_SVA_IMPL_NON:
+   case V_SVA_FOLLOW_OVER:
+   case V_SVA_FOLLOW_NON:
+      if (np == 2) {
+         vlog_node_t ant_end = cur_clk;
+         vlog_check_multiclock(vlog_param(v, 0), cur_clk, false, &ant_end);
+         vlog_check_multiclock(vlog_param(v, 1), ant_end, true, end_clk);
+      }
+      return;
+   case V_SVA_STRONG:
+   case V_SVA_WEAK:
+      if (np > 0)
+         vlog_check_multiclock(vlog_param(v, 0), cur_clk, false, end_clk);
+      return;
+   case V_SVA_NOT:
+   case V_SVA_NEXTTIME:
+   case V_SVA_S_NEXTTIME:
+   case V_SVA_ALWAYS:
+   case V_SVA_S_ALWAYS:
+   case V_SVA_EVENTUALLY:
+   case V_SVA_S_EVENTUALLY:
+   case V_SVA_ACCEPT_ON:
+   case V_SVA_REJECT_ON:
+   case V_SVA_SYNC_ACCEPT_ON:
+   case V_SVA_SYNC_REJECT_ON:
+      if (np > 0)
+         vlog_check_multiclock(vlog_param(v, 0), cur_clk, true, end_clk);
+      return;
+   case V_SVA_IF:
+   case V_SVA_IMPLIES:
+   case V_SVA_IFF:
+   case V_SVA_UNTIL:
+   case V_SVA_S_UNTIL:
+   case V_SVA_UNTIL_WITH:
+   case V_SVA_S_UNTIL_WITH:
+      for (int i = 0; i < np; i++)
+         vlog_check_multiclock(vlog_param(v, i), cur_clk, true, NULL);
+      return;
+   case V_SVA_AND:
+   case V_SVA_OR:
+      if (np == 2) {
+         vlog_node_t e0 = cur_clk, e1 = cur_clk;
+         vlog_check_multiclock(vlog_param(v, 0), cur_clk, in_prop, &e0);
+         vlog_check_multiclock(vlog_param(v, 1), cur_clk, in_prop, &e1);
+         if (!in_prop) {
+            vlog_node_t c0 = sva_first_clock(vlog_param(v, 0), cur_clk);
+            vlog_node_t c1 = sva_first_clock(vlog_param(v, 1), cur_clk);
+            if ((c0 && c1 && !vlog_sva_clock_eq(c0, c1))
+                || (e0 && e1 && !vlog_sva_clock_eq(e0, e1)))
+               error_at(vlog_loc(v), "differently clocked sequences cannot be "
+                        "combined with this sequence operator "
+                        "(IEEE 1800-2017 16.13.1)");
+         }
+         if (end_clk != NULL)
+            *end_clk = e0;
+      }
+      return;
+   case V_SVA_INTERSECT:
+   case V_SVA_WITHIN:
+   case V_SVA_THROUGHOUT:
+      if (np == 2) {
+         vlog_node_t e0 = cur_clk, e1 = cur_clk;
+         vlog_check_multiclock(vlog_param(v, 0), cur_clk, false, &e0);
+         vlog_check_multiclock(vlog_param(v, 1), cur_clk, false, &e1);
+         vlog_node_t c0 = sva_first_clock(vlog_param(v, 0), cur_clk);
+         vlog_node_t c1 = sva_first_clock(vlog_param(v, 1), cur_clk);
+         if ((c0 && c1 && !vlog_sva_clock_eq(c0, c1))
+             || (e0 && e1 && !vlog_sva_clock_eq(e0, e1)))
+            error_at(vlog_loc(v), "differently clocked sequences cannot be "
+                     "combined with this sequence operator "
+                     "(IEEE 1800-2017 16.13.1)");
+         if (end_clk != NULL)
+            *end_clk = e1;
+      }
+      return;
+   case V_SVA_MATCH:
+   case V_SVA_FIRST_MATCH:
+   case V_SVA_REPEAT:
+   case V_SVA_GOTO:
+   case V_SVA_NONCONS:
+      if (np > 0) {
+         vlog_node_t e0 = cur_clk;
+         vlog_check_multiclock(vlog_param(v, 0), cur_clk, false, &e0);
+         if ((op == V_SVA_REPEAT || op == V_SVA_GOTO || op == V_SVA_NONCONS)
+             && cur_clk != NULL && e0 != NULL
+             && !vlog_sva_clock_eq(cur_clk, e0))
+            error_at(vlog_loc(v), "differently clocked sequence cannot be "
+                     "repeated (IEEE 1800-2017 16.13.1)");
+         if (end_clk != NULL)
+            *end_clk = e0;
+      }
+      return;
+   default:
+      for (int i = 0; i < np; i++)
+         vlog_check_multiclock(vlog_param(v, i), cur_clk, in_prop, NULL);
+      return;
+   }
 }
 
 static void vlog_check_prop_spec(vlog_node_t v)
 {
-   bool reported = false;
-   vlog_visit(vlog_value(v), sva_multi_clock_cb, &reported);
+   vlog_node_t root_clk = vlog_has_target(v)
+      ? vlog_target(v) : sva_first_clock(vlog_value(v), NULL);
+   vlog_check_multiclock(vlog_value(v), root_clk, true, NULL);
 
    if (vlog_has_target(v))
       vlog_check(vlog_target(v));

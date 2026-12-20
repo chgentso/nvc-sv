@@ -2480,6 +2480,8 @@ svdpioa5       verilog,svlib=dpi_test
 svdpioa6       verilog,svlib=dpi_test
 svforkdisblk1   verilog
 svprinttimescale4  verilog,fail,gold
+svprinttimescale_hier1 verilog,gold
+svcovapi1          verilog
 svpfmtpstruct1 verilog
 svtypename6 verilog
 svstaticarginit1 verilog
@@ -4121,6 +4123,9 @@ wave_direct6    shell
 wave_dirty1     shell
 ieeewarn1       normal,gold,2008
 svamulticlk1    shell
+svamulticlk2    verilog
+svamulticlk3    verilog
+svamulticlk_err1 shell
 install1        shell
 uvmsrc1         shell
 plusargs9       shell

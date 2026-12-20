@@ -6857,6 +6857,20 @@ static void sv_sva_config(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_sva_mc_config(jit_func_t *func, jit_anchor_t *caller,
+                             jit_scalar_t *args, tlab_t *tlab)
+{
+   sva_mc_config(args[0].pointer, args[1].integer, args[2].integer);
+   args[0].integer = 0;
+}
+
+static void sv_sva_node_clk(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   sva_set_node_clk(args[0].pointer, args[1].integer, args[2].integer);
+   args[0].integer = 0;
+}
+
 static void sv_sva_expr(jit_func_t *func, jit_anchor_t *caller,
                         jit_scalar_t *args, tlab_t *tlab)
 {
@@ -6936,6 +6950,17 @@ static void sv_sva_tick(jit_func_t *func, jit_anchor_t *caller,
    sva_set_caller(sva_call_thunk, func->jit);
    args[0].integer = sva_tick(args[0].pointer, args[1].integer,
                               args[2].integer);
+}
+
+static void sv_sva_tick_mc(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   sva_set_caller(sva_call_thunk, func->jit);
+   rt_model_t *m = get_model_or_null();
+   const int64_t now = m != NULL ? model_now(m, NULL) : 0;
+   args[0].integer = sva_tick_mc(args[0].pointer, args[1].integer,
+                                 args[2].integer, (uint32_t)args[3].integer,
+                                 now);
 }
 
 static void sv_sva_defer_tick(jit_func_t *func, jit_anchor_t *caller,
@@ -7761,6 +7786,8 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_sva_control", sv_sva_control },
    { "__sv_sva_control_all", sv_sva_control_all },
    { "__sv_sva_config", sv_sva_config },
+   { "__sv_sva_mc_config", sv_sva_mc_config },
+   { "__sv_sva_node_clk", sv_sva_node_clk },
    { "__sv_sva_expr", sv_sva_expr },
    { "__sv_sva_item", sv_sva_item },
    { "__sv_sva_slot", sv_sva_slot },
@@ -7768,6 +7795,7 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_sva_localw", sv_sva_localw },
    { "__sv_sva_root", sv_sva_root },
    { "__sv_sva_tick", sv_sva_tick },
+   { "__sv_sva_tick_mc", sv_sva_tick_mc },
    { "__sv_sva_defer_tick", sv_sva_defer_tick },
    { "__sv_sva_callfn", sv_sva_callfn },
    { "__sv_sva_result", sv_sva_result },

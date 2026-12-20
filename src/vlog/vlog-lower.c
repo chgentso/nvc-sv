@@ -188,6 +188,9 @@ typedef struct {
    bool           in_sva;
    vlog_node_t    sva_clock;
    vlog_node_t    sva_clk;     // Clock edge when an idle assertion may sleep
+   vlog_node_t    sva_mc_ctrl; // Multi-clock $tick wait event control, or NULL
+   int            sva_mc_nclks;
+   mir_value_t    sva_mc_prev[SVA_MAX_CLOCKS];
    vlog_node_t    sva_stmt;
    mir_block_t    sva_chk;
    mir_value_t    sva_steady;
@@ -20624,6 +20627,9 @@ typedef struct {
    int          ncalls;
    vlog_node_t  calls[SVA_MAX_CALLS];
    int          nfcalls;
+   int          nclks;
+   int          cur_clk;
+   vlog_node_t  clks[SVA_MAX_CLOCKS];
 } sva_build_t;
 
 typedef struct {
@@ -20650,6 +20656,17 @@ static int vlog_sva_node(sva_build_t *b, int op, int a, int c, int leaf,
                                         t_offset, MIR_NULL_STAMP, args,
                                         ARRAY_LEN(args));
       mir_build_consume(g->mu, res);
+
+      if (b->nclks > 1) {
+         mir_value_t cargs[] = {
+            b->handle,
+            mir_const(g->mu, t_offset, b->nnodes),
+            mir_const(g->mu, t_offset, b->cur_clk),
+         };
+         mir_value_t cres = mir_build_fcall(g->mu, ident_new("__sv_sva_node_clk"),
+                                            t_offset, MIR_NULL_STAMP, cargs, 3);
+         mir_build_consume(g->mu, cres);
+      }
    }
 
    return b->nnodes++;
@@ -21331,6 +21348,8 @@ static bool vlog_sva_property_only(vlog_node_t v)
    case V_SVA_SYNC_ACCEPT_ON:
    case V_SVA_SYNC_REJECT_ON:
       return true;
+   case V_SVA_CLOCKED:
+      return vlog_sva_property_only(vlog_param(v, 0));
    default:
       return false;
    }
@@ -21374,6 +21393,7 @@ static bool vlog_sva_local_op(vlog_sva_op_t op)
    case V_SVA_REJECT_ON:
    case V_SVA_SYNC_ACCEPT_ON:
    case V_SVA_SYNC_REJECT_ON:
+   case V_SVA_CLOCKED:
       return true;
    default:
       return false;
@@ -21552,9 +21572,15 @@ static int vlog_sva_tree(sva_build_t *b, vlog_node_t v)
       }
 
    case V_SVA_CLOCKED:
-      error_at(vlog_loc(v), "sorry, assertions with multiple clocks are not "
-               "supported");
-      return 0;
+      {
+         const int saved = b->cur_clk;
+         const int idx = vlog_sva_find_clock(vlog_value(v), b->clks, b->nclks);
+         if (idx >= 0)
+            b->cur_clk = idx;
+         const int res = vlog_sva_tree(b, vlog_param(v, 0));
+         b->cur_clk = saved;
+         return res;
+      }
 
    default:
       error_at(vlog_loc(v), "sorry, this sequence or property operator is "
@@ -21645,6 +21671,17 @@ static void vlog_lower_property_init(vlog_gen_t *g, vlog_node_t v)
    vlog_node_t spec = vlog_value(v);
 
    sva_build_t b = { .g = g, .handle = handle, .emit = true };
+   b.nclks = vlog_sva_collect_clocks(spec, b.clks, SVA_MAX_CLOCKS);
+   if (b.nclks > 1) {
+      mir_value_t mcargs[] = {
+         handle,
+         mir_const(g->mu, t_offset, b.nclks),
+         mir_const(g->mu, t_offset, 0),
+      };
+      mir_value_t mcres = mir_build_fcall(g->mu, ident_new("__sv_sva_mc_config"),
+                                          t_offset, MIR_NULL_STAMP, mcargs, 3);
+      mir_build_consume(g->mu, mcres);
+   }
 
    vlog_node_t body = vlog_value(spec);
    if (vlog_kind(body) == V_SVA_OP && vlog_subkind(body) == V_SVA_DISABLE)
@@ -21917,7 +21954,8 @@ static void vlog_sva_sleep(vlog_gen_t *g, vlog_node_t v, mir_block_t chk_bb)
    // waking every clock edge so quiet vacuous/disabled ticks are counted
    // identically to the island and svsim fast engines.
 
-   if (vlog_cover_have(g, v, COV_ITEM_ASSERTION)
+   if (g->sva_mc_nclks > 1
+       || vlog_cover_have(g, v, COV_ITEM_ASSERTION)
        || vlog_cover_have(g, v, COV_ITEM_FUNCTIONAL))
       return;
 
@@ -22267,7 +22305,31 @@ static void vlog_lower_sva_sample(vlog_gen_t *g, vlog_node_t v,
    if (disable_out != NULL)
       *disable_out = disable;
 
-   if (allow_defer) {
+   if (g->sva_mc_nclks > 1 && g->sva_mc_ctrl != NULL) {
+      mir_value_t clkmask = zero;
+      for (int k = 0; k < g->sva_mc_nclks; k++) {
+         vlog_node_t ev = vlog_param(g->sva_mc_ctrl, k);
+         mir_value_t cur = vlog_lower_test(g, vlog_lower_rvalue(g, vlog_value(ev)));
+         mir_value_t prev = mir_build_load(g->mu, g->sva_mc_prev[k]);
+         mir_value_t chg = mir_build_cmp(g->mu, MIR_CMP_NEQ, cur, prev);
+         mir_build_store(g->mu, g->sva_mc_prev[k], cur);
+         mir_value_t bit = mir_build_select(
+            g->mu, t_offset, chg, mir_const(g->mu, t_offset, INT64_C(1) << k),
+            zero);
+         clkmask = mir_build_add(g->mu, t_offset, clkmask, bit);
+      }
+
+      mir_value_t targs[] = { handle, mask, disable, clkmask };
+      *fails = mir_build_fcall(g->mu, ident_new("__sv_sva_tick_mc"),
+                               t_offset, MIR_NULL_STAMP, targs, 4);
+
+      mir_value_t pargs[] = {
+         handle, mir_const(g->mu, t_offset, SVA_RESULT_PASS_ACTIONS)
+      };
+      *passes = mir_build_fcall(g->mu, ident_new("__sv_sva_result"),
+                                t_offset, MIR_NULL_STAMP, pargs, 2);
+   }
+   else if (allow_defer) {
       mir_value_t targs[] = { handle, mask, disable };
       mir_value_t deferred = mir_build_fcall(
          g->mu, ident_new("__sv_sva_defer_tick"), t_offset, MIR_NULL_STAMP,
@@ -44879,6 +44941,24 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
             case V_COVER:
                if (vlog_kind(vlog_value(s1)) == V_PROP_SPEC) {
                   vlog_node_t spec = vlog_value(s1);
+                  vlog_node_t clks[SVA_MAX_CLOCKS];
+                  const int nclks = vlog_sva_collect_clocks(spec, clks,
+                                                            SVA_MAX_CLOCKS);
+                  if (nclks > 1 && vlog_kind(ctrl) == V_EVENT_CONTROL
+                      && vlog_params(ctrl) == nclks) {
+                     g->sva_mc_ctrl = ctrl;
+                     g->sva_mc_nclks = nclks;
+                     for (int k = 0; k < nclks; k++) {
+                        vlog_node_t ev = vlog_param(ctrl, k);
+                        mir_value_t init = vlog_lower_test(
+                           g, vlog_lower_rvalue(g, vlog_value(ev)));
+                        mir_value_t pvar = mir_add_var(
+                           g->mu, mir_bool_type(g->mu), MIR_NULL_STAMP,
+                           ident_uniq("tprev"), 0);
+                        mir_build_store(g->mu, pvar, init);
+                        g->sva_mc_prev[k] = pvar;
+                     }
+                  }
                   g->sva_clock = vlog_has_target(spec) ? vlog_target(spec) : ctrl;
                   vlog_lower_property_init(g, s1);
                   g->sva_clock = NULL;
@@ -44974,6 +45054,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    g->verify_proc_id = 0;
    g->verify_hops = 0;
    g->sva_clk = NULL;
+   g->sva_mc_ctrl = NULL;
+   g->sva_mc_nclks = 0;
    g->sva_stmt = NULL;
    g->sva_eng_owned = MIR_NULL_VALUE;
    g->sva_eng_wake = MIR_NULL_BLOCK;

@@ -31,6 +31,7 @@ typedef struct {
    int     leaf;
    bool    is_seq;
    int8_t  must_leaf; // Leaf that must hold at tick start, or -1
+   int8_t  clk;       // Clock domain index (0 when single-clock)
    int64_t lo, hi;    // Negative hi is unbounded
 } sva_node_t;
 
@@ -85,6 +86,10 @@ struct _sva {
    item_t     *items;
    int         nitems, maxitems;
    int         nlocals, nslots;
+   int         nclks;      // 0/1 = single-clock fast path, >1 = multi-clock
+   int         root_clk;   // Clock index of the root property
+   uint32_t   *clk_hist;   // Per-tick clock bitmask (NULL when nclks <= 1)
+   int64_t    *time_hist;  // Per-tick simulation time (NULL when nclks <= 1)
    bool        lmode;
    unsigned    local_unk;
    int64_t     cur_slot[SVA_MAX_SLOTS];
@@ -500,7 +505,7 @@ void sva_set_callfn(sva_t *s, int idx, int handle, void *ctx)
 
 bool sva_is_mt_safe(const sva_t *s)
 {
-   return s != NULL && !s->has_callfn && s->kind != SVA_EXPECT;
+   return s != NULL && s->nclks <= 1 && !s->has_callfn && s->kind != SVA_EXPECT;
 }
 
 void sva_free(sva_t *s)
@@ -524,6 +529,8 @@ void sva_free(sva_t *s)
    free(s->items);
    free(s->shist);
    free(s->uhist);
+   free(s->clk_hist);
+   free(s->time_hist);
    free(s->hist);
    free(s->live);
    free(s->tpool.w);
@@ -543,6 +550,7 @@ int sva_node(sva_t *s, int op, int a, int b, int leaf, int64_t lo, int64_t hi)
    n->a = a;
    n->b = b;
    n->leaf = leaf;
+   n->clk = 0;
    n->lo = lo;
    n->hi = hi;
 
@@ -605,6 +613,70 @@ void sva_config(sva_t *s, int nlocals, int nslots, unsigned unknown)
    s->nlocals = nlocals;
    s->nslots = nslots;
    s->local_unk = unknown;
+}
+
+void sva_mc_config(sva_t *s, int nclks, int root_clk)
+{
+   assert(nclks >= 1 && nclks <= SVA_MAX_CLOCKS);
+   assert(root_clk >= 0 && root_clk < nclks);
+   s->nclks = nclks;
+   s->root_clk = root_clk;
+}
+
+void sva_set_node_clk(sva_t *s, int node, int clk)
+{
+   assert(node >= 0 && node < s->nnodes);
+   assert(clk >= 0 && clk < SVA_MAX_CLOCKS);
+   s->nodes[node].clk = (int8_t)clk;
+}
+
+static inline bool mc_active(const sva_t *s)
+{
+   return s->nclks > 1;
+}
+
+static inline bool mc_clocked(const sva_t *s, int c, int64_t t)
+{
+   return !mc_active(s) || ((s->clk_hist[t - s->hbase] >> c) & 1u);
+}
+
+static int64_t mc_next_overlap(const sva_t *s, int c, int64_t t)
+{
+   if (!mc_active(s))
+      return t;
+   if (t < s->hbase)
+      t = s->hbase;
+   for (int64_t k = t; k < s->nticks; k++) {
+      if ((s->clk_hist[k - s->hbase] >> c) & 1u)
+         return k;
+   }
+   return -1;
+}
+
+static int64_t mc_next_strict(const sva_t *s, int c, int64_t t)
+{
+   if (!mc_active(s))
+      return t + 1;
+   if (t + 1 < s->hbase)
+      t = s->hbase - 1;
+   for (int64_t k = t + 1; k < s->nticks; k++) {
+      if ((s->clk_hist[k - s->hbase] >> c) & 1u)
+         return k;
+   }
+   return -1;
+}
+
+static int64_t mc_advance(const sva_t *s, int c, int64_t t, int64_t steps)
+{
+   if (!mc_active(s))
+      return t + steps;
+   int64_t cur = t;
+   for (int64_t i = 0; i < steps; i++) {
+      cur = mc_next_strict(s, c, cur);
+      if (cur < 0)
+         return -1;
+   }
+   return cur;
 }
 
 int sva_expr(sva_t *s, int op, int a, int b, int c, int width, int flags,
@@ -839,9 +911,93 @@ static bool in_range(int64_t k, int64_t lo, int64_t hi)
    return k >= lo && (hi < 0 || k <= hi);
 }
 
+static void seq_delay_mc(const sva_t *s, const sva_node_t *n, int64_t start,
+                          seqres_t *out)
+{
+   const sva_node_t *nb = &(s->nodes[n->b]);
+   const int clk_b = nb->clk;
+   const int clk_a = n->a >= 0 ? s->nodes[n->a].clk : clk_b;
+   const bool leading = n->a < 0;
+
+   seqres_t ra = {};
+   int64_t first_e = start, last_e = start;
+   if (leading) {
+      const int64_t aligned = mc_next_overlap(s, clk_b, start);
+      if (aligned < 0) {
+         out->open = true;
+         return;
+      }
+      first_e = last_e = aligned;
+   }
+   else {
+      eval_seq(s, n->a, start, &ra);
+      if (ra.open)
+         out->open = true;
+      if (ra.len == 0) {
+         res_free(&ra);
+         return;
+      }
+      first_e = ra.start - 1;
+      last_e = ra.start - 2 + ra.len;
+   }
+
+   for (int64_t e1 = first_e; e1 <= last_e; e1++) {
+      if (!leading && !res_get(&ra, e1))
+         continue;
+
+      if (!leading && clk_a != clk_b) {
+         const int64_t s2 = (n->lo == 0 && n->hi == 0)
+            ? mc_next_overlap(s, clk_b, e1)
+            : mc_next_strict(s, clk_b, e1);
+         if (s2 < 0) {
+            out->open = true;
+            continue;
+         }
+         seqres_t rb;
+         eval_seq(s, n->b, s2, &rb);
+         res_merge(out, &rb);
+         out->open |= rb.open;
+         res_free(&rb);
+         continue;
+      }
+
+      int64_t cur = mc_advance(s, clk_b, e1, n->lo);
+      if (cur < 0) {
+         out->open = true;
+         continue;
+      }
+
+      if (n->hi < 0)
+         out->open = true;
+
+      for (int64_t k = n->lo; n->hi < 0 || k <= n->hi; k++) {
+         seqres_t rb;
+         eval_seq(s, n->b, cur, &rb);
+         res_merge(out, &rb);
+         out->open |= rb.open;
+         res_free(&rb);
+
+         if (n->hi >= 0 && k == n->hi)
+            break;
+         cur = mc_next_strict(s, clk_b, cur);
+         if (cur < 0) {
+            out->open = true;
+            break;
+         }
+      }
+   }
+
+   res_free(&ra);
+}
+
 static void seq_delay(const sva_t *s, const sva_node_t *n, int64_t start,
                       seqres_t *out)
 {
+   if (mc_active(s)) {
+      seq_delay_mc(s, n, start, out);
+      return;
+   }
+
    seqres_t ra = {};
    int64_t first = start - 1, last = start - 1;   // Candidate end ticks
    bool leading = n->a < 0;
@@ -919,8 +1075,11 @@ static void seq_repeat(const sva_t *s, const sva_node_t *n, int64_t start,
          if (!prev.ends[i])
             continue;
 
-         const int64_t s2 = start + i;   // End tick + 1
-         if (s2 >= s->nticks)
+         const int64_t s2 = mc_active(s)
+            ? (i == 0 ? mc_next_overlap(s, n->clk, start)
+               : mc_next_strict(s, n->clk, start - 1 + i))
+            : start + i;
+         if (s2 < 0 || s2 >= s->nticks)
             out->open = true;
          else {
             seqres_t ra;
@@ -952,7 +1111,7 @@ static void seq_goto(const sva_t *s, const sva_node_t *n, int64_t start,
    // Positions of the occurrences of the expression
    int64_t count = 0, prev = start - 1;
    for (int64_t t = start; t < s->nticks; t++) {
-      if (!sva_leaf(s, leaf, t))
+      if (!mc_clocked(s, n->clk, t) || !sva_leaf(s, leaf, t))
          continue;
 
       count++;
@@ -1016,6 +1175,8 @@ static void seq_within(const sva_t *s, const sva_node_t *n, int64_t start,
       const int64_t eb = start - 1 + i;
       bool found = false;
       for (int64_t s2 = start; s2 <= eb && !found; s2++) {
+         if (!mc_clocked(s, s->nodes[n->a].clk, s2))
+            continue;
          seqres_t ra;
          eval_seq(s, n->a, s2, &ra);
          for (int64_t e = s2 - 1; e <= eb && !found; e++)
@@ -1044,7 +1205,14 @@ static void eval_seq(const sva_t *s, int id, int64_t start, seqres_t *out)
 
    switch (n->op) {
    case SVA_LEAF:
-      if (start < s->nticks) {
+      if (mc_active(s)) {
+         const int64_t t = mc_next_overlap(s, n->clk, start);
+         if (t < 0)
+            out->open = true;
+         else if (sva_leaf(s, n->leaf, t))
+            res_set(out, t);
+      }
+      else if (start < s->nticks) {
          if (sva_leaf(s, n->leaf, start))
             res_set(out, start);
       }
@@ -1109,7 +1277,7 @@ static void eval_seq(const sva_t *s, int id, int64_t start, seqres_t *out)
          const int leaf = s->nodes[n->a].leaf;
          int64_t fail = s->nticks;
          for (int64_t t = start; t < s->nticks; t++) {
-            if (!sva_leaf(s, leaf, t)) {
+            if (mc_clocked(s, n->clk, t) && !sva_leaf(s, leaf, t)) {
                fail = t;
                break;
             }
@@ -1205,7 +1373,7 @@ static tri_t prop_implication(const sva_t *s, const sva_node_t *n,
                               int64_t start, bool overlap, bool *nv)
 {
    const sva_node_t *na = &(s->nodes[n->a]);
-   if (na->op == SVA_LEAF && start < s->nticks) {
+   if (!mc_active(s) && na->op == SVA_LEAF && start < s->nticks) {
       // The antecedent matches at the first tick or not at all
       if (!sva_leaf(s, na->leaf, start)) {
          *nv = false;
@@ -1250,7 +1418,7 @@ static tri_t prop_implication(const sva_t *s, const sva_node_t *n,
          return TRI_TRUE;
    }
 
-   if (na->must_leaf >= 0 && start < s->nticks
+   if (!mc_active(s) && na->must_leaf >= 0 && start < s->nticks
        && !sva_leaf(s, na->must_leaf, start)) {
       *nv = false;
       return TRI_TRUE;
@@ -1259,6 +1427,7 @@ static tri_t prop_implication(const sva_t *s, const sva_node_t *n,
    seqres_t ra;
    eval_seq(s, n->a, start, &ra);
 
+   const int clk_b = s->nodes[n->b].clk;
    bool any = false, pending = false, fail = false;
    for (unsigned i = 1; i < ra.len && !fail; i++) {
       if (!ra.ends[i])
@@ -1266,7 +1435,14 @@ static tri_t prop_implication(const sva_t *s, const sva_node_t *n,
 
       bool nv2 = false;
       const int64_t e = start - 1 + i;
-      switch (eval_prop(s, n->b, overlap ? e : e + 1, &nv2)) {
+      const int64_t s2 = mc_active(s)
+         ? (overlap ? mc_next_overlap(s, clk_b, e) : mc_next_strict(s, clk_b, e))
+         : (overlap ? e : e + 1);
+      if (s2 < 0) {
+         pending = true;
+         continue;
+      }
+      switch (eval_prop(s, n->b, s2, &nv2)) {
       case TRI_FALSE: fail = true; break;
       case TRI_PENDING: pending = true; break;
       default: break;
@@ -1292,7 +1468,7 @@ static tri_t prop_followed_by(const sva_t *s, const sva_node_t *n,
                               int64_t start, bool overlap, bool *nv)
 {
    const sva_node_t *na = &(s->nodes[n->a]);
-   if (na->must_leaf >= 0 && start < s->nticks
+   if (!mc_active(s) && na->must_leaf >= 0 && start < s->nticks
        && !sva_leaf(s, na->must_leaf, start)) {
       *nv = true;
       return TRI_FALSE;
@@ -1301,6 +1477,7 @@ static tri_t prop_followed_by(const sva_t *s, const sva_node_t *n,
    seqres_t ra;
    eval_seq(s, n->a, start, &ra);
 
+   const int clk_b = s->nodes[n->b].clk;
    bool pending = false, found = false;
    for (unsigned i = 1; i < ra.len && !found; i++) {
       if (!ra.ends[i])
@@ -1308,7 +1485,14 @@ static tri_t prop_followed_by(const sva_t *s, const sva_node_t *n,
 
       bool nv2 = false;
       const int64_t e = start - 1 + i;
-      switch (eval_prop(s, n->b, overlap ? e : e + 1, &nv2)) {
+      const int64_t s2 = mc_active(s)
+         ? (overlap ? mc_next_overlap(s, clk_b, e) : mc_next_strict(s, clk_b, e))
+         : (overlap ? e : e + 1);
+      if (s2 < 0) {
+         pending = true;
+         continue;
+      }
+      switch (eval_prop(s, n->b, s2, &nv2)) {
       case TRI_TRUE: found = true; break;
       case TRI_PENDING: pending = true; break;
       default: break;
@@ -1336,6 +1520,8 @@ static tri_t prop_until(const sva_t *s, const sva_node_t *n, int64_t start,
    for (int64_t k = start; ; k++) {
       if (k >= s->nticks)
          return at_end(s, strong);
+      if (!mc_clocked(s, n->clk, k))
+         continue;
 
       bool nv2;
       const tri_t r2 = eval_prop(s, n->b, k, &nv2);
@@ -1379,9 +1565,13 @@ static tri_t eval_prop(const sva_t *s, int id, int64_t start, bool *nv)
    case V_SVA_AND:
    case V_SVA_OR:
       {
-         bool nv1, nv2;
-         const tri_t r1 = eval_prop(s, n->a, start, &nv1);
-         const tri_t r2 = eval_prop(s, n->b, start, &nv2);
+         bool nv1 = true, nv2 = true;
+         const int64_t s1 = mc_next_overlap(s, s->nodes[n->a].clk, start);
+         const int64_t s2 = mc_next_overlap(s, s->nodes[n->b].clk, start);
+         const tri_t r1 = s1 < 0 ? at_end(s, false)
+            : eval_prop(s, n->a, s1, &nv1);
+         const tri_t r2 = s2 < 0 ? at_end(s, false)
+            : eval_prop(s, n->b, s2, &nv2);
          *nv = nv1 || nv2;
          if (n->op == V_SVA_AND) {
             if (r1 == TRI_FALSE || r2 == TRI_FALSE)
@@ -1412,13 +1602,18 @@ static tri_t eval_prop(const sva_t *s, int id, int64_t start, bool *nv)
 
    case V_SVA_IF:
       {
-         if (start >= s->nticks)
+         const int64_t sc = mc_next_overlap(s, n->clk, start);
+         if (sc < 0 || sc >= s->nticks)
             return at_end(s, false);
 
-         if (sva_leaf(s, n->leaf, start))
-            return eval_prop(s, n->a, start, nv);
-         else if (n->b >= 0)
-            return eval_prop(s, n->b, start, nv);
+         if (sva_leaf(s, n->leaf, sc)) {
+            const int64_t sa = mc_next_overlap(s, s->nodes[n->a].clk, sc);
+            return sa < 0 ? at_end(s, false) : eval_prop(s, n->a, sa, nv);
+         }
+         else if (n->b >= 0) {
+            const int64_t sb = mc_next_overlap(s, s->nodes[n->b].clk, sc);
+            return sb < 0 ? at_end(s, false) : eval_prop(s, n->b, sb, nv);
+         }
          else {
             *nv = false;
             return TRI_TRUE;
@@ -1434,9 +1629,13 @@ static tri_t eval_prop(const sva_t *s, int id, int64_t start, bool *nv)
          // holds, unless the property was decided before that
          const bool accept =
             n->op == V_SVA_ACCEPT_ON || n->op == V_SVA_SYNC_ACCEPT_ON;
+         const bool sync =
+            n->op == V_SVA_SYNC_ACCEPT_ON || n->op == V_SVA_SYNC_REJECT_ON;
 
          int64_t abort = -1;
          for (int64_t k = start; k < s->nticks; k++) {
+            if (sync && !mc_clocked(s, n->clk, k))
+               continue;
             if (sva_leaf(s, n->leaf, k)) {
                abort = k;
                break;
@@ -1467,13 +1666,16 @@ static tri_t eval_prop(const sva_t *s, int id, int64_t start, bool *nv)
          const bool strong = n->op == V_SVA_S_NEXTTIME;
          bool pending = false;
          for (int64_t k = n->lo; n->hi < 0 || k <= n->hi; k++) {
-            if (start + k >= s->nticks) {
+            const int64_t tk = mc_active(s)
+               ? mc_advance(s, n->clk, mc_next_overlap(s, n->clk, start), k)
+               : start + k;
+            if (tk < 0 || tk >= s->nticks) {
                pending = true;
                break;
             }
 
             bool nv2;
-            switch (eval_prop(s, n->a, start + k, &nv2)) {
+            switch (eval_prop(s, n->a, tk, &nv2)) {
             case TRI_FALSE: return TRI_FALSE;
             case TRI_PENDING: pending = true; break;
             default: break;
@@ -1489,13 +1691,16 @@ static tri_t eval_prop(const sva_t *s, int id, int64_t start, bool *nv)
          const bool strong = n->op == V_SVA_S_ALWAYS;
          bool pending = false;
          for (int64_t k = n->lo; n->hi < 0 || k <= n->hi; k++) {
-            if (start + k >= s->nticks) {
+            const int64_t tk = mc_active(s)
+               ? mc_advance(s, n->clk, mc_next_overlap(s, n->clk, start), k)
+               : start + k;
+            if (tk < 0 || tk >= s->nticks) {
                pending = true;
                break;
             }
 
             bool nv2;
-            switch (eval_prop(s, n->a, start + k, &nv2)) {
+            switch (eval_prop(s, n->a, tk, &nv2)) {
             case TRI_FALSE: return TRI_FALSE;
             case TRI_PENDING: pending = true; break;
             default: break;
@@ -1511,13 +1716,16 @@ static tri_t eval_prop(const sva_t *s, int id, int64_t start, bool *nv)
          const bool strong = n->op == V_SVA_S_EVENTUALLY;
          bool pending = false;
          for (int64_t k = n->lo; n->hi < 0 || k <= n->hi; k++) {
-            if (start + k >= s->nticks) {
+            const int64_t tk = mc_active(s)
+               ? mc_advance(s, n->clk, mc_next_overlap(s, n->clk, start), k)
+               : start + k;
+            if (tk < 0 || tk >= s->nticks) {
                pending = true;
                break;
             }
 
             bool nv2;
-            switch (eval_prop(s, n->a, start + k, &nv2)) {
+            switch (eval_prop(s, n->a, tk, &nv2)) {
             case TRI_TRUE: return TRI_TRUE;
             case TRI_PENDING: pending = true; break;
             default: break;
@@ -1538,8 +1746,12 @@ static tri_t eval_prop(const sva_t *s, int id, int64_t start, bool *nv)
    case V_SVA_IFF:
       {
          bool nv2;
-         const tri_t r1 = eval_prop(s, n->a, start, &nv2);
-         const tri_t r2 = eval_prop(s, n->b, start, &nv2);
+         const int64_t s1 = mc_next_overlap(s, s->nodes[n->a].clk, start);
+         const int64_t s2 = mc_next_overlap(s, s->nodes[n->b].clk, start);
+         const tri_t r1 = s1 < 0 ? at_end(s, false)
+            : eval_prop(s, n->a, s1, &nv2);
+         const tri_t r2 = s2 < 0 ? at_end(s, false)
+            : eval_prop(s, n->b, s2, &nv2);
          if (n->op == V_SVA_IMPLIES) {
             *nv = r1 == TRI_TRUE;
             const tri_t nr1 = tri_not(r1);
@@ -2540,9 +2752,87 @@ static bool lleaf(const sva_t *s, const sva_node_t *n, int64_t t,
       return sva_leaf(s, n->leaf, t);
 }
 
+static void lseq_delay_mc(const sva_t *s, const sva_node_t *n, int64_t start,
+                           const lvals_t *in, lres_t *out)
+{
+   const int clk_b = s->nodes[n->b].clk;
+   const int clk_a = n->a >= 0 ? s->nodes[n->a].clk : clk_b;
+   const bool leading = n->a < 0;
+
+   lres_t ra = {};
+   if (leading) {
+      const int64_t aligned = mc_next_overlap(s, clk_b, start);
+      if (aligned < 0) {
+         out->open = true;
+         return;
+      }
+      lres_add(s, &ra, aligned, in);
+   }
+   else
+      leval_seq(s, n->a, start, in, &ra);
+
+   if (ra.open)
+      out->open = true;
+
+   for (unsigned i = 0; i < ra.n; i++) {
+      const int64_t e1 = ra.m[i].end;
+      const lvals_t lv = ra.m[i].l;
+
+      if (!leading && clk_a != clk_b) {
+         const int64_t s2 = (n->lo == 0 && n->hi == 0)
+            ? mc_next_overlap(s, clk_b, e1)
+            : mc_next_strict(s, clk_b, e1);
+         if (s2 < 0) {
+            out->open = true;
+            continue;
+         }
+         lres_t rb = {};
+         leval_seq(s, n->b, s2, &lv, &rb);
+         for (unsigned j = 0; j < rb.n; j++)
+            lres_add(s, out, rb.m[j].end, &(rb.m[j].l));
+         out->open |= rb.open;
+         lres_free(&rb);
+         continue;
+      }
+
+      int64_t cur = mc_advance(s, clk_b, e1, n->lo);
+      if (cur < 0) {
+         out->open = true;
+         continue;
+      }
+
+      if (n->hi < 0)
+         out->open = true;
+
+      for (int64_t k = n->lo; n->hi < 0 || k <= n->hi; k++) {
+         lres_t rb = {};
+         leval_seq(s, n->b, cur, &lv, &rb);
+         for (unsigned j = 0; j < rb.n; j++)
+            lres_add(s, out, rb.m[j].end, &(rb.m[j].l));
+         out->open |= rb.open;
+         lres_free(&rb);
+
+         if (n->hi >= 0 && k == n->hi)
+            break;
+         cur = mc_next_strict(s, clk_b, cur);
+         if (cur < 0) {
+            out->open = true;
+            break;
+         }
+      }
+   }
+
+   lres_free(&ra);
+}
+
 static void lseq_delay(const sva_t *s, const sva_node_t *n, int64_t start,
                        const lvals_t *in, lres_t *out)
 {
+   if (mc_active(s)) {
+      lseq_delay_mc(s, n, start, in, out);
+      return;
+   }
+
    lres_t ra = {};
    if (n->a < 0)
       lres_add(s, &ra, start, in);
@@ -2589,8 +2879,11 @@ static void lseq_repeat(const sva_t *s, const sva_node_t *n, int64_t start,
       next = (lres_t){};
 
       for (unsigned i = 0; i < prev.n; i++) {
-         const int64_t s2 = prev.m[i].end + 1;
-         if (s2 >= s->nticks)
+         const int64_t s2 = mc_active(s)
+            ? (prev.m[i].end < start ? mc_next_overlap(s, n->clk, start)
+               : mc_next_strict(s, n->clk, prev.m[i].end))
+            : prev.m[i].end + 1;
+         if (s2 < 0 || s2 >= s->nticks)
             out->open = true;
          else {
             lres_t ra = {};
@@ -2622,7 +2915,7 @@ static void lseq_goto(const sva_t *s, const sva_node_t *n, int64_t start,
 {
    int64_t count = 0, prev = start - 1;
    for (int64_t t = start; t < s->nticks; t++) {
-      if (!lleaf(s, &(s->nodes[n->a]), t, in))
+      if (!mc_clocked(s, n->clk, t) || !lleaf(s, &(s->nodes[n->a]), t, in))
          continue;
 
       count++;
@@ -2658,6 +2951,8 @@ static void lseq_within(const sva_t *s, const sva_node_t *n, int64_t start,
    for (unsigned j = 0; j < rb.n; j++) {
       const int64_t eb = rb.m[j].end;
       for (int64_t s2 = start; s2 <= eb; s2++) {
+         if (!mc_clocked(s, s->nodes[n->a].clk, s2))
+            continue;
          lres_t ra = {};
          leval_seq(s, n->a, s2, &clean, &ra);
          for (unsigned i = 0; i < ra.n; i++) {
@@ -2692,7 +2987,14 @@ static void leval_seq(const sva_t *s, int id, int64_t start,
    switch (n->op) {
    case SVA_LEAF:
    case SVA_DLEAF:
-      if (start >= s->nticks)
+      if (mc_active(s)) {
+         const int64_t t = mc_next_overlap(s, n->clk, start);
+         if (t < 0)
+            out->open = true;
+         else if (lleaf(s, n, t, in))
+            lres_add(s, out, t, in);
+      }
+      else if (start >= s->nticks)
          out->open = true;
       else if (lleaf(s, n, start, in))
          lres_add(s, out, start, in);
@@ -2782,7 +3084,8 @@ static void leval_seq(const sva_t *s, int id, int64_t start,
       {
          int64_t fail = s->nticks;
          for (int64_t t = start; t < s->nticks; t++) {
-            if (!lleaf(s, &(s->nodes[n->a]), t, in)) {
+            if (mc_clocked(s, n->clk, t)
+                && !lleaf(s, &(s->nodes[n->a]), t, in)) {
                fail = t;
                break;
             }
@@ -2874,9 +3177,13 @@ static tri_t leval_prop(const sva_t *s, int id, int64_t start,
    case V_SVA_AND:
    case V_SVA_OR:
       {
-         bool nv1, nv2;
-         const tri_t r1 = leval_prop(s, n->a, start, in, &nv1);
-         const tri_t r2 = leval_prop(s, n->b, start, in, &nv2);
+         bool nv1 = true, nv2 = true;
+         const int64_t s1 = mc_next_overlap(s, s->nodes[n->a].clk, start);
+         const int64_t s2 = mc_next_overlap(s, s->nodes[n->b].clk, start);
+         const tri_t r1 = s1 < 0 ? at_end(s, false)
+            : leval_prop(s, n->a, s1, in, &nv1);
+         const tri_t r2 = s2 < 0 ? at_end(s, false)
+            : leval_prop(s, n->b, s2, in, &nv2);
          *nv = nv1 || nv2;
          if (n->op == V_SVA_AND) {
             if (r1 == TRI_FALSE || r2 == TRI_FALSE)
@@ -2904,6 +3211,7 @@ static tri_t leval_prop(const sva_t *s, int id, int64_t start,
          const bool overlap =
             n->op == V_SVA_IMPL_OVER || n->op == V_SVA_FOLLOW_OVER;
          const bool impl = n->op == V_SVA_IMPL_OVER || n->op == V_SVA_IMPL_NON;
+         const int clk_b = s->nodes[n->b].clk;
 
          lres_t ra = {};
          leval_seq(s, n->a, start, in, &ra);
@@ -2915,7 +3223,15 @@ static tri_t leval_prop(const sva_t *s, int id, int64_t start,
 
             bool nv2 = false;
             const int64_t e = ra.m[i].end;
-            switch (leval_prop(s, n->b, overlap ? e : e + 1, &(ra.m[i].l),
+            const int64_t s2 = mc_active(s)
+               ? (overlap ? mc_next_overlap(s, clk_b, e)
+                  : mc_next_strict(s, clk_b, e))
+               : (overlap ? e : e + 1);
+            if (s2 < 0) {
+               pending = true;
+               continue;
+            }
+            switch (leval_prop(s, n->b, s2, &(ra.m[i].l),
                                &nv2)) {
             case TRI_FALSE: decided = impl; break;
             case TRI_TRUE: decided = !impl; break;
@@ -2950,16 +3266,23 @@ static tri_t leval_prop(const sva_t *s, int id, int64_t start,
 
    case V_SVA_IF:
       {
-         if (start >= s->nticks)
+         const int64_t sc = mc_next_overlap(s, n->clk, start);
+         if (sc < 0 || sc >= s->nticks)
             return at_end(s, false);
 
-         const bool cond = n->lo > 0 ? xtrue(s, n->lo - 1, start, in)
-            : sva_leaf(s, n->leaf, start);
+         const bool cond = n->lo > 0 ? xtrue(s, n->lo - 1, sc, in)
+            : sva_leaf(s, n->leaf, sc);
 
-         if (cond)
-            return leval_prop(s, n->a, start, in, nv);
-         else if (n->b >= 0)
-            return leval_prop(s, n->b, start, in, nv);
+         if (cond) {
+            const int64_t sa = mc_next_overlap(s, s->nodes[n->a].clk, sc);
+            return sa < 0 ? at_end(s, false)
+               : leval_prop(s, n->a, sa, in, nv);
+         }
+         else if (n->b >= 0) {
+            const int64_t sb = mc_next_overlap(s, s->nodes[n->b].clk, sc);
+            return sb < 0 ? at_end(s, false)
+               : leval_prop(s, n->b, sb, in, nv);
+         }
          else {
             *nv = false;
             return TRI_TRUE;
@@ -2973,9 +3296,13 @@ static tri_t leval_prop(const sva_t *s, int id, int64_t start,
       {
          const bool accept =
             n->op == V_SVA_ACCEPT_ON || n->op == V_SVA_SYNC_ACCEPT_ON;
+         const bool sync =
+            n->op == V_SVA_SYNC_ACCEPT_ON || n->op == V_SVA_SYNC_REJECT_ON;
 
          int64_t abort = -1;
          for (int64_t k = start; k < s->nticks; k++) {
+            if (sync && !mc_clocked(s, n->clk, k))
+               continue;
             if (n->lo > 0 ? xtrue(s, n->lo - 1, k, in)
                 : sva_leaf(s, n->leaf, k)) {
                abort = k;
@@ -3016,13 +3343,16 @@ static tri_t leval_prop(const sva_t *s, int id, int64_t start,
 
          bool pending = false;
          for (int64_t k = n->lo; n->hi < 0 || k <= n->hi; k++) {
-            if (start + k >= s->nticks) {
+            const int64_t tk = mc_active(s)
+               ? mc_advance(s, n->clk, mc_next_overlap(s, n->clk, start), k)
+               : start + k;
+            if (tk < 0 || tk >= s->nticks) {
                pending = true;
                break;
             }
 
             bool nv2;
-            const tri_t r = leval_prop(s, n->a, start + k, in, &nv2);
+            const tri_t r = leval_prop(s, n->a, tk, in, &nv2);
             if (r == decisive)
                return decisive;
             else if (r == TRI_PENDING)
@@ -3048,6 +3378,8 @@ static tri_t leval_prop(const sva_t *s, int id, int64_t start,
          for (int64_t k = start; ; k++) {
             if (k >= s->nticks)
                return at_end(s, strong);
+            if (!mc_clocked(s, n->clk, k))
+               continue;
 
             bool nv2;
             const tri_t r2 = leval_prop(s, n->b, k, in, &nv2);
@@ -3068,8 +3400,12 @@ static tri_t leval_prop(const sva_t *s, int id, int64_t start,
    case V_SVA_IFF:
       {
          bool nv2;
-         const tri_t r1 = leval_prop(s, n->a, start, in, &nv2);
-         const tri_t r2 = leval_prop(s, n->b, start, in, &nv2);
+         const int64_t s1 = mc_next_overlap(s, s->nodes[n->a].clk, start);
+         const int64_t s2 = mc_next_overlap(s, s->nodes[n->b].clk, start);
+         const tri_t r1 = s1 < 0 ? at_end(s, false)
+            : leval_prop(s, n->a, s1, in, &nv2);
+         const tri_t r2 = s2 < 0 ? at_end(s, false)
+            : leval_prop(s, n->b, s2, in, &nv2);
          if (n->op == V_SVA_IMPLIES) {
             *nv = r1 == TRI_TRUE;
             const tri_t nr1 = tri_not(r1);
@@ -3118,6 +3454,12 @@ static void sva_compact(sva_t *s)
               (s->nticks - keep) * s->nslots * sizeof(int64_t));
       memmove(s->uhist, s->uhist + drop,
               (s->nticks - keep) * sizeof(uint64_t));
+   }
+   if (mc_active(s)) {
+      memmove(s->clk_hist, s->clk_hist + drop,
+              (s->nticks - keep) * sizeof(uint32_t));
+      memmove(s->time_hist, s->time_hist + drop,
+              (s->nticks - keep) * sizeof(int64_t));
    }
    s->hbase = keep;
 
@@ -3216,6 +3558,10 @@ static void sva_grow_hist(sva_t *s)
       s->shist = xrealloc_array(s->shist, s->hcap * s->nslots,
                                 sizeof(int64_t));
       s->uhist = xrealloc_array(s->uhist, s->hcap, sizeof(uint64_t));
+   }
+   if (mc_active(s)) {
+      s->clk_hist = xrealloc_array(s->clk_hist, s->hcap, sizeof(uint32_t));
+      s->time_hist = xrealloc_array(s->time_hist, s->hcap, sizeof(int64_t));
    }
 }
 
@@ -3324,17 +3670,21 @@ bool sva_slot_wanted(sva_t *s, int slot, uint64_t leaves)
    return (s->needed_slots >> slot) & 1;
 }
 
-unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
+static unsigned sva_tick_impl(sva_t *s, uint64_t leaves, int disable,
+                              bool is_mc, uint32_t clkmask, int64_t time_now)
 {
    // DISABLE is one if the disable condition is true at this tick and two
    // if it was only true at some time since the last tick
 
    assert(s->root >= 0);
 
+   if (is_mc && clkmask == 0 && disable == 0)
+      return 0;
+
    // Fast path when no prior attempts are pending and no local-variable
    // slots are tracked: common single-tick and vacuous cases avoid touching
    // history buffers, last_true, live[], and sva_compact.
-   if (likely(s->nlive == 0 && !s->lmode && s->nslots == 0)) {
+   if (likely(!is_mc && s->nlive == 0 && !s->lmode && s->nslots == 0)) {
       if (disable == 1) {
          s->nticks++;
          s->hbase = s->nticks;
@@ -3393,24 +3743,49 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
       }
    }
 
-   sva_reserve(s);
+   bool coalesced = false;
+   int64_t tick_idx;
+   if (is_mc && s->nticks > s->hbase
+       && s->time_hist[s->nticks - 1 - s->hbase] == time_now
+       && (s->clk_hist[s->nticks - 1 - s->hbase] & clkmask) == 0) {
+      coalesced = true;
+      tick_idx = s->nticks - 1;
+      s->clk_hist[tick_idx - s->hbase] |= clkmask;
+   }
+   else {
+      sva_reserve(s);
+      tick_idx = s->nticks++;
+      if (is_mc) {
+         s->clk_hist[tick_idx - s->hbase] = clkmask;
+         s->time_hist[tick_idx - s->hbase] = time_now;
+      }
+   }
    s->tpool.n = 0;
 
-   s->hist[s->nticks - s->hbase] = leaves;
+   s->hist[tick_idx - s->hbase] = leaves;
    if (s->nslots > 0) {
-      const int64_t idx = s->nticks - s->hbase;
+      const int64_t idx = tick_idx - s->hbase;
       memcpy(s->shist + idx * s->nslots, s->cur_slot,
              s->nslots * sizeof(int64_t));
       s->uhist[idx] = s->cur_unk;
    }
    for (uint64_t m = leaves; m != 0; m &= m - 1)
-      s->last_true[__builtin_ctzll(m)] = s->nticks;
-   s->nticks++;
+      s->last_true[__builtin_ctzll(m)] = tick_idx;
 
    s->passes = s->vpasses = s->fails = 0;
    s->nevents = 0;
 
-   const bool can_start = !s->off && (s->kind != SVA_EXPECT || s->nticks == 1);
+   bool root_clk_hit = !is_mc || ((clkmask >> s->root_clk) & 1u);
+   if (coalesced) {
+      for (unsigned i = 0; i < s->nlive; i++) {
+         if (s->live[i] == tick_idx) {
+            root_clk_hit = false;
+            break;
+         }
+      }
+   }
+   const bool can_start = !s->off && root_clk_hit
+      && (s->kind != SVA_EXPECT || s->nticks == 1);
 
    if (disable == 1) {
       // The attempts in progress are aborted and run no action (16.12)
@@ -3528,6 +3903,20 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
    return fails;
 }
 
+unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
+{
+   return sva_tick_impl(s, leaves, disable, mc_active(s),
+                        mc_active(s) ? ~UINT32_C(0) : 0, s->nticks);
+}
+
+unsigned sva_tick_mc(sva_t *s, uint64_t leaves, int disable,
+                     uint32_t clkmask, int64_t time_now)
+{
+   if (!mc_active(s))
+      return sva_tick_impl(s, leaves, disable, false, 0, time_now);
+   return sva_tick_impl(s, leaves, disable, true, clkmask, time_now);
+}
+
 bool sva_idle(const sva_t *s)
 {
    return s->idle;
@@ -3574,7 +3963,7 @@ bool sva_probe_quiet(sva_t *s, uint64_t *quiet_bits, int max_leaves)
       return false;
 
    if (s->kind == SVA_EXPECT || s->lmode || s->nlocals > 0 || s->nslots > 0
-       || s->nitems > 0 || s->has_callfn || s->wide)
+       || s->nitems > 0 || s->has_callfn || s->wide || mc_active(s))
       return false;
 
    if (max_leaves <= 0)

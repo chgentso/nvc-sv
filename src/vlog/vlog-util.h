@@ -153,4 +153,8 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
                                  void *ctx);
 bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path);
 
+bool vlog_sva_clock_eq(vlog_node_t a, vlog_node_t b);
+int vlog_sva_collect_clocks(vlog_node_t spec, vlog_node_t *clks, int max_clks);
+int vlog_sva_find_clock(vlog_node_t ev, vlog_node_t *clks, int nclks);
+
 #endif  // _VLOG_UTIL_H

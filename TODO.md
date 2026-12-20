@@ -59,8 +59,6 @@ with a small example.
 - Separate rise, fall and turn-off delays (`assign #(1, 2, 3) y = d;`) on a net wider than one bit are a sorry.
 - An array of queues or dynamic arrays with more than one fixed-size unpacked dimension (`int q[2][2][$]`) is a
   sorry.
-- Assertions with more than one clock (`@(posedge c1) a |=> @(posedge c2) b`, IEEE 1800-2017 16.13) are a sorry
-  error and the assertion is not checked.
 - Conditional compilation with an expression (`` `ifdef (A && B) ``, IEEE 1800-2023 22.6) is a sorry.
 - `--sv-engine=core` compile reuse: partition boundaries and state offsets are global, so a one-line edit in one module changes the cache key of about 40% of the units on C906 (583 of 917 keep their key) although 915 keep their shape; stable partitioning and a stable state layout are needed for incremental recompiles. Identical repeated subtrees (C910: 59% distinct by content, 46% by shape) would need a base-pointer argument per unit.
 - `--sv-engine=core` remaining follow-ups:

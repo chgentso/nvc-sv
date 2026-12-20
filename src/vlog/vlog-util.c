@@ -3985,3 +3985,112 @@ bool vlog_dly_solve(const vlog_dly_check_t *checks, unsigned nchecks,
       delay[i] = 0.0;
    return false;
 }
+
+static bool vlog_sva_expr_eq(vlog_node_t a, vlog_node_t b)
+{
+   if (a == b)
+      return true;
+   if (a == NULL || b == NULL || vlog_kind(a) != vlog_kind(b))
+      return false;
+
+   switch (vlog_kind(a)) {
+   case V_REF:
+   case V_MOD_REF:
+      if (vlog_has_ref(a) && vlog_has_ref(b))
+         return vlog_ref(a) == vlog_ref(b);
+      return vlog_has_ident(a) && vlog_has_ident(b)
+         && vlog_ident(a) == vlog_ident(b);
+   case V_HIER_REF:
+      if (vlog_has_ref(a) && vlog_has_ref(b))
+         return vlog_ref(a) == vlog_ref(b);
+      return vlog_ident(a) == vlog_ident(b)
+         && vlog_sva_expr_eq(vlog_has_value(a) ? vlog_value(a) : NULL,
+                             vlog_has_value(b) ? vlog_value(b) : NULL);
+   case V_NUMBER:
+      return number_equal(vlog_number(a), vlog_number(b));
+   case V_BIT_SELECT:
+      if (!vlog_sva_expr_eq(vlog_value(a), vlog_value(b))
+          || vlog_params(a) != vlog_params(b))
+         return false;
+      for (int i = 0; i < vlog_params(a); i++) {
+         if (!vlog_sva_expr_eq(vlog_param(a, i), vlog_param(b, i)))
+            return false;
+      }
+      return true;
+   case V_UNARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && vlog_sva_expr_eq(vlog_value(a), vlog_value(b));
+   case V_BINARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && vlog_sva_expr_eq(vlog_left(a), vlog_left(b))
+         && vlog_sva_expr_eq(vlog_right(a), vlog_right(b));
+   default:
+      return false;
+   }
+}
+
+bool vlog_sva_clock_eq(vlog_node_t a, vlog_node_t b)
+{
+   if (a == b)
+      return true;
+   if (a == NULL || b == NULL
+       || vlog_kind(a) != V_EVENT_CONTROL
+       || vlog_kind(b) != V_EVENT_CONTROL)
+      return false;
+
+   const int np = vlog_params(a);
+   if (np != vlog_params(b))
+      return false;
+
+   for (int i = 0; i < np; i++) {
+      vlog_node_t ea = vlog_param(a, i), eb = vlog_param(b, i);
+      if (vlog_kind(ea) != V_EVENT || vlog_kind(eb) != V_EVENT)
+         return false;
+      if (vlog_subkind(ea) != vlog_subkind(eb))
+         return false;
+      if (vlog_has_left(ea) != vlog_has_left(eb))
+         return false;
+      if (vlog_has_left(ea) && !vlog_sva_expr_eq(vlog_left(ea), vlog_left(eb)))
+         return false;
+      if (!vlog_sva_expr_eq(vlog_value(ea), vlog_value(eb)))
+         return false;
+   }
+
+   return true;
+}
+
+int vlog_sva_find_clock(vlog_node_t ev, vlog_node_t *clks, int nclks)
+{
+   for (int i = 0; i < nclks; i++) {
+      if (vlog_sva_clock_eq(ev, clks[i]))
+         return i;
+   }
+   return -1;
+}
+
+typedef struct {
+   vlog_node_t *clks;
+   int          nclks;
+   int          max_clks;
+} sva_clk_collect_t;
+
+static void vlog_sva_collect_cb(vlog_node_t v, void *ctx)
+{
+   sva_clk_collect_t *c = ctx;
+   if (vlog_kind(v) != V_SVA_OP || vlog_subkind(v) != V_SVA_CLOCKED)
+      return;
+   if (!vlog_has_value(v))
+      return;
+   vlog_node_t ev = vlog_value(v);
+   if (vlog_sva_find_clock(ev, c->clks, c->nclks) < 0 && c->nclks < c->max_clks)
+      c->clks[c->nclks++] = ev;
+}
+
+int vlog_sva_collect_clocks(vlog_node_t spec, vlog_node_t *clks, int max_clks)
+{
+   sva_clk_collect_t c = { .clks = clks, .nclks = 0, .max_clks = max_clks };
+   if (vlog_has_target(spec) && max_clks > 0)
+      c.clks[c.nclks++] = vlog_target(spec);
+   vlog_visit(vlog_value(spec), vlog_sva_collect_cb, &c);
+   return c.nclks;
+}

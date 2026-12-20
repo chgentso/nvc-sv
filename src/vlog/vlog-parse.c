@@ -25433,6 +25433,77 @@ static void assertion_async_disable(vlog_node_t spec, vlog_node_t timing,
    vlog_add_stmt(timing, pca_set(hit, 0, loc));
 }
 
+static vlog_node_t assertion_make_tick(vlog_node_t event, vlog_node_t v,
+                                       unsigned count)
+{
+   // Create or reuse a $tick variable toggled in NBA on EVENT so that
+   // concurrent assertions observe post-NBA disable iff values and
+   // multi-clock assertions can detect which clock(s) ticked cleanly.
+   vlog_node_t tick = NULL;
+   shared_tick_t key = {};
+   if (vlog_params(event) == 1) {
+      vlog_node_t e = vlog_param(event, 0);
+      if (vlog_kind(e) == V_EVENT && !vlog_has_left(e)
+          && vlog_kind(vlog_value(e)) == V_REF
+          && vlog_has_ident(vlog_value(e))) {
+         key.scope = current_module;
+         key.clock = vlog_ident(vlog_value(e));
+         key.kind = vlog_subkind(e);
+
+         for (unsigned i = 0; i < shared_ticks.count; i++) {
+            const shared_tick_t *it = &(shared_ticks.items[i]);
+            if (it->scope == key.scope && it->clock == key.clock
+                && it->kind == key.kind)
+               tick = it->tick;
+         }
+      }
+   }
+
+   if (tick == NULL) {
+      static unsigned tick_seq = 0;
+      const unsigned tid = tick_seq++;
+      tick = vlog_new(V_VAR_DECL);
+      vlog_set_ident(tick, ident_sprintf("$tick%u", tid));
+      vlog_set_type(tick, logic_type());
+      vlog_set_loc(tick, vlog_loc(v));
+
+      vlog_node_t zero = vlog_new(V_NUMBER);
+      vlog_set_number(zero, number_from_int(0));
+      vlog_set_loc(zero, vlog_loc(v));
+      vlog_set_value(tick, zero);
+      vlog_add_decl(current_module, tick);
+
+      vlog_node_t flip = vlog_new(V_UNARY);
+      vlog_set_subkind(flip, V_UNARY_BITNEG);
+      vlog_set_value(flip, defer_ref(tick, vlog_loc(v)));
+      vlog_set_loc(flip, vlog_loc(v));
+
+      vlog_node_t nba = vlog_new(V_NBASSIGN);
+      vlog_set_target(nba, defer_ref(tick, vlog_loc(v)));
+      vlog_set_value(nba, flip);
+      vlog_set_loc(nba, vlog_loc(v));
+
+      vlog_node_t sync_timing = vlog_new(V_TIMING);
+      vlog_set_value(sync_timing, event);
+      vlog_set_loc(sync_timing, vlog_loc(v));
+      vlog_add_stmt(sync_timing, nba);
+
+      vlog_node_t sync = vlog_new(V_ALWAYS);
+      vlog_set_subkind(sync, V_ALWAYS_PLAIN);
+      vlog_set_ident(sync, ident_sprintf("$tick_sync%u", tid));
+      vlog_set_loc(sync, vlog_loc(v));
+      vlog_add_stmt(sync, sync_timing);
+      vlog_add_stmt(current_module, sync);
+
+      if (key.scope != NULL) {
+         key.tick = tick;
+         APUSH(shared_ticks, key);
+      }
+   }
+
+   return tick;
+}
+
 static vlog_node_t p_assertion_process(vlog_node_t v)
 {
    // A concurrent assertion in a module runs as its own process
@@ -25440,7 +25511,9 @@ static vlog_node_t p_assertion_process(vlog_node_t v)
    static unsigned count = 0;
 
    vlog_node_t spec = vlog_value(v);
-   if (!vlog_has_target(spec)) {
+   vlog_node_t clks[16];
+   const int nclks = vlog_sva_collect_clocks(spec, clks, ARRAY_LEN(clks));
+   if (nclks == 0) {
       error_at(vlog_loc(v), "no clocking event specified for concurrent "
                "assertion and no default clocking in this scope");
       return NULL;
@@ -25448,80 +25521,22 @@ static vlog_node_t p_assertion_process(vlog_node_t v)
 
    APUSH(module_asserts, v);
 
-   vlog_node_t event = vlog_target(spec);
+   vlog_node_t event = clks[0];
 
    if (current_module != NULL) {
-      // The condition of disable iff has the values after the non-blocking
-      // assignments of the time step in which the clock ticked.  Assertions
-      // on the same clock share the process that detects the tick.
-      vlog_node_t tick = NULL;
-      shared_tick_t key = {};
-      if (vlog_params(event) == 1) {
-         vlog_node_t e = vlog_param(event, 0);
-         if (vlog_kind(e) == V_EVENT && !vlog_has_left(e)
-             && vlog_kind(vlog_value(e)) == V_REF
-             && vlog_has_ident(vlog_value(e))) {
-            key.scope = current_module;
-            key.clock = vlog_ident(vlog_value(e));
-            key.kind = vlog_subkind(e);
+      vlog_node_t wait_ev = vlog_new(V_EVENT_CONTROL);
+      vlog_set_loc(wait_ev, vlog_loc(v));
 
-            for (unsigned i = 0; i < shared_ticks.count; i++) {
-               const shared_tick_t *it = &(shared_ticks.items[i]);
-               if (it->scope == key.scope && it->clock == key.clock
-                   && it->kind == key.kind)
-                  tick = it->tick;
-            }
-         }
+      for (int k = 0; k < nclks; k++) {
+         vlog_node_t tick = assertion_make_tick(clks[k], v, count);
+         vlog_node_t ev = vlog_new(V_EVENT);
+         vlog_set_subkind(ev, V_EVENT_LEVEL);
+         vlog_set_value(ev, defer_ref(tick, vlog_loc(v)));
+         vlog_set_loc(ev, vlog_loc(v));
+         vlog_add_param(wait_ev, ev);
       }
 
-      if (tick == NULL) {
-         tick = vlog_new(V_VAR_DECL);
-         vlog_set_ident(tick, ident_sprintf("$tick%u", count));
-         vlog_set_type(tick, logic_type());
-         vlog_set_loc(tick, vlog_loc(v));
-
-         vlog_node_t zero = vlog_new(V_NUMBER);
-         vlog_set_number(zero, number_from_int(0));
-         vlog_set_loc(zero, vlog_loc(v));
-         vlog_set_value(tick, zero);
-         vlog_add_decl(current_module, tick);
-
-         vlog_node_t flip = vlog_new(V_UNARY);
-         vlog_set_subkind(flip, V_UNARY_BITNEG);
-         vlog_set_value(flip, defer_ref(tick, vlog_loc(v)));
-         vlog_set_loc(flip, vlog_loc(v));
-
-         vlog_node_t nba = vlog_new(V_NBASSIGN);
-         vlog_set_target(nba, defer_ref(tick, vlog_loc(v)));
-         vlog_set_value(nba, flip);
-         vlog_set_loc(nba, vlog_loc(v));
-
-         vlog_node_t sync_timing = vlog_new(V_TIMING);
-         vlog_set_value(sync_timing, event);
-         vlog_set_loc(sync_timing, vlog_loc(v));
-         vlog_add_stmt(sync_timing, nba);
-
-         vlog_node_t sync = vlog_new(V_ALWAYS);
-         vlog_set_subkind(sync, V_ALWAYS_PLAIN);
-         vlog_set_ident(sync, ident_sprintf("$tick_sync%u", count));
-         vlog_set_loc(sync, vlog_loc(v));
-         vlog_add_stmt(sync, sync_timing);
-         vlog_add_stmt(current_module, sync);
-
-         if (key.scope != NULL) {
-            key.tick = tick;
-            APUSH(shared_ticks, key);
-         }
-      }
-
-      vlog_node_t ev = vlog_new(V_EVENT);
-      vlog_set_subkind(ev, V_EVENT_LEVEL);
-      vlog_set_value(ev, defer_ref(tick, vlog_loc(v)));
-      vlog_set_loc(ev, vlog_loc(v));
-
-      event = vlog_new(V_EVENT_CONTROL);
-      vlog_set_loc(event, vlog_loc(v));
-      vlog_add_param(event, ev);
+      event = wait_ev;
    }
 
    vlog_node_t timing = vlog_new(V_TIMING);
@@ -25557,8 +25572,18 @@ static vlog_node_t p_assertion_process(vlog_node_t v)
          for (unsigned i = 0; i < names.count; i++)
             vlog_add_param(sample, names.items[i]);
 
+         vlog_node_t cap_ev = clks[0];
+         if (nclks > 1) {
+            cap_ev = vlog_new(V_EVENT_CONTROL);
+            vlog_set_loc(cap_ev, vlog_loc(v));
+            for (int k = 0; k < nclks; k++) {
+               for (int j = 0; j < vlog_params(clks[k]); j++)
+                  vlog_add_param(cap_ev, vlog_param(clks[k], j));
+            }
+         }
+
          vlog_node_t capture = vlog_new(V_TIMING);
-         vlog_set_value(capture, vlog_target(spec));
+         vlog_set_value(capture, cap_ev);
          vlog_set_loc(capture, vlog_loc(v));
          vlog_add_stmt(capture, sample);
          vlog_add_stmt(p, capture);
@@ -31222,6 +31247,7 @@ typedef struct {
    A(vlog_node_t)  src;
    A(vlog_node_t)  dst;
    A(vlog_node_t)  where;
+   int            skip_ev;
 } sample_ctx_t;
 
 static void sample_collect_owners(vlog_node_t n, hash_t *owner)
@@ -31315,9 +31341,23 @@ static vlog_node_t sample_iface_member(vlog_node_t v)
    return member;
 }
 
+static void sample_spec_pre_cb(vlog_node_t v, void *ctx)
+{
+   sample_ctx_t *sc = ctx;
+   if (vlog_kind(v) == V_EVENT_CONTROL)
+      sc->skip_ev++;
+}
+
 static vlog_node_t sample_rewrite_cb(vlog_node_t v, void *ctx)
 {
    sample_ctx_t *sc = ctx;
+
+   if (vlog_kind(v) == V_EVENT_CONTROL && sc->skip_ev > 0) {
+      sc->skip_ev--;
+      return v;
+   }
+   else if (sc->skip_ev > 0)
+      return v;
 
    if (vlog_kind(v) == V_HIER_REF && !vlog_has_ref(v)) {
       vlog_node_t d = sample_iface_member(v);
@@ -32077,7 +32117,7 @@ static void sample_assertions(vlog_node_t mod, int first, bool procedural)
       if (vlog_kind(spec) != V_PROP_SPEC)
          continue;
 
-      vlog_set_value(spec, vlog_rewrite(vlog_value(spec), NULL,
+      vlog_set_value(spec, vlog_rewrite(vlog_value(spec), sample_spec_pre_cb,
                                         sample_rewrite_cb, &sc));
 
       const int nconds = vlog_conds(module_asserts.items[i]);
