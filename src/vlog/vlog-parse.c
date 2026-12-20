@@ -3068,7 +3068,7 @@ static vlog_node_t p_data_type(void)
 
          if ((scan(tLOGIC, tBIT, tREG, tINTEGER, tSVINT, tSHORTINT,
                    tLONGINT, tBYTE, tTIME, tSVREAL, tREALTIME, tSHORTREAL,
-                   tSTRINGK, tSTRUCT, tUNION, tENUM, tEVENT, tCHANDLE)
+                   tSTRINGK, tSTRUCT, tUNION, tENUM, tEVENT, tCHANDLE, tTYPE)
               && peek_nth(2) != tTICK)
              || (peek() == tID && is_type_name(peek_reference()))
              || (peek() == tID && is_scoped_type_start())) {

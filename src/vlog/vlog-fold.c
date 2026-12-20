@@ -301,8 +301,9 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
    case V_CAST:
       {
          fold_state_t state = get_fold_state(vlog_value(v), ctx);
-         if (vlog_subkind(v) != V_CAST_TYPE
-             && vlog_subkind(v) != V_CAST_TYPEREF)
+         if (vlog_subkind(v) == V_CAST_TYPEREF)
+            state = MAX(state, get_type_state(vlog_type(v), ctx));
+         else if (vlog_subkind(v) != V_CAST_TYPE)
             state = MAX(state, get_fold_state(vlog_left(v), ctx));
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }

@@ -13704,15 +13704,48 @@ static void vlog_type_signature(text_buf_t *tb, vlog_node_t type)
       }
    case V_DATA_TYPE:
       {
-         tb_printf(tb, "dt%d%s", vlog_subkind(type),
-                   vlog_is_signed(type) ? "s" : "u");
+         int sk = vlog_subkind(type);
+         const int nranges = vlog_ranges(type);
+         if (!vlog_has_type(type)) {
+            // IEEE 1800-2023 6.22.1: predefined integer types match the
+            // equivalent packed vector type [W-1:0] with the same 2/4-state
+            // and signedness.
+            int canon_sk = sk, width = 0;
+            switch (sk) {
+            case DT_IMPLICIT: sk = DT_LOGIC; break;
+            case DT_BYTE:     canon_sk = DT_BIT;   width = 8;  break;
+            case DT_SHORTINT: canon_sk = DT_BIT;   width = 16; break;
+            case DT_INT:      canon_sk = DT_BIT;   width = 32; break;
+            case DT_LONGINT:  canon_sk = DT_BIT;   width = 64; break;
+            case DT_INTEGER:  canon_sk = DT_LOGIC; width = 32; break;
+            case DT_TIME:     canon_sk = DT_LOGIC; width = 64; break;
+            default: break;
+            }
+            if (width > 0) {
+               sk = canon_sk;
+               if (nranges == 0) {
+                  tb_printf(tb, "dt%d%s[%d:%d:0]", sk,
+                            vlog_is_signed(type) ? "s" : "u",
+                            V_DIM_PACKED, width - 1);
+                  return;
+               }
+            }
+         }
+         tb_printf(tb, "dt%d%s", sk, vlog_is_signed(type) ? "s" : "u");
+         if (sk == DT_ASSOC) {
+            tb_append(tb, '[');
+            if (vlog_has_ref(type))
+               vlog_type_signature(tb, vlog_ref(type));
+            else
+               tb_append(tb, '*');
+            tb_append(tb, ']');
+         }
          if (vlog_has_type(type)) {
             tb_append(tb, '(');
             vlog_type_signature(tb, vlog_type(type));
             tb_append(tb, ')');
          }
 
-         const int nranges = vlog_ranges(type);
          for (int i = 0; i < nranges; i++) {
             vlog_node_t r = vlog_range(type, i);
             int64_t left, right;

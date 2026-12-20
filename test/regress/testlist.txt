@@ -4341,3 +4341,8 @@ vlog_cast_unpacked1 verilog
 vlog_2state_t0_island_dep1 shell
 vlog_pp_line1 verilog
 vlog_isunbounded1 verilog
+vlog_type_cmp1 verilog
+vlog_typename_loc1 verilog
+vlog_assoc_dims1 verilog
+vlog_queue_dollar_sign1 verilog
+vlog_rs_single_weight1 verilog
