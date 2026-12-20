@@ -1347,40 +1347,43 @@ static void scan_skip_ws(scan_src_t *src)
    }
 }
 
-static bool scan_token(scan_src_t *src, char *buf, size_t size)
+static bool scan_token(scan_src_t *src, char *buf, size_t size,
+                       size_t max_width)
 {
    scan_skip_ws(src);
 
-   size_t len = 0;
+   size_t len = 0, read = 0;
    int ch;
-   while ((ch = scan_getc(src)) != EOF) {
+   while ((max_width == 0 || read < max_width) && (ch = scan_getc(src)) != EOF) {
       if (isspace_iso88591(ch)) {
          scan_ungetc(src, ch);
          break;
       }
-      else if (len + 1 < size)
+      read++;
+      if (len + 1 < size)
          buf[len++] = ch;
    }
 
    buf[len] = '\0';
-   return len > 0;
+   return read > 0;
 }
 
-static bool scan_digits(scan_src_t *src, char conv, char *buf, size_t size)
+static bool scan_digits(scan_src_t *src, char conv, char *buf, size_t size,
+                        size_t max_width)
 {
    // The longest prefix which is valid for the conversion
 
    scan_skip_ws(src);
 
-   size_t len = 0;
+   size_t len = 0, read = 0;
    int ch;
-   while ((ch = scan_getc(src)) != EOF) {
+   while ((max_width == 0 || read < max_width) && (ch = scan_getc(src)) != EOF) {
       bool valid;
       switch (conv) {
       case 'd':
          valid = isdigit_iso88591(ch) || ch == '_'
-            || (len == 0 && (ch == '-' || ch == '+'))
-            || (len == 0 && strchr("xXzZ?", ch) != NULL);
+            || (read == 0 && (ch == '-' || ch == '+'))
+            || (read == 0 && strchr("xXzZ?", ch) != NULL);
          break;
       case 'b':
          valid = strchr("01xXzZ?_", ch) != NULL;
@@ -1392,9 +1395,10 @@ static bool scan_digits(scan_src_t *src, char conv, char *buf, size_t size)
       case 'e':
       case 'g':
       case 't':
-         valid = isdigit_iso88591(ch) || ch == '.' || ch == '_'
-            || (len > 0 && (ch == 'e' || ch == 'E'))
-            || ((len == 0 || tolower(buf[len - 1]) == 'e')
+         // IEEE 1800-2017 Table 21-7 excludes underscores from real fields
+         valid = isdigit_iso88591(ch) || ch == '.'
+            || (read > 0 && (ch == 'e' || ch == 'E'))
+            || ((read == 0 || (len > 0 && tolower(buf[len - 1]) == 'e'))
                 && (ch == '-' || ch == '+'));
          break;
       default:
@@ -1406,12 +1410,13 @@ static bool scan_digits(scan_src_t *src, char conv, char *buf, size_t size)
          scan_ungetc(src, ch);
          break;
       }
-      else if (len + 1 < size)
+      read++;
+      if (len + 1 < size)
          buf[len++] = ch;
    }
 
    buf[len] = '\0';
-   return len > 0;
+   return read > 0;
 }
 
 static bool scan_assign(vpiHandle arg, char conv, const char *tok)
@@ -1499,8 +1504,24 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
          continue;
       }
 
-      while (isdigit_iso88591(*p))
+      const bool suppress = *p == '*';
+      if (suppress)
          p++;
+
+      size_t max_width = 0;
+      bool width_overflow = false;
+      while (isdigit_iso88591(*p)) {
+         const size_t d = (size_t)(*p - '0');
+         if (!width_overflow) {
+            if (max_width > (SIZE_MAX - d) / 10)
+               width_overflow = true;
+            else
+               max_width = max_width * 10 + d;
+         }
+         p++;
+      }
+      if (width_overflow)
+         max_width = 0;
 
       char tok[1024];
       if (*p == 'c') {
@@ -1511,19 +1532,22 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
          tok[1] = '\0';
       }
       else if (*p == 's') {
-         if (!scan_token(src, tok, sizeof(tok)))
+         if (!scan_token(src, tok, sizeof(tok), max_width))
             break;
       }
       else if (*p == 'd' || *p == 'b' || *p == 'o' || *p == 'h'
                || *p == 'x' || *p == 'f' || *p == 'e' || *p == 'g'
                || *p == 't') {
-         if (!scan_digits(src, *p, tok, sizeof(tok)))
+         if (!scan_digits(src, *p, tok, sizeof(tok), max_width))
             break;
          if (tok[strspn(tok, "_")] == '\0')
             break;   // Only underscores is not a number
       }
       else
          jit_msg(NULL, DIAG_WARN, "unknown scanf format specifier '%c'", *p);
+
+      if (suppress)
+         continue;
 
       vpiHandle arg = vpi_scan(argv);
       if (arg == NULL)
