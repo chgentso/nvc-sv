@@ -1450,10 +1450,11 @@ static void bounds_check_array_case(tree_t t, type_t type, bool matching)
    }
 }
 
-static bool bounds_case_generate_static(tree_t t)
+static bool bounds_case_choices_static(tree_t t)
 {
-   // The choices of a case generate statement need only be globally
-   // static so they may not be known until elaboration
+   // The choices of a case generate statement (or a case statement with
+   // --relaxed) may be globally static and not known until elaboration
+   const bool allow_range_expr = (tree_kind(t) == T_CASE_GENERATE);
    const int nstmts = tree_stmts(t);
    for (int i = 0; i < nstmts; i++) {
       tree_t alt = tree_stmt(t, i);
@@ -1470,9 +1471,12 @@ static bool bounds_case_generate_static(tree_t t)
          }
          else if (tree_ranges(a) > 0) {
             tree_t r = tree_range(a, 0);
-            if (tree_subkind(r) == RANGE_EXPR
-                || !folded_int(tree_left(r), &tmp)
-                || !folded_int(tree_right(r), &tmp))
+            if (tree_subkind(r) == RANGE_EXPR) {
+               if (allow_range_expr)
+                  return false;
+            }
+            else if (!folded_int(tree_left(r), &tmp)
+                     || !folded_int(tree_right(r), &tmp))
                return false;
          }
       }
@@ -1485,7 +1489,8 @@ static void bounds_check_case(tree_t t)
 {
    type_t type = tree_type(tree_value(t));
 
-   if (tree_kind(t) == T_CASE_GENERATE && !bounds_case_generate_static(t))
+   if ((tree_kind(t) == T_CASE_GENERATE || relaxed_rules())
+       && !bounds_case_choices_static(t))
       return;
 
    if (type_is_scalar(type))
@@ -1502,6 +1507,9 @@ void bounds_check_case_stmt(tree_t t)
 
 static void bounds_check_match_case(tree_t t)
 {
+   if (relaxed_rules() && !bounds_case_choices_static(t))
+      return;
+
    type_t type = tree_type(tree_value(t)), elem = type_elem_recur(type);
 
    const bool matching = type_eq(elem, ieee_type(IEEE_STD_ULOGIC));

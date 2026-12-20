@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: skip analysis-time `case` / matching `case` bounds checking when `--relaxed` accepts globally static choices referencing generics, instead of aborting with a fatal constant-folding error (`case19`).
 - SystemVerilog: sparse unpacked arrays (`--sparse-threshold` / `NVC_SPARSE_THRESHOLD`) now support `package` and `$unit` scope variables (including cross-module imports, `pkg::`/`$unit::` qualified access, package/`$unit` subroutines, rewritten `$unit` namespaces with hierarchical references, multi-dimensional arrays, and constant `'{default: c}` initialisers), and `vlog_add_local_var()` reports a clean `sorry` diagnostic instead of crashing when a non-sparse unpacked array exceeds the 32-bit byte limit (`vlog_sparse_m6_pkg`).
 - Scan: `--scan --symbols` now preserves VHDL extended identifiers (leading `\`) in call references and SystemVerilog escaped identifiers (including numeric names such as `\0 ` and embedded dots) during symbol extraction.
 - SystemVerilog: resolve `svcore` `always @` time-zero sensitivity guards through direct `CORE_OP_NET_RD` copy chains to `CORE_NET_INPUT | CORE_NET_WRITABLE` statement-level cut-point inputs in `port_copy_source()`, so delayed events (including unchanged `z`->`z` driver updates) fire the guard (`core_cutpoint_astar`).

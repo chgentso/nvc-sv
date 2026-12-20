@@ -1844,6 +1844,7 @@ svstrhier1      verilog
 svvarblock1     verilog
 svfdnum1        verilog
 case18          normal,relaxed
+case19          normal,relaxed
 svvifnba1       verilog
 svstructparam1  verilog
 svhierparam1    verilog
