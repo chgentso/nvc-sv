@@ -30635,8 +30635,16 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
          vlog_add_range(v, p_unpacked_dimension());
    }
 
-   if (optional(tEQ))
-      vlog_set_value(v, p_constant_expression());
+   if (optional(tEQ)) {
+      if (peek() == tTICK && peek_nth(2) == tLBRACE && *dt != NULL
+          && vlog_get_type(*dt) != NULL) {
+         pattern_array_elems = decl_unpacked_depth(v);
+         vlog_set_value(v, p_assignment_pattern_expression(vlog_get_type(*dt)));
+         pattern_array_elems = 0;
+      }
+      else
+         vlog_set_value(v, p_constant_expression());
+   }
 
    bind_port_net_type(mod, v, *net_kind);
 

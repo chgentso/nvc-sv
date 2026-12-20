@@ -4321,3 +4321,4 @@ vlog_assoc_wildcard1 verilog
 vlog_tcheck_dly_copy1 verilog
 vlog_default_disable1 verilog
 vlog_pattern_dtype1 verilog
+vlog_port_array_init1 verilog
