@@ -22497,6 +22497,30 @@ static void vlog_lower_property(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    mir_set_cursor(g->mu, tick_bb, MIR_APPEND);
 
+   {
+      // Evaluate kernel concurrent assertions in the Observed region so a
+      // reset/disable settling in a later delta of the same time step
+      // suppresses the attempt and all assertions share the same Reactive
+      // wake iteration in declaration order (IEEE 1800-2017 16.5.1 / 16.12).
+      mir_value_t oy = mir_build_fcall(
+         g->mu, ident_new("__sv_sva_observed_yield"), t_offset,
+         MIR_NULL_STAMP, NULL, 0);
+      mir_block_t obs_wait_bb = mir_add_block(g->mu);
+      mir_block_t obs_resume_bb = mir_add_block(g->mu);
+      mir_block_t obs_cont_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, oy, zero_flag),
+                     obs_cont_bb, obs_wait_bb);
+      mir_set_cursor(g->mu, obs_wait_bb, MIR_APPEND);
+      mir_build_wait(g->mu, obs_resume_bb);
+      mir_set_cursor(g->mu, obs_resume_bb, MIR_APPEND);
+      mir_value_t oback = mir_build_fcall(
+         g->mu, ident_new("__sv_sva_observed_yield"), t_offset,
+         MIR_NULL_STAMP, NULL, 0);
+      mir_build_consume(g->mu, oback);
+      mir_build_jump(g->mu, obs_cont_bb);
+      mir_set_cursor(g->mu, obs_cont_bb, MIR_APPEND);
+   }
+
    sva_build_t b = { .g = g };
    mir_value_t samp_fails, samp_passes;
    vlog_lower_sva_sample(g, v, &b, &samp_fails, &samp_passes, NULL, true);

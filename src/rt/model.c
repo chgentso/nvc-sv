@@ -391,6 +391,7 @@ typedef struct _rt_model {
    deferq_t           driverq;
    deferq_t           next_driverq;
    deferq_t           postponedq;
+   deferq_t           observedq;
    deferq_t           reactiveq;
    uint64_t           wait_seq;
    uint32_t           event_seq;
@@ -1495,6 +1496,7 @@ void model_free(rt_model_t *m)
    free(m->spawnq.tasks);
    free(m->next_procq.tasks);
    free(m->postponedq.tasks);
+   free(m->observedq.tasks);
    free(m->reactiveq.tasks);
    free(m->latepostq.tasks);
    free(m->triggerq.tasks);
@@ -5769,13 +5771,18 @@ static bool run_trigger(rt_model_t *m, rt_trigger_t *t)
 static void procq_do(rt_model_t *m, rt_wakeable_t *obj, defer_fn_t fn,
                      void *arg)
 {
-   if (unlikely(obj->postponed || obj->reschedule || obj->reactive)) {
+   if (unlikely(obj->postponed || obj->reschedule || obj->observed
+                || obj->reactive)) {
       if (obj->postponed && obj->latepost)
          deferq_do(&m->latepostq, fn, arg);
       else if (obj->postponed)
          deferq_do(&m->postponedq, fn, arg);
       else if (obj->reschedule)
          deferq_do(&m->reschedq, fn, arg);
+      else if (obj->observed) {
+         deferq_do(&m->observedq, fn, arg);
+         container_of(obj, rt_proc_t, wakeable)->wake_iter = m->iteration;
+      }
       else {
          deferq_do(&m->reactiveq, fn, arg);
          container_of(obj, rt_proc_t, wakeable)->wake_iter = m->iteration;
@@ -7490,6 +7497,14 @@ static void model_cycle_body(rt_model_t *m)
          model_finish_settle(m);
 
       rorder_window_end();
+   }
+
+   if (!m->force_stop && !m->quiet.next_is_delta
+       && unlikely(m->observedq.count > 0)) {
+      TRACE("begin observed region");
+      reactive_sort(&m->observedq);
+      deferq_swap(&m->procq, &m->observedq);
+      m->quiet.next_is_delta = true;
    }
 
    if (!m->force_stop && !m->quiet.next_is_delta
@@ -14147,6 +14162,27 @@ int64_t x_sv_sva_yield(void)
       proc->wait_seq = proc->create_seq;
 
    return x_sv_reactive_yield();
+}
+
+int64_t x_sv_sva_observed_yield(void)
+{
+   // Defer concurrent assertion evaluation to the Observed region (after all
+   // active/NBA deltas settle and before Reactive/Postponed), in assertion
+   // creation order.
+
+   rt_proc_t *proc = get_active_proc();
+   if (proc == NULL || proc->wakeable.reactive)
+      return 0;
+
+   if (proc->wakeable.observed) {
+      proc->wakeable.observed = false;
+      return 0;
+   }
+
+   proc->wait_seq = proc->create_seq;
+   proc->wakeable.observed = true;
+   procq_do(get_model(), &proc->wakeable, async_run_process, proc);
+   return 1;
 }
 
 static void rt_checker_verify_ccone_kernel(rt_model_t *m, const sva_t *sva,

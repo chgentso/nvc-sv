@@ -5233,6 +5233,12 @@ static void sv_sva_yield(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = x_sv_sva_yield();
 }
 
+static void sv_sva_observed_yield(jit_func_t *func, jit_anchor_t *caller,
+                                  jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].integer = x_sv_sva_observed_yield();
+}
+
 static void sv_reactive_yield(jit_func_t *func, jit_anchor_t *caller,
                               jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7726,6 +7732,7 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_program_begin", sv_program_begin },
    { "__sv_reactive_yield", sv_reactive_yield },
    { "__sv_sva_yield", sv_sva_yield },
+   { "__sv_sva_observed_yield", sv_sva_observed_yield },
    { "__sv_program_end", sv_program_end },
    { "__sv_poll_watch", sv_poll_watch },
    { "__sv_poll_watch_sig", sv_poll_watch_sig },

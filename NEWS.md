@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: evaluate kernel concurrent assertions in the Observed region (after active/NBA deltas settle and before Reactive/Postponed, in declaration order) so a `disable iff` reset settling in a later delta of the same time step suppresses the attempt (matching engine-owned C-cones and fixing `HummingbirdV2-E203` under `core` and `--rtl-islands=off`; `sva_disable_obs1`).
 - SystemVerilog: keep the last resolved `(net, bit)` pair in `svcore`'s `opt_resolve_signal_bit()` and `resolve_signal_bit()` when walking `EXTRACT`/`ZEXT`/`CONCAT`/`PART_INSERT` stops before reaching `CORE_OP_NET_RD`, fixing out-of-range async reset/clock bit indices such as `aon_io_moff_corerst[3]` on `HummingbirdV2-E203` (`svcore_rst_bit1`).
 - SystemVerilog: handle `CORE_OP_MEM_RD` in `svcore`'s `prehash_vert_d2()` by hashing the memory's dimensions and address vertex instead of indexing `r->verts` with the memory's net ID (`v->a`), fixing a segmentation fault when elaborating designs such as `HummingbirdV2-E203` (`svcore_prehash_mem1`).
 - VPI: unwrap packed element typedefs in `build_select()` for net arrays as well as variable arrays so elements of packed arrays of structs, unions, and enums on `input` net ports keep `vpiStructVar`, `vpiUnionVar`, and `vpiEnumVar` (while plain packed vector typedefs stay `vpiNet`; `vpi_packed_net1`).

@@ -53,6 +53,7 @@ typedef struct {
    unsigned        postponed : 1;
    unsigned        latepost : 1;
    unsigned        reschedule : 1;
+   unsigned        observed : 1;
    unsigned        reactive : 1;
    unsigned        delayed : 1;
    unsigned        zombie : 1;
