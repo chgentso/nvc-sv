@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: data-type keys (`int:`, `shortint:`, etc.) in unpacked structure assignment patterns now recurse into nested structures per IEEE 1800-2017 10.9.2.
 - SystemVerilog: `default disable iff` and `default clocking` are now scoped to modules, programs, and generate blocks (no leakage out of generate blocks), forward `default disable iff` declarations apply to earlier assertions in the same scope, and `$inferred_disable` is now supported (IEEE 1800-2017 16.15.6).
 - SystemVerilog: delayed timing-check copies now reuse/clone only the signal reference across multiple checks instead of cloning the underlying `V_NET_DECL` (which caused `missing variable for V_NET_DECL` on the second timing check).
 - SystemVerilog: wildcard associative arrays (`[*]`) now pack string-literal keys big-endian into the offset key instead of failing JIT codegen with an unhandled uarray cast.

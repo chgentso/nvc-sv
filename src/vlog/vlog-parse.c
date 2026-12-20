@@ -7269,7 +7269,7 @@ static bool bit_key_matches(vlog_node_t key, vlog_node_t type)
       && (vlog_subkind(a) == DT_LOGIC || vlog_subkind(a) == DT_BIT);
 }
 
-static void resolve_type_keys(vlog_node_t *items, int count, vlog_node_t dt,
+static bool resolve_type_keys(vlog_node_t *items, int count, vlog_node_t dt,
                               vlog_node_t expr)
 {
    // A type key gives a value to each member of a structure with that type
@@ -7277,13 +7277,25 @@ static void resolve_type_keys(vlog_node_t *items, int count, vlog_node_t dt,
    // no index key. The last of the keys that match is used.
 
    vlog_node_t bt = dt != NULL ? vlog_get_type(dt) : NULL;
+   bool matched = false;
 
    if (bt != NULL && (vlog_kind(bt) == V_STRUCT_DECL
                       || vlog_kind(bt) == V_UNION_DECL)) {
+      vlog_node_t def_item = NULL;
       for (int i = 0; i < count; i++) {
+         if (vlog_subkind(items[i]) == 1)
+            def_item = items[i];
          if (vlog_subkind(items[i]) != 3)
             vlog_add_param(expr, items[i]);
       }
+
+      SCOPED_A(vlog_node_t) sub_keys = AINIT;
+      for (int i = 0; i < count; i++) {
+         if (vlog_subkind(items[i]) == 3)
+            APUSH(sub_keys, items[i]);
+      }
+      if (def_item != NULL)
+         APUSH(sub_keys, def_item);
 
       const int ndecls = vlog_decls(bt);
       for (int i = 0; i < ndecls; i++) {
@@ -7300,6 +7312,7 @@ static void resolve_type_keys(vlog_node_t *items, int count, vlog_node_t dt,
          if (named || vlog_ranges(m) > 0)
             continue;
 
+         bool direct = false;
          for (int j = count - 1; j >= 0; j--) {
             vlog_node_t it = items[j];
             if (vlog_subkind(it) != 3
@@ -7316,7 +7329,48 @@ static void resolve_type_keys(vlog_node_t *items, int count, vlog_node_t dt,
             vlog_set_right(item, vlog_right(it));
             vlog_set_loc(item, vlog_loc(it));
             vlog_add_param(expr, item);
+            direct = true;
+            matched = true;
             break;
+         }
+
+         if (direct || sub_keys.count == 0)
+            continue;
+
+         vlog_node_t mt = vlog_get_type(vlog_type(m));
+         if (mt != NULL && (vlog_kind(mt) == V_STRUCT_DECL
+                            || vlog_kind(mt) == V_UNION_DECL)) {
+            SCOPED_A(vlog_node_t) child_items = AINIT;
+            for (unsigned k = 0; k < sub_keys.count; k++) {
+               if (vlog_subkind(sub_keys.items[k]) == 1) {
+                  vlog_node_t dc = vlog_new(V_PATTERN_ITEM);
+                  vlog_set_subkind(dc, 1);
+                  vlog_set_right(dc, vlog_right(sub_keys.items[k]));
+                  vlog_set_loc(dc, vlog_loc(sub_keys.items[k]));
+                  APUSH(child_items, dc);
+               }
+               else
+                  APUSH(child_items, sub_keys.items[k]);
+            }
+
+            const loc_t *sloc = vlog_loc(sub_keys.items[0]);
+            vlog_node_t sub_expr = vlog_new(V_PATTERN_EXPR);
+            vlog_set_type(sub_expr, vlog_type(m));
+            vlog_set_loc(sub_expr, sloc);
+            if (resolve_type_keys(child_items.items, child_items.count,
+                                  mt, sub_expr)) {
+               vlog_node_t ref = vlog_new(V_REF);
+               vlog_set_ident(ref, vlog_ident(m));
+               vlog_set_ref(ref, m);
+               vlog_set_loc(ref, sloc);
+
+               vlog_node_t item = vlog_new(V_PATTERN_ITEM);
+               vlog_set_left(item, ref);
+               vlog_set_right(item, sub_expr);
+               vlog_set_loc(item, sloc);
+               vlog_add_param(expr, item);
+               matched = true;
+            }
          }
       }
    }
@@ -7331,8 +7385,10 @@ static void resolve_type_keys(vlog_node_t *items, int count, vlog_node_t dt,
          vlog_node_t it = items[i];
          if (vlog_subkind(it) == 3) {
             if (etype != NULL && (type_key_matches(vlog_left(it), etype)
-                                  || bit_key_matches(vlog_left(it), etype)))
+                                  || bit_key_matches(vlog_left(it), etype))) {
                def = it;
+               matched = true;
+            }
          }
          else {
             vlog_add_param(expr, it);
@@ -7360,6 +7416,8 @@ static void resolve_type_keys(vlog_node_t *items, int count, vlog_node_t dt,
          }
       }
    }
+
+   return matched;
 }
 
 static vlog_node_t p_pattern_elem_expr(int array_depth, vlog_node_t dt)
