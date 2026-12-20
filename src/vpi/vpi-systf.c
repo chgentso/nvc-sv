@@ -18,7 +18,9 @@
 
 #include "util.h"
 #include "array.h"
+#include "cov/cov-api.h"
 #include "diag.h"
+#include "fbuf.h"
 #include "jit/jit.h"
 #include "jit/jit-exits.h"
 #include "rt/assert.h"
@@ -2822,16 +2824,85 @@ static PLI_INT32 get_coverage_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static char *coverage_db_name = NULL;
+
+static PLI_INT32 coverage_nocov_tf(PLI_BYTE8 *userdata)
+{
+   // IEEE 1800-2017 20.14 / 40.3.2: return SV_COV_NOCOV (0) when no
+   // SystemVerilog coverage API database is available for the requested item
+   put_int_result(0);
+   return 0;
+}
+
 static PLI_INT32 set_coverage_db_name_tf(PLI_BYTE8 *userdata)
 {
-   // No coverage database is written so the name has no effect
+   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
+   assert(call != NULL);
+
+   vpiHandle argv = vpi_iterate(vpiArgument, call);
+   if (argv != NULL) {
+      vpiHandle arg = vpi_scan(argv);
+      if (arg != NULL) {
+         s_vpi_value val = { .format = vpiStringVal };
+         vpi_get_value(arg, &val);
+         if (val.value.str != NULL) {
+            free(coverage_db_name);
+            coverage_db_name = xstrdup(val.value.str);
+         }
+         vpi_release_handle(arg);
+      }
+      vpi_release_handle(argv);
+   }
+
+   vpi_release_handle(call);
    return 0;
 }
 
 static PLI_INT32 load_coverage_db_tf(PLI_BYTE8 *userdata)
 {
-   jit_msg(NULL, DIAG_FATAL, "sorry, $load_coverage_db is not supported as "
-           "there is no coverage database");
+   const char *name = coverage_db_name;
+   char *arg_name LOCAL = NULL;
+
+   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
+   assert(call != NULL);
+
+   vpiHandle argv = vpi_iterate(vpiArgument, call);
+   if (argv != NULL) {
+      vpiHandle arg = vpi_scan(argv);
+      if (arg != NULL) {
+         s_vpi_value val = { .format = vpiStringVal };
+         vpi_get_value(arg, &val);
+         if (val.value.str != NULL && val.value.str[0] != '\0') {
+            arg_name = xstrdup(val.value.str);
+            name = arg_name;
+         }
+         vpi_release_handle(arg);
+      }
+      vpi_release_handle(argv);
+   }
+   vpi_release_handle(call);
+
+   rt_model_t *m = get_model_or_null();
+   cover_data_t *dst = m != NULL ? get_coverage(m) : NULL;
+   if (name == NULL || dst == NULL) {
+      jit_msg(NULL, DIAG_WARN, "$load_coverage_db: coverage collection is not "
+              "active; ignoring '%s'", name ? name : "");
+      return 0;
+   }
+
+   fbuf_t *f = fbuf_open(name, FBUF_IN, FBUF_CS_NONE);
+   if (f == NULL) {
+      jit_msg(NULL, DIAG_WARN, "$load_coverage_db: cannot open coverage "
+              "database '%s'", name);
+      return 0;
+   }
+
+   cover_data_t *src = cover_read(f, 0);
+   if (src != NULL) {
+      cover_merge(dst, src, MERGE_UNION);
+      cover_data_free(src);
+   }
+   fbuf_close(f, NULL);
    return 0;
 }
 
@@ -4433,6 +4504,36 @@ static s_vpi_systf_data builtins[] = {
       .type        = vpiSysTask,
       .tfname      = "$__cov_set",
       .calltf      = cov_set_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$coverage_control",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = coverage_nocov_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$coverage_get_max",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = coverage_nocov_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$coverage_get",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = coverage_nocov_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$coverage_merge",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = coverage_nocov_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$coverage_save",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = coverage_nocov_tf
    },
    {
       .type        = vpiSysFunc,

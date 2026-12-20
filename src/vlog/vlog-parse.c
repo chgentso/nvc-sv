@@ -5131,23 +5131,48 @@ static bool is_timescale_query(vlog_node_t call)
    }
 }
 
-static vlog_node_t p_timescale_query_argument(void)
+static int coverage_scope_arg(vlog_node_t call)
+{
+   // Position of the modules_or_instance argument of IEEE 1800-2017 20.14 /
+   // 40.3.2 coverage system functions
+
+   if (vlog_kind(call) != V_SYS_FCALL)
+      return -1;
+
+   ident_t id = vlog_ident(call);
+   if (id == ident_new("$coverage_control"))
+      return 3;
+   else if (id == ident_new("$coverage_get_max")
+            || id == ident_new("$coverage_get"))
+      return 2;
+   else
+      return -1;
+}
+
+static vlog_node_t p_timescale_query_argument(bool allow_bare_root)
 {
    // The argument of $printtimescale, $timeunit and $timeprecision is the
    // hierarchical name of a module instance (20.4.1, 20.4.2) which may be
-   // declared later, so it is kept as a string and resolved at run time
+   // declared later, so it is kept as a string and resolved at run time.
+   // Coverage API functions (20.14 / 40.3.2) also accept bare $root.
 
    BEGIN("hierarchical identifier");
 
    LOCAL_TEXT_BUF tb = tb_new();
 
-   if (peek() == tSYSTASK && peek_nth(2) == tDOT) {
+   if (peek() == tSYSTASK && (peek_nth(2) == tDOT || allow_bare_root)) {
       ident_t root = p_system_tf_identifier();
       if (root != ident_new("$root"))
          parse_error(&state.last_loc, "unexpected system name %pi before '.'",
                      root);
 
-      consume(tDOT);
+      if (!optional(tDOT)) {
+         vlog_node_t v = vlog_new(V_STRING);
+         vlog_set_number(v, number_from_string("$root", 5));
+         vlog_set_loc(v, CURRENT_LOC);
+         return v;
+      }
+
       tb_cat(tb, "$root.");
    }
 
@@ -5288,7 +5313,11 @@ static void p_list_of_arguments(vlog_node_t call)
          vlog_add_param(call, str);
       }
       else if (vlog_params(call) == 0 && is_timescale_query(call))
-         vlog_add_param(call, p_timescale_query_argument());
+         vlog_add_param(call, p_timescale_query_argument(false));
+      else if (coverage_scope_arg(call) >= 0
+               && vlog_params(call) == coverage_scope_arg(call)
+               && peek() != tSTRING)
+         vlog_add_param(call, p_timescale_query_argument(true));
       else if (peek() == tID && (peek_nth(2) == tCOMMA || peek_nth(2) == tRPAREN)
                && vlog_params(call) > 0 && at_scope_argument(call)) {
          // The name of a module which may be declared later
