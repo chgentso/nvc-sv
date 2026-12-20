@@ -6434,8 +6434,12 @@ static void svsim_flush_publish(rt_svsim_mgr_t *mgr)
             const svsim_net_t *n2 = &(mgr->nets[g2]);
             if (n2->sig != NULL)
                __builtin_prefetch(n2->sig);
+#ifdef NDEBUG
+            __builtin_prefetch(mgr->arena + mgr->hot[g2].a_off);
+#else
             if (n2->nelems == 1)
                __builtin_prefetch(net_a(mgr, g2));
+#endif
          }
          const uint32_t g = items[i];
          mgr->hot[g].flags &= ~SVSIM_NET_QUEUED;
