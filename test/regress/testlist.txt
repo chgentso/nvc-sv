@@ -4333,3 +4333,4 @@ vlog_sdf_ic_out1 shell
 vlog_str_hier1 verilog
 vlog_mos_strength1 verilog
 vlog_force_port_var1 verilog
+vlog_stream_cast_nba1 verilog

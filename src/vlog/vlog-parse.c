@@ -22569,6 +22569,13 @@ static bool spec_eval(vlog_node_t v, const spec_env_t *env, int nenv,
          case V_DATA_TYPE:
             t = arg;
             break;
+         case V_CAST:
+            if (vlog_has_type(arg)) {
+               t = vlog_type(arg);
+               if (vlog_kind(t) == V_REF && vlog_has_ref(t))
+                  t = vlog_ref(t);
+            }
+            break;
          case V_REF:
             if (vlog_has_ref(arg)) {
                vlog_node_t d = vlog_ref(arg);
