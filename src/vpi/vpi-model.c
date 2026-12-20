@@ -2632,16 +2632,22 @@ static c_abstractDecl *build_select(c_abstractDecl *base, int64_t index)
 
    if (vpi_packed_dim(base, e->dim) == NULL && esize == 1)
       e->object.type = base->is_net ? vpiNetBit : vpiRegBit;
-   else if (base->is_net)
-      e->object.type = vpiNet;
    else if (vpi_packed_dim(base, e->dim) == NULL && base->dtype != NULL
             && vlog_kind(base->dtype) == V_DATA_TYPE && vlog_has_type(base->dtype))
       e->dtype = vlog_get_type(vlog_type(base->dtype));   // Packed structure
+   else if (base->is_net)
+      e->object.type = vpiNet;
    else
       e->object.type = vpi_data_type(base->dtype) ?: vpiReg;
 
-   if (e->dtype != base->dtype)
-      e->object.type = vpi_data_type(e->dtype) ?: vpiReg;
+   if (e->dtype != base->dtype) {
+      if (base->is_net && vlog_kind(e->dtype) != V_STRUCT_DECL
+          && vlog_kind(e->dtype) != V_UNION_DECL
+          && vlog_kind(e->dtype) != V_ENUM_DECL)
+         e->object.type = vpiNet;
+      else
+         e->object.type = vpi_data_type(e->dtype) ?: vpiReg;
+   }
 
    return e;
 }

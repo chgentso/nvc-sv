@@ -4365,3 +4365,4 @@ vlog_queue_nested_concat1 verilog
 vlog_disable_block_fork1 verilog
 vlog_mos_z1     verilog
 svcore_prehash_mem1 shell
+vpi_packed_net1 verilog,vpi
