@@ -4253,6 +4253,7 @@ svcore_portinit1 shell
 core_cutpoint1  shell
 core_cutpoint2  shell
 core_udp_stepback shell
+core_cutpoint_astar shell
 svsim_portinit1 shell
 vlog_assocgrow1 verilog
 vlog_assocgrow2 verilog

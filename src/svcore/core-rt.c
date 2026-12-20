@@ -578,24 +578,58 @@ static inline bool desc_xmask_test(const uint64_t *u64_pool,
 static int32_t port_copy_source(const core_region_t *r, const core_sched_t *s,
                                 int32_t nid)
 {
-   // A net connected to the output port of a cutout is the input of the
-   // region which the port drives: the guard of an always @ reading the
-   // net watches the events of that input, as the kernel has
+   // A net connected to the output port of a cutout (or driven purely by a
+   // chain of direct copies of a writable cut-point input) is the input of the
+   // region which the port drives: the guard of an always @ reading the net
+   // watches the events of that input, as the kernel has
    const core_net_t *net = &(r->nets.items[nid]);
-   if (!(net->flags & CORE_NET_PORT_COPY) || net->driver_v < 0)
+   if (net->driver_v < 0)
       return nid;
 
-   const core_vert_t *v = &(r->verts.items[net->driver_v]);
-   if (v->op != CORE_OP_NET_RD || v->a < 0 || v->a >= (int32_t)r->nets.count)
-      return nid;
+   if (net->flags & CORE_NET_PORT_COPY) {
+      const core_vert_t *v = &(r->verts.items[net->driver_v]);
+      if (v->op == CORE_OP_NET_RD && v->a >= 0 && v->a < (int32_t)r->nets.count) {
+         const core_net_t *src = &(r->nets.items[v->a]);
+         if ((src->flags & CORE_NET_INPUT) && src->width == net->width
+             && src->is_two_state == net->is_two_state
+             && s->net_slot[v->a] != CORE_NO_SLOT)
+            return v->a;
+      }
+   }
 
-   const core_net_t *src = &(r->nets.items[v->a]);
-   if (!(src->flags & CORE_NET_INPUT) || src->width != net->width
-       || src->is_two_state != net->is_two_state
-       || s->net_slot[v->a] == CORE_NO_SLOT)
-      return nid;
+   // Statement-level cut points (e.g. assign #d o = i) leave the cell inside
+   // the region and expose the target as a CORE_NET_INPUT | CORE_NET_WRITABLE
+   // input without setting CORE_NET_PORT_COPY on the connected parent net.
+   if (!(net->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT))
+       && net->init_v < 0) {
+      int32_t cur = nid;
+      for (int hop = 0; hop < 8 && cur >= 0; hop++) {
+         const core_net_t *cn = &(r->nets.items[cur]);
+         if (cn->driver_v < 0
+             || r->verts.items[cn->driver_v].op != CORE_OP_NET_RD)
+            break;
+         int32_t nxt = r->verts.items[cn->driver_v].a;
+         while (nxt >= 0 && nxt < (int32_t)r->nets.count
+                && r->nets.items[nxt].alias_to >= 0)
+            nxt = r->nets.items[nxt].alias_to;
+         if (nxt < 0 || nxt >= (int32_t)r->nets.count)
+            break;
+         const core_net_t *sn = &(r->nets.items[nxt]);
+         if (sn->width != net->width || sn->is_two_state != net->is_two_state)
+            break;
+         if ((sn->flags & CORE_NET_INPUT) && (sn->flags & CORE_NET_WRITABLE)) {
+            if (s->net_slot[nxt] != CORE_NO_SLOT)
+               return nxt;
+            break;
+         }
+         if ((sn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT))
+             || sn->init_v >= 0)
+            break;
+         cur = nxt;
+      }
+   }
 
-   return v->a;
+   return nid;
 }
 
 void *svcore_build_desc(const core_region_t *r, size_t *out_size)
