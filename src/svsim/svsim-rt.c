@@ -6332,10 +6332,38 @@ static void svsim_commit_touched(rt_svsim_mgr_t *mgr)
 static void svsim_flush_publish(rt_svsim_mgr_t *mgr)
 {
    // Published nets are deposited once per slot with their final value
-   for (unsigned i = 0; i < mgr->pubq.count; i++) {
-      const uint32_t g = mgr->pubq.items[i];
-      mgr->hot[g].flags &= ~SVSIM_NET_QUEUED;
-      svsim_publish_now(mgr, g);
+   const unsigned n = mgr->pubq.count;
+   if (n == 0)
+      return;
+   const uint32_t *items = mgr->pubq.items;
+   const bool direct = (mgr->ops->publish == svsim_kernel_publish)
+      && !svsim_tracing();
+   if (likely(direct)) {
+      rt_model_t *m = mgr->ops_arg;
+      for (unsigned i = 0; i < n; i++) {
+         if (i + 4 < n) {
+            const uint32_t g4 = items[i + 4];
+            __builtin_prefetch(&(mgr->hot[g4]));
+            __builtin_prefetch(&(mgr->nets[g4]));
+         }
+         if (i + 2 < n) {
+            const uint32_t g2 = items[i + 2];
+            const svsim_net_t *n2 = &(mgr->nets[g2]);
+            if (n2->sig != NULL)
+               __builtin_prefetch(n2->sig);
+            __builtin_prefetch(net_a(mgr, g2));
+         }
+         const uint32_t g = items[i];
+         mgr->hot[g].flags &= ~SVSIM_NET_QUEUED;
+         svsim_kernel_publish(m, mgr, g);
+      }
+   }
+   else {
+      for (unsigned i = 0; i < n; i++) {
+         const uint32_t g = items[i];
+         mgr->hot[g].flags &= ~SVSIM_NET_QUEUED;
+         svsim_publish_now(mgr, g);
+      }
    }
    mgr->pubq.count = 0;
 }
@@ -10146,8 +10174,32 @@ static void svsim_kernel_publish_range(rt_model_t *m, rt_svsim_mgr_t *mgr,
    rt_signal_t *sig = n->sig;
 
    const bool two_state = !!(h->flags & SVSIM_NET_TWO_STATE);
+   const uint32_t sflags = sig->shared.flags;
 
-   if (sig->shared.flags & SIG_F_PACKED) {
+   if (likely(h->width == 1 && n->nelems == 1
+              && !(sflags & (SIG_F_PACKED | SIG_F_STD_LOGIC))
+              && e_lo == 0 && e_hi == 1)) {
+      const uint8_t v = (uint8_t)((net_a(mgr, g)[0] & 1u)
+         | (two_state ? 0u : ((net_b(mgr, g)[0] & 1u) << 1)));
+      const uint32_t first = n->sig_off;
+      if (sig->shared.data[first] == v)
+         return;
+      if (likely(n->watch == NULL))
+         deposit_signal(m, sig, &v, first, 1);
+      else {
+         const bool nested = mgr->in_publish;
+         mgr->in_publish = true;
+         deposit_signal(m, sig, &v, first, 1);
+         mgr->in_publish = nested;
+         while (!nested && unlikely(mgr->publish_in.count > 0)) {
+            const uint32_t ig = mgr->publish_in.items[--mgr->publish_in.count];
+            svsim_ingest_signal(mgr, ig, model_blocking_update(m));
+         }
+      }
+      return;
+   }
+
+   if (sflags & SIG_F_PACKED) {
       const uint32_t flags = two_state ? PACK_SRC_VEC2 : 0;
       if (n->nelems > 1) {
          const svsim_mem_t *mm = net_mem(mgr, g);

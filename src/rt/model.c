@@ -9151,6 +9151,56 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
    assert(get_active_proc() == NULL || !get_active_proc()->wakeable.postponed
           || get_active_proc()->wakeable.sampler);
 
+   if (likely(count == 1 && s->nexus.size == 1)) {
+      rt_nexus_t *n = (offset == 0 && s->nexus.width == 1)
+         ? &(s->nexus) : split_nexus(m, s, offset, 1);
+      rt_nexus_t *hub = unlikely(m->alias_hubs != NULL
+                                 && (n->flags & NET_F_INOUT))
+         ? alias_hub_for_nexus(m, n) : NULL;
+      rt_nexus_t *target = hub ?: n;
+
+      if (likely(!(target->flags & NET_F_FORCED))) {
+         const uint8_t nv = *(const uint8_t *)values;
+         uint8_t *eff = (uint8_t *)nexus_effective(target);
+         const uint8_t ov = *eff;
+         if (ov != nv) {
+            uint8_t *last = (uint8_t *)nexus_last_value(target);
+            const bool defer = unlikely(m->ndeferred > 0
+                                        || get_active_proc() != NULL)
+               ? save_deferred(m, target, 1, &ov) : false;
+
+            if ((target->flags & NET_F_EFFECTIVE)
+                && unlikely(target->signal->shared.flags & SIG_F_ISLAND)
+                && target->n_sources == 0)
+               *(uint8_t *)nexus_driving(target) = nv;
+
+            *last = ov;
+            *eff = nv;
+            m->trigger_epoch++;
+
+            const bool suppress = unlikely(m->t0_filter_unknown)
+               && !bytes_t0_known(target->signal, eff, 1);
+            const uint8_t prev_wf = m->wakeup_filter;
+            if (suppress)
+               m->wakeup_filter |= WF_T0_SUPPRESS;
+
+            if (!defer)
+               deposit_notify(m, target);
+
+            if (hub != NULL)
+               propagate_inout_effective_now(m, hub);
+
+            m->wakeup_filter = prev_wf;
+         }
+      }
+
+      if (unlikely(target->flags & NET_F_PENDING)) {
+         heap_delete(m->effective_heap, heap_delete_ptr_cb, target);
+         target->flags &= ~NET_F_PENDING;
+      }
+      return;
+   }
+
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    const char *vptr = values;
    for (; count > 0; n = n->chain) {
