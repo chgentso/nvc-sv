@@ -3524,20 +3524,6 @@ static bool vlog_splice_array_item(vlog_node_t expr, int target_ndims,
                                    vlog_node_t *which, unsigned *next,
                                    unsigned nelems, const loc_t *loc)
 {
-   if (vlog_kind(expr) == V_PATTERN_EXPR && vlog_has_type(expr)) {
-      vlog_node_t pt = vlog_get_type(expr);
-      if (pt != NULL && vlog_kind(pt) == V_DATA_TYPE
-          && vlog_subkind(pt) == DT_DYNARRAY && vlog_ranges(pt) == 1
-          && target_ndims == 1) {
-         const int nsub = vlog_params(expr);
-         if (*next + (unsigned)nsub > nelems)
-            fatal_at(loc, "too many elements in assignment pattern");
-         for (int k = 0; k < nsub; k++)
-            which[(*next)++] = vlog_right(vlog_param(expr, k));
-         return true;
-      }
-   }
-
    vlog_node_t edims[MAX_UNPACKED_DIMS];
    const int en = vlog_unpacked_dims(expr, edims);
    if (en == 0 || (target_ndims > 0 && en != target_ndims))

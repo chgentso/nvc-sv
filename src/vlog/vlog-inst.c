@@ -34,7 +34,7 @@
 
 static bool copy_all_pred(vlog_node_t v, void *ctx);
 static void resolve_inst_pattern_expr(vlog_node_t expr, vlog_node_t dt,
-                                      int array_depth);
+                                      int array_depth, bool force);
 
 static int decl_unpacked_depth(vlog_node_t d)
 {
@@ -235,7 +235,7 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
            || vlog_kind(value) == V_COND_EXPR)) {
       value = clone_pattern_expr(value);
       resolve_inst_pattern_expr(value, vlog_type(decl),
-                                decl_unpacked_depth(decl));
+                                decl_unpacked_depth(decl), true);
    }
 
    vlog_node_t local = vlog_new(V_LOCALPARAM);
@@ -665,16 +665,16 @@ static void resolve_inst_pattern(vlog_node_t pat, vlog_node_t dt,
 }
 
 static void resolve_inst_pattern_expr(vlog_node_t expr, vlog_node_t dt,
-                                      int array_depth)
+                                      int array_depth, bool force)
 {
    if (expr == NULL || dt == NULL)
       return;
 
-   if (vlog_kind(expr) == V_PATTERN_EXPR)
+   if (vlog_kind(expr) == V_PATTERN_EXPR && (force || !vlog_has_type(expr)))
       resolve_inst_pattern(expr, dt, array_depth);
    else if (vlog_kind(expr) == V_COND_EXPR) {
-      resolve_inst_pattern_expr(vlog_left(expr), dt, array_depth);
-      resolve_inst_pattern_expr(vlog_right(expr), dt, array_depth);
+      resolve_inst_pattern_expr(vlog_left(expr), dt, array_depth, force);
+      resolve_inst_pattern_expr(vlog_right(expr), dt, array_depth, force);
    }
 }
 
@@ -745,7 +745,7 @@ static vlog_node_t fixup_refs_cb(vlog_node_t v, void *ctx)
             dt = vlog_select_type_packed(tgt);
          const int depth = vlog_kind(tgt) == V_REF && vlog_has_ref(tgt)
             ? decl_unpacked_depth(vlog_ref(tgt)) : 0;
-         resolve_inst_pattern_expr(vlog_value(v), dt, depth);
+         resolve_inst_pattern_expr(vlog_value(v), dt, depth, false);
       }
       break;
    case V_SYS_TCALL:
