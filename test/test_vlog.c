@@ -4167,7 +4167,7 @@ END_TEST
 START_TEST(test_netdtype1)
 {
    const error_t expect[] = {
-      { 10, "net 'bad_real' cannot have a real data type" },
+      { 10, "sorry, net 'bad_real' cannot have a real data type" },
       { 11, "net 'bad_class' cannot have a class handle data type" },
       { 12, "net 'bad_string' cannot have a string data type" },
       { 13, "net 'bad_bit' cannot have a 2-state data type" },
