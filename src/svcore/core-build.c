@@ -118,6 +118,9 @@ static void core_region_free(core_region_t *r)
 
    svcore_sched_free(r->sched);
    r->sched = NULL;
+   free(r->desc_blob);
+   r->desc_blob = NULL;
+   r->desc_size = 0;
 
    for (unsigned i = 0; i < r->nets.count; i++)
       ACLEAR(r->nets.items[i].slice_wrs);
@@ -181,6 +184,40 @@ core_design_t *svcore_get_design(void)
    return current_design;
 }
 
+void svcore_release_region_graph(core_region_t *r)
+{
+   if (r == NULL)
+      return;
+
+   ACLEAR(r->blocks);
+   ACLEAR(r->verts);
+   ACLEAR(r->arg_pool);
+   ACLEAR(r->const_a);
+   ACLEAR(r->const_b);
+   ACLEAR(r->memories);
+   ACLEAR(r->ffs);
+   ACLEAR(r->latches);
+   ACLEAR(r->memwrs);
+   ACLEAR(r->viols);
+   for (unsigned i = 0; i < r->astars.count; i++)
+      ACLEAR(r->astars.items[i].sens_nets);
+   ACLEAR(r->astars);
+}
+
+void svcore_release_sched(core_design_t *d)
+{
+   if (d == NULL)
+      return;
+
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      core_region_t *r = d->regions.items[i];
+      if (r != NULL && r->sched != NULL) {
+         svcore_sched_free(r->sched);
+         r->sched = NULL;
+      }
+   }
+}
+
 void svcore_reset(void)
 {
    core_design_free(current_design);
@@ -202,7 +239,7 @@ bool svcore_is_enabled(cover_data_t *cover)
 bool svcore_region_is_active(const core_region_t *r)
 {
    return r != NULL && r->opaques.count == 0
-      && r->sched != NULL && !r->sched->failed;
+      && (r->desc_built || (r->sched != NULL && !r->sched->failed));
 }
 
 static void svcore_ensure_active_maps(core_design_t *d)
@@ -410,6 +447,7 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover,
       svcore_emit_design(cd, mc);
       if (precompile)
          svcore_precompile_design(cd, mc);
+      svcore_release_sched(cd);
    }
 }
 

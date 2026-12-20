@@ -175,6 +175,7 @@ typedef enum {
    MIR_OP_TRAP_MUL,
    MIR_OP_TRAP_EXP,
    MIR_OP_CONST_ARRAY,
+   MIR_OP_CONST_BYTES,
    MIR_OP_CONST_REP,
    MIR_OP_CONST_RECORD,
    MIR_OP_CONST_VEC,
@@ -500,6 +501,10 @@ mir_value_t mir_const_vec(mir_unit_t *mu, mir_type_t type, uint64_t abits,
                           uint64_t bbits);
 mir_value_t mir_const_array(mir_unit_t *mu, mir_type_t type,
                             const mir_value_t *values, size_t count);
+mir_value_t mir_const_bytes(mir_unit_t *mu, mir_type_t type,
+                            const void *data, size_t size);
+const void *mir_get_const_bytes(mir_unit_t *mu, mir_value_t value,
+                                size_t *size_out);
 mir_value_t mir_const_string(mir_unit_t *mu, const char *str);
 mir_value_t mir_build_const_rep(mir_unit_t *mu, mir_type_t type,
                                 mir_value_t value, unsigned rep);

@@ -874,6 +874,7 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
       case MIR_OP_CONST_REAL:
       case MIR_OP_CONST_VEC:
       case MIR_OP_CONST_ARRAY:
+      case MIR_OP_CONST_BYTES:
       case MIR_OP_ADDRESS_OF:
       case MIR_OP_BINARY:
       case MIR_OP_UNARY:

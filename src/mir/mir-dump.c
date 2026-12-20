@@ -86,6 +86,7 @@ const char *mir_op_string(mir_op_t op)
       [MIR_OP_TRAP_MUL] = "trap mul",
       [MIR_OP_TRAP_EXP] = "trap exp",
       [MIR_OP_CONST_ARRAY] = "const array",
+      [MIR_OP_CONST_BYTES] = "const bytes",
       [MIR_OP_CONST_REP] = "const rep",
       [MIR_OP_CONST_RECORD] = "const record",
       [MIR_OP_CONST_VEC] = "const vec",
@@ -1316,6 +1317,15 @@ void mir_annotate(mir_unit_t *mu, const mir_annotate_t *cb, void *ctx)
             {
                col += mir_dump_value(mu, result, cb, ctx);
                col += mir_dump_const_array(mu, result, cb, ctx);
+               mir_dump_type(mu, col, n->type);
+               mir_dump_stamp(mu, n->type, n->stamp);
+            }
+            break;
+
+         case MIR_OP_CONST_BYTES:
+            {
+               col += mir_dump_value(mu, result, cb, ctx);
+               col += printf(" := const bytes [%"PRIu64"]", n->bits[1]);
                mir_dump_type(mu, col, n->type);
                mir_dump_stamp(mu, n->type, n->stamp);
             }

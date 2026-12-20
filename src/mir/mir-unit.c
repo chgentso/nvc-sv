@@ -1311,6 +1311,12 @@ bool mir_unit_cache_hash_loci(mir_unit_t *mu, uint8_t digest[32],
             sha256_u64(&ctx, nd->bits[0]);
             sha256_u64(&ctx, nd->bits[1]);
             break;
+         case MIR_OP_CONST_BYTES:
+            sha256_u64(&ctx, nd->bits[1]);
+            if (nd->bits[1] > 0)
+               sha256_update(&ctx, (const void *)(uintptr_t)nd->bits[0],
+                             (size_t)nd->bits[1]);
+            break;
          case MIR_OP_DEBUG_LOCUS:
             {
                const uint32_t lidx = locus_intern(&loci, nd->locus, nid);

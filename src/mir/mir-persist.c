@@ -1361,6 +1361,12 @@ static void wr_emit_unit_payload(const write_tabs_t *t, pb_wr_t *w,
             pb_wr_u64(w, nd->bits[0]);
             pb_wr_u64(w, nd->bits[1]);
             break;
+         case MIR_OP_CONST_BYTES:
+            pb_wr_uint(w, nd->bits[1]);
+            if (nd->bits[1] > 0)
+               pb_wr_bytes(w, (const void *)(uintptr_t)nd->bits[0],
+                           (size_t)nd->bits[1]);
+            break;
          case MIR_OP_DEBUG_LOCUS:
             pb_wr_uint(w, wr_obj_ro(t, nd->locus));
             break;
@@ -2701,6 +2707,25 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
             case MIR_OP_CONST_VEC:
                nd->bits[0] = pb_rd_u64(r);
                nd->bits[1] = pb_rd_u64(r);
+               break;
+            case MIR_OP_CONST_BYTES:
+               {
+                  const uint64_t sz = pb_rd_uint(r);
+                  if (r->err || sz > r->len - r->pos) {
+                     r->err = true;
+                     nd->bits[0] = 0;
+                     nd->bits[1] = 0;
+                  }
+                  else {
+                     if (mu->pool == NULL)
+                        mu->pool = pool_new();
+                     uint8_t *buf = pool_malloc(mu->pool, MAX(sz, 1u));
+                     if (sz > 0)
+                        pb_rd_bytes(r, buf, (size_t)sz);
+                     nd->bits[0] = (uint64_t)(uintptr_t)buf;
+                     nd->bits[1] = sz;
+                  }
+               }
                break;
             case MIR_OP_DEBUG_LOCUS:
                nd->locus = rd_obj(p, r);

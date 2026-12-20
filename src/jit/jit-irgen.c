@@ -1321,6 +1321,22 @@ static void irgen_copy_const(jit_irgen_t *g, unsigned char *p,
    }
 }
 
+static void irgen_op_const_bytes(jit_irgen_t *g, mir_value_t n)
+{
+   size_t size = 0;
+   const void *ptr = mir_get_const_bytes(g->mu, n, &size);
+
+   assert(g->map[n.id].kind == JIT_VALUE_INVALID);
+
+   if (size > 0) {
+      const size_t offset = irgen_append_cpool(g, size, 8);
+      memcpy(g->cpool + offset, ptr, size);
+      g->map[n.id] = irgen_dedup_cpool(g);
+   }
+   else
+      g->map[n.id] = jit_null_ptr();
+}
+
 static void irgen_op_const_array(jit_irgen_t *g, mir_value_t n)
 {
    mir_type_t type = mir_get_type(g->mu, n);
@@ -7320,6 +7336,7 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
       switch (op) {
       case MIR_OP_CONST:
       case MIR_OP_CONST_ARRAY:
+      case MIR_OP_CONST_BYTES:
       case MIR_OP_CONST_REAL:
       case MIR_OP_CONST_RECORD:
       case MIR_OP_CONST_REP:
@@ -8205,6 +8222,9 @@ static void irgen_preallocate(jit_irgen_t *g, mir_block_t block)
          break;
       case MIR_OP_CONST_ARRAY:
          irgen_op_const_array(g, n);
+         break;
+      case MIR_OP_CONST_BYTES:
+         irgen_op_const_bytes(g, n);
          break;
       case MIR_OP_CONST_REP:
          irgen_op_const_rep(g, n);

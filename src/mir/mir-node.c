@@ -920,6 +920,7 @@ bool mir_is_const(mir_unit_t *mu, mir_value_t value)
          case MIR_OP_CONST:
          case MIR_OP_CONST_REAL:
          case MIR_OP_CONST_ARRAY:
+         case MIR_OP_CONST_BYTES:
          case MIR_OP_CONST_REP:
          case MIR_OP_CONST_RECORD:
          case MIR_OP_NULL:
@@ -1066,6 +1067,42 @@ mir_value_t mir_const_array(mir_unit_t *mu, mir_type_t type,
    n->stamp = mir_pointer_stamp(mu, MIR_MEM_CONST, stamp);
 
    return (mir_value_t){ .tag = MIR_TAG_NODE, .id = mir_node_id(mu, n) };
+}
+
+mir_value_t mir_const_bytes(mir_unit_t *mu, mir_type_t type,
+                            const void *data, size_t size)
+{
+   MIR_ASSERT(mir_get_class(mu, type) == MIR_TYPE_CARRAY,
+              "constant bytes must have constrained array type");
+   const size_t total = mir_get_size(mu, type);
+   MIR_ASSERT(size <= total, "constant bytes size %zu exceeds type size %zu",
+              size, total);
+
+   if (mu->pool == NULL)
+      mu->pool = pool_new();
+   uint8_t *copy = pool_malloc(mu->pool, MAX(total, 1u));
+   if (size > 0)
+      memcpy(copy, data, size);
+   if (total > size)
+      memset(copy + size, 0, total - size);
+
+   mir_stamp_t elem_stamp = mir_int_stamp(mu, 0, 255);
+   mir_stamp_t stamp = mir_pointer_stamp(mu, MIR_MEM_CONST, elem_stamp);
+   node_data_t *n = mir_add_node(mu, MIR_OP_CONST_BYTES, type, stamp, 0);
+   n->bits[0] = (uint64_t)(uintptr_t)copy;
+   n->bits[1] = (uint64_t)total;
+
+   return (mir_value_t){ .tag = MIR_TAG_NODE, .id = mir_node_id(mu, n) };
+}
+
+const void *mir_get_const_bytes(mir_unit_t *mu, mir_value_t value,
+                                size_t *size_out)
+{
+   const node_data_t *n = mir_node_data(mu, value);
+   assert(n->op == MIR_OP_CONST_BYTES);
+   if (size_out != NULL)
+      *size_out = (size_t)n->bits[1];
+   return (const void *)(uintptr_t)n->bits[0];
 }
 
 mir_value_t mir_const_string(mir_unit_t *mu, const char *str)

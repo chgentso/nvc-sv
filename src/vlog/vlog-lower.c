@@ -61281,7 +61281,6 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
    mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
-   mir_type_t t_word = mir_int_type(mu, INT64_MIN, INT64_MAX);
 
    // Initialise any packages imported by modules absorbed into this region
    for (unsigned i = 0; i < r->init_pkgs.count; i++) {
@@ -61294,21 +61293,22 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
    }
 
    size_t desc_size = 0;
-   void *desc_blob = svcore_build_desc(r, &desc_size);
+   void *desc_blob = NULL;
+   if (r->desc_blob != NULL) {
+      desc_blob = r->desc_blob;
+      desc_size = r->desc_size;
+      ((core_region_t *)r)->desc_blob = NULL;
+      ((core_region_t *)r)->desc_size = 0;
+   }
+   else
+      desc_blob = svcore_build_desc(r, &desc_size);
 
-   const size_t nwords = (desc_size + 7u) / 8u;
-   uint64_t *words LOCAL = xcalloc_array(MAX(nwords, 1u), sizeof(uint64_t));
-   memcpy(words, desc_blob, desc_size);
-   free(desc_blob);
-
-   mir_value_t *values LOCAL =
-      xmalloc_array(MAX(nwords, 1u), sizeof(mir_value_t));
-   for (size_t i = 0; i < nwords; i++)
-      values[i] = mir_const(mu, t_word, (int64_t)words[i]);
-
-   mir_type_t t_desc = mir_carray_type(mu, nwords, t_word);
+   const size_t pad_size = MAX((desc_size + 7u) & ~(size_t)7u, 1u);
+   mir_type_t t_byte = mir_int_type(mu, 0, 255);
+   mir_type_t t_desc = mir_carray_type(mu, pad_size, t_byte);
    mir_value_t desc_ptr = mir_build_address_of(
-      mu, mir_const_array(mu, t_desc, values, nwords));
+      mu, mir_const_bytes(mu, t_desc, desc_blob, desc_size));
+   free(desc_blob);
 
    mir_value_t reg_args[] = {
       desc_ptr,

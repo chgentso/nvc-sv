@@ -387,6 +387,11 @@ typedef struct {
    // Stats populated during optimisation (core-opt.c)
    core_opt_stats_t opt;
 
+   // Pre-serialised descriptor blob (built before releasing graph/sched)
+   void            *desc_blob;
+   size_t           desc_size;
+   bool             desc_built;
+
    // Populated by svcore_schedule_region (core-sched.c)
    struct _core_sched *sched;
 } core_region_t;
@@ -783,6 +788,8 @@ static inline void core_smask_set_all(uint64_t *m, uint32_t nwords,
 core_design_t *svcore_build_regions(tree_t top);
 core_design_t *svcore_get_design(void);
 void svcore_reset(void);
+void svcore_release_region_graph(core_region_t *r);
+void svcore_release_sched(core_design_t *d);
 const char *core_op_name(core_op_t op);
 
 bool svcore_is_enabled(cover_data_t *cover);

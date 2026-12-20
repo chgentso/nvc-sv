@@ -26,6 +26,7 @@
 #include "mir/mir-unit.h"
 #include "option.h"
 #include "svcore/core-ir.h"
+#include "svcore/core-rt.h"
 #include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
@@ -4346,6 +4347,12 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
          tot_nodes += ab->mir_nodes_4s;
          if (ab->mir_nodes_4s > max_4s) max_4s = ab->mir_nodes_4s;
       }
+
+      if (r->desc_blob == NULL) {
+         r->desc_blob = svcore_build_desc(r, &r->desc_size);
+         r->desc_built = true;
+      }
+      svcore_release_region_graph(r);
    }
 
    free(ptbl.keys);
