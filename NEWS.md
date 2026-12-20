@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `disable` of a named block, task, or named fork from another process now cleanly stops processes waiting inside `semaphore::get()` or `mailbox::get()`, gives back their semaphore ticket or mailbox waiter slot, and kills grandchild forked processes spawned inside a disabled named fork (IEEE 1800-2017 9.6.2).  Fixes three root causes: `g->wait_gs` was not set while lowering `V_METHOD_CALL`, `vlog_lower_mailbox_wait()` ran `vlog_wait_resume()` before `__sv_mailbox_resumed` (and `x_sv_mailbox_resumed()` did not decrement `wait_count` on disable), and `x_sv_sem_resumed()` checked `t->marked` which `sv_task_note_run()` had already cleared before resuming the process.
 - SystemVerilog: real-typed nets (`wire real`) now fail with a clean `"sorry"` error instead of warning and silently evaluating to `0` (IEEE 1800-2017 6.7.1; use a user-defined `nettype` for real nets).
 - SystemVerilog: the first port of an ANSI port list without a direction (such as `module m(logic a);` or `module m([3:0] a);`) now defaults to `inout` instead of `input` per IEEE 1800-2017 23.2.2.3.
 - SystemVerilog: hierarchical references to packed-struct assignment-pattern parameters (such as `bus.CFG.id_bits`) and unpacked array parameters (including pattern-valued, concatenated, and non-zero-based bounds such as `sub.VAL[i]`, `bus.ARR[0]`) now work instead of failing with `cannot handle V_PATTERN_EXPR in vlog_lower_select`.

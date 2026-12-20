@@ -13861,11 +13861,20 @@ void x_sv_mailbox_wait(void *event, int64_t *count)
    sv_task_for(proc)->wait_count = count;
 }
 
+static bool sv_task_has_mark(const sv_task_t *t, int64_t label);
+
 void x_sv_mailbox_resumed(void)
 {
    rt_proc_t *proc = get_active_proc();
-   if (proc != NULL && proc->task != NULL)
-      proc->task->wait_count = NULL;
+   if (proc == NULL || proc->task == NULL)
+      return;
+
+   sv_task_t *t = proc->task;
+   if (t->wait_count == NULL)
+      return;
+   else if (t->disabled != 0 && sv_task_has_mark(t, t->disabled))
+      (*t->wait_count)--;
+   t->wait_count = NULL;
 }
 
 typedef struct {
@@ -16696,7 +16705,7 @@ int64_t x_sv_fork_disable_name(int64_t label)
       for (sv_task_t *c = parent->first_child; c != NULL;
            c = c->next_sibling) {
          if (c->group == g && !c->done)
-            sv_task_kill(m, c);
+            sv_task_kill_tree(m, c);
       }
 
       return sv_task_for(proc)->killed;
@@ -16857,17 +16866,19 @@ void x_sv_wait_mark(int64_t label, int64_t first)
    }
 }
 
-static bool sv_task_in_block(const sv_task_t *t, int64_t label)
+static bool sv_task_has_mark(const sv_task_t *t, int64_t label)
 {
-   if (!t->marked)
-      return false;
-
    for (unsigned i = 0; i < t->nmarks; i++) {
       if (t->marks[i] == label)
          return true;
    }
 
    return false;
+}
+
+static bool sv_task_in_block(const sv_task_t *t, int64_t label)
+{
+   return t->marked && sv_task_has_mark(t, label);
 }
 
 int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
@@ -16918,7 +16929,7 @@ void x_sv_sem_resumed(void)
    sv_task_t *t = proc->task;
    if (t->sem_serving == NULL)
       return;
-   else if (t->disabled != 0 && sv_task_in_block(t, t->disabled))
+   else if (t->disabled != 0 && sv_task_has_mark(t, t->disabled))
       sv_sem_forget(t);
    else
       t->sem_serving = NULL;

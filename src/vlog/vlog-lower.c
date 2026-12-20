@@ -15828,12 +15828,13 @@ static void vlog_lower_mailbox_wait(vlog_gen_t *g, mir_value_t event,
    mir_build_wait(g->mu, wait_bb);
 
    mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
-   vlog_wait_resume(g);
 
    mir_value_t res2 = mir_build_fcall(g->mu, ident_new("__sv_mailbox_resumed"),
                                       mir_offset_type(g->mu), MIR_NULL_STAMP,
                                       NULL, 0);
    mir_build_consume(g->mu, res2);
+
+   vlog_wait_resume(g);
 }
 
 static void vlog_lower_sem_wait(vlog_gen_t *g, mir_value_t event,
@@ -43339,10 +43340,15 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
 
    switch (vlog_kind(s)) {
    case V_METHOD_CALL:
-      if (vlog_subkind(s) == V_METHOD_RANDOMIZE)
-         vlog_lower_unchecked_randomize(g, s, false);
-      else
-         vlog_lower_method_call(g, s);
+      {
+         gen_stack_t *saved = g->wait_gs;
+         g->wait_gs = gs;
+         if (vlog_subkind(s) == V_METHOD_RANDOMIZE)
+            vlog_lower_unchecked_randomize(g, s, false);
+         else
+            vlog_lower_method_call(g, s);
+         g->wait_gs = saved;
+      }
       break;
    case V_MEMBER_REF:
       vlog_lower_rvalue(g, s);
