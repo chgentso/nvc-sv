@@ -931,6 +931,9 @@ static inline bool island_sig_published(uint32_t flags)
 // NVC_ISLAND_DIRECT_PUB=0 turns RT_ISIG_DIRECT_PUB wires off (diagnosis)
 static bool island_direct_pub_on = true;
 
+// NVC_ISLAND_DIRECT_SLICE=0 turns VHDL sliced/sub-offset direct wires off
+static bool island_direct_slice_on = true;
+
 // NVC_ISLAND_LAZY_POISON=1: see island_poison_all
 static bool island_poison_on = false;
 static void island_poison_all(rt_island_mgr_t *mgr);
@@ -1253,33 +1256,35 @@ static island_wire_reason_t island_reader_mismatch(
    return WR_NONE;
 }
 
+static inline bool island_vhdl_slice_ok(const rt_island_sig_t *s);
+
 static bool island_pending_watch_matches(void *pending,
                                          const rt_island_sig_t *src_s,
                                          const rt_signal_t *cur_sig,
                                          uint32_t cur_off,
+                                         uint32_t cur_width,
                                          bool *found_out)
 {
    if (pending == NULL)
       return true;
 
+   const uint32_t src_tot = src_s->width * src_s->nelems;
+   rt_wakeable_t *one;
+   rt_wakeable_t *const *wake;
+   unsigned count;
    if (pointer_tag(pending) == 1) {
-      const rt_wakeable_t *w = untag_pointer(pending, rt_wakeable_t);
-      if (!island_wakeable_is_input_watch(w))
-         return island_wr_no(island_wake_reason(w));
-      const rt_watch_t *watch = container_of(w, rt_watch_t, wakeable);
-      const rt_island_sig_t *dst_s = watch->user_data;
-      island_wire_obj_sig = dst_s->sig;
-      const island_wire_reason_t why =
-         island_reader_mismatch(src_s, dst_s, cur_sig, (int32_t)cur_off, true);
-      if (why != WR_NONE)
-         return island_wr_no(why);
-      *found_out = true;
-      return true;
+      one = untag_pointer(pending, rt_wakeable_t);
+      wake = &one;
+      count = 1;
+   }
+   else {
+      const rt_pending_t *p = untag_pointer(pending, rt_pending_t);
+      wake = p->wake;
+      count = p->count;
    }
 
-   const rt_pending_t *p = untag_pointer(pending, rt_pending_t);
-   for (unsigned j = 0; j < p->count; j++) {
-      const rt_wakeable_t *w = p->wake[j];
+   for (unsigned j = 0; j < count; j++) {
+      const rt_wakeable_t *w = wake[j];
       if (w == NULL)
          continue;
       if (!island_wakeable_is_input_watch(w))
@@ -1289,8 +1294,25 @@ static bool island_pending_watch_matches(void *pending,
       island_wire_obj_sig = dst_s->sig;
       const island_wire_reason_t why =
          island_reader_mismatch(src_s, dst_s, cur_sig, (int32_t)cur_off, true);
-      if (why != WR_NONE)
-         return island_wr_no(why);
+      if (why != WR_NONE || cur_width != src_tot) {
+         if (island_vhdl_slice_ok(src_s) && island_vhdl_slice_ok(dst_s)
+             && dst_s->isl != src_s->isl
+             && dst_s->sig == cur_sig
+             && ((src_s->flags ^ dst_s->flags)
+                 & (RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9
+                    | RT_ISIG_STD_LOGIC_ELEM)) == 0
+             && dst_s->sig_offset >= 0) {
+            const uint32_t d_lo = (uint32_t)dst_s->sig_offset;
+            const uint32_t d_hi = d_lo + dst_s->width;
+            const uint32_t ov_lo = MAX(cur_off, d_lo);
+            const uint32_t ov_hi = MIN(cur_off + cur_width, d_hi);
+            if (ov_lo < ov_hi) {
+               *found_out = true;
+               continue;
+            }
+         }
+         return island_wr_no(why != WR_NONE ? why : WR_READER_OFFSET);
+      }
       *found_out = true;
    }
    return true;
@@ -1308,7 +1330,8 @@ static bool island_nexus_port_observed(const rt_nexus_t *nx,
 
    const rt_island_mgr_t *mgr = src_s->isl->mgr;
    const uint32_t total = src_s->width * src_s->nelems;
-   if (nx->size != src_s->elem_size || nx->width != total)
+   const bool allow_slice = island_vhdl_slice_ok(src_s);
+   if (nx->size != src_s->elem_size || (!allow_slice && nx->width != total))
       return island_wr_yes(WR_SRC_SLICE);
 
    for (const rt_source_t *o = nx->outputs; o != NULL; o = o->chain_output) {
@@ -1337,7 +1360,8 @@ static bool island_nexus_port_observed(const rt_nexus_t *nx,
 
       bool local_found = false;
       if (!island_pending_watch_matches(dst_nx->pending, src_s,
-                                        dst_sig, dst_off, &local_found))
+                                        dst_sig, dst_off, dst_nx->width,
+                                        &local_found))
          return true;   // reason set by the matcher
 
       bool sub_found = false;
@@ -1363,6 +1387,9 @@ static inline bool island_sig_observed(const rt_island_sig_t *s)
    if (sig->shared.flags & SIG_F_EXT_READ)
       return island_wr_yes(WR_EXT_READ);
    const uint32_t total = s->width * s->nelems;
+   const uint32_t s_lo = (uint32_t)s->sig_offset;
+   const uint32_t s_hi = s_lo + total;
+   const bool allow_slice = island_vhdl_slice_ok(s) && s->sig_offset >= 0;
    const rt_nexus_t *nx = &(sig->nexus);
    for (uint32_t i = 0; i < sig->n_nexus; i++, nx = nx->chain) {
       if (!island_nexus_overlaps_sig(nx, s))
@@ -1372,8 +1399,14 @@ static inline bool island_sig_observed(const rt_island_sig_t *s)
             return island_wr_yes(WR_PACKED);
          if (nx->size != s->elem_size
              || nx->width != total
-             || (uint32_t)(nx->offset / nx->size) != (uint32_t)s->sig_offset)
-            return island_wr_yes(WR_SRC_SLICE);
+             || (uint32_t)(nx->offset / nx->size) != s_lo) {
+            if (!allow_slice || nx->size != 1)
+               return island_wr_yes(WR_SRC_SLICE);
+            const uint32_t nx_lo = (uint32_t)(nx->offset / nx->size);
+            const uint32_t nx_hi = nx_lo + nx->width;
+            if (nx_lo < s_lo || nx_hi > s_hi)
+               return island_wr_yes(WR_SRC_SLICE);
+         }
          bool found_port_watch = false;
          if (island_nexus_port_observed(nx, s, &found_port_watch, 0))
             return true;   // reason set by the port walk
@@ -2347,6 +2380,8 @@ rt_island_mgr_t *rt_island_mgr_new(rt_model_t *m)
       const char *dpub = getenv("NVC_ISLAND_DIRECT_PUB");
       island_direct_pub_on = (dpub == NULL || atoi(dpub) != 0)
          && opt_get_int(OPT_SIM_THREADS) <= 1;
+      const char *dslice = getenv("NVC_ISLAND_DIRECT_SLICE");
+      island_direct_slice_on = (dslice == NULL || atoi(dslice) != 0);
       island_act_stats = getenv("NVC_ISLAND_ACT_STATS") != NULL;
       const char *poison = getenv("NVC_ISLAND_LAZY_POISON");
       island_poison_on = poison != NULL && atoi(poison) != 0;
@@ -2469,6 +2504,8 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
       free(isl->put_changed);
       for (uint32_t s = 0; s < isl->nsigs; s++) {
          free(isl->sigs[s].direct_targets);
+         free(isl->sigs[s].direct_slices);
+         free(isl->sigs[s].direct_srcs);
          free(isl->sigs[s].direct_aliases);
          free(isl->sigs[s].last_out_words);
          free(isl->sigs[s].mix_shadow);
@@ -5105,6 +5142,43 @@ static void island_sync_sig_raw_slice(rt_island_t *isl,
                                 local_off, local_cnt, update_last);
 }
 
+static void island_sync_alias_raw_slice_to(const rt_island_alias_t *al,
+                                           uint32_t al_off, uint32_t count,
+                                           bool update_last)
+{
+   rt_island_sig_t *src_s = al->src_s;
+   rt_island_t *isl = src_s->isl;
+   if (al->width == 0) {
+      island_sync_sig_raw_slice_to(isl, src_s, al->sig, al->sig_offset,
+                                   al_off, count, update_last);
+      return;
+   }
+   if (count == 0)
+      return;
+   if (unlikely(isl->mgr->late_pending) && (src_s->flags & RT_ISIG_RESET_LATE))
+      return;
+   const uint32_t src_off = al->src_off + al_off;
+   const uint32_t dst_off = (uint32_t)al->sig_offset + al_off;
+   assert(!(al->sig->shared.flags & SIG_F_PACKED));
+   assert(src_s->nelems == 1 && src_s->elem_size == 1);
+   uint8_t *dst = al->sig->shared.data + dst_off;
+   if (src_s->flags & RT_ISIG_STD_LOGIC9) {
+      memcpy(dst, isl->state + src_s->a_off + src_off, count);
+   }
+   else {
+      const uint32_t width = src_s->width;
+      const uint64_t *sa = (const uint64_t *)(isl->state + src_s->a_off);
+      const bool is_std = island_sig_is_std(al->sig, src_s->flags);
+      for (uint32_t k = 0; k < count; k++) {
+         const uint32_t bit = width - 1u - (src_off + k);
+         const uint8_t a = (uint8_t)((sa[bit >> 6] >> (bit & 63u)) & 1u);
+         dst[k] = is_std ? sv_to_std_logic(a) : a;
+      }
+   }
+   if (update_last)
+      memcpy(al->sig->shared.data + al->sig->shared.size + dst_off, dst, count);
+}
+
 static inline const rt_island_force_t *island_find_force(const rt_island_t *isl,
                                                          uint32_t sig_idx)
 {
@@ -6120,8 +6194,129 @@ static inline bool island_copy_direct_sig_same(const rt_island_sig_t *src_s,
    return changed;   // Four-state: never a VHDL island signal
 }
 
+static inline bool island_copy_direct_slice_two_state_1w(
+   const rt_island_sig_t *src_s, rt_island_sig_t *dst_s,
+   const rt_island_direct_slice_t *sl)
+{
+   const uint32_t len = sl->len;
+   const uint64_t mask = (len == 64u)
+      ? ~UINT64_C(0) : ((UINT64_C(1) << len) - 1u);
+   const uint32_t s_sh = src_s->width - sl->src_off - len;
+   const uint32_t d_sh = dst_s->width - sl->dst_off - len;
+   const uint64_t *sa = (const uint64_t *)(src_s->isl->state + src_s->a_off);
+   uint64_t *da = (uint64_t *)(dst_s->isl->state + dst_s->a_off);
+   const uint64_t val = (*sa >> s_sh) & mask;
+   const uint64_t old = *da;
+   const uint64_t nw  = (old & ~(mask << d_sh)) | (val << d_sh);
+   if (nw == old)
+      return false;
+   *da = nw;
+   island_act_mark_sig(dst_s->isl, dst_s);
+   return true;
+}
+
+__attribute__((noinline))
+static bool island_copy_direct_slice_two_state_nw(
+   const rt_island_sig_t *src_s, rt_island_sig_t *dst_s,
+   const rt_island_direct_slice_t *sl)
+{
+   const uint32_t src_w = src_s->width;
+   const uint32_t dst_w = dst_s->width;
+   const uint64_t *sa = (const uint64_t *)(src_s->isl->state + src_s->a_off);
+   uint64_t *da = (uint64_t *)(dst_s->isl->state + dst_s->a_off);
+   bool changed = false;
+   for (uint32_t k = 0; k < sl->len; k++) {
+      const uint32_t sbit = src_w - 1u - (sl->src_off + k);
+      const uint32_t dbit = dst_w - 1u - (sl->dst_off + k);
+      const uint64_t sv = (sa[sbit >> 6] >> (sbit & 63u)) & 1u;
+      const uint64_t dm = UINT64_C(1) << (dbit & 63u);
+      uint64_t *dw = &(da[dbit >> 6]);
+      const uint64_t nw = (*dw & ~dm) | (sv ? dm : 0);
+      if (nw != *dw) {
+         *dw = nw;
+         changed = true;
+      }
+   }
+   if (changed)
+      island_act_mark_sig(dst_s->isl, dst_s);
+   return changed;
+}
+
 static bool island_spec_copy_mixed(const rt_island_sig_t *src_s,
                                    rt_island_sig_t *dst_s);
+static bool island_spec_copy_mixed_slice(const rt_island_sig_t *src_s,
+                                         rt_island_sig_t *dst_s,
+                                         const rt_island_direct_slice_t *sl);
+
+static inline bool island_copy_direct_sig_slice(
+   const rt_island_sig_t *src_s, rt_island_sig_t *dst_s,
+   const rt_island_direct_slice_t *sl)
+{
+   if (sl == NULL) {
+      if (unlikely(src_s->flags & RT_ISIG_SPEC_MIX))
+         return island_spec_copy_mixed(src_s, dst_s);
+      return island_copy_direct_sig_same(src_s, dst_s);
+   }
+   const uint32_t s_tot = src_s->width * src_s->nelems;
+   const uint32_t d_tot = dst_s->width * dst_s->nelems;
+   if (sl->src_off == 0 && sl->dst_off == 0
+       && sl->len == s_tot && sl->len == d_tot) {
+      if (unlikely(src_s->flags & RT_ISIG_SPEC_MIX))
+         return island_spec_copy_mixed(src_s, dst_s);
+      return island_copy_direct_sig_same(src_s, dst_s);
+   }
+   const uint32_t repr = RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9;
+   if (unlikely(((src_s->flags ^ dst_s->flags) & repr) != 0
+                || (dst_s->flags & RT_ISIG_SPEC_HELD)))
+      return island_spec_copy_mixed_slice(src_s, dst_s, sl);
+   if (src_s->flags & RT_ISIG_STD_LOGIC9) {
+      if (!island_commit_bytes(dst_s->isl->state + dst_s->a_off + sl->dst_off,
+                               src_s->isl->state + src_s->a_off + sl->src_off,
+                               sl->len))
+         return false;
+      island_act_mark_sig(dst_s->isl, dst_s);
+      return true;
+   }
+   if (likely(src_s->nwords == 1 && dst_s->nwords == 1))
+      return island_copy_direct_slice_two_state_1w(src_s, dst_s, sl);
+   return island_copy_direct_slice_two_state_nw(src_s, dst_s, sl);
+}
+
+static inline bool island_copy_direct_target(const rt_island_sig_t *src_s,
+                                             uint32_t t)
+{
+   rt_island_sig_t *dst_s = src_s->direct_targets[t];
+   const rt_island_direct_slice_t *sl = src_s->direct_slices != NULL
+      ? &(src_s->direct_slices[t]) : NULL;
+   return island_copy_direct_sig_slice(src_s, dst_s, sl);
+}
+
+static inline bool island_pull_direct_sig(rt_island_sig_t *dst_s)
+{
+   if (likely(dst_s->direct_srcs == NULL)) {
+      rt_island_sig_t *src_s = dst_s->direct_src;
+      if (unlikely(src_s == NULL))
+         return false;
+      if (unlikely(src_s->direct_slices != NULL)) {
+         bool changed = false;
+         for (uint32_t t = 0; t < src_s->n_direct_targets; t++) {
+            if (src_s->direct_targets[t] == dst_s)
+               changed |= island_copy_direct_sig_slice(
+                  src_s, dst_s, &(src_s->direct_slices[t]));
+         }
+         return changed;
+      }
+      if (unlikely(src_s->flags & RT_ISIG_SPEC_MIX))
+         return island_spec_copy_mixed(src_s, dst_s);
+      return island_copy_direct_sig_same(src_s, dst_s);
+   }
+   bool changed = false;
+   for (uint32_t k = 0; k < dst_s->n_direct_srcs; k++) {
+      const rt_island_direct_in_t *di = &(dst_s->direct_srcs[k]);
+      changed |= island_copy_direct_sig_slice(di->src_s, dst_s, &(di->slice));
+   }
+   return changed;
+}
 
 static inline bool island_copy_direct_sig(const rt_island_sig_t *src_s,
                                           rt_island_sig_t *dst_s)
@@ -6201,6 +6396,9 @@ static inline bool island_copy_direct_desc(const rt_island_direct_desc_t *dd)
       if (unlikely(dd->flags & RT_IDIR_MIX)) {
          if (dd->flags & RT_IDIR_SPEC_SV)
             return island_copy_direct_desc_sv(dd);
+         if (unlikely(dd->slice != NULL))
+            return island_spec_copy_mixed_slice(dd->mix_src, dd->mix_dst,
+                                                dd->slice);
          if ((dd->flags & RT_IDIR_MEMO) && island_spec_mix_memo_hit(dd))
             return false;
          return island_spec_copy_mixed(dd->mix_src, dd->mix_dst);
@@ -6216,6 +6414,15 @@ static inline bool island_copy_direct_desc(const rt_island_direct_desc_t *dd)
    uint64_t *da = (uint64_t *)dd->dst_a;
 
    if (dd->flags & RT_IDIR_TWO_STATE) {
+         if (unlikely(dd->flags & RT_IDIR_MIX)) {
+            if (likely(total_words == 1))
+               return island_copy_direct_slice_two_state_1w(dd->mix_src,
+                                                            dd->mix_dst,
+                                                            dd->slice);
+            return island_copy_direct_slice_two_state_nw(dd->mix_src,
+                                                         dd->mix_dst,
+                                                         dd->slice);
+         }
       bool changed = false;
       if (likely(total_words == 1)) {
          if (da[0] != sa[0]) {
@@ -6287,10 +6494,69 @@ static void island_propagate_direct_comb_stats(rt_island_t *isl)
 {
    const uint32_t n = isl->n_direct_comb_descs;
    const rt_island_direct_desc_t *dd = isl->direct_comb_descs;
-   island_stats.wire_copies += n;
    for (uint32_t j = 0; j < n; j++, dd++) {
+      if (unlikely((dd->flags & (RT_IDIR_TWO_STATE | RT_IDIR_MEMO))
+                   == (RT_IDIR_TWO_STATE | RT_IDIR_MEMO))) {
+         const uint64_t v = *(const uint64_t *)dd->src_a;
+         rt_island_sig_t *gs = dd->mix_dst;
+         if ((gs->flags & RT_ISIG_LAST_OUT_VALID) && gs->last_out_a == v) {
+            j += dd->count;
+            dd += dd->count;
+            continue;
+         }
+         gs->last_out_a = v;
+         gs->flags |= RT_ISIG_LAST_OUT_VALID;
+         continue;
+      }
+      island_stats.wire_copies++;
       if (island_copy_direct_desc(dd) && dd->dst_isl != NULL) {
          island_stats.wire_changed++;
+         if (likely(!(dd->flags & (RT_IDIR_ACT | RT_IDIR_PUB))))
+            island_mark_dirty(dd->dst_isl);
+         else
+            island_direct_wake_desc(dd);
+      }
+   }
+}
+
+__attribute__((noinline))
+static void island_propagate_direct_comb_guarded(rt_island_t *isl)
+{
+   const uint32_t n = isl->n_direct_comb_descs;
+   const rt_island_direct_desc_t *dd = isl->direct_comb_descs;
+   uint64_t guard_diff = ~UINT64_C(0);
+   uint32_t guard_rem = 0;
+   for (uint32_t j = 0; j < n; j++, dd++) {
+      if ((dd->flags & (RT_IDIR_TWO_STATE | RT_IDIR_MEMO))
+          == (RT_IDIR_TWO_STATE | RT_IDIR_MEMO)) {
+         const uint64_t v = *(const uint64_t *)dd->src_a;
+         rt_island_sig_t *gs = dd->mix_dst;
+         if ((gs->flags & RT_ISIG_LAST_OUT_VALID) && gs->last_out_a == v) {
+            j += dd->count;
+            dd += dd->count;
+            guard_rem = 0;
+            continue;
+         }
+         guard_diff = (gs->flags & RT_ISIG_LAST_OUT_VALID)
+            ? (gs->last_out_a ^ v) : ~UINT64_C(0);
+         guard_rem = dd->count;
+         gs->last_out_a = v;
+         gs->flags |= RT_ISIG_LAST_OUT_VALID;
+         continue;
+      }
+      if (guard_rem > 0) {
+         guard_rem--;
+         if ((dd->flags & (RT_IDIR_TWO_STATE | RT_IDIR_MIX))
+             == (RT_IDIR_TWO_STATE | RT_IDIR_MIX) && dd->count == 1) {
+            const rt_island_direct_slice_t *sl = dd->slice;
+            const uint64_t mask = (sl->len == 64u)
+               ? ~UINT64_C(0) : ((UINT64_C(1) << sl->len) - 1u);
+            const uint32_t s_sh = dd->mix_src->width - sl->src_off - sl->len;
+            if (((guard_diff >> s_sh) & mask) == 0)
+               continue;
+         }
+      }
+      if (island_copy_direct_desc(dd) && dd->dst_isl != NULL) {
          if (likely(!(dd->flags & (RT_IDIR_ACT | RT_IDIR_PUB))))
             island_mark_dirty(dd->dst_isl);
          else
@@ -6303,6 +6569,10 @@ static inline void island_propagate_direct_comb(rt_island_t *isl)
 {
    if (unlikely(island_stats_on)) {
       island_propagate_direct_comb_stats(isl);
+      return;
+   }
+   if (unlikely(isl->direct_guarded)) {
+      island_propagate_direct_comb_guarded(isl);
       return;
    }
    const uint32_t n = isl->n_direct_comb_descs;
@@ -6330,7 +6600,7 @@ static void island_apply_direct_outs(rt_island_t *isl)
          continue;
       for (uint32_t t = 0; t < src_s->n_direct_targets; t++) {
          rt_island_sig_t *dst_s = src_s->direct_targets[t];
-         if (island_copy_direct_sig(src_s, dst_s)
+         if (island_copy_direct_target(src_s, t)
              && (dst_s->flags & RT_ISIG_COMB_READ)
              && dst_s->isl->eval_handle != JIT_HANDLE_INVALID)
             island_direct_wake(dst_s->isl,
@@ -6667,14 +6937,26 @@ static void island_act_report(rt_island_mgr_t *mgr)
            run, visit ? 100.0 * run / visit : 0.0);
 }
 
+static inline bool island_direct_need_guard(const rt_island_sig_t *src_s)
+{
+   return src_s->direct_slices != NULL
+      && src_s->n_direct_targets >= 2
+      && (src_s->flags & RT_ISIG_TWO_STATE)
+      && !(src_s->flags & (RT_ISIG_FF_WRITTEN | RT_ISIG_DIRECT_PUB))
+      && src_s->nwords == 1 && src_s->nelems == 1;
+}
+
 static void island_refresh_direct_comb_descs(rt_island_t *isl)
 {
    isl->direct_act = false;
+   isl->direct_guarded = false;
    uint32_t total = 0;
    for (uint32_t j = 0; j < isl->n_direct_comb_outs; j++) {
       const rt_island_sig_t *src_s = &(isl->sigs[isl->direct_comb_outs[j]]);
       if (!(src_s->flags & RT_ISIG_DIRECT_LINK))
          continue;
+      if (island_direct_need_guard(src_s))
+         total++;
       total += src_s->n_direct_targets;
    }
    // Rebuilt in place when the number is unchanged: a speculative Mode A
@@ -6705,58 +6987,115 @@ static void island_refresh_direct_comb_descs(rt_island_t *isl)
       const uint8_t *sb = (fl & (RT_IDIR_STD_LOGIC9 | RT_IDIR_TWO_STATE))
          ? NULL : (isl->state + src_s->b_off);
 
+      if (island_direct_need_guard(src_s)) {
+         rt_island_sig_t *ms = (rt_island_sig_t *)src_s;
+         ms->flags &= ~RT_ISIG_LAST_OUT_VALID;
+         isl->direct_guarded = true;
+         rt_island_direct_desc_t *gd = &(isl->direct_comb_descs[pos++]);
+         gd->src_a = sa;
+         gd->dst_a = NULL;
+         gd->mix_src = NULL;
+         gd->mix_dst = ms;
+         gd->dst_isl = NULL;
+         gd->slice = NULL;
+         gd->count = src_s->n_direct_targets;
+         gd->flags = RT_IDIR_TWO_STATE | RT_IDIR_MEMO;
+      }
       for (uint32_t t = 0; t < src_s->n_direct_targets; t++) {
          rt_island_sig_t *dst_s = src_s->direct_targets[t];
          rt_island_t *disl = dst_s->isl;
          rt_island_direct_desc_t *dd = &(isl->direct_comb_descs[pos++]);
-         dd->src_a = sa;
-         dd->dst_a = disl->state + dst_s->a_off;
-         dd->src_b = sb;
-         dd->dst_b = (sb != NULL) ? (disl->state + dst_s->b_off) : NULL;
+         const rt_island_direct_slice_t *sl = src_s->direct_slices != NULL
+            ? &(src_s->direct_slices[t]) : NULL;
+         const uint32_t s_tot = src_s->width * src_s->nelems;
+         const uint32_t d_tot = dst_s->width * dst_s->nelems;
+         const bool is_slice = sl != NULL
+            && (sl->src_off != 0 || sl->dst_off != 0
+                || sl->len != s_tot || sl->len != d_tot);
+         dd->slice = NULL;
          dd->dst_isl = ((dst_s->flags & RT_ISIG_COMB_READ)
                         && disl->eval_handle != JIT_HANDLE_INVALID)
             ? disl : NULL;
-         dd->count = cnt;
-         dd->flags = fl;
-         if (src_s->flags & RT_ISIG_DIRECT_PUB)
-            dd->flags |= RT_IDIR_PUB;
-         if (((src_s->flags ^ dst_s->flags)
-              & (RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9))
-             || (dst_s->flags & RT_ISIG_SPEC_HELD)) {
-            dd->flags = RT_IDIR_STD_LOGIC9 | RT_IDIR_MIX
-               | (dd->flags & RT_IDIR_PUB);
-            dd->mix_src = src_s;
-            dd->mix_dst = dst_s;
-            // Values island_spec_copy_mixed memoises in the target
-            const uint32_t total = src_s->width * src_s->nelems;
-            if (!(dst_s->flags & RT_ISIG_SPEC_HELD)
-                && src_s->elem_size == 1 && dst_s->elem_size == 1) {
-               if ((src_s->flags & RT_ISIG_TWO_STATE)
-                   && (dst_s->flags & RT_ISIG_STD_LOGIC9)
-                   && src_s->nwords * src_s->nelems == 1) {
-                  dd->flags |= RT_IDIR_MEMO;
-                  dd->count = 8;
-               }
-               else if ((src_s->flags & RT_ISIG_STD_LOGIC9)
-                        && (dst_s->flags & RT_ISIG_TWO_STATE)
-                        && total >= 1) {
-                  dd->flags |= RT_IDIR_MEMO;
-                  dd->count = total;
-               }
+         if (is_slice) {
+            const uint32_t repr = RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9;
+            dd->flags = (src_s->flags & RT_ISIG_DIRECT_PUB)
+               ? RT_IDIR_PUB : 0u;
+            if (((src_s->flags ^ dst_s->flags) & repr) != 0
+                || (dst_s->flags & RT_ISIG_SPEC_HELD)) {
+               dd->flags |= RT_IDIR_STD_LOGIC9 | RT_IDIR_MIX;
+               dd->src_a = NULL;
+               dd->dst_a = NULL;
+               dd->mix_src = src_s;
+               dd->mix_dst = dst_s;
+               dd->slice = sl;
+               dd->count = sl->len;
+            }
+            else if (src_s->flags & RT_ISIG_STD_LOGIC9) {
+               dd->flags |= RT_IDIR_STD_LOGIC9;
+               dd->src_a = isl->state + src_s->a_off + sl->src_off;
+               dd->dst_a = disl->state + dst_s->a_off + sl->dst_off;
+               dd->src_b = NULL;
+               dd->dst_b = NULL;
+               dd->count = sl->len;
+            }
+            else {
+               dd->flags |= RT_IDIR_TWO_STATE | RT_IDIR_MIX;
+               dd->src_a = isl->state + src_s->a_off;
+               dd->dst_a = disl->state + dst_s->a_off;
+               dd->mix_src = src_s;
+               dd->mix_dst = dst_s;
+               dd->slice = sl;
+               dd->count = (src_s->nwords == 1 && dst_s->nwords == 1) ? 1u : 0u;
             }
          }
-         if (!(dd->flags & (RT_IDIR_STD_LOGIC9 | RT_IDIR_TWO_STATE))
-             && disl->spec != NULL && disl->spec->sv && !disl->spec->pinned) {
-            assert(!(dd->flags & RT_IDIR_ACT));
-            dd->flags |= RT_IDIR_STD_LOGIC9 | RT_IDIR_MIX | RT_IDIR_SPEC_SV;
-            if (dd->dst_isl == NULL)
+         else {
+            dd->src_a = sa;
+            dd->dst_a = disl->state + dst_s->a_off;
+            dd->src_b = sb;
+            dd->dst_b = (sb != NULL) ? (disl->state + dst_s->b_off) : NULL;
+            dd->count = cnt;
+            dd->flags = fl;
+            if (src_s->flags & RT_ISIG_DIRECT_PUB)
+               dd->flags |= RT_IDIR_PUB;
+            if (((src_s->flags ^ dst_s->flags)
+                 & (RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9))
+                || (dst_s->flags & RT_ISIG_SPEC_HELD)) {
+               dd->flags = RT_IDIR_STD_LOGIC9 | RT_IDIR_MIX
+                  | (dd->flags & RT_IDIR_PUB);
+               dd->slice = NULL;
+               dd->mix_src = src_s;
+               dd->mix_dst = dst_s;
+               // Values island_spec_copy_mixed memoises in the target
+               const uint32_t total = src_s->width * src_s->nelems;
+               if (!(dst_s->flags & RT_ISIG_SPEC_HELD)
+                   && src_s->elem_size == 1 && dst_s->elem_size == 1) {
+                  if ((src_s->flags & RT_ISIG_TWO_STATE)
+                      && (dst_s->flags & RT_ISIG_STD_LOGIC9)
+                      && src_s->nwords * src_s->nelems == 1) {
+                     dd->flags |= RT_IDIR_MEMO;
+                     dd->count = 8;
+                  }
+                  else if ((src_s->flags & RT_ISIG_STD_LOGIC9)
+                           && (dst_s->flags & RT_ISIG_TWO_STATE)
+                           && total >= 1) {
+                     dd->flags |= RT_IDIR_MEMO;
+                     dd->count = total;
+                  }
+               }
+            }
+            if (!(dd->flags & (RT_IDIR_STD_LOGIC9 | RT_IDIR_TWO_STATE))
+                && disl->spec != NULL && disl->spec->sv && !disl->spec->pinned) {
+               assert(!(dd->flags & RT_IDIR_ACT));
+               dd->flags |= RT_IDIR_STD_LOGIC9 | RT_IDIR_MIX | RT_IDIR_SPEC_SV;
+               if (dd->dst_isl == NULL)
+                  dd->flags |= RT_IDIR_NOWAKE;
+               dd->dst_isl = disl;
+            }
+            if ((disl->shadow_state != NULL || disl->has_ccone_dis)
+                && dd->dst_isl == NULL) {
+               dd->dst_isl = disl;
                dd->flags |= RT_IDIR_NOWAKE;
-            dd->dst_isl = disl;
-         }
-         if ((disl->shadow_state != NULL || disl->has_ccone_dis)
-             && dd->dst_isl == NULL) {
-            dd->dst_isl = disl;
-            dd->flags |= RT_IDIR_NOWAKE;
+            }
          }
          if (dst_s->flags & RT_ISIG_ACT) {
             assert(dst_s->sig_idx < (UINT32_C(1) << (32 - RT_IDIR_IDX_SHIFT)));
@@ -7047,7 +7386,7 @@ static void island_spec_update_mix(rt_island_t *isl)
    const uint32_t repr = RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9;
    for (uint32_t i = 0; i < isl->nsigs; i++) {
       rt_island_sig_t *s = &(isl->sigs[i]);
-      bool mix = false;
+      bool mix = (s->direct_slices != NULL);
       for (uint32_t t = 0; t < s->n_direct_targets; t++) {
          s->direct_targets[t]->flags &= ~RT_ISIG_MIX_MEMO;
          mix = mix || ((s->direct_targets[t]->flags ^ s->flags) & repr) != 0
@@ -7114,6 +7453,16 @@ static void island_spec_rebuild(rt_island_t *isl)
    island_refresh_direct_comb_descs(isl);
    for (uint32_t i = 0; i < isl->nsigs; i++) {
       const rt_island_sig_t *s = &(isl->sigs[i]);
+      if (s->direct_srcs != NULL) {
+         for (uint32_t k = 0; k < s->n_direct_srcs; k++) {
+            rt_island_t *src_isl = s->direct_srcs[k].src_s->isl;
+            if (src_isl == isl)
+               continue;
+            island_spec_update_mix(src_isl);
+            island_refresh_direct_comb_descs(src_isl);
+         }
+         continue;
+      }
       if (s->direct_src == NULL || s->direct_src->isl == isl)
          continue;
       rt_island_t *src_isl = s->direct_src->isl;
@@ -7954,6 +8303,123 @@ static bool island_spec_copy_mixed(const rt_island_sig_t *src_s,
    return true;
 }
 
+__attribute__((noinline))
+static bool island_spec_copy_mixed_slice(const rt_island_sig_t *src_s,
+                                         rt_island_sig_t *dst_s,
+                                         const rt_island_direct_slice_t *sl)
+{
+   const uint32_t repr = RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9;
+   const rt_island_t *src_isl = src_s->isl;
+   rt_island_t *dst_isl = dst_s->isl;
+   island_snapshot_shadows(dst_isl);
+   assert(src_s->nelems == 1 && dst_s->nelems == 1);
+   assert(src_s->elem_size == 1 && dst_s->elem_size == 1);
+
+   const uint32_t src_w = src_s->width;
+   const uint32_t dst_w = dst_s->width;
+   const uint32_t len = sl->len;
+   const uint8_t base =
+      ((src_s->flags | dst_s->flags) & RT_ISIG_STD_LOGIC_ELEM) ? 2u : 0u;
+   const uint32_t dst_idx = (uint32_t)(dst_s - dst_isl->sigs);
+
+   if (((src_s->flags ^ dst_s->flags) & repr) == 0) {
+      if (src_s->flags & RT_ISIG_STD_LOGIC9) {
+         if (!island_commit_bytes(dst_isl->state + dst_s->a_off + sl->dst_off,
+                                  src_isl->state + src_s->a_off + sl->src_off,
+                                  len))
+            return false;
+         if ((dst_s->flags & RT_ISIG_SPEC_HELD)
+             && island_spec_bytes_clean(dst_isl->state + dst_s->a_off,
+                                        dst_w, base))
+            island_spec_unhold(dst_isl, dst_idx, NULL);
+         island_act_mark_sig(dst_isl, dst_s);
+         return true;
+      }
+      if (likely(src_s->nwords == 1 && dst_s->nwords == 1))
+         return island_copy_direct_slice_two_state_1w(src_s, dst_s, sl);
+      return island_copy_direct_slice_two_state_nw(src_s, dst_s, sl);
+   }
+
+   // Mode A -> Mode B slice
+   if (src_s->flags & RT_ISIG_TWO_STATE) {
+      const uint64_t *sa = (const uint64_t *)(src_isl->state + src_s->a_off);
+      uint8_t *dst = dst_isl->state + dst_s->a_off + sl->dst_off;
+      bool changed = false;
+      for (uint32_t k = 0; k < len; k++) {
+         const uint32_t sbit = src_w - 1u - (sl->src_off + k);
+         const uint8_t v = (uint8_t)(base + ((sa[sbit >> 6] >> (sbit & 63u)) & 1u));
+         if (dst[k] != v) {
+            dst[k] = v;
+            changed = true;
+         }
+      }
+      if (!changed)
+         return false;
+      if ((dst_s->flags & RT_ISIG_SPEC_HELD)
+          && island_spec_bytes_clean(dst_isl->state + dst_s->a_off,
+                                     dst_w, base))
+         island_spec_unhold(dst_isl, dst_idx, NULL);
+      island_act_mark_sig(dst_isl, dst_s);
+      return true;
+   }
+
+   // Mode B -> Mode A slice
+   const uint8_t *src = src_isl->state + src_s->a_off + sl->src_off;
+   if (dst_s->flags & RT_ISIG_SPEC_HELD) {
+      uint8_t *dst = dst_isl->state + dst_s->a_off + sl->dst_off;
+      if (!island_commit_bytes(dst, src, len))
+         return false;
+      if (island_spec_bytes_clean(dst_isl->state + dst_s->a_off, dst_w, base))
+         island_spec_unhold(dst_isl, dst_idx, NULL);
+      island_act_mark_sig(dst_isl, dst_s);
+      return true;
+   }
+
+   for (uint32_t k = 0; k < len; k++) {
+      const uint8_t v = src[k];
+      if (v != base && v != base + 1u) {
+         island_spec_demote(dst_isl, RT_ISLAND_DEOPT_INPUT);
+         if (!island_commit_bytes(dst_isl->state + dst_s->a_off + sl->dst_off,
+                                  src, len))
+            return false;
+         island_act_mark_sig(dst_isl, dst_s);
+         return true;
+      }
+   }
+
+   uint64_t *da = (uint64_t *)(dst_isl->state + dst_s->a_off);
+   bool changed = false;
+   if (likely(dst_s->nwords == 1)) {
+      uint64_t bits = 0;
+      for (uint32_t k = 0; k < len; k++)
+         bits = (bits << 1) | (uint64_t)(src[k] - base);
+      const uint64_t mask = (len == 64u)
+         ? ~UINT64_C(0) : ((UINT64_C(1) << len) - 1u);
+      const uint32_t d_sh = dst_w - sl->dst_off - len;
+      const uint64_t old = *da;
+      const uint64_t nw  = (old & ~(mask << d_sh)) | (bits << d_sh);
+      if (nw != old) {
+         *da = nw;
+         changed = true;
+      }
+   }
+   else {
+      for (uint32_t k = 0; k < len; k++) {
+         const uint32_t dbit = dst_w - 1u - (sl->dst_off + k);
+         const uint64_t dm = UINT64_C(1) << (dbit & 63u);
+         uint64_t *dw = &(da[dbit >> 6]);
+         const uint64_t nw = (*dw & ~dm) | ((src[k] - base) ? dm : 0);
+         if (nw != *dw) {
+            *dw = nw;
+            changed = true;
+         }
+      }
+   }
+   if (changed)
+      island_act_mark_sig(dst_isl, dst_s);
+   return changed;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Speculative variants of SystemVerilog islands
 //
@@ -8563,18 +9029,197 @@ static void island_spec_reset(rt_island_mgr_t *mgr)
 typedef A(rt_island_sig_t *) island_sig_ptr_list_t;
 
 typedef struct {
+   rt_island_sig_t *dst_s;
+   uint32_t         src_off;
+   uint32_t         dst_off;
+   uint32_t         len;
+   bool             is_slice;
+} island_target_spec_t;
+
+typedef A(island_target_spec_t) island_target_list_t;
+
+typedef struct {
    rt_signal_t *sig;
    int32_t      sig_offset;
+   uint32_t     src_off;
+   uint32_t     width;
 } island_alias_spec_t;
 
 typedef A(island_alias_spec_t) island_alias_list_t;
+
+static inline bool island_vhdl_slice_ok(const rt_island_sig_t *s)
+{
+   return island_direct_slice_on && s->isl->is_vhdl
+      && (s->flags & RT_ISIG_STD_LOGIC9)
+      && s->nelems == 1 && s->elem_size == 1;
+}
+
+static void island_add_target_spec(island_target_list_t *consumers,
+                                   rt_island_sig_t *dst_s,
+                                   uint32_t src_off, uint32_t dst_off,
+                                   uint32_t len, bool is_slice)
+{
+   for (unsigned k = 0; k < consumers->count; k++) {
+      island_target_spec_t *e = &(consumers->items[k]);
+      if (e->dst_s != dst_s)
+         continue;
+      if (e->src_off == src_off && e->dst_off == dst_off && e->len == len)
+         return;
+      if (is_slice == e->is_slice
+          && (int64_t)e->src_off - (int64_t)e->dst_off
+             == (int64_t)src_off - (int64_t)dst_off) {
+         const uint32_t e_end = e->dst_off + e->len;
+         const uint32_t n_end = dst_off + len;
+         if (dst_off <= e_end && n_end >= e->dst_off) {
+            const uint32_t lo = MIN(e->dst_off, dst_off);
+            const uint32_t hi = MAX(e_end, n_end);
+            e->src_off = MIN(e->src_off, src_off);
+            e->dst_off = lo;
+            e->len = hi - lo;
+            return;
+         }
+      }
+   }
+   APUSH(*consumers, ((island_target_spec_t){
+      .dst_s    = dst_s,
+      .src_off  = src_off,
+      .dst_off  = dst_off,
+      .len      = len,
+      .is_slice = is_slice,
+   }));
+}
+
+static void island_coalesce_targets(const rt_island_sig_t *src_s,
+                                    island_target_list_t *consumers)
+{
+   if (consumers->count == 0)
+      return;
+   const uint32_t s_tot = src_s->width * src_s->nelems;
+   bool merged = true;
+   while (merged) {
+      merged = false;
+      for (unsigned i = 0; i < consumers->count; i++) {
+         island_target_spec_t *a = &(consumers->items[i]);
+         for (unsigned j = i + 1; j < consumers->count; ) {
+            island_target_spec_t *b = &(consumers->items[j]);
+            if (a->dst_s == b->dst_s
+                && (int64_t)a->src_off - (int64_t)a->dst_off
+                   == (int64_t)b->src_off - (int64_t)b->dst_off
+                && a->dst_off <= b->dst_off + b->len
+                && b->dst_off <= a->dst_off + a->len) {
+               const uint32_t lo = MIN(a->dst_off, b->dst_off);
+               const uint32_t hi = MAX(a->dst_off + a->len, b->dst_off + b->len);
+               a->src_off = MIN(a->src_off, b->src_off);
+               a->dst_off = lo;
+               a->len = hi - lo;
+               consumers->items[j] = consumers->items[--consumers->count];
+               merged = true;
+               continue;
+            }
+            j++;
+         }
+      }
+   }
+   for (unsigned i = 0; i < consumers->count; i++) {
+      island_target_spec_t *e = &(consumers->items[i]);
+      const uint32_t d_tot = e->dst_s->width * e->dst_s->nelems;
+      e->is_slice = !(e->src_off == 0 && e->dst_off == 0
+                      && e->len == s_tot && e->len == d_tot);
+   }
+}
+
+static void island_add_alias_spec(island_alias_list_t *aliases,
+                                  rt_signal_t *sig, int32_t sig_offset,
+                                  uint32_t src_off, uint32_t width)
+{
+   for (unsigned k = 0; k < aliases->count; k++) {
+      island_alias_spec_t *a = &(aliases->items[k]);
+      if (a->sig != sig)
+         continue;
+      if (a->sig_offset == sig_offset && a->src_off == src_off
+          && a->width == width)
+         return;
+      if (width > 0 && a->width > 0
+          && (int64_t)a->sig_offset - (int64_t)a->src_off
+             == (int64_t)sig_offset - (int64_t)src_off) {
+         const uint32_t a_lo = (uint32_t)a->sig_offset;
+         const uint32_t a_hi = a_lo + a->width;
+         const uint32_t b_lo = (uint32_t)sig_offset;
+         const uint32_t b_hi = b_lo + width;
+         if (b_lo <= a_hi && a_lo <= b_hi) {
+            a->sig_offset = (int32_t)MIN(a_lo, b_lo);
+            a->src_off = MIN(a->src_off, src_off);
+            a->width = MAX(a_hi, b_hi) - MIN(a_lo, b_lo);
+            return;
+         }
+      }
+   }
+   APUSH(*aliases, ((island_alias_spec_t){
+      .sig        = sig,
+      .sig_offset = sig_offset,
+      .src_off    = src_off,
+      .width      = width,
+   }));
+}
+
+static bool island_match_consumer_sig(const rt_island_sig_t *src_s,
+                                      rt_island_sig_t *dst_s,
+                                      const rt_signal_t *cur_sig,
+                                      int32_t cur_off,
+                                      uint32_t src_sub_off,
+                                      uint32_t sub_len,
+                                      bool require_exact_sig,
+                                      island_target_list_t *consumers,
+                                      bool *found_out)
+{
+   island_wire_obj_sig = dst_s->sig;
+   const uint32_t src_tot = src_s->width * src_s->nelems;
+   const island_wire_reason_t why =
+      island_reader_mismatch(src_s, dst_s, cur_sig, cur_off,
+                             require_exact_sig);
+   if (why == WR_NONE && src_sub_off == 0 && sub_len == src_tot) {
+      island_add_target_spec(consumers, dst_s, 0, 0, src_tot, false);
+      *found_out = true;
+      return true;
+   }
+
+   if (island_vhdl_slice_ok(src_s) && island_vhdl_slice_ok(dst_s)
+       && dst_s->isl != src_s->isl
+       && dst_s->sig == cur_sig
+       && ((src_s->flags ^ dst_s->flags)
+           & (RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9
+              | RT_ISIG_STD_LOGIC_ELEM)) == 0
+       && cur_off >= 0 && dst_s->sig_offset >= 0) {
+      const uint32_t c_lo = (uint32_t)cur_off;
+      const uint32_t c_hi = c_lo + sub_len;
+      const uint32_t d_lo = (uint32_t)dst_s->sig_offset;
+      const uint32_t d_hi = d_lo + dst_s->width;
+      const uint32_t ov_lo = MAX(c_lo, d_lo);
+      const uint32_t ov_hi = MIN(c_hi, d_hi);
+      if (ov_lo < ov_hi) {
+         const uint32_t t_src_off = src_sub_off + (ov_lo - c_lo);
+         const uint32_t t_dst_off = ov_lo - d_lo;
+         const uint32_t t_len = ov_hi - ov_lo;
+         const bool is_slice = !(t_src_off == 0 && t_dst_off == 0
+                                 && t_len == src_tot && t_len == dst_s->width);
+         island_add_target_spec(consumers, dst_s, t_src_off, t_dst_off,
+                                t_len, is_slice);
+         *found_out = true;
+         return true;
+      }
+   }
+
+   return island_wr_no(why != WR_NONE ? why : WR_READER_OFFSET);
+}
 
 static bool island_collect_pending_consumers(void *pending,
                                              const rt_island_sig_t *src_s,
                                              const rt_signal_t *cur_sig,
                                              int32_t cur_off,
+                                             uint32_t src_sub_off,
+                                             uint32_t sub_len,
                                              bool require_exact_sig,
-                                             island_sig_ptr_list_t *consumers,
+                                             island_target_list_t *consumers,
                                              bool *found_out)
 {
    if (pending == NULL)
@@ -8587,25 +9232,10 @@ static bool island_collect_pending_consumers(void *pending,
       rt_watch_t *watch = container_of(w, rt_watch_t, wakeable);
       if (watch->fn != island_input_watch_cb)
          return island_wr_no(WR_READER_WATCH);
-      rt_island_sig_t *dst_s = watch->user_data;
-      island_wire_obj_sig = dst_s->sig;
-      const island_wire_reason_t why =
-         island_reader_mismatch(src_s, dst_s, cur_sig, cur_off,
-                                require_exact_sig);
-      if (why != WR_NONE)
-         return island_wr_no(why);
-
-      bool seen = false;
-      for (unsigned k = 0; k < consumers->count; k++) {
-         if (consumers->items[k] == dst_s) {
-            seen = true;
-            break;
-         }
-      }
-      if (!seen)
-         APUSH(*consumers, dst_s);
-      *found_out = true;
-      return true;
+      return island_match_consumer_sig(src_s, watch->user_data, cur_sig,
+                                       cur_off, src_sub_off, sub_len,
+                                       require_exact_sig, consumers,
+                                       found_out);
    }
 
    const rt_pending_t *p = untag_pointer(pending, rt_pending_t);
@@ -8618,31 +9248,19 @@ static bool island_collect_pending_consumers(void *pending,
       rt_watch_t *watch = container_of(w, rt_watch_t, wakeable);
       if (watch->fn != island_input_watch_cb)
          return island_wr_no(WR_READER_WATCH);
-      rt_island_sig_t *dst_s = watch->user_data;
-      island_wire_obj_sig = dst_s->sig;
-      const island_wire_reason_t why =
-         island_reader_mismatch(src_s, dst_s, cur_sig, cur_off,
-                                require_exact_sig);
-      if (why != WR_NONE)
-         return island_wr_no(why);
-
-      bool seen = false;
-      for (unsigned k = 0; k < consumers->count; k++) {
-         if (consumers->items[k] == dst_s) {
-            seen = true;
-            break;
-         }
-      }
-      if (!seen)
-         APUSH(*consumers, dst_s);
-      *found_out = true;
+      if (!island_match_consumer_sig(src_s, watch->user_data, cur_sig,
+                                     cur_off, src_sub_off, sub_len,
+                                     require_exact_sig, consumers, found_out))
+         return false;
    }
    return true;
 }
 
 static bool island_collect_port_consumers(const rt_nexus_t *nx,
                                           const rt_island_sig_t *src_s,
-                                          island_sig_ptr_list_t *consumers,
+                                          uint32_t src_sub_off,
+                                          uint32_t sub_len,
+                                          island_target_list_t *consumers,
                                           island_alias_list_t *aliases,
                                           bool *found_out,
                                           unsigned depth)
@@ -8654,7 +9272,10 @@ static bool island_collect_port_consumers(const rt_nexus_t *nx,
 
    const rt_island_mgr_t *mgr = src_s->isl->mgr;
    const uint32_t total = src_s->width * src_s->nelems;
-   if (nx->size != src_s->elem_size || nx->width != total)
+   const bool allow_slice = island_vhdl_slice_ok(src_s);
+   if (nx->size != src_s->elem_size
+       || (!allow_slice && nx->width != total)
+       || nx->width != sub_len)
       return island_wr_no(WR_SRC_SLICE);
 
    for (const rt_source_t *o = nx->outputs; o != NULL; o = o->chain_output) {
@@ -8683,13 +9304,15 @@ static bool island_collect_port_consumers(const rt_nexus_t *nx,
 
       bool local_found = false;
       if (!island_collect_pending_consumers(dst_nx->pending, src_s,
-                                            dst_sig, (int32_t)dst_off, true,
+                                            dst_sig, (int32_t)dst_off,
+                                            src_sub_off, sub_len, true,
                                             consumers, &local_found))
          return false;
 
       bool sub_found = false;
       if (dst_nx->outputs != NULL) {
-         if (!island_collect_port_consumers(dst_nx, src_s, consumers, aliases,
+         if (!island_collect_port_consumers(dst_nx, src_s, src_sub_off,
+                                            sub_len, consumers, aliases,
                                             &sub_found, depth + 1))
             return false;
       }
@@ -8697,20 +9320,10 @@ static bool island_collect_port_consumers(const rt_nexus_t *nx,
       if (!local_found && !sub_found)
          return island_wr_no(WR_DST_NO_READER);
 
-      bool seen_alias = false;
-      for (unsigned k = 0; k < aliases->count; k++) {
-         if (aliases->items[k].sig == dst_sig
-             && aliases->items[k].sig_offset == (int32_t)dst_off) {
-            seen_alias = true;
-            break;
-         }
-      }
-      if (!seen_alias) {
-         APUSH(*aliases, ((island_alias_spec_t){
-            .sig        = dst_sig,
-            .sig_offset = (int32_t)dst_off,
-         }));
-      }
+      const uint32_t al_w = (src_sub_off == 0 && sub_len == total)
+         ? 0u : sub_len;
+      island_add_alias_spec(aliases, dst_sig, (int32_t)dst_off,
+                            src_sub_off, al_w);
 
       *found_out = true;
    }
@@ -8718,7 +9331,7 @@ static bool island_collect_port_consumers(const rt_nexus_t *nx,
 }
 
 static bool island_check_direct_sig(const rt_island_sig_t *src_s,
-                                    island_sig_ptr_list_t *consumers,
+                                    island_target_list_t *consumers,
                                     island_alias_list_t *aliases)
 {
    consumers->count = 0;
@@ -8741,6 +9354,9 @@ static bool island_check_direct_sig(const rt_island_sig_t *src_s,
       return island_wr_no(WR_EXT_READ);
 
    const uint32_t total = src_s->width * src_s->nelems;
+   const uint32_t src_lo = (uint32_t)src_s->sig_offset;
+   const uint32_t src_hi = src_lo + total;
+   const bool allow_slice = island_vhdl_slice_ok(src_s) && src_s->sig_offset >= 0;
    const rt_nexus_t *nx = &(sig->nexus);
    for (uint32_t i = 0; i < sig->n_nexus; i++, nx = nx->chain) {
       if (!island_nexus_overlaps_sig(nx, src_s))
@@ -8748,15 +9364,31 @@ static bool island_check_direct_sig(const rt_island_sig_t *src_s,
       if (nx->n_sources != 0)
          return island_wr_no(WR_SRC_NEXUS);
 
+      uint32_t sub_off = 0, sub_len = total, nx_lo = src_lo;
+      if (nx->size != src_s->elem_size
+          || nx->width != total
+          || (uint32_t)(nx->offset / nx->size) != src_lo) {
+         if (!allow_slice || nx->size != 1
+             || (sig->shared.flags & SIG_F_PACKED)) {
+            if (nx->outputs != NULL)
+               return island_wr_no(WR_SRC_SLICE);
+         }
+         else {
+            nx_lo = (uint32_t)(nx->offset / nx->size);
+            const uint32_t nx_hi = nx_lo + nx->width;
+            if (nx_lo < src_lo || nx_hi > src_hi)
+               return island_wr_no(WR_SRC_SLICE);
+            sub_off = nx_lo - src_lo;
+            sub_len = nx->width;
+         }
+      }
+
       if (nx->outputs != NULL) {
          if (sig->shared.flags & SIG_F_PACKED)
             return island_wr_no(WR_PACKED);
-         if (nx->size != src_s->elem_size
-             || nx->width != total
-             || (uint32_t)(nx->offset / nx->size) != (uint32_t)src_s->sig_offset)
-            return island_wr_no(WR_SRC_SLICE);
          bool port_found = false;
-         if (!island_collect_port_consumers(nx, src_s, consumers, aliases,
+         if (!island_collect_port_consumers(nx, src_s, sub_off, sub_len,
+                                            consumers, aliases,
                                             &port_found, 0))
             return false;   // reason set by the port walk
          if (!port_found)
@@ -8765,13 +9397,15 @@ static bool island_check_direct_sig(const rt_island_sig_t *src_s,
 
       bool dummy = false;
       if (!island_collect_pending_consumers(nx->pending, src_s,
-                                            sig, src_s->sig_offset, false,
+                                            sig, (int32_t)nx_lo,
+                                            sub_off, sub_len, false,
                                             consumers, &dummy))
          return false;   // reason set by the consumer walk
    }
 
    if (consumers->count == 0)
       return island_wr_no(WR_NO_CONSUMER);
+   island_coalesce_targets(src_s, consumers);
    return true;
 }
 
@@ -9197,14 +9831,106 @@ static void island_wstat_free(void)
 
 
 typedef struct {
-   rt_island_sig_t     *src_s;
-   rt_island_sig_t    **targets;
-   uint32_t             n_targets;
-   island_alias_spec_t *aliases;
-   uint32_t             n_aliases;
-   bool                 rejected;
-   bool                 pub;   // RT_ISIG_DIRECT_PUB
+   rt_island_sig_t      *src_s;
+   island_target_spec_t *targets;
+   uint32_t              n_targets;
+   island_alias_spec_t  *aliases;
+   uint32_t              n_aliases;
+   bool                  rejected;
+   bool                  pub;   // RT_ISIG_DIRECT_PUB
 } hier_cand_t;
+
+typedef struct {
+   uint32_t cand_idx;
+   uint32_t dst_off;
+   uint32_t len;
+} hier_dst_slice_t;
+
+static int hier_cmp_dst_slice(const void *a, const void *b)
+{
+   const hier_dst_slice_t *x = a;
+   const hier_dst_slice_t *y = b;
+   if (x->dst_off != y->dst_off)
+      return x->dst_off < y->dst_off ? -1 : 1;
+   if (x->len != y->len)
+      return x->len < y->len ? -1 : 1;
+   return 0;
+}
+
+// Verify that every sliced target dst_s is 100% covered by disjoint
+// surviving direct-link slices (no gaps, no overlaps). Rejects offending
+// candidates to a fixed point.
+static void hier_validate_slice_coverage(hier_cand_t *cands, unsigned n_cands)
+{
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      typedef A(hier_dst_slice_t) slice_vec_t;
+      hash_t *dst_map = hash_new(64);
+      A(rt_island_sig_t *) dst_keys = AINIT;
+      A(slice_vec_t *) dst_vecs = AINIT;
+
+      for (unsigned c = 0; c < n_cands; c++) {
+         const hier_cand_t *hc = &(cands[c]);
+         if (hc->rejected || hc->pub)
+            continue;
+         for (uint32_t t = 0; t < hc->n_targets; t++) {
+            rt_island_sig_t *dst_s = hc->targets[t].dst_s;
+            slice_vec_t *v = hash_get(dst_map, dst_s);
+            if (v == NULL) {
+               v = xcalloc(sizeof(slice_vec_t));
+               hash_put(dst_map, dst_s, v);
+               APUSH(dst_keys, dst_s);
+               APUSH(dst_vecs, v);
+            }
+            APUSH(*v, ((hier_dst_slice_t){
+               .cand_idx = c,
+               .dst_off  = hc->targets[t].dst_off,
+               .len      = hc->targets[t].len,
+            }));
+         }
+      }
+
+      for (unsigned k = 0; k < dst_keys.count; k++) {
+         const rt_island_sig_t *dst_s = dst_keys.items[k];
+         slice_vec_t *v = dst_vecs.items[k];
+         const uint32_t dst_tot = dst_s->width * dst_s->nelems;
+         if (v->count == 1 && v->items[0].dst_off == 0
+             && v->items[0].len == dst_tot)
+            continue;
+         qsort(v->items, v->count, sizeof(hier_dst_slice_t),
+               hier_cmp_dst_slice);
+         uint32_t pos = 0;
+         bool ok = true;
+         for (unsigned j = 0; j < v->count; j++) {
+            if (v->items[j].dst_off != pos) {
+               ok = false;
+               break;
+            }
+            pos += v->items[j].len;
+         }
+         if (!ok || pos != dst_tot) {
+            for (unsigned j = 0; j < v->count; j++) {
+               hier_cand_t *hc = &(cands[v->items[j].cand_idx]);
+               if (!hc->rejected) {
+                  hc->rejected = true;
+                  changed = true;
+                  if (unlikely(island_wstats_on))
+                     island_wstat_note(hc->src_s, WR_READER_OFFSET);
+               }
+            }
+         }
+      }
+
+      for (unsigned k = 0; k < dst_vecs.count; k++) {
+         ACLEAR(*dst_vecs.items[k]);
+         free(dst_vecs.items[k]);
+      }
+      ACLEAR(dst_vecs);
+      ACLEAR(dst_keys);
+      hash_free(dst_map);
+   }
+}
 
 typedef struct {
    uint32_t dst_isl;
@@ -10150,7 +10876,8 @@ static void island_build_hier(rt_island_mgr_t *mgr)
 
    // 1. Discover candidate clean inter-island direct wires
    A(hier_cand_t) cands = AINIT;
-   island_sig_ptr_list_t tmp_cons = AINIT;
+   island_target_list_t tmp_cons = AINIT;
+   island_sig_ptr_list_t tmp_pub_cons = AINIT;
    island_alias_list_t tmp_aliases = AINIT;
 
    for (uint32_t i = 0; i < N; i++) {
@@ -10164,16 +10891,27 @@ static void island_build_hier(rt_island_mgr_t *mgr)
             if (unlikely(island_wstats_on))
                island_wstat_note_fail(src_s, island_wire_why);
             if (!island_direct_pub_on
-                || !island_check_direct_pub(src_s, &tmp_cons))
+                || !island_check_direct_pub(src_s, &tmp_pub_cons))
                continue;
             tmp_aliases.count = 0;
+            tmp_cons.count = 0;
+            const uint32_t tot = src_s->width * src_s->nelems;
+            for (unsigned p = 0; p < tmp_pub_cons.count; p++) {
+               APUSH(tmp_cons, ((island_target_spec_t){
+                  .dst_s    = tmp_pub_cons.items[p],
+                  .src_off  = 0,
+                  .dst_off  = 0,
+                  .len      = tot,
+                  .is_slice = false,
+               }));
+            }
             pub = true;
          }
 
          hier_cand_t c = {
             .src_s     = src_s,
             .targets   = xmalloc_array(tmp_cons.count,
-                                       sizeof(rt_island_sig_t *)),
+                                       sizeof(island_target_spec_t)),
             .n_targets = tmp_cons.count,
             .aliases   = tmp_aliases.count > 0
                ? xmalloc_array(tmp_aliases.count, sizeof(island_alias_spec_t))
@@ -10183,7 +10921,7 @@ static void island_build_hier(rt_island_mgr_t *mgr)
             .pub       = pub,
          };
          memcpy(c.targets, tmp_cons.items,
-                tmp_cons.count * sizeof(rt_island_sig_t *));
+                tmp_cons.count * sizeof(island_target_spec_t));
          if (tmp_aliases.count > 0)
             memcpy(c.aliases, tmp_aliases.items,
                    tmp_aliases.count * sizeof(island_alias_spec_t));
@@ -10191,20 +10929,58 @@ static void island_build_hier(rt_island_mgr_t *mgr)
       }
    }
    ACLEAR(tmp_cons);
+   ACLEAR(tmp_pub_cons);
    ACLEAR(tmp_aliases);
 
-   // 2. Build combinational dependency graph & break any cycles via DFS
+   // 1b. Ensure every sliced target dst_s has full, non-overlapping coverage
+   if (island_direct_slice_on)
+      hier_validate_slice_coverage(cands.items, cands.count);
+
+   // 2. Build combinational dependency graph & break any cycles.
+   // Keep existing full (non-sliced) wires first, then single-source sliced
+   // wires, then multi-source sliced wires, so adding sliced forwarding never
+   // displaces a full direct wire (e.g. a control signal) into WR_CYCLE.
    uint32_t *comb_deg LOCAL = xcalloc_array(N, sizeof(uint32_t));
+   uint32_t *cand_tier LOCAL = xcalloc_array(cands.count + 1u, sizeof(uint32_t));
+   {
+      hash_t *dst_cnt = hash_new(64);
+      for (unsigned c = 0; c < cands.count; c++) {
+         const hier_cand_t *hc = &(cands.items[c]);
+         if (hc->rejected || hc->pub)
+            continue;
+         for (uint32_t t = 0; t < hc->n_targets; t++) {
+            rt_island_sig_t *d = hc->targets[t].dst_s;
+            uintptr_t n = (uintptr_t)hash_get(dst_cnt, d);
+            hash_put(dst_cnt, d, (void *)(n + 1u));
+         }
+      }
+      for (unsigned c = 0; c < cands.count; c++) {
+         const hier_cand_t *hc = &(cands.items[c]);
+         if (hc->rejected || hc->pub)
+            continue;
+         bool any_slice = false, any_multi = false;
+         for (uint32_t t = 0; t < hc->n_targets; t++) {
+            if (hc->targets[t].is_slice)
+               any_slice = true;
+            if ((uintptr_t)hash_get(dst_cnt, hc->targets[t].dst_s) > 1u)
+               any_multi = true;
+         }
+         cand_tier[c] = any_multi ? 2u : (any_slice ? 1u : 0u);
+      }
+      hash_free(dst_cnt);
+   }
+
    // The readers of a published source (RT_ISIG_DIRECT_PUB) run in the
    // next delta cycle like those of a kernel signal: no ordering edge and
    // no cluster, as without the wire
    for (unsigned c = 0; c < cands.count; c++) {
       const hier_cand_t *hc = &(cands.items[c]);
-      if (!(hc->src_s->flags & RT_ISIG_COMB_WRITTEN) || hc->pub)
+      if (hc->rejected || cand_tier[c] != 0
+          || !(hc->src_s->flags & RT_ISIG_COMB_WRITTEN) || hc->pub)
          continue;
       const uint32_t u = hc->src_s->isl->isl_id;
       for (uint32_t t = 0; t < hc->n_targets; t++) {
-         if (hc->targets[t]->flags & RT_ISIG_COMB_READ)
+         if (hc->targets[t].dst_s->flags & RT_ISIG_COMB_READ)
             comb_deg[u]++;
       }
    }
@@ -10219,13 +10995,14 @@ static void island_build_hier(rt_island_mgr_t *mgr)
 
    for (unsigned c = 0; c < cands.count; c++) {
       const hier_cand_t *hc = &(cands.items[c]);
-      if (!(hc->src_s->flags & RT_ISIG_COMB_WRITTEN) || hc->pub)
+      if (hc->rejected || cand_tier[c] != 0
+          || !(hc->src_s->flags & RT_ISIG_COMB_WRITTEN) || hc->pub)
          continue;
       const uint32_t u = hc->src_s->isl->isl_id;
       for (uint32_t t = 0; t < hc->n_targets; t++) {
-         if (hc->targets[t]->flags & RT_ISIG_COMB_READ) {
+         if (hc->targets[t].dst_s->flags & RT_ISIG_COMB_READ) {
             comb_adj[u][comb_pos[u]++] = (hier_comb_edge_t){
-               .dst_isl  = hc->targets[t]->isl->isl_id,
+               .dst_isl  = hc->targets[t].dst_s->isl->isl_id,
                .cand_idx = c,
             };
          }
@@ -10281,12 +11058,114 @@ static void island_build_hier(rt_island_mgr_t *mgr)
       }
    }
    ACLEAR(dfs_stk);
-   for (uint32_t u = 0; u < N; u++)
+
+   // Add accepted tier-0 edges plus tier-1/2 sliced edges incrementally,
+   // rejecting any sliced candidate whose comb edge would close a cycle.
+   typedef A(uint32_t) u32_vec_t;
+   u32_vec_t *dag_adj LOCAL = xcalloc_array(N, sizeof(u32_vec_t));
+   for (uint32_t u = 0; u < N; u++) {
+      for (uint32_t k = 0; k < comb_deg[u]; k++) {
+         const hier_comb_edge_t e = comb_adj[u][k];
+         if (!cands.items[e.cand_idx].rejected)
+            APUSH(dag_adj[u], e.dst_isl);
+      }
       free(comb_adj[u]);
+      comb_adj[u] = NULL;
+   }
+
+   bool any_sliced_added = false;
+   uint8_t *reach_vis LOCAL = xcalloc_array(N, sizeof(uint8_t));
+   u32_vec_t reach_stk = AINIT;
+   for (uint32_t tier = 1; tier <= 2; tier++) {
+      for (unsigned c = 0; c < cands.count; c++) {
+         hier_cand_t *hc = &(cands.items[c]);
+         if (hc->rejected || hc->pub || cand_tier[c] != tier
+             || !(hc->src_s->flags & RT_ISIG_COMB_WRITTEN))
+            continue;
+         const uint32_t u = hc->src_s->isl->isl_id;
+         bool closes = false;
+         for (uint32_t t = 0; t < hc->n_targets && !closes; t++) {
+            if (!(hc->targets[t].dst_s->flags & RT_ISIG_COMB_READ))
+               continue;
+            const uint32_t v = hc->targets[t].dst_s->isl->isl_id;
+            if (v == u) {
+               closes = true;
+               break;
+            }
+            memset(reach_vis, 0, N);
+            reach_stk.count = 0;
+            reach_vis[v] = 1;
+            APUSH(reach_stk, v);
+            while (reach_stk.count > 0 && !closes) {
+               const uint32_t x = APOP(reach_stk);
+               for (unsigned k = 0; k < dag_adj[x].count; k++) {
+                  const uint32_t y = dag_adj[x].items[k];
+                  if (y == u) {
+                     closes = true;
+                     break;
+                  }
+                  if (!reach_vis[y]) {
+                     reach_vis[y] = 1;
+                     APUSH(reach_stk, y);
+                  }
+               }
+            }
+         }
+         if (closes) {
+            hc->rejected = true;
+            if (unlikely(island_wstats_on))
+               island_wstat_note(hc->src_s, WR_CYCLE);
+         }
+         else {
+            for (uint32_t t = 0; t < hc->n_targets; t++) {
+               if (hc->targets[t].dst_s->flags & RT_ISIG_COMB_READ) {
+                  APUSH(dag_adj[u], hc->targets[t].dst_s->isl->isl_id);
+                  any_sliced_added = true;
+               }
+            }
+         }
+      }
+   }
+   ACLEAR(reach_stk);
+
+   if (any_sliced_added) {
+      memset(color, 0, N);
+      post_n = 0;
+      for (uint32_t start = 0; start < N; start++) {
+         if (color[start] != 0)
+            continue;
+         color[start] = 1;
+         APUSH(dfs_stk, ((hier_dfs_frame_t){ .node = start, .edge_idx = 0 }));
+         while (dfs_stk.count > 0) {
+            hier_dfs_frame_t *top = &(dfs_stk.items[dfs_stk.count - 1]);
+            const uint32_t u = top->node;
+            if (top->edge_idx < dag_adj[u].count) {
+               const uint32_t v = dag_adj[u].items[top->edge_idx++];
+               if (color[v] == 0) {
+                  color[v] = 1;
+                  APUSH(dfs_stk,
+                        ((hier_dfs_frame_t){ .node = v, .edge_idx = 0 }));
+               }
+            }
+            else {
+               color[u] = 2;
+               post_order[post_n++] = u;
+               APOP(dfs_stk);
+            }
+         }
+      }
+      ACLEAR(dfs_stk);
+   }
+   for (uint32_t u = 0; u < N; u++)
+      ACLEAR(dag_adj[u]);
 
    uint32_t *topo_rank LOCAL = xmalloc_array(N, sizeof(uint32_t));
    for (uint32_t k = 0; k < post_n; k++)
       topo_rank[post_order[post_n - 1u - k]] = k;
+
+   // 2b. Cycle breaking may have rejected part of a multi-source sliced target
+   if (island_direct_slice_on)
+      hier_validate_slice_coverage(cands.items, cands.count);
 
    // 3. Commit RT_ISIG_DIRECT_LINK on accepted candidates & Union-Find clusters
    uint32_t *uf_parent LOCAL = xmalloc_array(N, sizeof(uint32_t));
@@ -10296,9 +11175,36 @@ static void island_build_hier(rt_island_mgr_t *mgr)
       uf_sz[i] = 1;
    }
 
+   // Count incoming direct links per dst_s (for multi-source sliced targets)
+   for (unsigned c = 0; c < cands.count; c++) {
+      hier_cand_t *hc = &(cands.items[c]);
+      if (hc->rejected || hc->pub)
+         continue;
+      for (uint32_t t = 0; t < hc->n_targets; t++)
+         hc->targets[t].dst_s->n_direct_srcs++;
+   }
+   for (unsigned c = 0; c < cands.count; c++) {
+      hier_cand_t *hc = &(cands.items[c]);
+      if (hc->rejected || hc->pub)
+         continue;
+      for (uint32_t t = 0; t < hc->n_targets; t++) {
+         rt_island_sig_t *dst_s = hc->targets[t].dst_s;
+         if (dst_s->n_direct_srcs > 1 && dst_s->direct_srcs == NULL) {
+            dst_s->direct_srcs = xcalloc_array(dst_s->n_direct_srcs,
+                                               sizeof(rt_island_direct_in_t));
+            dst_s->n_direct_srcs = 0;   // reused as fill cursor below
+         }
+      }
+   }
+
    for (unsigned c = 0; c < cands.count; c++) {
       hier_cand_t *hc = &(cands.items[c]);
       if (hc->rejected) {
+         if (!(hc->src_s->flags & (RT_ISIG_OBSERVED | RT_ISIG_OUT))) {
+            hc->src_s->flags |= RT_ISIG_OBSERVED;
+            if (hc->src_s->flags & RT_ISIG_COMB_WRITTEN)
+               island_add_obs_sig(hc->src_s->isl, hc->src_s->sig_idx);
+         }
          free(hc->targets);
          free(hc->aliases);
          continue;
@@ -10307,11 +11213,29 @@ static void island_build_hier(rt_island_mgr_t *mgr)
       rt_island_sig_t *src_s = hc->src_s;
       if (unlikely(island_wstats_on))
          island_wstat_note(src_s, hc->pub ? WR_DIRECT_PUB : WR_DIRECT);
-      src_s->direct_targets = hc->targets;
+      src_s->direct_targets = xmalloc_array(hc->n_targets,
+                                            sizeof(rt_island_sig_t *));
       src_s->n_direct_targets = hc->n_targets;
+      bool any_slice = false;
+      for (uint32_t t = 0; t < hc->n_targets; t++) {
+         src_s->direct_targets[t] = hc->targets[t].dst_s;
+         any_slice |= hc->targets[t].is_slice;
+      }
+      if (any_slice) {
+         src_s->direct_slices = xmalloc_array(hc->n_targets,
+                                              sizeof(rt_island_direct_slice_t));
+         for (uint32_t t = 0; t < hc->n_targets; t++) {
+            src_s->direct_slices[t] = (rt_island_direct_slice_t){
+               .src_off = hc->targets[t].src_off,
+               .dst_off = hc->targets[t].dst_off,
+               .len     = hc->targets[t].len,
+            };
+         }
+      }
       if (hc->pub) {
          // Dormant until island_activate_direct_pub(): the readers keep
          // their input watches through time zero
+         free(hc->targets);
          src_s->flags |= RT_ISIG_DIRECT_PUB;
          src_s->isl->has_direct_pub = true;
          mgr->pub_pending = true;
@@ -10328,6 +11252,8 @@ static void island_build_hier(rt_island_mgr_t *mgr)
             al->sig = hc->aliases[a].sig;
             al->src_s = src_s;
             al->sig_offset = hc->aliases[a].sig_offset;
+            al->src_off = hc->aliases[a].src_off;
+            al->width = hc->aliases[a].width;
             al->sig->shared.flags |= SIG_F_ISLAND;
             al->sig->shared.flags &= ~(SIG_F_FAST_NOOP | SIG_F_FAST_DIRECT);
             al->next = hash_get(mgr->alias_map, al->sig);
@@ -10338,15 +11264,26 @@ static void island_build_hier(rt_island_mgr_t *mgr)
 
       const uint32_t u = src_s->isl->isl_id;
       for (uint32_t t = 0; t < hc->n_targets; t++) {
-         rt_island_sig_t *dst_s = hc->targets[t];
+         rt_island_sig_t *dst_s = hc->targets[t].dst_s;
          dst_s->flags |= RT_ISIG_DIRECT_LINK;
          dst_s->direct_src = src_s;
+         if (dst_s->direct_srcs != NULL) {
+            dst_s->direct_srcs[dst_s->n_direct_srcs++] = (rt_island_direct_in_t){
+               .src_s = src_s,
+               .slice = {
+                  .src_off = hc->targets[t].src_off,
+                  .dst_off = hc->targets[t].dst_off,
+                  .len     = hc->targets[t].len,
+               },
+            };
+         }
          if (dst_s->watch != NULL) {
             watch_free(mgr->model, dst_s->watch);
             dst_s->watch = NULL;
          }
          hier_uf_union(uf_parent, uf_sz, u, dst_s->isl->isl_id);
       }
+      free(hc->targets);
    }
    ACLEAR(cands);
 
@@ -10748,8 +11685,12 @@ static void island_poison_sig(const rt_island_sig_t *s)
 
    for (uint32_t a = 0; a < s->n_direct_aliases; a++) {
       const rt_island_alias_t *al = &(s->direct_aliases[a]);
-      island_poison_range(al->sig, al->sig_offset, s->width, s->nelems,
-                          s->elem_size, s->flags);
+      if (al->width > 0)
+         island_poison_range(al->sig, al->sig_offset, al->width, 1u,
+                             s->elem_size, s->flags);
+      else
+         island_poison_range(al->sig, al->sig_offset, s->width, s->nelems,
+                             s->elem_size, s->flags);
    }
 }
 
@@ -11735,15 +12676,18 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    for (unsigned i = 0; i < mgr->islands.count; i++) {
       rt_island_t *isl = mgr->islands.items[i];
       if (isl->n_psls > 0)
-      isl->mt_ff_unsafe = true;
+         isl->mt_ff_unsafe = true;
 
-   isl->is_vhdl = false;
+      isl->is_vhdl = false;
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          rt_island_sig_t *s = &(isl->sigs[j]);
          if (s->flags & (RT_ISIG_VHDL | RT_ISIG_STD_LOGIC9 | RT_ISIG_VHDL_SCHED)) {
             isl->is_vhdl = true;
             mgr->has_vhdl = true;
          }
+      }
+      for (uint32_t j = 0; j < isl->nsigs; j++) {
+         rt_island_sig_t *s = &(isl->sigs[j]);
          if (s->sig == NULL
              || !(s->flags & (RT_ISIG_COMB_WRITTEN | RT_ISIG_FF_WRITTEN))
              || (s->flags & (RT_ISIG_OBSERVED | RT_ISIG_DIRECT_LINK)))
@@ -11877,7 +12821,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
             continue;
          if (s->flags & RT_ISIG_DIRECT_LINK) {
             for (uint32_t t = 0; t < s->n_direct_targets; t++)
-               island_copy_direct_sig(s, s->direct_targets[t]);
+               island_copy_direct_target(s, t);
          }
          else if ((s->flags & RT_ISIG_TWO_STATE)
                   && s->sig != NULL
@@ -12052,7 +12996,7 @@ bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
       for (uint32_t j = 0; j < isl->n_in_sigs; j++) {
          rt_island_sig_t *s = &(isl->sigs[isl->in_sigs[j]]);
          if (s->flags & RT_ISIG_DIRECT_LINK) {
-            if (island_copy_direct_sig(s->direct_src, s))
+            if (island_pull_direct_sig(s))
                need_eval = true;
          }
          else if (s->sig != NULL) {
@@ -12138,7 +13082,7 @@ bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                continue;
             for (uint32_t t = 0; t < src_s->n_direct_targets; t++) {
                rt_island_sig_t *dst_s = src_s->direct_targets[t];
-               if (island_copy_direct_sig(src_s, dst_s)
+               if (island_copy_direct_target(src_s, t)
                    && (dst_s->flags & RT_ISIG_COMB_READ)
                    && dst_s->isl->eval_handle != JIT_HANDLE_INVALID)
                   island_mark_dirty(dst_s->isl);
@@ -13281,7 +14225,7 @@ static bool island_eval_cluster_mt(jit_t *jit, rt_super_island_t *cl,
             if (!is_direct && dst_s->isl->has_forces)
                continue;
             assert(dst_s->isl->cluster == cl);
-            if (island_copy_direct_sig(src_s, dst_s)
+            if (island_copy_direct_target(src_s, t)
                 && (dst_s->flags & RT_ISIG_COMB_READ)
                 && dst_s->isl->eval_handle != JIT_HANDLE_INVALID) {
                if (!dst_s->isl->dirty) {
@@ -14741,7 +15685,7 @@ static void island_notify_vhdl_ff_desc(rt_model_t *m, rt_island_t *isl,
    if (d->flags & RT_IFF_DIRECT_LINK) {
       for (uint32_t t = 0; t < s->n_direct_targets; t++) {
          rt_island_sig_t *dst_s = s->direct_targets[t];
-         if (island_copy_direct_sig(s, dst_s)
+         if (island_copy_direct_target(s, t)
              && (dst_s->flags & RT_ISIG_COMB_READ)
              && dst_s->isl->eval_handle != JIT_HANDLE_INVALID)
             island_mark_dirty(dst_s->isl);
@@ -15873,7 +16817,7 @@ static void island_publish_direct(rt_island_sig_t *s)
 {
    for (uint32_t t = 0; t < s->n_direct_targets; t++) {
       rt_island_sig_t *dst_s = s->direct_targets[t];
-      if (island_copy_direct_sig(s, dst_s)
+      if (island_copy_direct_target(s, t)
           && (dst_s->flags & RT_ISIG_COMB_READ)
           && dst_s->isl->eval_handle != JIT_HANDLE_INVALID)
          island_mark_dirty(dst_s->isl);
@@ -16870,9 +17814,13 @@ void rt_island_sync_to_signal(rt_model_t *m, rt_signal_t *sig)
 
    for (rt_island_alias_t *a = hash_get(mgr->alias_map, sig);
         a != NULL; a = a->next) {
-      if (a->src_s->flags & RT_ISIG_DIRECT_LINK)
-         island_sync_sig_raw_to(a->src_s->isl, a->src_s,
-                                a->sig, a->sig_offset, false);
+      if (a->src_s->flags & RT_ISIG_DIRECT_LINK) {
+         if (a->width > 0)
+            island_sync_alias_raw_slice_to(a, 0, a->width, false);
+         else
+            island_sync_sig_raw_to(a->src_s->isl, a->src_s,
+                                   a->sig, a->sig_offset, false);
+      }
    }
 
    if (unlikely(mgr->port_mirror_map != NULL)) {
@@ -16906,9 +17854,13 @@ void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig)
 
    for (rt_island_alias_t *a = hash_get(mgr->alias_map, sig);
         a != NULL; a = a->next) {
-      if (a->src_s->flags & RT_ISIG_DIRECT_LINK)
-         island_sync_sig_raw_to(a->src_s->isl, a->src_s,
-                                a->sig, a->sig_offset, false);
+      if (a->src_s->flags & RT_ISIG_DIRECT_LINK) {
+         if (a->width > 0)
+            island_sync_alias_raw_slice_to(a, 0, a->width, false);
+         else
+            island_sync_sig_raw_to(a->src_s->isl, a->src_s,
+                                   a->sig, a->sig_offset, false);
+      }
    }
 
    if (unlikely(mgr->port_mirror_map != NULL)) {
@@ -16957,14 +17909,13 @@ void rt_island_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
       if (!(a->src_s->flags & RT_ISIG_DIRECT_LINK))
          continue;
       const uint32_t a_start = (uint32_t)a->sig_offset;
-      const uint32_t a_end = a_start + a->src_s->width * a->src_s->nelems;
+      const uint32_t a_end = a_start + (a->width > 0
+         ? a->width : a->src_s->width * a->src_s->nelems);
       const uint32_t r_start = MAX(offset, a_start);
       const uint32_t r_end = MIN(offset + count, a_end);
       if (r_start < r_end)
-         island_sync_sig_raw_slice_to(a->src_s->isl, a->src_s,
-                                      a->sig, a->sig_offset,
-                                      r_start - a_start, r_end - r_start,
-                                      false);
+         island_sync_alias_raw_slice_to(a, r_start - a_start,
+                                        r_end - r_start, false);
    }
 
    if (unlikely(mgr->port_mirror_map != NULL)) {
@@ -16976,51 +17927,72 @@ void rt_island_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
    }
 }
 
-static void island_break_direct_link(rt_model_t *m, rt_island_sig_t *src_s)
+static void island_break_direct_link(rt_model_t *m, rt_island_sig_t *first_src)
 {
-   if (!(src_s->flags & RT_ISIG_DIRECT_LINK)) {
-      src_s->flags &= ~RT_ISIG_DIRECT_PUB;   // Dormant: never made
-      return;
-   }
+   A(rt_island_sig_t *) wl = AINIT;
+   APUSH(wl, first_src);
 
-   if (unlikely(island_wstats_on))
-      island_wstat_cause(src_s, island_wb_cur);
-   src_s->flags &= ~(RT_ISIG_DIRECT_LINK | RT_ISIG_DIRECT_PUB);
-   src_s->flags |= RT_ISIG_OBSERVED;
-   island_sync_sig_raw(src_s->isl, src_s, true);
-   for (uint32_t a = 0; a < src_s->n_direct_aliases; a++) {
-      const rt_island_alias_t *al = &(src_s->direct_aliases[a]);
-      island_sync_sig_raw_to(src_s->isl, src_s, al->sig, al->sig_offset, true);
-   }
-   if (src_s->flags & RT_ISIG_COMB_WRITTEN)
-      island_add_comb_flush_sig(src_s->isl, src_s);
-
-   const bool allow_vhdl_inline = src_s->isl->mgr->fast
-      && !opt_get_int(OPT_SHUFFLE_PROCS);
-   for (uint32_t t = 0; t < src_s->n_direct_targets; t++) {
-      rt_island_sig_t *dst_s = src_s->direct_targets[t];
-      island_copy_direct_sig(src_s, dst_s);
-      dst_s->flags &= ~RT_ISIG_DIRECT_LINK;
-      if (dst_s->watch == NULL && dst_s->sig != NULL) {
-         dst_s->watch = watch_new(m, island_input_watch_cb, dst_s,
-                                  WATCH_EVENT, 1);
-         watch_set_inline_island(dst_s->watch,
-                                 !dst_s->isl->is_vhdl || allow_vhdl_inline);
-         if (dst_s->sig->shared.flags & SIG_F_PACKED)
-            model_set_event_cb(m, dst_s->sig, 0, 1, dst_s->watch);
-         else
-            model_set_event_cb(m, dst_s->sig, dst_s->sig_offset,
-                               (int)(dst_s->width * dst_s->nelems),
-                               dst_s->watch);
+   while (wl.count > 0) {
+      rt_island_sig_t *src_s = APOP(wl);
+      if (!(src_s->flags & RT_ISIG_DIRECT_LINK)) {
+         src_s->flags &= ~RT_ISIG_DIRECT_PUB;   // Dormant: never made
+         continue;
       }
-      if ((dst_s->flags & RT_ISIG_COMB_READ)
-          && dst_s->isl->eval_handle != JIT_HANDLE_INVALID)
-         island_mark_dirty(dst_s->isl);
-      if (dst_s->flags & RT_ISIG_FF_WRITTEN)
-         island_refresh_domain_descs(dst_s->isl);
+
+      if (unlikely(island_wstats_on))
+         island_wstat_cause(src_s, island_wb_cur);
+      src_s->flags &= ~(RT_ISIG_DIRECT_LINK | RT_ISIG_DIRECT_PUB);
+      src_s->flags |= RT_ISIG_OBSERVED;
+      island_sync_sig_raw(src_s->isl, src_s, true);
+      for (uint32_t a = 0; a < src_s->n_direct_aliases; a++) {
+         const rt_island_alias_t *al = &(src_s->direct_aliases[a]);
+         if (al->width > 0)
+            island_sync_alias_raw_slice_to(al, 0, al->width, true);
+         else
+            island_sync_sig_raw_to(src_s->isl, src_s, al->sig,
+                                   al->sig_offset, true);
+      }
+      if (src_s->flags & RT_ISIG_COMB_WRITTEN)
+         island_add_comb_flush_sig(src_s->isl, src_s);
+
+      const bool allow_vhdl_inline = src_s->isl->mgr->fast
+         && !opt_get_int(OPT_SHUFFLE_PROCS);
+      for (uint32_t t = 0; t < src_s->n_direct_targets; t++) {
+         rt_island_sig_t *dst_s = src_s->direct_targets[t];
+         island_copy_direct_target(src_s, t);
+         // If a multi-source sliced dst_s shares other direct writers, break
+         // them too so syncing dst_s from the kernel never overwrites a live
+         // direct slice with a stale kernel value.
+         if (dst_s->direct_srcs != NULL) {
+            for (uint32_t k = 0; k < dst_s->n_direct_srcs; k++) {
+               rt_island_sig_t *other = dst_s->direct_srcs[k].src_s;
+               if (other != src_s && (other->flags & RT_ISIG_DIRECT_LINK))
+                  APUSH(wl, other);
+            }
+         }
+         dst_s->flags &= ~RT_ISIG_DIRECT_LINK;
+         if (dst_s->watch == NULL && dst_s->sig != NULL) {
+            dst_s->watch = watch_new(m, island_input_watch_cb, dst_s,
+                                     WATCH_EVENT, 1);
+            watch_set_inline_island(dst_s->watch,
+                                    !dst_s->isl->is_vhdl || allow_vhdl_inline);
+            if (dst_s->sig->shared.flags & SIG_F_PACKED)
+               model_set_event_cb(m, dst_s->sig, 0, 1, dst_s->watch);
+            else
+               model_set_event_cb(m, dst_s->sig, dst_s->sig_offset,
+                                  (int)(dst_s->width * dst_s->nelems),
+                                  dst_s->watch);
+         }
+         if ((dst_s->flags & RT_ISIG_COMB_READ)
+             && dst_s->isl->eval_handle != JIT_HANDLE_INVALID)
+            island_mark_dirty(dst_s->isl);
+         if (dst_s->flags & RT_ISIG_FF_WRITTEN)
+            island_refresh_domain_descs(dst_s->isl);
+      }
+      island_refresh_domain_descs(src_s->isl);
+      island_refresh_direct_comb_descs(src_s->isl);
    }
-   island_refresh_domain_descs(src_s->isl);
-   island_refresh_direct_comb_descs(src_s->isl);
+   ACLEAR(wl);
 }
 
 // RT_ISIG_DIRECT_PUB wires are made at the start of the first delta cycle
@@ -17255,7 +18227,7 @@ static void island_eval_comb_now(rt_model_t *m, rt_island_t *isl)
    for (uint32_t j = 0; j < isl->n_in_sigs; j++) {
       rt_island_sig_t *s = &(isl->sigs[isl->in_sigs[j]]);
       if (s->flags & RT_ISIG_DIRECT_LINK)
-         island_copy_direct_sig(s->direct_src, s);
+         island_pull_direct_sig(s);
       else
          island_sync_in_sig(isl, s);
    }
@@ -17276,7 +18248,7 @@ static void island_eval_comb_now(rt_model_t *m, rt_island_t *isl)
             continue;
          for (uint32_t t = 0; t < src_s->n_direct_targets; t++) {
             rt_island_sig_t *dst_s = src_s->direct_targets[t];
-            if (island_copy_direct_sig(src_s, dst_s)
+            if (island_copy_direct_target(src_s, t)
                 && (dst_s->flags & RT_ISIG_COMB_READ)
                 && dst_s->isl->eval_handle != JIT_HANDLE_INVALID) {
                island_direct_wake(dst_s->isl,
@@ -18083,7 +19055,7 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
          if (s->flags & RT_ISIG_DIRECT_LINK) {
             for (uint32_t t = 0; t < s->n_direct_targets; t++) {
                rt_island_sig_t *dst_s = s->direct_targets[t];
-               if (island_copy_direct_sig(s, dst_s)
+               if (island_copy_direct_target(s, t)
                    && (dst_s->flags & RT_ISIG_COMB_READ)
                    && dst_s->isl->eval_handle != JIT_HANDLE_INVALID) {
                   island_direct_wake(dst_s->isl,
@@ -18107,7 +19079,7 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
          if (s->flags & RT_ISIG_DIRECT_LINK) {
             for (uint32_t t = 0; t < s->n_direct_targets; t++) {
                rt_island_sig_t *dst_s = s->direct_targets[t];
-               if (island_copy_direct_sig(s, dst_s)
+               if (island_copy_direct_target(s, t)
                    && (dst_s->flags & RT_ISIG_COMB_READ)
                    && dst_s->isl->eval_handle != JIT_HANDLE_INVALID) {
                   island_direct_wake(dst_s->isl,

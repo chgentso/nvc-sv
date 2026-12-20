@@ -259,8 +259,22 @@ typedef struct {
 #define RT_IDIR_IDX_SHIFT   8u
 
 typedef struct {
+   uint32_t src_off;
+   uint32_t dst_off;
+   uint32_t len;
+} rt_island_direct_slice_t;
+
+typedef struct {
+   struct _rt_island_sig    *src_s;
+   rt_island_direct_slice_t  slice;
+} rt_island_direct_in_t;
+
+typedef struct {
    const uint8_t     *src_a;
-   uint8_t           *dst_a;
+   union {
+      uint8_t                        *dst_a;
+      const rt_island_direct_slice_t *slice;   // RT_IDIR_MIX VHDL sliced
+   };
    union {
       const uint8_t                *src_b;
       const struct _rt_island_sig  *mix_src;   // RT_IDIR_MIX
@@ -326,6 +340,8 @@ typedef struct _rt_island_alias {
    rt_signal_t             *sig;
    struct _rt_island_sig   *src_s;
    int32_t                  sig_offset;
+   uint32_t                 src_off;
+   uint32_t                 width;   // 0 = full src_s
    struct _rt_island_alias *next;
 } rt_island_alias_t;
 
@@ -359,8 +375,11 @@ typedef struct _rt_island_sig {
    rt_watch_t             *watch;
    struct _rt_island_sig  *next_owner;
    struct _rt_island_sig **direct_targets;
+   rt_island_direct_slice_t *direct_slices; // parallel to direct_targets if any slice
    struct _rt_island_sig  *direct_src;
+   rt_island_direct_in_t  *direct_srcs;     // non-NULL when n_direct_srcs > 1
    uint32_t                n_direct_targets;
+   uint32_t                n_direct_srcs;
    uint32_t                n_direct_aliases;
    rt_island_alias_t      *direct_aliases;
    uint64_t               *last_out_words;
@@ -513,6 +532,7 @@ typedef struct _rt_island {
    bool                   spec_a;         // Running the Mode A variant now
    uint8_t                spec_sv;        // RT_ISLAND_SPEC_SV_* (SV variants)
    bool                   direct_act;     // A direct comb desc has RT_IDIR_ACT
+   bool                   direct_guarded; // A direct comb desc is a source guard
    bool                   in_defer_direct;
    rt_model_t            *model;
    rt_scope_t            *root_scope;
