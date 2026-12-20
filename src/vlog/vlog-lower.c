@@ -49530,10 +49530,14 @@ static void vlog_scan_drivers_scope(driver_count_t *c, vlog_node_t scope)
 
 static void vlog_force_ref_cb(vlog_node_t v, void *ctx)
 {
-   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
-      vlog_node_t d = vlog_unwrap_port_decl(vlog_ref(v));
+   if ((vlog_kind(v) == V_REF || vlog_kind(v) == V_HIER_REF)
+       && vlog_has_ref(v)) {
+      vlog_node_t ref = vlog_ref(v);
+      vlog_node_t d = vlog_unwrap_port_decl(ref);
       if (d != NULL)
          hset_insert(sv_forced_decls, d);
+      if (ref != d && vlog_kind(ref) == V_PORT_DECL)
+         hset_insert(sv_forced_decls, ref);
    }
 }
 
@@ -57966,11 +57970,20 @@ static bool vlog_port_can_collapse(vlog_node_t body, vlog_node_t port,
 
    // A variable output port is a continuous assignment to the
    // actual (IEEE 1800-2017 23.3.3) so forcing the actual must not
-   // change the variable inside the instance
+   // change the variable inside the instance.  Symmetrically, forcing
+   // an input port connected to a variable must not overwrite or
+   // corrupt that variable on release.
    if (pkind == V_PORT_OUTPUT
        && vlog_kind(pdecl) == V_VAR_DECL
        && root_decl != NULL
        && hset_contains(sv_forced_decls, root_decl))
+      return false;
+   if (pkind == V_PORT_INPUT
+       && vlog_kind(pdecl) == V_NET_DECL
+       && root_decl != NULL
+       && vlog_kind(root_decl) == V_VAR_DECL
+       && (hset_contains(sv_forced_decls, pdecl)
+           || hset_contains(sv_forced_decls, port)))
       return false;
 
    // A port connection is a continuous assignment (IEEE 1800-2017
