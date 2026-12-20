@@ -44,12 +44,12 @@ fi
 # Sparse vs dense equivalence on SMALL version
 nvc -a -DSMALL $TESTDIR/regress/vlog_sparse_m3_wide.sv
 NVC_SPARSE_THRESHOLD=0 nvc -e vlog_sparse_m3_wide -r vlog_sparse_m3_wide 2>&1 \
-  | grep -v -E '^\*\* Note:|^\*\* Debug:|^SVSIM-AUTO:' > dense.out
+  | grep -v -E '^\*\* Note:|^\*\* Debug:|^SVSIM-AUTO:|^SVCORE-RT(:|-4S )' > dense.out
 cp w128_out.hex dense_w128.hex
 cp b256_out.hex dense_b256.hex
 NVC_SPARSE_THRESHOLD=1 nvc -e vlog_sparse_m3_wide -r --stats vlog_sparse_m3_wide > sp_raw.out 2>&1
 grep -q "sparse:4/" sp_raw.out
-grep -v -E '^\*\* Note:|^\*\* Debug:|^SVSIM-AUTO:' sp_raw.out > sparse.out
+grep -v -E '^\*\* Note:|^\*\* Debug:|^SVSIM-AUTO:|^SVCORE-RT(:|-4S )' sp_raw.out > sparse.out
 diff -u dense.out sparse.out
 diff -u dense_w128.hex w128_out.hex
 diff -u dense_b256.hex b256_out.hex
