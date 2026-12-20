@@ -7193,14 +7193,26 @@ static uint32_t partition_islands(analyze_ctx_t *ctx)
    }
 
    // Split large modules by connected components over internal signals,
-   // packing components into islands up to NVC_ISLAND_MAX_NODES
+   // packing components into islands up to NVC_ISLAND_MAX_NODES.
+   // When a single component exceeds NVC_ISLAND_MAX_NODES, split it only
+   // along atomic-group boundaries (atom[]): generate-template siblings,
+   // co-writers of a multi-driver signal, and all users of a gen-local
+   // signal must stay in the same island so slicing never ejects them.
    uint32_t *parent = xmalloc_array(ctx->nprocs, sizeof(uint32_t));
+   uint32_t *atom = xmalloc_array(ctx->nprocs, sizeof(uint32_t));
    int *sig_owner = xmalloc_array(MAX(1u, ctx->nsigs), sizeof(int));
+   int *sig_w_owner = xmalloc_array(MAX(1u, ctx->nsigs), sizeof(int));
+   int *sig_gl_owner = xmalloc_array(MAX(1u, ctx->nsigs), sizeof(int));
    hash_t *orig_owner = hash_new(32);
-   for (uint32_t i = 0; i < ctx->nprocs; i++)
+   for (uint32_t i = 0; i < ctx->nprocs; i++) {
       parent[i] = i;
-   for (uint32_t i = 0; i < ctx->nsigs; i++)
+      atom[i] = i;
+   }
+   for (uint32_t i = 0; i < ctx->nsigs; i++) {
       sig_owner[i] = -1;
+      sig_w_owner[i] = -1;
+      sig_gl_owner[i] = -1;
+   }
 
    for (uint32_t i = 0; i < ctx->nprocs; i++) {
       const proc_meta_t *pm = &(ctx->procs[i]);
@@ -7211,8 +7223,10 @@ static uint32_t partition_islands(analyze_ctx_t *ctx)
          uintptr_t prev = (uintptr_t)hash_get(orig_owner, pm->orig_stmt);
          if (prev == 0)
             hash_put(orig_owner, pm->orig_stmt, (void *)(uintptr_t)(i + 1));
-         else
+         else {
             uf_union(parent, (uint32_t)(prev - 1), i);
+            uf_union(atom, (uint32_t)(prev - 1), i);
+         }
       }
 
       for (uint32_t j = 0; j < pm->writes.count; j++) {
@@ -7225,6 +7239,18 @@ static uint32_t partition_islands(analyze_ctx_t *ctx)
             else
                uf_union(parent, (uint32_t)sig_owner[si], i);
          }
+         if (ctx->sigs[si].driver_count > 1) {
+            if (sig_w_owner[si] < 0)
+               sig_w_owner[si] = (int)i;
+            else
+               uf_union(atom, (uint32_t)sig_w_owner[si], i);
+         }
+         if (ctx->sigs[si].is_gen_local) {
+            if (sig_gl_owner[si] < 0)
+               sig_gl_owner[si] = (int)i;
+            else
+               uf_union(atom, (uint32_t)sig_gl_owner[si], i);
+         }
       }
       for (uint32_t j = 0; j < pm->reads.count; j++) {
          uint32_t si = pm->reads.items[j];
@@ -7236,35 +7262,58 @@ static uint32_t partition_islands(analyze_ctx_t *ctx)
             else
                uf_union(parent, (uint32_t)sig_owner[si], i);
          }
+         if (ctx->sigs[si].is_gen_local) {
+            if (sig_gl_owner[si] < 0)
+               sig_gl_owner[si] = (int)i;
+            else
+               uf_union(atom, (uint32_t)sig_gl_owner[si], i);
+         }
       }
    }
    hash_free(orig_owner);
+   free(sig_gl_owner);
+   free(sig_w_owner);
 
    // Assign deterministic island ids respecting NVC_ISLAND_MAX_NODES
    int *comp_island = xmalloc_array(ctx->nprocs, sizeof(int));
-   for (uint32_t i = 0; i < ctx->nprocs; i++)
+   int *atom_island = xmalloc_array(ctx->nprocs, sizeof(int));
+   for (uint32_t i = 0; i < ctx->nprocs; i++) {
       comp_island[i] = -1;
+      atom_island[i] = -1;
+   }
 
    uint32_t cur_island = 0;
    uint32_t cur_nodes = 0;
 
    for (uint32_t i = 0; i < ctx->nprocs; i++) {
       proc_meta_t *pm = &(ctx->procs[i]);
-      if (!pm->eligible)
+      if (!pm->eligible || pm->island_idx >= 0)
          continue;
 
       uint32_t root = uf_find(parent, i);
       if (comp_island[root] >= 0) {
-         // Check if adding this proc keeps its island under budget
-         // (if a huge component itself exceeds budget, break into slices)
-         if (pm->island_idx < 0) {
-            if (cur_nodes > 0 && cur_nodes + pm->node_count > NVC_ISLAND_MAX_NODES) {
+         // Oversized component: pack whole atomic groups so slicing never
+         // splits a generate template, multi-driver net, or gen-local signal
+         uint32_t aroot = uf_find(atom, i);
+         if (atom_island[aroot] < 0) {
+            uint32_t atom_nodes = 0;
+            for (uint32_t k = i; k < ctx->nprocs; k++) {
+               if (ctx->procs[k].eligible && uf_find(atom, k) == aroot)
+                  atom_nodes += ctx->procs[k].node_count;
+            }
+            if (cur_nodes > 0 && cur_nodes + atom_nodes > NVC_ISLAND_MAX_NODES) {
                cur_island++;
                cur_nodes = 0;
             }
-            pm->island_idx = (int)cur_island;
-            cur_nodes += pm->node_count;
+            atom_island[aroot] = (int)cur_island;
+            for (uint32_t k = i; k < ctx->nprocs; k++) {
+               if (ctx->procs[k].eligible && uf_find(atom, k) == aroot)
+                  ctx->procs[k].island_idx = (int)cur_island;
+            }
+            cur_nodes += atom_nodes;
          }
+         else
+            pm->island_idx = atom_island[aroot];
       }
       else {
          // Measure component total
@@ -7292,8 +7341,18 @@ static uint32_t partition_islands(analyze_ctx_t *ctx)
                cur_nodes = 0;
             }
             comp_island[root] = (int)cur_island;
-            pm->island_idx = (int)cur_island;
-            cur_nodes = pm->node_count;
+            uint32_t aroot = uf_find(atom, i);
+            uint32_t atom_nodes = 0;
+            for (uint32_t k = i; k < ctx->nprocs; k++) {
+               if (ctx->procs[k].eligible && uf_find(atom, k) == aroot)
+                  atom_nodes += ctx->procs[k].node_count;
+            }
+            atom_island[aroot] = (int)cur_island;
+            for (uint32_t k = i; k < ctx->nprocs; k++) {
+               if (ctx->procs[k].eligible && uf_find(atom, k) == aroot)
+                  ctx->procs[k].island_idx = (int)cur_island;
+            }
+            cur_nodes = atom_nodes;
          }
       }
    }
@@ -7395,8 +7454,10 @@ static uint32_t partition_islands(analyze_ctx_t *ctx)
       free(sig_island);
    }
 
+   free(atom_island);
    free(comp_island);
    free(sig_owner);
+   free(atom);
    free(parent);
    return nislands;
 }
