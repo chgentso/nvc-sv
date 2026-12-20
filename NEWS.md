@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: delayed timing-check copies now reuse/clone only the signal reference across multiple checks instead of cloning the underlying `V_NET_DECL` (which caused `missing variable for V_NET_DECL` on the second timing check).
 - SystemVerilog: wildcard associative arrays (`[*]`) now pack string-literal keys big-endian into the offset key instead of failing JIT codegen with an unhandled uarray cast.
 - SystemVerilog: `posedge`/`negedge`/`edge` event triggers on unpacked multi-bit vectors now observe the LSB rather than the MSB (IEEE 1800-2017 9.4.2).
 - SystemVerilog: constant indexed part-selects (`+:`, `-:`) on constant concatenations now lower instead of failing with `sorry, only a constant select can be taken from a constant concatenation`.

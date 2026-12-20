@@ -28472,7 +28472,11 @@ static void dly_finish(void)
             APUSH(dly_assigns, v);
 
             // Each copy is driven once even if several checks name it
-            s->source = vlog_copy(s->source, path_copy_pred, NULL);
+            if (j + 1 < s->copies.count) {
+               vlog_node_t next = dly_clone_ref(s->source);
+               s->source = next != NULL ? next
+                  : vlog_copy(s->source, path_copy_pred, NULL);
+            }
          }
       }
 

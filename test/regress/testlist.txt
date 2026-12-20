@@ -4318,3 +4318,4 @@ config26        normal
 vlog_concat_sel1 verilog
 vlog_edge_lsb1 verilog
 vlog_assoc_wildcard1 verilog
+vlog_tcheck_dly_copy1 verilog
