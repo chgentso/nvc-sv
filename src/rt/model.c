@@ -2102,8 +2102,15 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
       model_thread_t *thread = model_thread(m);
       thread->active_scope = s;
 
+      const bool vlog_wrapper = tree_decls(block) > 0
+         && tree_kind(tree_decl(block, 0)) == T_HIER
+         && tree_subkind(tree_decl(block, 0)) == T_VERILOG;
+
+      ident_t unit_name = vlog_wrapper
+         ? tree_ident(tree_decl(block, 0)) : s->name;
+
       mir_context_t *mc = jit_get_mir(m->jit);
-      const leaf_desc_t *leaf = mir_get_leaf_desc(mc, s->name);
+      const leaf_desc_t *leaf = mir_get_leaf_desc(mc, unit_name);
       if (leaf != NULL) {
          void *parent_ctx = NULL;
          if (s->parent->kind != SCOPE_ROOT) {
@@ -2122,13 +2129,9 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
          return s;
       }
 
-      const bool vlog_wrapper = tree_decls(block) > 0
-         && tree_kind(tree_decl(block, 0)) == T_HIER
-         && tree_subkind(tree_decl(block, 0)) == T_VERILOG;
-
-      jit_handle_t handle = jit_lazy_compile(m->jit, s->name);
+      jit_handle_t handle = jit_lazy_compile(m->jit, unit_name);
       if (handle == JIT_HANDLE_INVALID)
-         fatal_trace("failed to compile %s", istr(s->name));
+         fatal_trace("failed to compile %s", istr(unit_name));
 
       if (vlog_wrapper)
          jit_mark_run_once(m->jit, handle);

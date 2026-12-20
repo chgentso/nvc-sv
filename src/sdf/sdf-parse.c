@@ -199,13 +199,14 @@ static void port_text(const sdf_port_t *p)
    if (cond_tb == NULL || p->name == NULL)
       return;
 
+   ident_t raw = sdf_path_unescape(istr(p->name), ident_len(p->name));
    char *buf LOCAL;
    if (p->lo < 0)
-      buf = xstrdup(istr(p->name));
+      buf = xstrdup(istr(raw));
    else if (p->hi == p->lo)
-      buf = xasprintf("%s[%d]", istr(p->name), p->lo);
+      buf = xasprintf("%s[%d]", istr(raw), p->lo);
    else
-      buf = xasprintf("%s[%d:%d]", istr(p->name), p->lo, p->hi);
+      buf = xasprintf("%s[%d:%d]", istr(raw), p->lo, p->hi);
 
    cond_add(buf);
 }

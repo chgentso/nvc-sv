@@ -34,6 +34,7 @@
 #include "option.h"
 #include "phase.h"
 #include "sdf/sdf-annot.h"
+#include "sdf/sdf-util.h"
 #include "printf.h"
 #include "psl/psl-phase.h"
 #include "rt/model.h"
@@ -167,6 +168,7 @@ typedef struct _elab_ctx {
    unsigned          nroots;
    tree_t            inst;
    ident_t           dotted;
+   ident_t           sdf_dotted;
    ident_t           cloned;
    lib_t             library;
    tree_t            arch;     // Enclosing architecture
@@ -3629,6 +3631,11 @@ static bool elab_drv_matches_load(vlog_node_t drv_expr, int32_t drv_bit,
    return elab_drv_matches_load_decl(drv_expr, drv_pos, load_decl, load_bit);
 }
 
+static inline ident_t elab_ctx_sdf_dotted(const elab_ctx_t *ctx)
+{
+   return ctx->sdf_dotted != NULL ? ctx->sdf_dotted : ctx->dotted;
+}
+
 static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t load_pos,
                                    vlog_node_t load_actual,
                                    const elab_ctx_t *p)
@@ -3643,9 +3650,10 @@ static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t load_pos,
       return false;
 
    vlog_node_t p_body = tree_vlog(wrap);
+   ident_t p_sdf = elab_ctx_sdf_dotted(p);
 
    // Case 1: driver is a port of the enclosing module itself
-   if (rec->src_inst == p->dotted) {
+   if (rec->src_inst == p_sdf) {
       vlog_node_t p_port = NULL;
       const int nports = vlog_ports(p_body);
       if (rec->src_port_name != NULL) {
@@ -3676,24 +3684,22 @@ static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t load_pos,
       return true;
    }
 
-   // Check whether src_inst is below p->dotted
-   const char *p_str = istr(p->dotted);
+   // Check whether src_inst is below p->sdf_dotted
+   const char *p_str = istr(p_sdf);
    const char *s_str = istr(rec->src_inst);
    const size_t p_len = strlen(p_str);
    if (strncmp(s_str, p_str, p_len) != 0 || s_str[p_len] != '.')
       return false;
 
    const char *rest = s_str + p_len + 1;
-   const char *dot = strchr(rest, '.');
+   ident_t head = NULL;
+   const char *tail = NULL;
+   sdf_path_split_first(rest, &head, &tail);
    hash_t *imap = elab_get_parent_inst_map(p_body, p);
 
-   // The name of an instance may contain dots (a flattened netlist)
-   if (dot != NULL && hash_get(imap, ident_new(rest)) != NULL)
-      dot = NULL;
-
-   if (dot == NULL) {
+   if (tail == NULL) {
       // Case 2: direct sibling instance in p_body
-      elab_inst_entry_t *e = hash_get(imap, ident_new(rest));
+      elab_inst_entry_t *e = hash_get(imap, head);
       if (e == NULL)
          return false;
 
@@ -3756,8 +3762,7 @@ static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t load_pos,
    }
    else {
       // Case 3: descendant of a sibling instance in p_body
-      char *sub_str LOCAL = xstrndup(rest, (size_t)(dot - rest));
-      elab_inst_entry_t *e = hash_get(imap, ident_new(sub_str));
+      elab_inst_entry_t *e = hash_get(imap, head);
       if (e == NULL)
          return false;
 
@@ -3884,12 +3889,8 @@ static bool elab_interconnect_matches(const sdf_rec_t *rec,
    if (pos >= 0)
       pos = elab_decl_pos(load_port, pos);
 
-   const char *src = istr(rec->src_inst);
-
    for (const elab_ctx_t *p = ctx->parent; p != NULL; p = p->parent) {
-      const char *pstr = istr(p->dotted);
-      const size_t plen = strlen(pstr);
-      if (strncmp(src, pstr, plen) == 0 && (src[plen] == '.' || src[plen] == '\0'))
+      if (sdf_path_is_prefix(elab_ctx_sdf_dotted(p), rec->src_inst))
          return elab_interconnect_here(rec, pos, load_actual, p);
       else if (!elab_interconnect_lift(p, &load_actual, &pos))
          return false;
@@ -4030,17 +4031,14 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
    bool out_net_nz = false;
    if (sdf_inst != NULL) {
       int64_t eff[SDF_NVALS] = { 0 };
-      const char *here = istr(ctx->dotted);
-      const size_t hlen = strlen(here);
+      ident_t here = elab_ctx_sdf_dotted(ctx);
       for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
          const sdf_rec_t *rec = &(sdf_inst->recs[r]);
          if (rec->kind != SDF_R_NET || rec->target != port_idx
              || rec->src_inst == NULL)
             continue;
 
-         const char *src = istr(rec->src_inst);
-         if (strncmp(src, here, hlen) != 0
-             || (src[hlen] != '.' && src[hlen] != '\0'))
+         if (!sdf_path_is_prefix(here, rec->src_inst))
             continue;
 
          sdf_annot_applied(ctx->sdf, sdf_inst, r);
@@ -4337,7 +4335,7 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
 
    // Annotation records from SDF files for this instance
    const sdf_inst_t *sdf_inst =
-      elab_sdf_query(ctx->sdf, ctx->dotted, ei->body, ei->body);
+      elab_sdf_query(ctx->sdf, elab_ctx_sdf_dotted(ctx), ei->body, ei->body);
 
    const int nports = vlog_ports(ei->body);
 
@@ -6096,7 +6094,7 @@ static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
          if (vlog_kind(inst) != V_MOD_INST || !vlog_has_ident(inst)
              || vlog_ranges(inst) > 0)
             continue;
-         ident_t cdotted = ident_prefix(dotted, vlog_ident(inst), '.');
+         ident_t cdotted = sdf_path_append(dotted, vlog_ident(inst));
          elab_sdf_path_scan(cmod, cdotted, ctx, depth + 1, &here);
       }
    }
@@ -7064,7 +7062,8 @@ static hset_t *elab_compute_d0_nets(vlog_node_t body, const elab_ctx_t *ctx)
 
          const sdf_inst_t *sdf = NULL;
          if (ctx->sdf != NULL) {
-            ident_t udotted = ident_prefix(ctx->dotted, vlog_ident(u), '.');
+            ident_t udotted = sdf_path_append(elab_ctx_sdf_dotted(ctx),
+                                              vlog_ident(u));
             sdf = elab_sdf_query(ctx->sdf, udotted, cm, cm);
          }
 
@@ -7303,10 +7302,12 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    list = elab_apply_local_defparams(list, mod);
 
    ident_t ndotted = ident_prefix(ctx->dotted, label, '.');
+   ident_t nsdf = sdf_path_append(elab_ctx_sdf_dotted(ctx), label);
 
    elab_ctx_t new_ctx = {
-      .dotted   = ndotted,
-      .cfg_path = ctx->cfg_path != NULL
+      .dotted     = ndotted,
+      .sdf_dotted = nsdf,
+      .cfg_path   = ctx->cfg_path != NULL
          ? ident_prefix(ctx->cfg_path, label, '.') : label,
    };
    elab_inherit_context(&new_ctx, ctx);
@@ -7356,7 +7357,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
        && vlog_kind(mod) == V_MODULE) {
       if (new_ctx.sdf != NULL
           && (elab_path_seen == NULL || !hset_contains(elab_path_seen, mod)))
-         elab_sdf_path_scan(mod, ndotted, &new_ctx, 0, NULL);
+         elab_sdf_path_scan(mod, nsdf, &new_ctx, 0, NULL);
       elab_path_scan(mod, ctx, 0);
    }
 
@@ -7400,7 +7401,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    uint64_t want_d0_mask = 0;
    if (!sel_bind && !own_body && !has_ev_actuals && !has_iface_port
        && !has_upward && comp == NULL && entity == NULL)
-      want_d0_mask = elab_compute_inst_d0_mask(mod, inst, ndotted, ctx);
+      want_d0_mask = elab_compute_inst_d0_mask(mod, inst,
+                                               elab_ctx_sdf_dotted(&new_ctx),
+                                               ctx);
 
    ghash_t *inst_cache = use_rparams ? mc->shared_instances : mc->instances;
    elab_instance_t *ei = ghash_get(inst_cache, lookup_list);
@@ -7463,7 +7466,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
           && vlog_kind(mod) == V_MODULE
           && !(vlog_flags(ei->body) & VLOG_F_SDF_TCHECK)
           && elab_module_has_any_tcheck(mod)) {
-         const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
+         const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf,
+                                                elab_ctx_sdf_dotted(&new_ctx),
                                                 mod, ei->body);
          if (elab_sdf_has_tcheck(sdf)) {
             elab_instance_t *found_tc = NULL;
@@ -7543,8 +7547,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
             && !(vlog_flags(body) & VLOG_F_SDF_TCHECK)
             && elab_module_has_any_tcheck(mod);
          if (want_path || want_tcheck) {
-            const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
-                                                   mod, body);
+            const sdf_inst_t *sdf =
+               elab_sdf_query(ctx->sdf, elab_ctx_sdf_dotted(&new_ctx),
+                              mod, body);
             if (want_path && elab_sdf_has_nonzero_path(sdf))
                vlog_set_flags(body, vlog_flags(body) | VLOG_F_PATH_ALL
                               | VLOG_F_SDF_PATH);
@@ -11742,7 +11747,8 @@ static void elab_push_scope(tree_t t, elab_ctx_t *ctx)
    tree_set_subkind(h, tree_kind(t));
    tree_set_ref(h, t);
 
-   tree_set_ident(h, ctx->dotted);
+   tree_set_ident(h, tree_kind(t) == T_VERILOG
+                  ? elab_ctx_sdf_dotted(ctx) : ctx->dotted);
    tree_set_ident2(h, ctx->cloned ?: ctx->dotted);
 
    tree_add_decl(ctx->out, h);

@@ -245,6 +245,18 @@ struct _sdf_file {
 // Text form of the stored cells and records, for tests and debugging
 void sdf_file_dump(const sdf_file_t *sdf, text_buf_t *tb);
 
+// Helpers for SDF hierarchy paths where literal '.' and '\' in a component
+// are escaped as '\.' and '\\', keeping unescaped '.' as the path separator.
+ident_t sdf_path_escape(ident_t comp);
+ident_t sdf_path_unescape(const char *s, size_t len);
+ident_t sdf_path_append(ident_t prefix, ident_t raw_comp);
+bool sdf_path_is_single(ident_t path);
+bool sdf_path_is_prefix(ident_t prefix, ident_t path);
+ident_t sdf_path_leaf(ident_t path);
+ident_t sdf_path_owner(ident_t base, ident_t path);
+void sdf_path_split_first(const char *s, ident_t *head, const char **tail);
+const char *sdf_path_first_sep(const char *s);
+
 sdf_file_t *sdf_file_new(int exp_hier_cells, int exp_wild_cells);
 void sdf_file_free(sdf_file_t *sdf);
 

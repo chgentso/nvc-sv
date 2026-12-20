@@ -710,17 +710,12 @@ static ident_t full_name(ident_t scope, ident_t inst)
 static ident_t owner_of_port(ident_t base, ident_t name)
 {
    // The instance a port named relative to BASE belongs to
-   const char *s = istr(name), *dot = strrchr(s, '.');
-   if (dot == NULL)
-      return base;
-
-   return ident_prefix(base, ident_new_n(s, dot - s), '.');
+   return sdf_path_owner(base, name);
 }
 
 static ident_t last_component(ident_t name)
 {
-   const char *s = istr(name), *dot = strrchr(s, '.');
-   return dot == NULL ? name : ident_new(dot + 1);
+   return sdf_path_leaf(name);
 }
 
 static void list_push(sdf_annot_t *a, hash_t *h, ident_t key, unsigned file,
@@ -974,7 +969,7 @@ static bool term_matches(vlog_node_t term, const sdf_port_t *p)
 {
    int bit;
    ident_t name = term_root(term, &bit);
-   if (name == NULL || name != p->name)
+   if (name == NULL || name != sdf_path_leaf(p->name))
       return false;
 
    const int sb = sdf_bit(p);
@@ -1617,7 +1612,7 @@ static void resolve_rec(resolve_t *rc, const sdf_srec_t *sr, ident_t base)
       {
          const bool ic = sr->kind == S_REC_INTERCONNECT;
          const sdf_port_t *load = &(f->ports[ic ? sr->b : sr->a]);
-         const bool allow_output = ic && strchr(istr(load->name), '.') == NULL;
+         const bool allow_output = ic && sdf_path_is_single(load->name);
 
          const int idx = input_port(rc, load, true, allow_output,
                                     ic ? "INTERCONNECT to"
@@ -1674,7 +1669,7 @@ static bool owns_record(const sdf_file_t *f, const sdf_srec_t *sr)
       return false;
    case S_REC_PORT:
    case S_REC_NETDELAY:
-      return strchr(istr(f->ports[sr->a].name), '.') == NULL;
+      return sdf_path_is_single(f->ports[sr->a].name);
    default:
       return true;
    }
@@ -1693,9 +1688,7 @@ static int item_cmp(const void *a, const void *b)
 
 static bool in_scope(ident_t hier, ident_t scope)
 {
-   const char *h = istr(hier), *s = istr(scope);
-   const size_t n = strlen(s);
-   return strncmp(h, s, n) == 0 && (h[n] == '.' || h[n] == '\0');
+   return sdf_path_is_prefix(scope, hier);
 }
 
 static const sdf_inst_t *resolve_instance(sdf_annot_t *a, annot_inst_t *ai,
@@ -1714,7 +1707,7 @@ static const sdf_inst_t *resolve_instance(sdf_annot_t *a, annot_inst_t *ai,
    unsigned ntmp = 0, maxtmp = 0;
 
    // The elaborated names start with the library: SDF names do not
-   const char *hs = istr(hier), *hdot = strchr(hs, '.');
+   const char *hs = istr(hier), *hdot = sdf_path_first_sep(hs);
    ident_t short_hier = hdot ? ident_new(hdot + 1) : NULL;
    ident_t libpfx = NULL;
 
@@ -1869,7 +1862,7 @@ bool sdf_annot_add_cli_file(sdf_annot_t *a, const char *file, const char *scope,
 
 static void note_scopes(sdf_annot_t *a, ident_t hier)
 {
-   const char *hs = istr(hier), *hdot = strchr(hs, '.');
+   const char *hs = istr(hier), *hdot = sdf_path_first_sep(hs);
    ident_t short_hier = hdot ? ident_new(hdot + 1) : NULL;
 
    for (unsigned i = 0; i < a->nfiles; i++) {
@@ -1932,9 +1925,9 @@ static ident_t scope_name(vlog_node_t v)
          if (vlog_ident(v) == ident_new("$self"))
             return prefix;
          else if (prefix != NULL)
-            return ident_prefix(prefix, vlog_ident(v), '.');
+            return sdf_path_append(prefix, vlog_ident(v));
       }
-      return vlog_ident(v);
+      return sdf_path_escape(vlog_ident(v));
    default:
       return NULL;
    }
@@ -1946,11 +1939,12 @@ static ident_t scope_path(ident_t hier, const char *name)
    // 23.8): its first component is found in the calling scope or in
    // one of the scopes enclosing it, such as the top level module
    const char *h = istr(hier);
-   const char *dot = strchr(name, '.');
+   const char *dot = sdf_path_first_sep(name);
    const size_t n = dot ? (size_t)(dot - name) : strlen(name);
 
    const char *best = NULL;
-   for (const char *p = strchr(h, '.'); p != NULL; p = strchr(p + 1, '.')) {
+   for (const char *p = sdf_path_first_sep(h); p != NULL;
+        p = sdf_path_first_sep(p + 1)) {
       const char *comp = p + 1;
       if (strncmp(comp, name, n) == 0 && (comp[n] == '.' || comp[n] == '\0'))
          best = comp + n;

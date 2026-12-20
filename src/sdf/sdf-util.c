@@ -23,6 +23,116 @@
 
 #include <inttypes.h>
 #include <stdlib.h>
+#include <string.h>
+
+ident_t sdf_path_escape(ident_t comp)
+{
+   const char *s = istr(comp);
+   bool need = false;
+   for (const char *p = s; *p != '\0'; p++) {
+      if (*p == '.' || *p == '\\') {
+         need = true;
+         break;
+      }
+   }
+   if (!need)
+      return comp;
+
+   const size_t len = strlen(s);
+   char *buf LOCAL = xmalloc(len * 2 + 1), *d = buf;
+   for (const char *p = s; *p != '\0'; p++) {
+      if (*p == '.' || *p == '\\')
+         *d++ = '\\';
+      *d++ = *p;
+   }
+   *d = '\0';
+   return ident_new(buf);
+}
+
+ident_t sdf_path_unescape(const char *s, size_t len)
+{
+   if (memchr(s, '\\', len) == NULL)
+      return ident_new_n(s, len);
+
+   char *buf LOCAL = xmalloc(len + 1), *d = buf;
+   for (size_t i = 0; i < len; i++) {
+      if (s[i] == '\\' && i + 1 < len)
+         i++;
+      *d++ = s[i];
+   }
+   *d = '\0';
+   return ident_new(buf);
+}
+
+ident_t sdf_path_append(ident_t prefix, ident_t raw_comp)
+{
+   ident_t esc = sdf_path_escape(raw_comp);
+   return prefix == NULL ? esc : ident_prefix(prefix, esc, '.');
+}
+
+const char *sdf_path_first_sep(const char *s)
+{
+   for (const char *p = s; *p != '\0'; p++) {
+      if (*p == '\\' && p[1] != '\0')
+         p++;
+      else if (*p == '.')
+         return p;
+   }
+   return NULL;
+}
+
+static const char *sdf_path_last_sep(const char *s)
+{
+   const char *last = NULL;
+   for (const char *p = s; *p != '\0'; p++) {
+      if (*p == '\\' && p[1] != '\0')
+         p++;
+      else if (*p == '.')
+         last = p;
+   }
+   return last;
+}
+
+bool sdf_path_is_single(ident_t path)
+{
+   return path != NULL && sdf_path_first_sep(istr(path)) == NULL;
+}
+
+bool sdf_path_is_prefix(ident_t prefix, ident_t path)
+{
+   const char *p = istr(prefix), *s = istr(path);
+   const size_t n = strlen(p);
+   return strncmp(s, p, n) == 0 && (s[n] == '.' || s[n] == '\0');
+}
+
+ident_t sdf_path_leaf(ident_t path)
+{
+   const char *s = istr(path), *dot = sdf_path_last_sep(s);
+   const char *leaf = dot != NULL ? dot + 1 : s;
+   return sdf_path_unescape(leaf, strlen(leaf));
+}
+
+ident_t sdf_path_owner(ident_t base, ident_t path)
+{
+   const char *s = istr(path), *dot = sdf_path_last_sep(s);
+   if (dot == NULL)
+      return base;
+
+   return ident_prefix(base, ident_new_n(s, (size_t)(dot - s)), '.');
+}
+
+void sdf_path_split_first(const char *s, ident_t *head, const char **tail)
+{
+   const char *dot = sdf_path_first_sep(s);
+   if (dot == NULL) {
+      *head = sdf_path_unescape(s, strlen(s));
+      *tail = NULL;
+   }
+   else {
+      *head = sdf_path_unescape(s, (size_t)(dot - s));
+      *tail = dot + 1;
+   }
+}
 
 sdf_file_t *sdf_file_new(int exp_hier_cells, int exp_wild_cells)
 {

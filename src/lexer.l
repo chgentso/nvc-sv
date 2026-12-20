@@ -1354,11 +1354,17 @@ void scan_sdf_dot_in_id(bool enable)
 
 static int sdf_identifier(const char *text, int len)
 {
-   // Remove the escapes
-   char *s = xmalloc(len + 1), *d = s;
+   // Preserve escapes for '.' and '\' so hierarchy separators stay distinct
+   // from literal dots and backslashes in identifier components.
+   char *s = xmalloc(len * 2 + 1), *d = s;
    for (const char *p = text; p < text + len; p++) {
-      if (*p == '\\' && p + 1 < text + len)
+      if (*p == '\\' && p + 1 < text + len) {
          p++;
+         if (*p == '.' || *p == '\\')
+            *d++ = '\\';
+      }
+      else if (*p == '.' && sdf_dot_in_id)
+         *d++ = '\\';
       *d++ = *p;
    }
    *d = '\0';
