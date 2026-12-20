@@ -602,7 +602,8 @@ static void resolve_inst_pattern(vlog_node_t pat, vlog_node_t dt,
          if (vlog_kind(old_bt) != vlog_kind(bt))
             return;
          if ((vlog_kind(bt) == V_STRUCT_DECL || vlog_kind(bt) == V_UNION_DECL)
-             && vlog_ident(old_bt) != vlog_ident(bt))
+             && (vlog_has_ident(old_bt) != vlog_has_ident(bt)
+                 || (vlog_has_ident(bt) && vlog_ident(old_bt) != vlog_ident(bt))))
             return;
       }
    }
