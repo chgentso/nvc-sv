@@ -285,6 +285,171 @@ static vlog_node_t default_cycle = NULL;
 static vlog_node_t default_last = NULL;
 static unsigned    monitor_count = 0;
 static bool        in_subroutine = false;
+static A(vlog_node_t) pending_disable_specs = AINIT;
+static unsigned    inferred_disable_count = 0;
+
+typedef struct {
+   vlog_node_t saved_disable;
+   vlog_node_t saved_disable_scope;
+   vlog_node_t saved_clock;
+   vlog_node_t saved_cycle;
+   vlog_node_t saved_last;
+   vlog_node_t saved_clock_scope;
+   unsigned    first_spec;
+   unsigned    first_inferred;
+} disable_scope_t;
+
+static vlog_node_t clone_disable_expr(vlog_node_t v)
+{
+   if (v == NULL)
+      return NULL;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      {
+         vlog_node_t n = vlog_new(V_REF);
+         vlog_set_ident(n, vlog_ident(v));
+         vlog_set_loc(n, vlog_loc(v));
+         if (vlog_has_ref(v))
+            vlog_set_ref(n, vlog_ref(v));
+         return n;
+      }
+   case V_HIER_REF:
+      {
+         vlog_node_t n = vlog_new(V_HIER_REF);
+         vlog_set_ident(n, vlog_ident(v));
+         vlog_set_ident2(n, vlog_ident2(v));
+         vlog_set_loc(n, vlog_loc(v));
+         if (vlog_has_ref(v))
+            vlog_set_ref(n, vlog_ref(v));
+         return n;
+      }
+   case V_NUMBER:
+      {
+         vlog_node_t n = vlog_new(V_NUMBER);
+         vlog_set_number(n, vlog_number(v));
+         vlog_set_loc(n, vlog_loc(v));
+         return n;
+      }
+   case V_REAL:
+      {
+         vlog_node_t n = vlog_new(V_REAL);
+         vlog_set_dval(n, vlog_dval(v));
+         vlog_set_loc(n, vlog_loc(v));
+         return n;
+      }
+   case V_BINARY:
+      {
+         vlog_node_t n = vlog_new(V_BINARY);
+         vlog_set_subkind(n, vlog_subkind(v));
+         vlog_set_left(n, clone_disable_expr(vlog_left(v)));
+         vlog_set_right(n, clone_disable_expr(vlog_right(v)));
+         vlog_set_loc(n, vlog_loc(v));
+         return n;
+      }
+   case V_UNARY:
+      {
+         vlog_node_t n = vlog_new(V_UNARY);
+         vlog_set_subkind(n, vlog_subkind(v));
+         vlog_set_value(n, clone_disable_expr(vlog_value(v)));
+         vlog_set_loc(n, vlog_loc(v));
+         return n;
+      }
+   case V_COND_EXPR:
+      {
+         vlog_node_t n = vlog_new(V_COND_EXPR);
+         vlog_set_value(n, clone_disable_expr(vlog_value(v)));
+         vlog_set_left(n, clone_disable_expr(vlog_left(v)));
+         vlog_set_right(n, clone_disable_expr(vlog_right(v)));
+         vlog_set_loc(n, vlog_loc(v));
+         return n;
+      }
+   case V_BIT_SELECT:
+      {
+         vlog_node_t n = vlog_new(V_BIT_SELECT);
+         vlog_set_value(n, clone_disable_expr(vlog_value(v)));
+         for (int i = 0; i < vlog_params(v); i++)
+            vlog_add_param(n, clone_disable_expr(vlog_param(v, i)));
+         vlog_set_loc(n, vlog_loc(v));
+         return n;
+      }
+   case V_PART_SELECT:
+      {
+         vlog_node_t n = vlog_new(V_PART_SELECT);
+         vlog_set_subkind(n, vlog_subkind(v));
+         vlog_set_value(n, clone_disable_expr(vlog_value(v)));
+         vlog_set_left(n, clone_disable_expr(vlog_left(v)));
+         vlog_set_right(n, clone_disable_expr(vlog_right(v)));
+         vlog_set_loc(n, vlog_loc(v));
+         return n;
+      }
+   default:
+      return v;
+   }
+}
+
+static vlog_node_t rewrite_inferred_disable_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_SYS_FCALL
+       && vlog_ident(v) == ident_new("$inferred_disable")) {
+      if (ctx != NULL)
+         return clone_disable_expr((vlog_node_t)ctx);
+
+      vlog_node_t zero = vlog_new(V_NUMBER);
+      vlog_set_number(zero, number_from_int(0));
+      vlog_set_loc(zero, vlog_loc(v));
+      return zero;
+   }
+
+   return v;
+}
+
+static void disable_scope_enter(disable_scope_t *ds, bool reset)
+{
+   ds->saved_disable = default_disable;
+   ds->saved_disable_scope = default_disable_scope;
+   ds->saved_clock = default_clock;
+   ds->saved_cycle = default_cycle;
+   ds->saved_last = default_last;
+   ds->saved_clock_scope = default_clock_scope;
+   ds->first_spec = pending_disable_specs.count;
+   ds->first_inferred = inferred_disable_count;
+   if (reset) {
+      default_clock = default_cycle = default_last = default_disable = NULL;
+      default_clock_scope = default_disable_scope = NULL;
+   }
+}
+
+static void disable_scope_leave(vlog_node_t scope, bool is_top,
+                                const disable_scope_t *ds)
+{
+   if (default_disable_scope == scope && default_disable != NULL) {
+      for (unsigned i = ds->first_spec; i < pending_disable_specs.count; i++)
+         vlog_set_left(pending_disable_specs.items[i],
+                       clone_disable_expr(default_disable));
+      pending_disable_specs.count = ds->first_spec;
+
+      if (inferred_disable_count > ds->first_inferred) {
+         (void)vlog_rewrite(scope, NULL, rewrite_inferred_disable_cb,
+                            default_disable);
+         inferred_disable_count = ds->first_inferred;
+      }
+   }
+   else if (is_top) {
+      pending_disable_specs.count = ds->first_spec;
+      if (inferred_disable_count > ds->first_inferred) {
+         (void)vlog_rewrite(scope, NULL, rewrite_inferred_disable_cb, NULL);
+         inferred_disable_count = ds->first_inferred;
+      }
+   }
+
+   default_disable = ds->saved_disable;
+   default_disable_scope = ds->saved_disable_scope;
+   default_clock = ds->saved_clock;
+   default_cycle = ds->saved_cycle;
+   default_last = ds->saved_last;
+   default_clock_scope = ds->saved_clock_scope;
+}
 
 static A(vlog_node_t) pending_statics = AINIT;
 static A(vlog_node_t) pending_edge_assigns = AINIT;
@@ -5231,6 +5396,8 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
       vlog_set_flags(v, VLOG_F_IN_SUBR);
 
    const char *name = istr(id);
+   if (kind == V_SYS_FCALL && strcmp(name, "$inferred_disable") == 0)
+      inferred_disable_count++;
    if (strcmp(name, "$sampled") == 0 || strcmp(name, "$past") == 0
        || strcmp(name, "$rose") == 0 || strcmp(name, "$fell") == 0
        || strcmp(name, "$stable") == 0 || strcmp(name, "$changed") == 0
@@ -24379,8 +24546,13 @@ static vlog_node_t p_generate_block(void)
       const unsigned saved_constructs = gen_constructs;
       gen_constructs = 0;
 
+      disable_scope_t ds;
+      disable_scope_enter(&ds, false);
+
       while (not_at_items(tEND))
          p_generate_item(b);
+
+      disable_scope_leave(b, false, &ds);
 
       gen_constructs = saved_constructs;
       shared_ticks.count = first_tick;
@@ -24411,7 +24583,12 @@ static vlog_node_t p_generate_block(void)
       const unsigned saved_constructs = gen_constructs;
       gen_constructs = 0;
 
+      disable_scope_t ds;
+      disable_scope_enter(&ds, false);
+
       p_generate_item(b);
+
+      disable_scope_leave(b, false, &ds);
 
       gen_constructs = saved_constructs;
       current_module = saved_scope;
@@ -24885,8 +25062,8 @@ static void sva_apply_defaults(vlog_node_t spec)
    if (!vlog_has_target(spec) && default_clock != NULL)
       vlog_set_target(spec, default_clock);
 
-   if (!vlog_has_left(spec) && default_disable != NULL)
-      vlog_set_left(spec, default_disable);
+   if (!vlog_has_left(spec))
+      APUSH(pending_disable_specs, spec);
 }
 
 static void p_action_block(vlog_node_t parent)
@@ -32040,14 +32217,8 @@ static vlog_node_t p_module_declaration(void)
    const int first_assert = module_asserts.count;
    const unsigned first_sampled = sampled_calls;
 
-   vlog_node_t saved_clock = default_clock;
-   vlog_node_t saved_cycle = default_cycle;
-   vlog_node_t saved_last = default_last;
-   vlog_node_t saved_disable = default_disable;
-   vlog_node_t saved_clock_scope = default_clock_scope;
-   vlog_node_t saved_disable_scope = default_disable_scope;
-   default_clock = default_cycle = default_last = default_disable = NULL;
-   default_clock_scope = default_disable_scope = NULL;
+   disable_scope_t ds;
+   disable_scope_enter(&ds, true);
 
    const uint64_t saved_time_scale = time_scale;
    const unsigned saved_time_precision = time_precision_log10;
@@ -32185,12 +32356,7 @@ static vlog_node_t p_module_declaration(void)
    current_module = saved_module;
    gen_constructs = saved_constructs;
    gen_construct = saved_construct;
-   default_clock = saved_clock;
-   default_cycle = saved_cycle;
-   default_last = saved_last;
-   default_disable = saved_disable;
-   default_clock_scope = saved_clock_scope;
-   default_disable_scope = saved_disable_scope;
+   disable_scope_leave(mod, true, &ds);
 
    scope_leave();
 
@@ -33246,10 +33412,15 @@ static vlog_node_t p_program_declaration(void)
 
    vlog_node_t v = p_program_nonansi_header();
 
+   disable_scope_t ds;
+   disable_scope_enter(&ds, true);
+
    while (not_at_token(tENDPROGRAM))
       p_non_port_program_item(v);
 
    consume(tENDPROGRAM);
+
+   disable_scope_leave(v, true, &ds);
 
    scope_leave();
 
