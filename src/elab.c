@@ -13483,9 +13483,13 @@ static vlog_node_t elab_gen_param_value(tree_t b, vlog_node_t d,
    return result;
 }
 
-static vlog_node_t elab_hier_ref_param(tree_t b, ident_t id, hash_t *parents)
+static vlog_node_t elab_hier_ref_param(tree_t b, ident_t id, hash_t *parents,
+                                       vlog_node_t *decl_out)
 {
    // The value of a parameter is known for each instance
+
+   if (decl_out != NULL)
+      *decl_out = NULL;
 
    if (tree_decls(b) == 0)
       return NULL;
@@ -13505,8 +13509,11 @@ static vlog_node_t elab_hier_ref_param(tree_t b, ident_t id, hash_t *parents)
           && (vlog_has_value(d)
               || (kind == V_LOCALPARAM
                   && (vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
-                  && elab_shared_body(b) == body)))
+                  && elab_shared_body(b) == body))) {
+         if (decl_out != NULL)
+            *decl_out = d;
          return elab_gen_param_value(b, d, parents);
+      }
       else if (kind == V_GENVAR_DECL && vlog_ident(d) == id
                && i == ndecls - 1 && elab_shared_body(b) == body)
          return elab_gen_param_value(b, d, parents);   // Genvar of the block
@@ -14719,7 +14726,8 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    if (port != NULL)
       return elab_hier_ref_vhdl(v, port);
 
-   vlog_node_t param = elab_hier_ref_param(b, id, hctx->parents);
+   vlog_node_t pdecl = NULL;
+   vlog_node_t param = elab_hier_ref_param(b, id, hctx->parents, &pdecl);
    if (param != NULL) {
       // The value may contain names that are only bound relative to the
       // instance it belongs to and that instance may not be rewritten yet
@@ -14727,8 +14735,27 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       sub.where = b;
       sub.root = NULL;
       sub.gen_depth = 0;
-      return vlog_rewrite(param, elab_rewrite_hier_ref_pre_cb,
-                          elab_rewrite_hier_ref_cb, &sub);
+      vlog_node_t rewritten = vlog_rewrite(param, elab_rewrite_hier_ref_pre_cb,
+                                           elab_rewrite_hier_ref_cb, &sub);
+      if (pdecl != NULL && vlog_ranges(pdecl) > 0) {
+         // Preserve the unpacked dimensions of the parameter so selections
+         // and element accesses know its bounds and element layout
+         vlog_node_t lp = vlog_new(V_LOCALPARAM);
+         vlog_set_loc(lp, vlog_loc(pdecl));
+         vlog_set_ident(lp, vlog_ident(pdecl));
+         vlog_set_type(lp, vlog_type(pdecl));
+         vlog_set_value(lp, rewritten);
+         const int nranges = vlog_ranges(pdecl);
+         for (int i = 0; i < nranges; i++)
+            vlog_add_range(lp, vlog_range(pdecl, i));
+
+         vlog_node_t ref = vlog_new(V_REF);
+         vlog_set_loc(ref, vlog_loc(v));
+         vlog_set_ident(ref, vlog_ident(v));
+         vlog_set_ref(ref, lp);
+         return ref;
+      }
+      return rewritten;
    }
 
    vlog_node_t en = elab_hier_ref_enum(b, id);

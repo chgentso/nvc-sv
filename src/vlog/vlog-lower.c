@@ -2643,6 +2643,7 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
    case V_BINARY:
    case V_UNARY:
    case V_COND_EXPR:
+   case V_PATTERN_EXPR:
       {
          // Value with no storage: spill so it can be selected from
          mir_type_t t_offset = mir_offset_type(g->mu);

@@ -4306,3 +4306,4 @@ predefrel1      normal,2008
 vhdl_force_in5  normal,2008
 sigassoc2       normal,2008
 vlog_cover_expr shell
+vlog_param_hier_select1 verilog
