@@ -10508,7 +10508,8 @@ static int vlog_query_type_dims(vlog_node_t t, vlog_qdim_t *dims, int n)
 {
    while (t != NULL && vlog_kind(t) == V_DATA_TYPE
           && (vlog_subkind(t) == DT_QUEUE
-              || vlog_subkind(t) == DT_DYNARRAY)) {
+              || vlog_subkind(t) == DT_DYNARRAY
+              || vlog_subkind(t) == DT_ASSOC)) {
       vlog_node_t sized = vlog_sized_dimension(t);
       if (n < MAX_QUERY_DIMS)
          dims[n++] = (vlog_qdim_t){ sized, sized == NULL };
@@ -11449,7 +11450,6 @@ static void vlog_typename_of(vlog_node_t where, vlog_node_t e, typename_t *t)
    }
 
    if (vlog_kind(e) == V_METHOD_CALL) {
-      vlog_typename_vector(t, false, true, 32);
       const ident_t mid = vlog_ident(e);
       const bool returns_elem_q =
          mid == ident_new("min") || mid == ident_new("max")
@@ -11474,6 +11474,7 @@ static void vlog_typename_of(vlog_node_t where, vlog_node_t e, typename_t *t)
             return;
          }
       }
+      vlog_typename_vector(t, false, true, 32);
       snprintf(t->text, sizeof(t->text), "int");
       t->width = 32;
       return;
