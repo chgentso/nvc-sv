@@ -7,6 +7,6 @@ module vlog_queue_dollar_sign1;
     if (s.size() != 2 || s[0] != 20 || s[1] != 30) $fatal(1, "slice");
     s = q[$-2:$];
     if (s.size() != 3 || s[0] != 20 || s[2] != 40) $fatal(1, "slice2");
-    $display("PASS");
+    $display("PASSED");
   end
 endmodule

@@ -52,6 +52,6 @@ module vlog_disable_block_fork1;
     #8;
     if (d0 !== 1'b0 || d1 !== 1'b1 || s0 !== 1'b0 || s1 !== 1'b1)
       $fatal(1, "inst d=%b%b s=%b%b", d0, d1, s0, s1);
-    $display("PASS");
+    $display("PASSED");
   end
 endmodule

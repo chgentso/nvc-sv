@@ -10,6 +10,6 @@ module vlog_typename_loc1;
       $fatal(1, "unique=%s", $typename(q.unique()));
     if ($typename(q.find with (item > 1)) != "int unsigned$[$]")
       $fatal(1, "find=%s", $typename(q.find with (item > 1)));
-    $display("PASS");
+    $display("PASSED");
   end
 endmodule

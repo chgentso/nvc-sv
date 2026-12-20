@@ -24,6 +24,6 @@ module vlog_unconn_drive1;
     if (o0 !== 1'b0) $fatal(1, "pull0=%b", o0);
     if (o1 !== 1'b1) $fatal(1, "pull1=%b", o1);
     if (on !== 1'bz) $fatal(1, "none=%b", on);
-    $display("PASS");
+    $display("PASSED");
   end
 endmodule

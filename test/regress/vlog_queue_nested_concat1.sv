@@ -31,6 +31,6 @@ module vlog_queue_nested_concat1;
         $fatal(1, "string q concat");
     end
 
-    $display("PASS");
+    $display("PASSED");
   end
 endmodule

@@ -14,6 +14,6 @@ module vlog_rs_single_weight1;
     if (count != 0) $fatal(1, "w=0 count=%0d", count);
     run_rs(3);
     if (count != 1) $fatal(1, "w=3 count=%0d", count);
-    $display("PASS");
+    $display("PASSED");
   end
 endmodule

@@ -18,6 +18,6 @@ module vlog_pp_line1;
       fail = 1;
     end
     if (fail == 0)
-      $display("PASS");
+      $display("PASSED");
   end
 endmodule

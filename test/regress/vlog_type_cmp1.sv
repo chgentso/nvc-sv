@@ -26,6 +26,6 @@ module vlog_type_cmp1;
     #1;
     if (s_int != 1 || s_byte != 2 || s_def != 0)
       $fatal(1, "gen case %0d %0d %0d", s_int, s_byte, s_def);
-    $display("PASS");
+    $display("PASSED");
   end
 endmodule
