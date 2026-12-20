@@ -75,6 +75,7 @@ static void path_stage_sync_post_svsim_reset(rt_model_t *m);
 static void path_stage_free_all(rt_model_t *m);
 static void tcheck_stage_free_all(rt_model_t *m);
 static bool tcheck_watch_edge_match(rt_model_t *m, rt_watch_t *w);
+static bool tcheck_watch_edge_hit(rt_model_t *m, rt_watch_t *w);
 static rt_s0_stats_t *s0_stats_new(void) __attribute__((noinline, cold));
 static void s0_stats_count_proc(rt_s0_stats_t *s0, const rt_proc_t *proc)
    __attribute__((noinline, cold));
@@ -5913,6 +5914,7 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
          if (unlikely(w->edge_filter != 0)) {
             // A hit can still be refused by tcheck_watch_edge_match: the
             // first value of the signal at time zero is not an edge
+            __builtin_prefetch(w->user_data);
             const rt_signal_t *es = w->signals[0];
             const uint8_t cur = es->shared.data[0] & 3u;
             const uint8_t old = es->shared.data[es->shared.size] & 3u;
@@ -5925,7 +5927,11 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
                   (void)tcheck_watch_edge_match(m, w);
                break;
             }
-            if (!tcheck_watch_edge_match(m, w))
+            if (likely(m->now > 0)) {
+               if (!tcheck_watch_edge_hit(m, w))
+                  break;
+            }
+            else if (!tcheck_watch_edge_match(m, w))
                break;
          }
 
@@ -19001,27 +19007,32 @@ static inline void tcheck_eval_target(rt_model_t *m,
    tcheck_eval_one(m, t->stage, t->check_idx, now, iter);
 }
 
+static bool tcheck_watch_edge_hit(rt_model_t *m, rt_watch_t *w)
+{
+   rt_tcheck_hub_t *h = w->user_data;
+   if (likely(h->inline_ref_ok && h->armed_targets.count == 0)) {
+      const int64_t inow = (int64_t)m->now;
+      if (h->ref_stamp_now != inow) {
+         h->prev_ref_stamp = h->ref_stamp;
+         h->prev_ref_have  = h->ref_have;
+      }
+      h->ref_stamp        = inow;
+      h->ref_have         = 1;
+      h->ref_stamp_now    = inow;
+      w->inline_stamp_now = m->now;
+      return false;
+   }
+   return true;
+}
+
 static bool tcheck_watch_edge_match(rt_model_t *m, rt_watch_t *w)
 {
    rt_tcheck_hub_t *h = w->user_data;
    const rt_signal_t *s = h->sig;
    const uint8_t cur = s->shared.data[0] & 3u;
    const uint8_t old = s->shared.data[s->shared.size] & 3u;
-   if (tc_match_edge(w->edge_filter == 1, s, old, cur, m->now)) {
-      if (likely(h->inline_ref_ok && h->armed_targets.count == 0)) {
-         const int64_t inow = (int64_t)m->now;
-         if (h->ref_stamp_now != inow) {
-            h->prev_ref_stamp = h->ref_stamp;
-            h->prev_ref_have  = h->ref_have;
-         }
-         h->ref_stamp        = inow;
-         h->ref_have         = 1;
-         h->ref_stamp_now    = inow;
-         w->inline_stamp_now = m->now;
-         return false;
-      }
-      return true;
-   }
+   if (tc_match_edge(w->edge_filter == 1, s, old, cur, m->now))
+      return tcheck_watch_edge_hit(m, w);
    if (unlikely(h->inline_ref_ok && h->ref_stamp_now == (int64_t)m->now)) {
       h->ref_stamp        = h->prev_ref_stamp;
       h->ref_have         = h->prev_ref_have;

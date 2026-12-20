@@ -51,25 +51,27 @@ static inline void exchange(heap_t *h, size_t i, size_t j)
 
 static void min_heapify(heap_t *h, size_t i)
 {
+   const size_t size = h->size;
+   if (size == 0)
+      return;
+   const heap_node_t tmp = NODE(h, i);
    for (;;) {
       const size_t l = LEFT(i);
-      const size_t r = RIGHT(i);
-
-      size_t smallest;
-      if (l <= h->size && LESS(h, l, i))
-         smallest = l;
-      else
-         smallest = i;
-
-      if (r <= h->size && LESS(h, r, smallest))
+      if (l > size)
+         break;
+      const size_t r = l + 1;
+      size_t smallest = l;
+      if (r <= size && LESS(h, r, l))
          smallest = r;
 
-      if (smallest == i)
+      const heap_node_t *s = &(NODE(h, smallest));
+      if (tmp.key < s->key || (tmp.key == s->key && tmp.seq <= s->seq))
          break;
 
-      exchange(h, i, smallest);
+      NODE(h, i) = *s;
       i = smallest;
    }
+   NODE(h, i) = tmp;
 }
 
 static inline void heap_decrease_key(heap_t *h, size_t i, uint64_t key)
