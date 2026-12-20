@@ -10729,7 +10729,9 @@ static void elab_bind_components_save(tree_t block, tree_t config,
                tree_t d = tree_decl(config, j);
                if (tree_kind(d) != T_SPEC)
                   continue;
-               else if (tree_ident2(d) != tree_ident2(s))
+               else if (tree_ident2(d) != tree_ident2(s)
+                        && !(tree_has_ref(d) && tree_has_ref(s)
+                             && tree_ref(d) == tree_ref(s)))
                   continue;
 
                bool apply = false;

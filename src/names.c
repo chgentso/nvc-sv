@@ -1872,13 +1872,17 @@ tree_t query_spec(nametab_t *tab, tree_t object)
    for (spec_t *it = tab->top_scope->specs; it != NULL; it = it->next) {
       switch (it->kind) {
       case SPEC_ALL:
-         if (tree_ident(tree_ref(object)) == tree_ident2(it->tree)) {
+         if (tree_ident(tree_ref(object)) == tree_ident2(it->tree)
+             || (tree_has_ref(it->tree)
+                 && tree_ref(object) == tree_ref(it->tree))) {
             it->matches++;
             return it->tree;
          }
          break;
       case SPEC_OTHERS:
-         if (tree_ident(tree_ref(object)) == tree_ident2(it->tree))
+         if (tree_ident(tree_ref(object)) == tree_ident2(it->tree)
+             || (tree_has_ref(it->tree)
+                 && tree_ref(object) == tree_ref(it->tree)))
             others = it;
          break;
       case SPEC_EXACT:

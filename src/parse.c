@@ -11406,7 +11406,7 @@ static ident_list_t *p_component_specification(ident_t *comp_name)
 
    ident_list_t *ids = p_instantiation_list();
    consume(tCOLON);
-   *comp_name = p_identifier();
+   *comp_name = p_selected_identifier();
 
    return ids;
 }

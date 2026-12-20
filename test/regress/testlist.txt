@@ -4314,3 +4314,4 @@ vlog_param_hier_select1 verilog
 vlog_ansi_first_inout1 verilog
 vlog_disable_sync1 verilog
 vhdl_island_direct_slice1 shell
+config26        normal
