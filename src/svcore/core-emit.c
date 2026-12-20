@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "access.h"
 #include "array.h"
 #include "hash.h"
 #include "ident.h"
@@ -88,6 +89,8 @@ typedef struct {
    mir_value_t          p_next_b;
    mir_value_t          p_mem_a;
    mir_value_t          p_mem_b;
+   mir_value_t          p_wdirty_bmap;
+   mir_value_t          p_wdirty_list;
    mir_value_t          p_smap;
 
    mir_value_t          c_zero;
@@ -108,6 +111,9 @@ typedef struct {
    bool                 census;
    bool                 norm;
    bool                 use_smap;
+   bool                 wave_dirty;
+   bool                 unit_wdirty;
+   uint8_t             *slot_is_pub;
    uint8_t              cur_kind;
    uint64_t            *rank_key;
    uint32_t            *rank_val;
@@ -580,30 +586,136 @@ static eval_t coerce_eval_to_2s(emit_ctx_t *ec, const eval_t *ev)
    return res;
 }
 
+static inline bool wdirty_slot_wanted(const emit_ctx_t *ec, uint32_t off)
+{
+   if (!ec->unit_wdirty)
+      return false;
+   if (ec->use_smap)
+      return true;
+   return ec->slot_is_pub != NULL && off < ec->s->n_state_words
+      && ec->slot_is_pub[off] != 0;
+}
+
+static void emit_wdirty_mark(emit_ctx_t *ec, uint32_t off, mir_value_t diff)
+{
+   if (!wdirty_slot_wanted(ec, off) || mir_is_null(diff))
+      return;
+   int64_t cv;
+   if (mir_get_const(ec->mu, diff, &cv) && cv == 0)
+      return;
+
+   mir_unit_t *mu = ec->mu;
+   mir_value_t slot_idx;
+   mir_value_t bm_idx;
+   mir_value_t bm_bit;
+   mir_value_t slot_u32;
+
+   if (ec->use_smap) {
+      const uint32_t r = smap_rank(ec, ec->p_state_a, off);
+      unsigned pos;
+      const mir_block_t cur_bb = mir_get_cursor(mu, &pos);
+      if (!mir_is_null(ec->smap_off_val.items[r])
+          && (ec->smap_off_dom.items[r] != 0
+              || mir_equals(ec->smap_off_bb.items[r], cur_bb))) {
+         slot_idx = ec->smap_off_val.items[r];
+      }
+      else {
+         mir_value_t sp = (r == 0)
+            ? ec->p_smap
+            : mir_build_array_ref(mu, ec->p_smap, mir_const(mu, ec->t_offset, r));
+         slot_idx = mir_build_cast(mu, ec->t_offset, mir_build_load(mu, sp));
+         if (ec->in_branch_depth == 0) {
+            ec->smap_off_val.items[r] = slot_idx;
+            ec->smap_off_bb.items[r] = cur_bb;
+            ec->smap_off_dom.items[r] = 1;
+         }
+         else if (mir_is_null(ec->smap_off_val.items[r])) {
+            ec->smap_off_val.items[r] = slot_idx;
+            ec->smap_off_bb.items[r] = cur_bb;
+            ec->smap_off_dom.items[r] = 0;
+         }
+      }
+      mir_value_t su = mir_build_cast(mu, ec->t_u64, slot_idx);
+      bm_idx = mir_build_cast(mu, ec->t_offset,
+                              u64_shr(ec, su, u64_const(ec, 6)));
+      bm_bit = u64_shl(ec, ec->c_one, u64_and(ec, su, u64_const(ec, 63)));
+      slot_u32 = mir_build_cast(mu, ec->t_u32, slot_idx);
+   }
+   else {
+      bm_idx = mir_const(mu, ec->t_offset, off >> 6);
+      bm_bit = u64_const(ec, UINT64_C(1) << (off & 63u));
+      slot_u32 = mir_const(mu, ec->t_u32, off);
+   }
+
+   mir_block_t b_chg   = mir_add_block(mu);
+   mir_block_t b_mark  = mir_add_block(mu);
+   mir_block_t b_after = mir_add_block(mu);
+
+   mir_value_t nz = u64_nz(ec, diff);
+   mir_build_cond(mu, nz, b_chg, b_after);
+
+   ec->in_branch_depth++;
+
+   mir_set_cursor(mu, b_chg, MIR_APPEND);
+   mir_value_t bm_ptr = mir_build_array_ref(mu, ec->p_wdirty_bmap, bm_idx);
+   mir_value_t bm_val = mir_build_load(mu, bm_ptr);
+   mir_value_t is_new = b_not(ec, u64_nz(ec, u64_and(ec, bm_val, bm_bit)));
+   mir_build_cond(mu, is_new, b_mark, b_after);
+
+   mir_set_cursor(mu, b_mark, MIR_APPEND);
+   mir_build_store(mu, bm_ptr, u64_or(ec, bm_val, bm_bit));
+   mir_value_t cnt = mir_build_load(mu, ec->p_wdirty_list);
+   mir_value_t next_cnt = mir_build_add(mu, ec->t_u32, cnt,
+                                        mir_const(mu, ec->t_u32, 1));
+   mir_value_t dst_ptr = mir_build_array_ref(mu, ec->p_wdirty_list,
+                                             mir_build_cast(mu, ec->t_offset, next_cnt));
+   mir_build_store(mu, dst_ptr, slot_u32);
+   mir_build_store(mu, ec->p_wdirty_list, next_cnt);
+   mir_build_jump(mu, b_after);
+
+   ec->in_branch_depth--;
+   mir_set_cursor(mu, b_after, MIR_APPEND);
+}
+
 static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
 {
    if (!ec->is_4s) {
       emit_bail_if(ec, ev->is_x);
       for (uint32_t w = 0; w < ev->nwords; w++) {
+         mir_value_t wdiff = MIR_NULL_VALUE;
+         const bool wd = wdirty_slot_wanted(ec, slot + w);
          if (ec->track_changed) {
             if (ec->n_chg_groups > 0) {
                const uint32_t g = ec->s->slot_chg_grp[slot + w];
                if (g < ec->n_chg_groups) {
                   mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
-                  ec->chg_grp[g] = u64_or(ec, ec->chg_grp[g],
-                                          u64_xor(ec, old_a, ev->a[w]));
+                  wdiff = u64_xor(ec, old_a, ev->a[w]);
+                  ec->chg_grp[g] = u64_or(ec, ec->chg_grp[g], wdiff);
+               }
+               else if (wd) {
+                  mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+                  wdiff = u64_xor(ec, old_a, ev->a[w]);
                }
             }
             else {
                mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
-               ec->any_chg = u64_or(ec, ec->any_chg, u64_xor(ec, old_a, ev->a[w]));
+               wdiff = u64_xor(ec, old_a, ev->a[w]);
+               ec->any_chg = u64_or(ec, ec->any_chg, wdiff);
             }
          }
+         else if (wd) {
+            mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+            wdiff = u64_xor(ec, old_a, ev->a[w]);
+         }
          store_word(ec, ec->p_state_a, slot + w, ev->a[w]);
+         if (wd)
+            emit_wdirty_mark(ec, slot + w, wdiff);
       }
    }
    else {
       for (uint32_t w = 0; w < ev->nwords; w++) {
+         mir_value_t wdiff = MIR_NULL_VALUE;
+         const bool wd = wdirty_slot_wanted(ec, slot + w);
          if (ec->track_changed) {
             mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
             mir_value_t xb = u64_xor(ec, old_b, ev->b[w]);
@@ -612,19 +724,31 @@ static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
                const uint32_t g = ec->s->slot_chg_grp[slot + w];
                if (g < ec->n_chg_groups) {
                   mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
-                  ec->chg_grp[g] = u64_or(ec, ec->chg_grp[g],
-                                          u64_or(ec, u64_xor(ec, old_a, ev->a[w]), xb));
+                  wdiff = u64_or(ec, u64_xor(ec, old_a, ev->a[w]), xb);
+                  ec->chg_grp[g] = u64_or(ec, ec->chg_grp[g], wdiff);
+               }
+               else if (wd) {
+                  mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+                  wdiff = u64_or(ec, u64_xor(ec, old_a, ev->a[w]), xb);
                }
             }
             else {
                mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
-               ec->any_chg = u64_or(ec, ec->any_chg,
-                                    u64_or(ec, u64_xor(ec, old_a, ev->a[w]), xb));
+               wdiff = u64_or(ec, u64_xor(ec, old_a, ev->a[w]), xb);
+               ec->any_chg = u64_or(ec, ec->any_chg, wdiff);
             }
+         }
+         else if (wd) {
+            mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+            mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
+            wdiff = u64_or(ec, u64_xor(ec, old_a, ev->a[w]),
+                           u64_xor(ec, old_b, ev->b[w]));
          }
          store_word(ec, ec->p_state_a, slot + w, ev->a[w]);
          store_word(ec, ec->p_state_b, slot + w, ev->b[w]);
          ec->any_out_b = u64_or(ec, ec->any_out_b, ev->b[w]);
+         if (wd)
+            emit_wdirty_mark(ec, slot + w, wdiff);
       }
    }
 }
@@ -2847,6 +2971,14 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
       : MIR_NULL_VALUE;
    ec->p_mem_a = mir_add_param(mu, ec->t_u64pp, MIR_NULL_STAMP, ident_new("mem_a"));
    ec->p_mem_b = mir_add_param(mu, ec->t_u64pp, MIR_NULL_STAMP, ident_new("mem_b"));
+   ec->unit_wdirty = ec->wave_dirty && !ec->norm && !has_next;
+   ec->p_wdirty_bmap = ec->unit_wdirty
+      ? mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("wdirty_bmap"))
+      : MIR_NULL_VALUE;
+   ec->p_wdirty_list = ec->unit_wdirty
+      ? mir_add_param(mu, mir_pointer_type(mu, ec->t_u32),
+                      MIR_NULL_STAMP, ident_new("wdirty_list"))
+      : MIR_NULL_VALUE;
    ec->p_smap  = (!ec->norm && ec->use_smap)
       ? mir_add_param(mu, mir_pointer_type(mu, ec->t_u32),
                       MIR_NULL_STAMP, ident_new("smap"))
@@ -3023,7 +3155,8 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
       bool shared = false;
       if (mir_unit_cache_hash_loci(mu, digest, NULL, NULL, &has_loci)) {
          ident_t canon = shape_dedup_lookup_or_insert(
-            ec->dedup, ec->cur_kind, ec->is_4s ? 1u : 0u, digest,
+            ec->dedup, ec->cur_kind | (ec->unit_wdirty ? 0x80u : 0u),
+            ec->is_4s ? 1u : 0u, digest,
             *(ec->cur_sym_out), &shared);
          if (shared) {
             mir_unit_discard(mu);
@@ -3281,15 +3414,18 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
             eval_t ev = ec->vcache[vid];
             for (uint32_t w = 0; w < ev.nwords; w++) {
                mir_value_t oa = load_word(ec, ec->p_state_a, vslot + w);
-               iter_chg = u64_or(ec, iter_chg, u64_xor(ec, oa, ev.a[w]));
+               mir_value_t wd = u64_xor(ec, oa, ev.a[w]);
+               iter_chg = u64_or(ec, iter_chg, wd);
                store_word(ec, ec->p_state_a, vslot + w, ev.a[w]);
                if (is_4s) {
                   mir_value_t ob = load_word(ec, ec->p_state_b, vslot + w);
                   mir_value_t xb = u64_xor(ec, ob, ev.b[w]);
                   iter_bchg = u64_or(ec, iter_bchg, xb);
                   iter_chg = u64_or(ec, iter_chg, xb);
+                  wd = u64_or(ec, wd, xb);
                   store_word(ec, ec->p_state_b, vslot + w, ev.b[w]);
                }
+               emit_wdirty_mark(ec, vslot + w, wd);
             }
          }
       }
@@ -3308,15 +3444,18 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
             ev = coerce_eval_to_2s(ec, &ev);
          for (uint32_t w = 0; w < ev.nwords; w++) {
             mir_value_t oa = load_word(ec, ec->p_state_a, nslot + w);
-            iter_chg = u64_or(ec, iter_chg, u64_xor(ec, oa, ev.a[w]));
+            mir_value_t wd = u64_xor(ec, oa, ev.a[w]);
+            iter_chg = u64_or(ec, iter_chg, wd);
             store_word(ec, ec->p_state_a, nslot + w, ev.a[w]);
             if (is_4s) {
                mir_value_t ob = load_word(ec, ec->p_state_b, nslot + w);
                mir_value_t xb = u64_xor(ec, ob, ev.b[w]);
                iter_bchg = u64_or(ec, iter_bchg, xb);
                iter_chg = u64_or(ec, iter_chg, xb);
+               wd = u64_or(ec, wd, xb);
                store_word(ec, ec->p_state_b, nslot + w, ev.b[w]);
             }
+            emit_wdirty_mark(ec, nslot + w, wd);
          }
       }
       mir_build_store(ec->mu, chg_var,
@@ -3417,7 +3556,8 @@ static void emit_latch_step(emit_ctx_t *ec, core_latch_step_t *ls, bool is_4s)
       for (uint32_t w = 0; w < nw; w++) {
          mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
          mir_value_t new_a = u64_sel(ec, en_true, dv.a[w], old_a);
-         ec->any_chg = u64_or(ec, ec->any_chg, u64_xor(ec, old_a, new_a));
+         mir_value_t wd = u64_xor(ec, old_a, new_a);
+         ec->any_chg = u64_or(ec, ec->any_chg, wd);
          store_word(ec, ec->p_state_a, slot + w, new_a);
          if (is_4s) {
             mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
@@ -3425,9 +3565,11 @@ static void emit_latch_step(emit_ctx_t *ec, core_latch_step_t *ls, bool is_4s)
             mir_value_t xb = u64_xor(ec, old_b, new_b);
             ec->any_b_chg = u64_or(ec, ec->any_b_chg, xb);
             ec->any_chg = u64_or(ec, ec->any_chg, xb);
+            wd = u64_or(ec, wd, xb);
             store_word(ec, ec->p_state_b, slot + w, new_b);
             ec->any_out_b = u64_or(ec, ec->any_out_b, new_b);
          }
+         emit_wdirty_mark(ec, slot + w, wd);
       }
    }
 
@@ -3863,17 +4005,65 @@ static void svcore_emit_region_ex(core_region_t *r, mir_context_t *mc,
 
    const uint64_t t0 = get_timestamp_us();
 
+   const char *wdenv = getenv("NVC_SVCORE_WAVE_DIRTY");
+   const bool wdirty_env = (wdenv == NULL || *wdenv == '\0' || atoi(wdenv) != 0);
+   const bool wdirty = wdirty_env
+      && (access_has_wave_specs() || access_has_implied_full())
+      && (r->mat_nets.count > 0);
+   s->wave_dirty = wdirty;
+
+   uint8_t *slot_is_pub = NULL;
+   if (wdirty) {
+      slot_is_pub = xcalloc_array(MAX(1u, s->n_state_words), 1);
+      for (unsigned i = 0; i < r->outputs.count; i++) {
+         const int32_t nid = core_net_find(r, r->outputs.items[i]);
+         const uint32_t sl = s->net_slot[nid];
+         if (sl == CORE_NO_SLOT)
+            continue;
+         const uint32_t nw = core_nwords(r->nets.items[nid].width);
+         for (uint32_t w = 0; w < nw && sl + w < s->n_state_words; w++)
+            slot_is_pub[sl + w] = 1;
+      }
+      for (unsigned i = 0; i < r->mat_nets.count; i++) {
+         const core_mat_t *m = &(r->mat_nets.items[i]);
+         if (m->is_mem)
+            continue;
+         if (m->is_scalarised) {
+            for (uint32_t e = 0; e < m->nelems; e++) {
+               const int32_t enid = core_net_find(r, m->raw_nid + (int32_t)e);
+               const uint32_t sl = s->net_slot[enid];
+               if (sl == CORE_NO_SLOT)
+                  continue;
+               const uint32_t nw = core_nwords(r->nets.items[enid].width);
+               for (uint32_t w = 0; w < nw && sl + w < s->n_state_words; w++)
+                  slot_is_pub[sl + w] = 1;
+            }
+         }
+         else {
+            const int32_t nid = core_net_find(r, m->raw_nid);
+            const uint32_t sl = s->net_slot[nid];
+            if (sl == CORE_NO_SLOT)
+               continue;
+            const uint32_t nw = core_nwords(r->nets.items[nid].width);
+            for (uint32_t w = 0; w < nw && sl + w < s->n_state_words; w++)
+               slot_is_pub[sl + w] = 1;
+         }
+      }
+   }
+
    const char *cenv = getenv("NVC_SV_CORE_CENSUS");
    emit_ctx_t ec = {
-      .census = cenv != NULL && *cenv != '\0' && atoi(cenv) > 0,
-      .r      = r,
-      .s      = s,
-      .mc     = mc,
-      .dedup  = dedup,
-      .vcache = xcalloc_array(MAX(1u, r->verts.count), sizeof(eval_t)),
-      .vgen   = xcalloc_array(MAX(1u, r->verts.count), sizeof(uint32_t)),
-      .ncache = xcalloc_array(MAX(1u, r->nets.count), sizeof(eval_t)),
-      .ngen   = xcalloc_array(MAX(1u, r->nets.count), sizeof(uint32_t)),
+      .census      = cenv != NULL && *cenv != '\0' && atoi(cenv) > 0,
+      .wave_dirty  = wdirty,
+      .slot_is_pub = slot_is_pub,
+      .r           = r,
+      .s           = s,
+      .mc          = mc,
+      .dedup       = dedup,
+      .vcache      = xcalloc_array(MAX(1u, r->verts.count), sizeof(eval_t)),
+      .vgen        = xcalloc_array(MAX(1u, r->verts.count), sizeof(uint32_t)),
+      .ncache      = xcalloc_array(MAX(1u, r->nets.count), sizeof(eval_t)),
+      .ngen        = xcalloc_array(MAX(1u, r->nets.count), sizeof(uint32_t)),
    };
 
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
@@ -3935,6 +4125,7 @@ static void svcore_emit_region_ex(core_region_t *r, mir_context_t *mc,
    free(ec.rank_val);
    free(ec.vcache);
    free(ec.vgen);
+   free(ec.slot_is_pub);
    free(ec.ncache);
    free(ec.ngen);
 

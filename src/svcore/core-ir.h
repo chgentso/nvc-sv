@@ -615,6 +615,7 @@ typedef struct _core_sched {
    uint32_t             *memwr_next_off;  // [r->memwrs.count]
 
    bool                  step_gating_ok;
+   bool                  wave_dirty;      // Write-site dirty marking for --wave
    uint32_t              step_mask_words;
    A(uint64_t)           smask_pool;      // Flat pool for step bitmasks
    uint32_t              xmask_words;
