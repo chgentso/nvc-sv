@@ -148,6 +148,37 @@ void sdf_annot_consumed(sdf_annot_t *a, const sdf_inst_t *inst);
 // Text records of every instance that has any, in the order first added
 void sdf_annot_dump(sdf_annot_t *a, text_buf_t *tb);
 
+#define SDF_PATCH_MAGIC 0x53444650u  // "SDFP"
+
+// Delayed $sdf_annotate call patch record (executed at runtime)
+typedef struct {
+   uint32_t uid;        // Target path-stage UID
+   uint32_t vpath_idx;  // Target local V_PATH index within the stage
+   int32_t  dst_bit;    // -1 for all bits
+   int32_t  src_bit;    // -1 for all bits
+   uint8_t  flags;      // SDF_RF_INCREMENT
+   uint8_t  pad;
+   uint16_t present;    // Bitmask of present values (bits 0..11)
+   int64_t  vals[SDF_NVALS];
+} sdf_patch_t;
+
+// Resolve any delayed $sdf_annotate calls matching output port PORT_IDX of
+// instance HIER (BODY).  Returns a non-zero UID if any late call targets it.
+uint32_t sdf_annot_collect_late(sdf_annot_t *a, ident_t hier, vlog_node_t body,
+                                int port_idx, const int *vpath_to_local,
+                                int total_vpaths);
+
+// Returns true if any delayed $sdf_annotate call matches instance HIER (BODY)
+bool sdf_annot_has_late_for(sdf_annot_t *a, ident_t hier, vlog_node_t body);
+
+// Look up the resolved patch records for a delayed $sdf_annotate call node
+// during lowering (valid while the active sdf_annot_t is published).
+const sdf_patch_t *sdf_annot_lookup_late(vlog_node_t call, unsigned *npatches);
+
+// Persist resolved patch blobs onto late $sdf_annotate call nodes inside the
+// elaborated mutable V_INST_BODY trees while the elab arena is active.
+void sdf_annot_attach_late_blobs(sdf_annot_t *a, tree_t root);
+
 // Report instances that were never asked for, print the summary and
 // write the log file
 void sdf_annot_finish(sdf_annot_t *a);

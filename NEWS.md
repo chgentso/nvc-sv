@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SDF: apply delayed `$sdf_annotate` calls (inside `initial` blocks after a delay or event control) when executed instead of at elaboration, persisting resolved path-stage patch records onto the elaborated `V_SYS_TCALL` so separate `-e`/`-r` runs retain unspecified transitions on partial overrides across all four SV engine modes (`vlog_sdf_late`).
 - SDF: settle `z` -> `x` transitions immediately during time-0 initialization in `RT_PD_KIND_NET` and path delay stages, so chained `INTERCONNECT`/`IOPATH` stages driven by uninitialized `reg` values report `x` at `t=0` instead of `z` while still delaying settled `0`/`1` initial values and post-init transitions (`vlog_sdf_ic_x0`).
 - SDF: preserve explicit parenthesis grouping and operator precedence when matching `COND` expressions against Verilog specify conditions, so differently associated expressions such as `(a && b) && c` and `a && (b && c)` no longer overwrite each other (`vlog_sdf_cond_group`).
 - SDF: preserve escaped dots and backslashes (`\.`, `\\`) in SDF hierarchy paths and Verilog `T_HIER` unit keys (for both `.` and `/` dividers), so escaped instance/port names such as `\a.b` no longer collide with nested hierarchy paths `a.b` during annotation, elaboration, or simulation (`vlog_sdf_escaped`).

@@ -10056,6 +10056,61 @@ static void vlog_lower_sample_hier(vlog_gen_t *g, vlog_node_t v)
 
 static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
 {
+   if (vlog_ident(v) == ident_new("$sdf_annotate")) {
+      const void *pdata = NULL;
+      size_t pbytes = 0;
+      uint8_t *decoded LOCAL = NULL;
+
+      const int np = vlog_params(v);
+      if (np > 0 && vlog_kind(vlog_param(v, np - 1)) == V_STRING) {
+         number_t num = vlog_number(vlog_param(v, np - 1));
+         const unsigned width = number_width(num);
+         const size_t len = width / 8;
+         if (len >= sizeof(uint32_t) + sizeof(sdf_patch_t)) {
+            const uint64_t *abits, *bbits;
+            number_get(num, &abits, &bbits);
+            uint8_t *tmp = xmalloc(len);
+            for (size_t i = 0; i < len; i++) {
+               const unsigned bit = (unsigned)((len - 1 - i) * 8);
+               tmp[i] = (uint8_t)((abits[bit / 64] >> (bit % 64)) & 0xffu);
+            }
+            uint32_t magic = 0;
+            memcpy(&magic, tmp, sizeof(magic));
+            if (magic == SDF_PATCH_MAGIC) {
+               decoded = tmp;
+               pdata = tmp + sizeof(magic);
+               pbytes = len - sizeof(magic);
+            }
+            else
+               free(tmp);
+         }
+      }
+
+      if (pdata == NULL) {
+         unsigned npatches = 0;
+         const sdf_patch_t *patches = sdf_annot_lookup_late(v, &npatches);
+         if (patches != NULL && npatches > 0) {
+            pdata = patches;
+            pbytes = (size_t)npatches * sizeof(sdf_patch_t);
+         }
+      }
+
+      if (pdata != NULL && pbytes > 0) {
+         mir_type_t t_offset = mir_offset_type(g->mu);
+         mir_type_t t_bytes  = mir_carray_type(g->mu, pbytes,
+                                               mir_int_type(g->mu, 0, 255));
+         mir_value_t blob = mir_build_address_of(
+            g->mu, mir_const_bytes(g->mu, t_bytes, pdata, pbytes));
+         mir_value_t args[] = { blob, mir_const(g->mu, t_offset, pbytes) };
+         mir_value_t r = mir_build_fcall(g->mu,
+                                         ident_new("__nvc_sdf_apply_patches"),
+                                         t_offset, MIR_NULL_STAMP,
+                                         args, ARRAY_LEN(args));
+         mir_build_consume(g->mu, r);
+         return MIR_NULL_VALUE;
+      }
+   }
+
    static const struct {
       const char *name;
       int         ctype;
@@ -60255,11 +60310,14 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
 
    vlog_sdfval_rec_t *sdf_recs = NULL;
    uint32_t nsdf_recs = 0;
+   uint32_t patch_uid = 0;
    bool sdf_has_bit_sel = false;
    if (vlog_sdfval_decode_map(map, &sdf_recs, &nsdf_recs)) {
       for (uint32_t i = 0; i < nsdf_recs; i++) {
-         if (sdf_recs[i].kind == VLOG_SDFVAL_IOPATH
-             && (sdf_recs[i].dst_bit >= 0 || sdf_recs[i].src_bit >= 0))
+         if (sdf_recs[i].kind == VLOG_SDFVAL_PATCH_UID)
+            patch_uid = (uint32_t)sdf_recs[i].target;
+         else if (sdf_recs[i].kind == VLOG_SDFVAL_IOPATH
+                  && (sdf_recs[i].dst_bit >= 0 || sdf_recs[i].src_bit >= 0))
             sdf_has_bit_sel = true;
       }
    }
@@ -60795,6 +60853,14 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
                                       t_offset, MIR_NULL_STAMP,
                                       c_args, ARRAY_LEN(c_args));
       mir_build_consume(mu, r);
+   }
+
+   if (patch_uid != 0) {
+      mir_value_t u_args[] = { stage, mir_const(mu, t_offset, patch_uid) };
+      mir_value_t ur = mir_build_fcall(mu, ident_new("__nvc_path_stage_set_uid"),
+                                       t_offset, MIR_NULL_STAMP,
+                                       u_args, ARRAY_LEN(u_args));
+      mir_build_consume(mu, ur);
    }
 
    mir_value_t f_args[] = { stage };
@@ -63061,6 +63127,10 @@ static bool vlog_leaf_build_port_stage(vlog_node_t map, vlog_node_t port,
    bool sdf_has_bit_sel = false;
    if (vlog_sdfval_decode_map(map, &sdf_recs, &nsdf_recs)) {
       for (uint32_t i = 0; i < nsdf_recs; i++) {
+         if (sdf_recs[i].kind == VLOG_SDFVAL_PATCH_UID) {
+            free(sdf_recs);
+            return false;
+         }
          if (sdf_recs[i].kind == VLOG_SDFVAL_IOPATH
              && (sdf_recs[i].dst_bit >= 0 || sdf_recs[i].src_bit >= 0))
             sdf_has_bit_sel = true;

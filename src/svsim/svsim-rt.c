@@ -5072,7 +5072,7 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
       const rt_path_shape_hdr_t *shdr = info.shdr;
 
       if (shdr->n_thunk_conds > 0) { r_thunk++; continue; }
-      if (info.has_error_ne_reject) { r_err++; continue; }
+      if (info.has_error_ne_reject || info.has_uid) { r_err++; continue; }
       if (shdr->ndsts != 1 || shdr->width == 0) { r_mdst++; continue; }
       if (!info.dst_sole_driver) { r_sole++; continue; }
       if (info.dst_has_kproc) { r_kproc++; continue; }

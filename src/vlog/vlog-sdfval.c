@@ -52,6 +52,7 @@ static bool sdfval_kind_valid(uint8_t kind)
    case VLOG_SDFVAL_DEVICE:
    case VLOG_SDFVAL_NET:
    case VLOG_SDFVAL_TCHECK:
+   case VLOG_SDFVAL_PATCH_UID:
       return true;
    default:
       return false;

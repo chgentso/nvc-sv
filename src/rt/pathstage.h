@@ -796,6 +796,7 @@ typedef struct {
    bool                        dst_sole_driver;
    bool                        dst_has_kproc;
    bool                        has_error_ne_reject;
+   bool                        has_uid;
 } rt_path_stage_info_t;
 
 void *x_path_stage_new(const void *shape, size_t shape_size,
@@ -806,6 +807,8 @@ void x_path_stage_add_src(void *stage, uint32_t idx, sig_shared_t *sig,
 void x_path_stage_add_dst(void *stage, uint32_t idx, sig_shared_t *sig,
                           uint32_t offset, uint32_t count);
 void x_path_stage_set_cond(void *stage, void *closure);
+void x_path_stage_set_uid(void *stage, uint32_t uid);
 void x_path_stage_finish(void *stage);
+void x_sdf_apply_patches(const void *blob, size_t size);
 
 #endif  // _RT_PATHSTAGE_H

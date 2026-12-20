@@ -28,6 +28,7 @@
 #include "rt/defs.h"
 #include "rt/model.h"
 #include "rt/pathstage.h"
+#include "sdf/sdf-annot.h"
 #include "rt/tcheckstage.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
@@ -5461,10 +5462,24 @@ static void path_stage_set_cond(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void path_stage_set_uid(jit_func_t *func, jit_anchor_t *caller,
+                               jit_scalar_t *args, tlab_t *tlab)
+{
+   x_path_stage_set_uid(args[0].pointer, (uint32_t)args[1].integer);
+   args[0].integer = 0;
+}
+
 static void path_stage_finish(jit_func_t *func, jit_anchor_t *caller,
                               jit_scalar_t *args, tlab_t *tlab)
 {
    x_path_stage_finish(args[0].pointer);
+   args[0].integer = 0;
+}
+
+static void sdf_apply_patches(jit_func_t *func, jit_anchor_t *caller,
+                              jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sdf_apply_patches(args[0].pointer, (size_t)args[1].integer);
    args[0].integer = 0;
 }
 
@@ -8346,7 +8361,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       svcore_get_passthrough_i = NULL, svcore_get_mat_i = NULL,
       path_stage_new_i = NULL, path_stage_add_src_i = NULL,
       path_stage_add_dst_i = NULL, path_stage_set_cond_i = NULL,
-      path_stage_finish_i = NULL,
+      path_stage_set_uid_i = NULL,
+      path_stage_finish_i = NULL, sdf_apply_patches_i = NULL,
       tcheck_stage_new_i = NULL, tcheck_stage_add_sig_i = NULL,
       tcheck_stage_set_locus_i = NULL, tcheck_stage_finish_i = NULL,
       alias_net_i = NULL,
@@ -8430,7 +8446,9 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          path_stage_add_src_i  = ident_new("__nvc_path_stage_add_src");
          path_stage_add_dst_i  = ident_new("__nvc_path_stage_add_dst");
          path_stage_set_cond_i = ident_new("__nvc_path_stage_set_cond");
+         path_stage_set_uid_i  = ident_new("__nvc_path_stage_set_uid");
          path_stage_finish_i   = ident_new("__nvc_path_stage_finish");
+         sdf_apply_patches_i   = ident_new("__nvc_sdf_apply_patches");
          tcheck_stage_new_i       = ident_new("__nvc_tcheck_stage_new");
          tcheck_stage_add_sig_i   = ident_new("__nvc_tcheck_stage_add_sig");
          tcheck_stage_set_locus_i = ident_new("__nvc_tcheck_stage_set_locus");
@@ -8533,8 +8551,12 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return path_stage_add_dst;
    else if (name == path_stage_set_cond_i)
       return path_stage_set_cond;
+   else if (name == path_stage_set_uid_i)
+      return path_stage_set_uid;
    else if (name == path_stage_finish_i)
       return path_stage_finish;
+   else if (name == sdf_apply_patches_i)
+      return sdf_apply_patches;
    else if (name == tcheck_stage_new_i)
       return tcheck_stage_new;
    else if (name == tcheck_stage_add_sig_i)

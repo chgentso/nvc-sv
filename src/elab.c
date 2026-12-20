@@ -4144,7 +4144,9 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
       }
    }
 
-   if (!nonzero) {
+   const bool has_late =
+      sdf_annot_has_late_for(ctx->sdf, elab_ctx_sdf_dotted(ctx), body);
+   if (!nonzero && !has_late) {
       if (out_net_recs.count > 0 && out_net_nz) {
          vlog_node_t blob =
             vlog_sdfval_encode_node(out_net_recs.items, out_net_recs.count);
@@ -4156,7 +4158,7 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
    }
    ACLEAR(out_net_recs);
 
-   int *vpath_to_local LOCAL = (sdf_inst != NULL && total_vpaths > 0)
+   int *vpath_to_local LOCAL = ((sdf_inst != NULL || has_late) && total_vpaths > 0)
       ? xmalloc_array(total_vpaths, sizeof(int)) : NULL;
    if (vpath_to_local != NULL) {
       for (int i = 0; i < total_vpaths; i++)
@@ -4213,7 +4215,7 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
    if (npaths > 0) {
       vlog_set_subkind(map, opt_get_int(OPT_DELAY_SELECT));
 
-      elab_path_ctx_t ctx = { .body = body, .map = map, .ok = true };
+      elab_path_ctx_t pctx = { .body = body, .map = map, .ok = true };
       const int nparams = vlog_params(map);
       for (int i = 0; i < nparams; i++) {
          vlog_node_t p = vlog_param(map, i);
@@ -4226,13 +4228,17 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
                                 vlog_ident(elab_path_root(vlog_param(p, k))));
 
          if (vlog_has_value(p))
-            vlog_visit_only(vlog_value(p), elab_path_input_cb, &ctx, V_REF);
+            vlog_visit_only(vlog_value(p), elab_path_input_cb, &pctx, V_REF);
       }
 
       // Attach matching per-instance SDF overrides via the unified codec
-      if (sdf_inst != NULL && vpath_to_local != NULL) {
+      const uint32_t late_uid = has_late
+         ? sdf_annot_collect_late(ctx->sdf, elab_ctx_sdf_dotted(ctx), body,
+                                  port_idx, vpath_to_local, total_vpaths)
+         : 0;
+      if ((sdf_inst != NULL || late_uid != 0) && vpath_to_local != NULL) {
          A(vlog_sdfval_rec_t) out_recs = AINIT;
-         for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
+         for (unsigned r = 0; sdf_inst != NULL && r < sdf_inst->nrecs; r++) {
             const sdf_rec_t *rec = &(sdf_inst->recs[r]);
             vlog_sdfval_kind_t vkind;
             int32_t local_tgt = -1;
@@ -4277,6 +4283,16 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
                   vr.vals[t] = sdf_inst->vals[rec->vals + t];
             }
             APUSH(out_recs, vr);
+         }
+
+         if (late_uid != 0) {
+            vlog_sdfval_rec_t ur = {
+               .kind    = VLOG_SDFVAL_PATCH_UID,
+               .target  = (int32_t)late_uid,
+               .dst_bit = -1,
+               .src_bit = -1,
+            };
+            APUSH(out_recs, ur);
          }
 
          if (out_recs.count > 0) {
@@ -16408,6 +16424,9 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       hash_free(elab_path_levels);
       elab_path_levels = NULL;
    }
+   if (sdf != NULL)
+      sdf_annot_attach_late_blobs(sdf, ctx.out);
+
    if (elab_sdf_path_mods != NULL) {
       hset_free(elab_sdf_path_mods);
       elab_sdf_path_mods = NULL;

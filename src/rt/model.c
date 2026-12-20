@@ -43,6 +43,7 @@
 #include "rt/crv.h"
 #include "rt/mtprof.h"
 #include "rt/pathstage.h"
+#include "sdf/sdf-annot.h"
 #include "rt/tcheckstage.h"
 #include "rt/random.h"
 #include "rt/rorder.h"
@@ -407,6 +408,7 @@ typedef struct _rt_model {
    unsigned           nsamplers;
    rt_mixed_bridge_t *mixed_bridges;
    A(rt_path_stage_t *) path_stages;
+   hash_t            *path_stage_uids;
    A(void *)          path_blobs;
    hash_t            *path_blob_map;
    rt_pd_cval_pool_t  pd_cvals;
@@ -17596,6 +17598,8 @@ struct _rt_path_stage {
    bool                        watches_attached;
    bool                        use_cval;
    bool                        has_error_ne_reject;
+   bool                        vals_owned;
+   uint32_t                    patch_uid;
    rt_path_src_t              *srcs;
    rt_path_dst_t              *dsts;
    int64_t                    *stamps;
@@ -18113,9 +18117,18 @@ static void path_stage_free_all(rt_model_t *m)
       free(st->stamps);
       free(st->prev);
       free(st->cond_cl);
+      if (st->vals_owned) {
+         free((void *)st->vhdr);
+         free((void *)st->ventries);
+         free((void *)st->vpool);
+      }
       free(st);
    }
    ACLEAR(m->path_stages);
+   if (m->path_stage_uids != NULL) {
+      hash_free(m->path_stage_uids);
+      m->path_stage_uids = NULL;
+   }
    for (unsigned i = 0; i < m->path_blobs.count; i++)
       free(m->path_blobs.items[i]);
    ACLEAR(m->path_blobs);
@@ -18338,6 +18351,145 @@ void x_path_stage_set_cond(void *stage, void *closure)
    memcpy(st->cond_cl, cl, sz);
 }
 
+void x_path_stage_set_uid(void *stage, uint32_t uid)
+{
+   rt_path_stage_t *st = stage;
+   rt_model_t *m = get_model();
+   st->patch_uid = uid;
+   if (m->path_stage_uids == NULL)
+      m->path_stage_uids = hash_new(16);
+   hash_put(m->path_stage_uids, (void *)(uintptr_t)uid, st);
+}
+
+static void path_stage_make_mutable(rt_model_t *m, rt_path_stage_t *st)
+{
+   if (st->vals_owned)
+      return;
+
+   const uint32_t nent = st->shdr->flags & RT_PD_SHAPE_ALL_FULL
+      ? (st->use_cval
+         ? ((m->pd_cvals.u32[st->cval_off] & RT_PD_CV_SINGLE)
+            ? 1u : (m->pd_cvals.u32[st->cval_off] >> RT_PD_CV_NENT_SHIFT))
+         : st->vhdr->nentries)
+      : (st->use_cval
+         ? ((m->pd_cvals.u32[st->cval_off] & RT_PD_CV_SINGLE)
+            ? 1u : (m->pd_cvals.u32[st->cval_off] >> RT_PD_CV_NENT_SHIFT))
+         : st->vhdr->nentries);
+
+   const uint32_t old_vflags = st->use_cval
+      ? (m->pd_cvals.u32[st->cval_off] & RT_PD_CV_FLAGS_MASK)
+      : st->vhdr->flags;
+   const bool per_inst = !!(old_vflags & RT_PD_VALS_PER_INST);
+   const uint32_t nentries = nent > 0 ? nent : 1u;
+
+   rt_path_vals_hdr_t *vhdr = xcalloc(sizeof(rt_path_vals_hdr_t));
+   rt_path_val_entry_t *vent = xcalloc_array(nentries,
+                                             sizeof(rt_path_val_entry_t));
+   int64_t *vpool = xcalloc_array((size_t)nentries * RT_PD_COUNT,
+                                  sizeof(int64_t));
+
+   for (uint32_t i = 0; i < nentries; i++) {
+      int64_t rej = -1, err = -1;
+      for (int tr = 0; tr < RT_PD_COUNT; tr++) {
+         int64_t d = 0, r = -1;
+         if (st->use_cval) {
+            pd_cval_entry_get(&(m->pd_cvals), st->cval_off, i, tr, &d, &r);
+            err = r;
+         }
+         else {
+            const uint32_t src_i = (old_vflags & RT_PD_VALS_ALL_SAME_DLY) ? 0 : i;
+            if (old_vflags & RT_PD_VALS_ALL_SAME_DLY) {
+               d = st->vhdr->uniform_d;
+               r = st->vhdr->uniform_r;
+               err = st->vhdr->uniform_e;
+            }
+            else {
+               const rt_path_val_entry_t *e = &(st->ventries[src_i]);
+               d = pd_val_delay(e, st->vpool, tr);
+               r = e->has_reject ? e->reject : -1;
+               err = e->has_error ? e->error : -1;
+            }
+         }
+         vpool[(size_t)i * RT_PD_COUNT + tr] = d;
+         rej = r;
+      }
+      vent[i] = (rt_path_val_entry_t){
+         .val_off    = i * RT_PD_COUNT,
+         .vclass     = RT_PD_CLASS_12,
+         .has_zero   = 1,
+         .has_reject = rej >= 0,
+         .has_error  = err >= 0,
+         .reject     = rej,
+         .error      = err,
+      };
+   }
+
+   *vhdr = (rt_path_vals_hdr_t){
+      .nentries  = nentries,
+      .nvals     = nentries * RT_PD_COUNT,
+      .flags     = per_inst ? RT_PD_VALS_PER_INST : 0u,
+      .uniform_r = -1,
+      .uniform_e = -1,
+   };
+
+   st->vhdr       = vhdr;
+   st->ventries   = vent;
+   st->vpool      = vpool;
+   st->use_cval   = false;
+   st->vals_owned = true;
+}
+
+void x_sdf_apply_patches(const void *blob, size_t size)
+{
+   rt_model_t *m = get_model();
+   if (m->path_stage_uids == NULL || size < sizeof(sdf_patch_t))
+      return;
+
+   const unsigned count = (unsigned)(size / sizeof(sdf_patch_t));
+   const uint8_t *bp = blob;
+   for (unsigned i = 0; i < count; i++) {
+      sdf_patch_t p;
+      memcpy(&p, bp + (size_t)i * sizeof(sdf_patch_t), sizeof(p));
+
+      rt_path_stage_t *st = hash_get(m->path_stage_uids,
+                                     (void *)(uintptr_t)p.uid);
+      if (st == NULL)
+         continue;
+
+      path_stage_make_mutable(m, st);
+
+      const uint32_t nent = st->vhdr->nentries;
+      const bool per_inst = !!(st->vhdr->flags & RT_PD_VALS_PER_INST);
+      int64_t *pool = (int64_t *)st->vpool;
+      const bool incr = !!(p.flags & SDF_RF_INCREMENT);
+
+      if (per_inst) {
+         for (uint32_t k = 0; k < st->shdr->ninsts && k < nent; k++) {
+            if (st->insts[k].path_idx != p.vpath_idx)
+               continue;
+            int64_t *dv = pool + (size_t)k * RT_PD_COUNT;
+            for (int t = 0; t < RT_PD_COUNT; t++) {
+               if (!(p.present & (1u << t)))
+                  continue;
+               dv[t] = incr ? dv[t] + p.vals[t] : p.vals[t];
+               if (dv[t] < 0)
+                  dv[t] = 0;
+            }
+         }
+      }
+      else if (p.vpath_idx < nent) {
+         int64_t *dv = pool + (size_t)p.vpath_idx * RT_PD_COUNT;
+         for (int t = 0; t < RT_PD_COUNT; t++) {
+            if (!(p.present & (1u << t)))
+               continue;
+            dv[t] = incr ? dv[t] + p.vals[t] : p.vals[t];
+            if (dv[t] < 0)
+               dv[t] = 0;
+         }
+      }
+   }
+}
+
 static void path_stage_attach_kernel_watches(rt_model_t *m, rt_path_stage_t *st)
 {
    if (st->watches_attached)
@@ -18463,6 +18615,7 @@ void model_path_stage_info(const rt_model_t *m, uint32_t idx,
       .dst_sole_driver     = sole,
       .dst_has_kproc       = has_kproc,
       .has_error_ne_reject = err_ne_rej,
+      .has_uid             = st->patch_uid != 0,
    };
 }
 

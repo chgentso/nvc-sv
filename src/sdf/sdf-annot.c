@@ -99,6 +99,15 @@ typedef enum {
    D_NEG, D_UNSUP, D_NOAPPLY, D_TRUNC, D_NUM
 } diag_class_t;
 
+typedef struct {
+   vlog_node_t   call;
+   ident_t       hier;
+   unsigned      call_idx;
+   sdf_annot_t  *sub;
+   sdf_patch_t  *patches;
+   unsigned      npatches, maxpatches;
+} late_call_t;
+
 struct _sdf_annot {
    hash_t        *map;        // Instance name to annot_inst_t
    annot_inst_t **insts;      // In the order first added
@@ -116,6 +125,12 @@ struct _sdf_annot {
    item_list_t  **lists;
    unsigned       nlists, maxlists;
 
+   late_call_t   *late_calls;
+   unsigned       nlate, maxlate;
+   hash_t        *late_map;     // V_SYS_TCALL to late_call_t*
+   hash_t        *stage_uids;   // "hier#port_idx" to (uintptr_t)uid
+   uint32_t       next_uid;
+
    bool           strict, no_calls;
    FILE          *log;
    char          *log_name;
@@ -124,6 +139,8 @@ struct _sdf_annot {
    bool           reported;   // Elab said what it did with the records
    unsigned       nretain, nlabel, nenv, npulse_delval;
 };
+
+static sdf_annot_t *active_late_annot = NULL;
 
 sdf_annot_t *sdf_annot_new(void)
 {
@@ -157,6 +174,18 @@ void sdf_annot_free(sdf_annot_t *a)
 
    for (unsigned i = 0; i < a->nlists; i++)
       free(a->lists[i]);
+
+   for (unsigned i = 0; i < a->nlate; i++) {
+      sdf_annot_free(a->late_calls[i].sub);
+      free(a->late_calls[i].patches);
+   }
+   free(a->late_calls);
+   if (a->late_map != NULL)
+      hash_free(a->late_map);
+   if (a->stage_uids != NULL)
+      hash_free(a->stage_uids);
+   if (active_late_annot == a)
+      active_late_annot = NULL;
 
    // The module information is freed as it is not otherwise referenced
    hash_iter_t it = HASH_BEGIN;
@@ -1977,8 +2006,10 @@ typedef struct {
    sdf_annot_t *annot;
    ident_t      hier;
    unsigned     nfound;
+   unsigned     ordinal;
    unsigned     nin_initial;
    bool         count_only;
+   bool         is_late;
 } collect_t;
 
 static bool string_arg(vlog_node_t call, unsigned n, char *buf, size_t sz)
@@ -2050,6 +2081,45 @@ static ident_t scope_path(ident_t hier, const char *name)
 
    ident_t base = ident_new_n(h, best - h);
    return dot ? ident_prefix(base, ident_new(dot + 1), '.') : base;
+}
+
+static void add_late_call(sdf_annot_t *a, vlog_node_t call, ident_t hier,
+                          unsigned call_idx, const char *file, ident_t scope,
+                          int sel, const char *scale, int from)
+{
+   for (unsigned i = 0; i < a->nlate; i++) {
+      if (a->late_calls[i].hier == hier
+          && a->late_calls[i].call_idx == call_idx)
+         return;
+   }
+
+   sdf_annot_t *sub = sdf_annot_new();
+   sub->no_calls = true;
+   sub->strict = a->strict;
+
+   if (!annot_load(sub, file, scope, sel, scale, from, false)) {
+      sdf_annot_free(sub);
+      return;
+   }
+
+   if (a->nlate == a->maxlate) {
+      a->maxlate = MAX(4, a->maxlate * 2);
+      a->late_calls = xrealloc_array(a->late_calls, a->maxlate,
+                                     sizeof(late_call_t));
+   }
+   if (a->late_map == NULL)
+      a->late_map = hash_new(8);
+   if (a->stage_uids == NULL) {
+      a->stage_uids = hash_new(16);
+      a->next_uid = 1;
+   }
+
+   late_call_t *lc = &(a->late_calls[a->nlate++]);
+   *lc = (late_call_t){
+      .call = call, .hier = hier, .call_idx = call_idx, .sub = sub
+   };
+   hash_put(a->late_map, call, lc);
+   active_late_annot = a;
 }
 
 static void collect_cb(vlog_node_t v, void *ctx)
@@ -2148,8 +2218,13 @@ static void collect_cb(vlog_node_t v, void *ctx)
                     istr(c->hier));
    }
 
-   annot_load(c->annot, file, where, sel, opt[3].given ? scale : NULL, from,
-              false);
+   const unsigned ord = c->ordinal++;
+   if (c->is_late)
+      add_late_call(c->annot, v, c->hier, ord, file, where, sel,
+                    opt[3].given ? scale : NULL, from);
+   else
+      annot_load(c->annot, file, where, sel, opt[3].given ? scale : NULL,
+                 from, false);
 }
 
 static bool is_sdf_call(vlog_node_t s)
@@ -2158,10 +2233,8 @@ static bool is_sdf_call(vlog_node_t s)
       && vlog_ident(s) == ident_new("$sdf_annotate");
 }
 
-static unsigned count_late_calls(vlog_node_t s, bool late)
+static void collect_initial_calls(vlog_node_t s, collect_t *use, bool late)
 {
-   // Calls that follow a delay or event control: those run after time zero
-   // but the annotation is made at elaboration
    switch (vlog_kind(s)) {
    case V_TIMING:
       late = true;
@@ -2169,20 +2242,25 @@ static unsigned count_late_calls(vlog_node_t s, bool late)
    case V_INITIAL:
    case V_SEQ_BLOCK:
       {
-         unsigned n = 0;
          const int nstmts = vlog_stmts(s);
          for (int i = 0; i < nstmts; i++) {
             vlog_node_t c = vlog_stmt(s, i);
-            n += count_late_calls(c, late);
+            collect_initial_calls(c, use, late);
             if (vlog_kind(c) == V_TIMING && vlog_kind(s) != V_TIMING)
                late = true;
          }
-         return n;
+         break;
       }
    case V_SYS_TCALL:
-      return late && is_sdf_call(s);
+      if (is_sdf_call(s)) {
+         use->is_late = late;
+         collect_cb(s, use);
+      }
+      break;
    default:
-      return 0;
+      use->is_late = late;
+      vlog_visit_only(s, collect_cb, use, V_SYS_TCALL);
+      break;
    }
 }
 
@@ -2199,25 +2277,103 @@ static void collect_calls(sdf_annot_t *a, ident_t hier, vlog_node_t body)
 
    collect_t use = { .annot = a, .hier = hier };
    const int nstmts = vlog_stmts(body);
-   unsigned nlate = 0;
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(body, i);
-      if (vlog_kind(s) == V_INITIAL) {
-         vlog_visit_only(s, collect_cb, &use, V_SYS_TCALL);
-         nlate += count_late_calls(s, false);
-      }
+      if (vlog_kind(s) == V_INITIAL)
+         collect_initial_calls(s, &use, false);
    }
-
-   if (nlate > 0)
-      annot_diag(a, D_UNSUP, "%u $sdf_annotate call%s in instance %s after a "
-                 "delay or event control %s annotated at elaboration, not "
-                 "when %s executed", nlate, nlate == 1 ? "" : "s", istr(hier),
-                 nlate == 1 ? "is" : "are", nlate == 1 ? "it is" : "they are");
 
    if (use.nfound < all.nfound)
       annot_diag(a, D_UNSUP, "%u $sdf_annotate call%s in instance %s outside "
                  "an initial block ignored, use --sdf", all.nfound - use.nfound,
                  all.nfound - use.nfound == 1 ? "" : "s", istr(hier));
+}
+
+static uint32_t get_or_alloc_uid(sdf_annot_t *a, ident_t hier, int port_idx)
+{
+   ident_t key = ident_sprintf("%s#%d", istr(hier), port_idx);
+   void *p = hash_get(a->stage_uids, key);
+   if (p != NULL)
+      return (uint32_t)(uintptr_t)p;
+
+   const uint32_t uid = a->next_uid++;
+   hash_put(a->stage_uids, key, (void *)(uintptr_t)uid);
+   return uid;
+}
+
+bool sdf_annot_has_late_for(sdf_annot_t *a, ident_t hier, vlog_node_t body)
+{
+   if (a == NULL || a->nlate == 0)
+      return false;
+
+   for (unsigned i = 0; i < a->nlate; i++) {
+      if (sdf_annot_instance(a->late_calls[i].sub, hier, body, body) != NULL)
+         return true;
+   }
+   return false;
+}
+
+uint32_t sdf_annot_collect_late(sdf_annot_t *a, ident_t hier, vlog_node_t body,
+                                int port_idx, const int *vpath_to_local,
+                                int total_vpaths)
+{
+   if (a == NULL || a->nlate == 0 || vpath_to_local == NULL)
+      return 0;
+
+   uint32_t uid = 0;
+   for (unsigned i = 0; i < a->nlate; i++) {
+      late_call_t *lc = &(a->late_calls[i]);
+      const sdf_inst_t *inst = sdf_annot_instance(lc->sub, hier, body, body);
+      if (inst == NULL)
+         continue;
+
+      for (unsigned r = 0; r < inst->nrecs; r++) {
+         const sdf_rec_t *rec = &(inst->recs[r]);
+         if (rec->kind != SDF_R_IOPATH || rec->present == 0)
+            continue;
+         if (rec->target < 0 || rec->target >= total_vpaths
+             || vpath_to_local[rec->target] < 0)
+            continue;
+
+         if (uid == 0)
+            uid = get_or_alloc_uid(a, hier, port_idx);
+
+         if (lc->npatches == lc->maxpatches) {
+            lc->maxpatches = MAX(8, lc->maxpatches * 2);
+            lc->patches = xrealloc_array(lc->patches, lc->maxpatches,
+                                         sizeof(sdf_patch_t));
+         }
+         sdf_patch_t *pt = &(lc->patches[lc->npatches++]);
+         memset(pt, 0, sizeof(*pt));
+         pt->uid       = uid;
+         pt->vpath_idx = (uint32_t)vpath_to_local[rec->target];
+         pt->dst_bit   = rec->dst_bit;
+         pt->src_bit   = rec->src_bit;
+         pt->flags     = rec->flags;
+         pt->present   = rec->present;
+         for (int t = 0; t < SDF_NVALS; t++) {
+            if (rec->present & (1u << t))
+               pt->vals[t] = inst->vals[rec->vals + t];
+         }
+         sdf_annot_applied(lc->sub, inst, r);
+      }
+      sdf_annot_consumed(lc->sub, inst);
+   }
+   return uid;
+}
+
+const sdf_patch_t *sdf_annot_lookup_late(vlog_node_t call, unsigned *npatches)
+{
+   *npatches = 0;
+   if (active_late_annot == NULL || active_late_annot->late_map == NULL)
+      return NULL;
+
+   const late_call_t *lc = hash_get(active_late_annot->late_map, call);
+   if (lc == NULL || lc->npatches == 0)
+      return NULL;
+
+   *npatches = lc->npatches;
+   return lc->patches;
 }
 
 const sdf_inst_t *sdf_annot_instance(sdf_annot_t *a, ident_t hier,
@@ -2329,6 +2485,88 @@ static void check_applied(sdf_annot_t *a)
    }
 }
 
+typedef struct {
+   unsigned target;
+   unsigned cur;
+   vlog_node_t found;
+} find_call_t;
+
+static void find_call_cb(vlog_node_t v, void *ctx)
+{
+   find_call_t *fc = ctx;
+   if (fc->found != NULL || vlog_ident(v) != ident_new("$sdf_annotate"))
+      return;
+   if (fc->cur == fc->target)
+      fc->found = v;
+   fc->cur++;
+}
+
+static vlog_node_t find_nth_initial_call(vlog_node_t body, unsigned ord)
+{
+   find_call_t fc = { .target = ord };
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts && fc.found == NULL; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) == V_INITIAL)
+         vlog_visit_only(s, find_call_cb, &fc, V_SYS_TCALL);
+   }
+   return fc.found;
+}
+
+static void attach_late_in_tree(sdf_annot_t *a, tree_t t)
+{
+   if (t == NULL)
+      return;
+
+   const tree_kind_t k = tree_kind(t);
+   if (k != T_BLOCK && k != T_ELAB)
+      return;
+
+   if (k == T_BLOCK && tree_decls(t) > 0) {
+      tree_t h = tree_decl(t, 0);
+      if (tree_kind(h) == T_HIER && tree_subkind(h) == T_VERILOG
+          && tree_has_ref(h) && tree_kind(tree_ref(h)) == T_VERILOG) {
+         ident_t hier = tree_ident(h);
+         vlog_node_t body = tree_vlog(tree_ref(h));
+         for (unsigned i = 0; i < a->nlate; i++) {
+            late_call_t *lc = &(a->late_calls[i]);
+            if (lc->hier != hier || lc->npatches == 0)
+               continue;
+
+            vlog_node_t call = find_nth_initial_call(body, lc->call_idx);
+            if (call == NULL)
+               continue;
+
+            const size_t nbytes = (size_t)lc->npatches * sizeof(sdf_patch_t);
+            const size_t total = sizeof(uint32_t) + nbytes;
+            uint8_t *buf LOCAL = xmalloc(total);
+            const uint32_t magic = SDF_PATCH_MAGIC;
+            memcpy(buf, &magic, sizeof(magic));
+            memcpy(buf + sizeof(magic), lc->patches, nbytes);
+
+            vlog_node_t blob = vlog_new(V_STRING);
+            vlog_set_loc(blob, vlog_loc(call));
+            vlog_set_number(blob, number_from_string((const char *)buf, total));
+            vlog_add_param(call, blob);
+         }
+      }
+   }
+
+   const int nstmts = tree_stmts(t);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(t, i);
+      if (tree_kind(s) == T_BLOCK)
+         attach_late_in_tree(a, s);
+   }
+}
+
+void sdf_annot_attach_late_blobs(sdf_annot_t *a, tree_t root)
+{
+   if (a == NULL || a->nlate == 0 || root == NULL)
+      return;
+   attach_late_in_tree(a, root);
+}
+
 void sdf_annot_finish(sdf_annot_t *a)
 {
    if (a->nqueries == 0)
@@ -2392,6 +2630,17 @@ void sdf_annot_finish(sdf_annot_t *a)
          else
             warnf("SDF file %s annotated none of its %u records",
                   f->name, f->sdf->nrecs);
+      }
+   }
+
+   for (unsigned i = 0; i < a->nlate; i++) {
+      sdf_annot_t *sub = a->late_calls[i].sub;
+      for (unsigned fi = 0; fi < sub->nfiles; fi++) {
+         unsigned used = 0;
+         for (unsigned j = 0; j < sub->files[fi].sdf->nrecs; j++)
+            used += sub->files[fi].used[j];
+         a->nrecs_seen += sub->nrecs_seen;
+         a->nrecs_used += used;
       }
    }
 

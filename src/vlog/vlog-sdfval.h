@@ -54,8 +54,9 @@ typedef enum {
    VLOG_SDFVAL_IOPATH = 1,   // Output module path delay override
    VLOG_SDFVAL_PULSE  = 2,   // Output PATHPULSE / PATHPULSEPERCENT
    VLOG_SDFVAL_DEVICE = 3,   // Output DEVICE delay override
-   VLOG_SDFVAL_NET    = 4,   // Input PORT / INTERCONNECT / NETDELAY
-   VLOG_SDFVAL_TCHECK = 5,   // Timing-check limit override
+   VLOG_SDFVAL_NET       = 4, // Input PORT / INTERCONNECT / NETDELAY
+   VLOG_SDFVAL_TCHECK    = 5, // Timing-check limit override
+   VLOG_SDFVAL_PATCH_UID = 6, // Target path-stage UID for delayed $sdf_annotate
 } vlog_sdfval_kind_t;
 
 #define VLOG_SDFVAL_F_INCREMENT (1u << 0)
