@@ -30,6 +30,7 @@
 #include "rt/model.h"
 #include "svrand.h"
 #include "thread.h"
+#include "vpi/sv_vpi_user.h"
 #include "vpi/vpi-model.h"
 #include "vpi/vpi-priv.h"
 
@@ -708,6 +709,22 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
       ostream_write(out, start, p - start);
 }
 
+static bool is_real_arg(vpiHandle arg)
+{
+   switch (vpi_get(vpiType, arg)) {
+   case vpiRealVar:
+   case vpiShortRealVar:
+      return true;
+   case vpiConstant:
+   case vpiParameter:
+      return vpi_get(vpiConstType, arg) == vpiRealConst;
+   case vpiOperation:
+      return vpi_get(vpiSize, arg) == -1;
+   default:
+      return false;
+   }
+}
+
 static void verilog_printf(ostream_t *out, char default_radix, vpiHandle it)
 {
    vpiHandle arg = vpi_scan(it);
@@ -732,6 +749,16 @@ static void verilog_printf(ostream_t *out, char default_radix, vpiHandle it)
          char *copy = xstrdup(argval.value.str);
          interpret_format(out, copy, it);
          free(copy);
+      }
+      else if (is_real_arg(arg)) {
+         s_vpi_value argval = { .format = vpiRealVal };
+         vpi_get_value(arg, &argval);
+
+         if (!vpi_chk_error(NULL)) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%#.6g", argval.value.real);
+            ostream_puts(out, buf);
+         }
       }
       else
          format_radix(out, arg, default_radix, -1, -1, ' ');
