@@ -1342,21 +1342,58 @@ static inline bool copy_ctx_has_arena(const object_copy_ctx_t *ctx,
    return hset_contains(ctx->copy_arenas, (void *)(uintptr_t)key);
 }
 
-static bool object_copy_mark(object_t *object, object_copy_ctx_t *ctx)
+typedef A(object_t *) copy_rev_list_t;
+
+typedef struct {
+   object_copy_ctx_t *ctx;
+   hash_t            *active;    // Unmarked objects currently on DFS stack
+   hash_t            *rev_deps;  // child -> copy_rev_list_t * (cycles only)
+   hset_t            *pending;   // Unmarked objects reaching an active node
+   A(object_t *)      worklist;  // Copied objects whose rev_deps need copying
+} copy_mark_state_t;
+
+enum {
+   COPY_MARK_NONE    = 0,
+   COPY_MARK_COPIED  = 1,
+   COPY_MARK_PENDING = 2,
+};
+
+static void copy_add_rev_dep(copy_mark_state_t *ms, object_t *child,
+                             object_t *parent)
+{
+   if (ms->rev_deps == NULL)
+      ms->rev_deps = hash_new(32);
+
+   copy_rev_list_t *list = hash_get(ms->rev_deps, child);
+   if (list == NULL) {
+      list = xcalloc(sizeof(copy_rev_list_t));
+      hash_put(ms->rev_deps, child, list);
+   }
+
+   APUSH(*list, parent);
+}
+
+static unsigned object_copy_mark(object_t *object, copy_mark_state_t *ms)
 {
    if (object == NULL)
-      return false;
+      return COPY_MARK_NONE;
 
+   object_copy_ctx_t *ctx = ms->ctx;
    if (!copy_ctx_has_arena(ctx, object->arena))
-      return false;
+      return COPY_MARK_NONE;
 
    bool marked = false;
    if (object_marked_p(object, ctx->generation)) {
       object_t *map = hash_get(ctx->copy_map, object);
       if (map == object)
          marked = true;   // Marked as root
+      else if (map != NULL)
+         return COPY_MARK_COPIED;
+      else if (hash_get(ms->active, object) != NULL
+               || (ms->pending != NULL && hset_contains(ms->pending, object)))
+         return COPY_MARK_PENDING;
       else
-         return map != NULL;
+         return COPY_MARK_NONE;
    }
 
    if (!marked && ctx->should_copy[object->tag] != NULL)
@@ -1369,29 +1406,61 @@ static bool object_copy_mark(object_t *object, object_copy_ctx_t *ctx)
       copy = object_new(global_arena, class, object->kind);
       hash_put(ctx->copy_map, object, copy);
    }
+   else
+      hash_put(ms->active, object, (void *)1);
 
+   bool pending = false;
    imask_t has = class->has_map[object->kind];
    for (int n = 0; has; has &= has - 1, n++) {
       const uint64_t mask = has & -has;
       item_t *item = &(object->items[n]);
-      if (ITEM_OBJECT & mask)
-         marked |= object_copy_mark(item->object, ctx);
+      if (ITEM_OBJECT & mask) {
+         object_t *o = item->object;
+         const unsigned r = object_copy_mark(o, ms);
+         if (r == COPY_MARK_COPIED)
+            marked = true;
+         else if (r == COPY_MARK_PENDING && !marked) {
+            copy_add_rev_dep(ms, o, object);
+            pending = true;
+         }
+      }
       else if (ITEM_OBJ_ARRAY & mask) {
          if (item->obj_array != NULL) {
             for (unsigned i = 0; i < item->obj_array->count; i++) {
                object_t *o = item->obj_array->items[i];
-               marked |= object_copy_mark(o, ctx);
+               const unsigned r = object_copy_mark(o, ms);
+               if (r == COPY_MARK_COPIED)
+                  marked = true;
+               else if (r == COPY_MARK_PENDING && !marked) {
+                  copy_add_rev_dep(ms, o, object);
+                  pending = true;
+               }
             }
          }
       }
    }
+
+   if (copy == NULL)
+      hash_delete(ms->active, object);
 
    if (marked && copy == NULL) {
       copy = object_new(global_arena, class, object->kind);
       hash_put(ctx->copy_map, object, copy);
    }
 
-   return marked;
+   if (marked) {
+      if (ms->rev_deps != NULL && hash_get(ms->rev_deps, object) != NULL)
+         APUSH(ms->worklist, object);
+      return COPY_MARK_COPIED;
+   }
+   else if (pending) {
+      if (ms->pending == NULL)
+         ms->pending = hset_new(32);
+      hset_insert(ms->pending, object);
+      return COPY_MARK_PENDING;
+   }
+
+   return COPY_MARK_NONE;
 }
 
 void object_copy_mark_root(object_t *object, object_copy_ctx_t *ctx)
@@ -1423,8 +1492,50 @@ void object_copy_begin(object_copy_ctx_t *ctx)
 
 void object_copy_finish(object_copy_ctx_t *ctx)
 {
+   copy_mark_state_t ms = {
+      .ctx    = ctx,
+      .active = hash_new(64),
+   };
+
    for (int i = 0; i < ctx->nroots; i++)
-      (void)object_copy_mark(ctx->roots[i], ctx);
+      (void)object_copy_mark(ctx->roots[i], &ms);
+
+   // Propagate copying backwards along cycle edges whose target later became
+   // marked for copying after an ancestor had already been entered unmarked
+   while (ms.worklist.count > 0) {
+      object_t *u = APOP(ms.worklist);
+      copy_rev_list_t *list = hash_get(ms.rev_deps, u);
+      if (list == NULL)
+         continue;
+
+      for (unsigned i = 0; i < list->count; i++) {
+         object_t *p = list->items[i];
+         object_t *map = hash_get(ctx->copy_map, p);
+         if (map == NULL || map == p) {
+            object_t *pcopy =
+               object_new(global_arena, classes[p->tag], p->kind);
+            hash_put(ctx->copy_map, p, pcopy);
+            if (hash_get(ms.rev_deps, p) != NULL)
+               APUSH(ms.worklist, p);
+         }
+      }
+   }
+
+   hash_free(ms.active);
+   if (ms.pending != NULL)
+      hset_free(ms.pending);
+   if (ms.rev_deps != NULL) {
+      const void *k;
+      void *v;
+      for (hash_iter_t it = HASH_BEGIN;
+           hash_iter(ms.rev_deps, &it, &k, &v); ) {
+         copy_rev_list_t *list = v;
+         ACLEAR(*list);
+         free(list);
+      }
+      hash_free(ms.rev_deps);
+   }
+   ACLEAR(ms.worklist);
 
    const void *key;
    void *value;
