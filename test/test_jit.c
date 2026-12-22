@@ -34,6 +34,7 @@
 #include "thread.h"
 #include "type.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
@@ -2225,7 +2226,10 @@ static unsigned count_cache_objs(const char *dir, size_t *total_bytes,
 
    struct dirent *de;
    while ((de = readdir(root)) != NULL) {
-      if (strlen(de->d_name) != 2)
+      if (de->d_name[0] == '\0' || de->d_name[1] == '\0'
+          || de->d_name[2] != '\0'
+          || !isxdigit((unsigned char)de->d_name[0])
+          || !isxdigit((unsigned char)de->d_name[1]))
          continue;
 
       char *sub LOCAL = xasprintf("%s/%s", dir, de->d_name);
@@ -2352,6 +2356,66 @@ START_TEST(test_cache_eviction)
 
    jit_cache_free(c);
    rm_cache_dir(dir);
+}
+END_TEST
+
+START_TEST(test_cache_ignores_parent_dir_objs)
+{
+   char tmpl[] = "/tmp/nvc-jitcache-parent-XXXXXX";
+   char *parent = mkdtemp(tmpl);
+   ck_assert_ptr_nonnull(parent);
+
+   char *dir LOCAL = xasprintf("%s/cache", parent);
+   char *decoy_o LOCAL = xasprintf("%s/decoy.o", parent);
+   char *decoy_tmp LOCAL = xasprintf("%s/.tmp.decoy", parent);
+
+   uint8_t decoy_buf[8192];
+   memset(decoy_buf, 0x33, sizeof(decoy_buf));
+   int dfd = open(decoy_o, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+   ck_assert_int_ge(dfd, 0);
+   ck_assert_int_eq(write(dfd, decoy_buf, sizeof(decoy_buf)),
+                    (ssize_t)sizeof(decoy_buf));
+   close(dfd);
+
+   int tfd = open(decoy_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+   ck_assert_int_ge(tfd, 0);
+   close(tfd);
+
+   opt_set_int(OPT_JIT_CACHE, 1);
+   opt_set_str(OPT_JIT_CACHE_DIR, dir);
+   opt_set_size(OPT_JIT_CACHE_LIMIT, 4096);
+
+   jit_cache_cfg_t cfg = { .code_model = 1, .reloc_mode = 0 };
+   jit_cache_t *c = jit_cache_new("x86_64-pc-linux-gnu", "", "", "test", &cfg);
+   fail_unless(jit_cache_enabled(c));
+
+   uint8_t *payload LOCAL = xcalloc(2048);
+   for (int i = 0; i < 4; i++) {
+      memset(payload, i + 1, 2048);
+      jit_cache_key_t k;
+      memset(&k, i + 1, sizeof(k));
+      jit_cache_store(c, &k, payload, 2048);
+      if (i < 3)
+         thread_sleep(2000);
+   }
+
+   size_t total = 0;
+   const unsigned n = count_cache_objs(dir, &total, NULL);
+   ck_assert_uint_gt(n, 0);
+   ck_assert_uint_le(total, 4096);
+
+   struct stat st;
+   ck_assert_int_eq(stat(decoy_o, &st), 0);
+   ck_assert_int_eq(st.st_size, (off_t)sizeof(decoy_buf));
+   ck_assert_int_eq(stat(decoy_tmp, &st), 0);
+
+   jit_cache_clear();
+   ck_assert_uint_eq(count_cache_objs(dir, NULL, NULL), 0);
+   ck_assert_int_eq(stat(decoy_o, &st), 0);
+   ck_assert_int_eq(stat(decoy_tmp, &st), 0);
+
+   jit_cache_free(c);
+   rm_cache_dir(parent);
 }
 END_TEST
 
@@ -4270,6 +4334,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_lvn13);
    tcase_add_test(tc, test_cache_sha256);
    tcase_add_test(tc, test_cache_eviction);
+   tcase_add_test(tc, test_cache_ignores_parent_dir_objs);
    tcase_add_test(tc, test_island_cpool);
    tcase_add_test(tc, test_island_packed_ops);
    tcase_add_test(tc, test_cache_multi_instance);

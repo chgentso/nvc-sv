@@ -1468,6 +1468,12 @@ static int cmp_cache_entry_mtime(const void *a, const void *b)
    return 0;
 }
 
+static bool is_cache_shard_dir(const char *name)
+{
+   return name[0] != '\0' && name[1] != '\0' && name[2] == '\0'
+      && isxdigit((unsigned char)name[0]) && isxdigit((unsigned char)name[1]);
+}
+
 static void cache_evict_if_needed(jit_cache_t *cache)
 {
    const size_t limit = opt_get_size(OPT_JIT_CACHE_LIMIT);
@@ -1493,7 +1499,7 @@ static void cache_evict_if_needed(jit_cache_t *cache)
 
    struct dirent *de;
    while ((de = readdir(root)) != NULL) {
-      if (strlen(de->d_name) != 2)
+      if (!is_cache_shard_dir(de->d_name))
          continue;
 
       char *subdir LOCAL = xasprintf("%s/%s", dir, de->d_name);
@@ -1817,7 +1823,7 @@ void jit_cache_clear(void)
 
    struct dirent *de;
    while ((de = readdir(root)) != NULL) {
-      if (strlen(de->d_name) != 2)
+      if (!is_cache_shard_dir(de->d_name))
          continue;
 
       char *subdir LOCAL = xasprintf("%s/%s", dir, de->d_name);
