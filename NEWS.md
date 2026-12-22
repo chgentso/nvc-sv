@@ -4,7 +4,7 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
-## Unreleased
+## nvc-sv 0.30.1 - 2026-12-23
 - SystemVerilog: call `vlog_lower_net_signal()` instead of `vlog_lower_net_decl()` in `vlog_lower_inout_nets()` so child `inout` net initializers are emitted inside the child instance instead of deferred in the parent block (`vlog_inout_net_init1`).
 - SystemVerilog: propagate reverse dependencies across cycles in `object_copy_mark()` during module instantiation copying so mutually-referencing declarations stay in the copied arena (`vlog_net_cycle_copy1`).
 - SystemVerilog: apply IEEE 1800 width/signedness extension and >64-bit bail-out in `vlog-island.c`'s `gen_eval_const()` so `svsim` generate evaluation matches elaboration (`vlog_island_gen_cmp1`).
