@@ -4359,6 +4359,7 @@ vlog_type_cmp1 verilog
 vlog_typename_loc1 verilog
 vlog_assoc_dims1 verilog
 vlog_display_real1 verilog
+vlog_plusargs_underscore1 shell
 vlog_queue_dollar_sign1 verilog
 vlog_rs_single_weight1 verilog
 vlog_unconn_drive1 verilog

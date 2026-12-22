@@ -3519,18 +3519,20 @@ static PLI_INT32 value_plusargs_tf(PLI_BYTE8 *userdata)
              || strncmp(plusargs[i] + 1, fmt.value.str, len) != 0)
             continue;
 
-         const char *text = plusargs[i] + 1 + len;
-         char *clean LOCAL = xstrdup(text);
+         const char *raw = plusargs[i] + 1 + len;
+         const char *text = raw;
+         char *clean LOCAL = xstrdup(raw);
          if (*conv != 's') {
             // Underscores in a number are ignored
             char *wp = clean;
-            for (const char *rp = text; *rp != '\0'; rp++) {
+            for (const char *rp = raw; *rp != '\0'; rp++) {
                if (*rp != '_')
                   *wp++ = *rp;
             }
             *wp = '\0';
             text = clean;
          }
+         const bool only_underscores = raw[0] != '\0' && text[0] == '\0';
          s_vpi_value value = { .value = { .str = (PLI_BYTE8 *)text } };
          switch (*conv) {
          case 'd': value.format = vpiDecStrVal; break;
@@ -3548,6 +3550,10 @@ static PLI_INT32 value_plusargs_tf(PLI_BYTE8 *userdata)
          default:
             continue;
          }
+
+         if (only_underscores && value.format != vpiStringVal
+             && value.format != vpiRealVal)
+            value.value.str = (PLI_BYTE8 *)"x";
 
          vpi_put_value(var_arg, &value, NULL, vpiNoDelay);
          found = 1;
