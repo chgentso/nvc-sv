@@ -82,9 +82,6 @@ with a small example.
   VHDL object it is made at once as before.
 - Covergroups: a sized array of transition bins (`bins t[2] = (1 => 2), (3 => 4);`) and a few other rare bin
   forms are a sorry naming the form.
-- `--2state=all` with RTL islands: a fused island can publish a value at time zero that the kernel does not (an
-  extra time-zero event and a different `$display` of the net); differential fuzz S1T under `--2state=all`, seed
-  332, present since at least 2026-12-09.
 - Limits found by the front-end crash fuzzer of 2026-12-16, not fixed yet:
   - A top-level module with interface ports is an error (IEEE 1800-2017 23.3.3.4); there is no option to
     create its interfaces implicitly.

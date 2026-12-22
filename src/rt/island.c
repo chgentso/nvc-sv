@@ -6299,11 +6299,14 @@ static inline bool island_copy_direct_target(const rt_island_sig_t *src_s,
    return island_copy_direct_sig_slice(src_s, dst_s, sl);
 }
 
-static inline bool island_pull_direct_sig(rt_island_sig_t *dst_s)
+static inline bool island_pull_direct_sig(rt_island_sig_t *dst_s,
+                                          bool skip_reset_late)
 {
    if (likely(dst_s->direct_srcs == NULL)) {
       rt_island_sig_t *src_s = dst_s->direct_src;
       if (unlikely(src_s == NULL))
+         return false;
+      if (skip_reset_late && (src_s->flags & RT_ISIG_RESET_LATE))
          return false;
       if (unlikely(src_s->direct_slices != NULL)) {
          bool changed = false;
@@ -6321,6 +6324,8 @@ static inline bool island_pull_direct_sig(rt_island_sig_t *dst_s)
    bool changed = false;
    for (uint32_t k = 0; k < dst_s->n_direct_srcs; k++) {
       const rt_island_direct_in_t *di = &(dst_s->direct_srcs[k]);
+      if (skip_reset_late && (di->src_s->flags & RT_ISIG_RESET_LATE))
+         continue;
       changed |= island_copy_direct_sig_slice(di->src_s, dst_s, &(di->slice));
    }
    return changed;
@@ -13004,7 +13009,7 @@ bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
       for (uint32_t j = 0; j < isl->n_in_sigs; j++) {
          rt_island_sig_t *s = &(isl->sigs[isl->in_sigs[j]]);
          if (s->flags & RT_ISIG_DIRECT_LINK) {
-            if (island_pull_direct_sig(s))
+            if (island_pull_direct_sig(s, true))
                need_eval = true;
          }
          else if (s->sig != NULL) {
@@ -17963,11 +17968,23 @@ static void island_break_direct_link(rt_model_t *m, rt_island_sig_t *first_src)
       if (src_s->flags & RT_ISIG_COMB_WRITTEN)
          island_add_comb_flush_sig(src_s->isl, src_s);
 
+      const bool defer_late = src_s->isl->mgr->late_pending
+         && (src_s->flags & RT_ISIG_RESET_LATE);
       const bool allow_vhdl_inline = src_s->isl->mgr->fast
          && !opt_get_int(OPT_SHUFFLE_PROCS);
       for (uint32_t t = 0; t < src_s->n_direct_targets; t++) {
          rt_island_sig_t *dst_s = src_s->direct_targets[t];
-         island_copy_direct_target(src_s, t);
+         // When late_pending holds back RT_ISIG_RESET_LATE from the kernel
+         // signal above, keep dst_s in sync with the kernel signal rather than
+         // copying src_s's unpublished value into dst_s (otherwise dst_s and
+         // the kernel diverge and later updates matching the kernel value will
+         // not fire dst_s->watch).
+         if (unlikely(defer_late)) {
+            if (dst_s->sig != NULL)
+               island_sync_in_sig_raw(dst_s->isl, dst_s);
+         }
+         else
+            island_copy_direct_target(src_s, t);
          // If a multi-source sliced dst_s shares other direct writers, break
          // them too so syncing dst_s from the kernel never overwrites a live
          // direct slice with a stale kernel value.
@@ -18235,7 +18252,7 @@ static void island_eval_comb_now(rt_model_t *m, rt_island_t *isl)
    for (uint32_t j = 0; j < isl->n_in_sigs; j++) {
       rt_island_sig_t *s = &(isl->sigs[isl->in_sigs[j]]);
       if (s->flags & RT_ISIG_DIRECT_LINK)
-         island_pull_direct_sig(s);
+         island_pull_direct_sig(s, false);
       else
          island_sync_in_sig(isl, s);
    }
