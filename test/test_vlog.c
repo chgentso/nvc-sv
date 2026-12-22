@@ -5885,8 +5885,6 @@ START_TEST(test_crash25)
    const error_t expect[] = {
       {  3, "unexpected ( while parsing net lvalue, expecting one of { or "
          "identifier" },
-      {  8, "sorry, a concatenation as the output terminal of a single gate "
-         "instance is not supported" },
       { -1, NULL }
    };
    expect_errors(expect);

@@ -4381,3 +4381,4 @@ vlog_constfunc_disable1 verilog
 vpi_int_time_net1 verilog,vpi
 vlog_2state_t0_direct_late1 shell
 vlog_type_iface_member1 verilog
+vlog_gate_concat1 verilog

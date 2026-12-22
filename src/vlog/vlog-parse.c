@@ -27111,19 +27111,9 @@ static vlog_node_t p_pull_gate_instance(vlog_gate_kind_t kind, vlog_node_t st)
 static vlog_node_t p_gate_output_terminal(vlog_node_t gate)
 {
    // output_terminal ::= net_lvalue
-   //
-   // An array of instances splits a concatenation among its elements but
-   // a single instance cannot drive one yet
 
-   const int nparams = vlog_params(gate);
-   const bool array = nparams > 0
-      && vlog_kind(vlog_param(gate, nparams - 1)) == V_DIMENSION;
-
-   vlog_node_t v = p_net_lvalue();
-   if (vlog_kind(v) == V_CONCAT && !array)
-      error_at(vlog_loc(v), "sorry, a concatenation as the output terminal "
-               "of a single gate instance is not supported");
-   return v;
+   (void)gate;
+   return p_net_lvalue();
 }
 
 static vlog_node_t p_n_terminal_gate_instance(vlog_gate_kind_t kind,

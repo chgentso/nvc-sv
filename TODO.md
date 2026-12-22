@@ -17,8 +17,6 @@ with a small example.
   initialisation until the instances exist.
 - A covergroup with a clocking event declared at compilation-unit scope (outside any module, interface or
   package) is rejected with a sorry, as in a package: its sampling process has no scope to go in.
-- A concatenation as the output terminal of a single gate instance (`not ({y}, a);`) is rejected with a sorry:
-  lowering has no gate target for a concatenation yet (an array of instances splits it and works).
 - LLVM 18 (Ubuntu 24.04): `vlog_wide_inline4` aborts in the LLVM backend ("Do not know how to promote this operator's operand") on a wide-integer operation; it passes with LLVM 22. All other regress tests and unit checks pass with LLVM 18 and GCC 13.
 
 - always_comb event deferral: an `@(posedge v)` or `@(negedge v)` waiter misses a pulse (0 -> 1 -> 0) that an

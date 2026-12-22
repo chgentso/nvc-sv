@@ -46495,7 +46495,118 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
       unpacked = MIR_NULL_VALUE;
    }
 
-   vlog_select_t lvalue = vlog_lower_select(g, vlog_target(v));
+   vlog_node_t target = vlog_target(v);
+   if (vlog_kind(target) == V_CONCAT) {
+      const unsigned nlvalues = vlog_count_lvalues(target);
+      vlog_select_t *lvalues LOCAL =
+         xmalloc_array(nlvalues, sizeof(vlog_select_t));
+      unsigned index = 0;
+      vlog_lower_lvalues(g, target, lvalues, NULL, &index);
+      assert(index == nlvalues);
+
+      unsigned targetsz = 0;
+      for (unsigned i = 0; i < nlvalues; i++)
+         targetsz += lvalues[i].size;
+
+      if (targetsz == 0) {
+         mir_build_wait(g->mu, start_bb);
+         return;
+      }
+
+      mir_type_t t_vec4 = mir_vec4_type(g->mu, targetsz, false);
+      mir_value_t wide;
+      if (gk == V_GATE_PULLUP || gk == V_GATE_PULLDOWN) {
+         wide = vlog_lower_zero(g, t_vec4);
+         if (gk == V_GATE_PULLUP)
+            wide = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_vec4, wide);
+      }
+      else
+         wide = vlog_lower_cast(g, t_vec4, value);
+
+      bool any_unpacked = false;
+      for (unsigned i = 0; i < nlvalues && !any_unpacked; i++)
+         any_unpacked = !vlog_is_packed_signal(g->mu, lvalues[i].obj);
+
+      mir_value_t all_unpacked = MIR_NULL_VALUE;
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      if (any_unpacked) {
+         mir_type_t t_elem = mir_logic_type(g->mu);
+         if (!mir_is_null(unpacked)) {
+            if (targetsz == 1)
+               all_unpacked = unpacked;
+            else {
+               mir_type_t t_array = mir_carray_type(g->mu, targetsz, t_elem);
+               mir_value_t tmp = vlog_get_temp(g, t_array);
+               mir_value_t zero_byte = mir_build_cast(
+                  g->mu, t_elem,
+                  mir_build_unpack(g->mu,
+                                   mir_const_vec(g->mu,
+                                                 mir_vec4_type(g->mu, 1, false),
+                                                 0, 0),
+                                   strength, MIR_NULL_VALUE));
+               for (unsigned k = 0; k + 1 < targetsz; k++) {
+                  mir_value_t dst = mir_build_array_ref(
+                     g->mu, tmp, mir_const(g->mu, t_offset, k));
+                  mir_build_store(g->mu, dst, zero_byte);
+               }
+               mir_value_t lsb = mir_build_array_ref(
+                  g->mu, tmp, mir_const(g->mu, t_offset, targetsz - 1));
+               mir_build_store(g->mu, lsb,
+                               mir_build_cast(g->mu, t_elem, unpacked));
+               all_unpacked = tmp;
+            }
+         }
+         else {
+            mir_value_t tmp = MIR_NULL_VALUE;
+            if (targetsz != 1) {
+               mir_type_t t_array = mir_carray_type(g->mu, targetsz, t_elem);
+               tmp = vlog_get_temp(g, t_array);
+            }
+            all_unpacked = mir_build_unpack(g->mu, wide, strength, tmp);
+         }
+      }
+
+      mir_value_t after = MIR_NULL_VALUE;
+      if (vlog_has_delay(v))
+         after = vlog_lower_gate_delay(g, vlog_delay(v), value);
+
+      for (unsigned i = 0, offset = 0; i < nlvalues;
+           offset += lvalues[i].size, i++) {
+         mir_value_t nets = mir_build_array_ref(g->mu, lvalues[i].obj,
+                                                lvalues[i].dst_offset);
+
+         if (vlog_is_packed_signal(g->mu, lvalues[i].obj)) {
+            mir_value_t pval =
+               vlog_packed_lvalue_slice(g, wide, offset, &(lvalues[i]));
+            if (mir_is_null(after))
+               mir_build_put_driver(g->mu, nets, lvalues[i].count, pval);
+            else
+               mir_build_sched_deposit(g->mu, nets, lvalues[i].count, pval,
+                                       after);
+            continue;
+         }
+
+         mir_value_t src = all_unpacked;
+         if (offset > 0 || !mir_is_null(lvalues[i].src_offset)) {
+            mir_value_t pos = mir_build_add(
+               g->mu, t_offset, mir_const(g->mu, t_offset, offset),
+               lvalues[i].src_offset);
+            src = mir_build_array_ref(g->mu, all_unpacked, pos);
+         }
+         src = vlog_lvalue_source(g, &(lvalues[i]), src);
+
+         if (mir_is_null(after))
+            mir_build_put_driver(g->mu, nets, lvalues[i].count, src);
+         else
+            mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, after,
+                                     after);
+      }
+
+      mir_build_wait(g->mu, start_bb);
+      return;
+   }
+
+   vlog_select_t lvalue = vlog_lower_select(g, target);
 
    if (mir_is_null(unpacked)) {
       if ((gk == V_GATE_PULLUP || gk == V_GATE_PULLDOWN) && lvalue.size > 1) {
