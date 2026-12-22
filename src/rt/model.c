@@ -16835,7 +16835,8 @@ int64_t x_sv_fork_disable_name(int64_t label)
    // Returns non-zero if the caller has been stopped
 
    rt_proc_t *proc = get_active_proc();
-   assert(proc != NULL);
+   if (proc == NULL)
+      return 0;
 
    for (int i = 0; i < sv_named_groups.count; i++) {
       const sv_named_t *n = &(sv_named_groups.items[i]);
@@ -16906,7 +16907,8 @@ int64_t x_sv_fork_disable_block(int64_t label)
 {
    // Stop forked children launched by the caller inside the named block
    rt_proc_t *proc = get_active_proc();
-   assert(proc != NULL);
+   if (proc == NULL)
+      return 0;
 
    rt_model_t *m = get_model();
    sv_task_t *self = sv_task_for(proc);
@@ -16968,7 +16970,8 @@ void x_sv_fork_finish(void)
 void x_sv_fork_disable(void)
 {
    rt_proc_t *proc = get_active_proc();
-   assert(proc != NULL);
+   if (proc == NULL)
+      return;
 
    rt_model_t *m = get_model();
    sv_task_t *t = sv_task_for(proc);
@@ -17067,7 +17070,8 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
    // a larger depth, as one of its ancestors
 
    rt_proc_t *proc = get_active_proc();
-   assert(proc != NULL);
+   if (proc == NULL)
+      return 0;
 
    rt_model_t *m = get_model();
    sv_task_t *t = sv_task_for(proc);
@@ -17160,7 +17164,8 @@ int64_t x_sv_fork_disabled(void)
    // Label of the block which a forked process disabled, or zero
 
    rt_proc_t *proc = get_active_proc();
-   assert(proc != NULL);
+   if (proc == NULL)
+      return 0;
 
    sv_task_t *t = sv_task_for(proc);
    const int64_t label = t->disabled;
