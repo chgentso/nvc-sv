@@ -3515,8 +3515,11 @@ static void p_net_port_type(vlog_net_kind_t *kind, vlog_node_t *dt,
    if (scan(tSUPPLY0, tSUPPLY1, tTRI, tTRIAND, tTRIOR, tTRIREG,
             tTRI0, tTRI1, tUWIRE, tWIRE, tWAND, tWOR))
       *kind = p_net_type();
-   else
+   else {
       *kind = V_NET_WIRE;
+      if (peek() == tREG)
+         *is_var = true;
+   }
 
    *dt = p_data_type_or_implicit();
 }

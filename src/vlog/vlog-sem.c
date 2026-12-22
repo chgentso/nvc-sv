@@ -397,16 +397,25 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
       return;
    case V_PORT_DECL:
       if (vlog_has_ref(v)) {
+         if (vlog_subkind(v) == V_PORT_INPUT
+             && vlog_kind(vlog_ref(v)) == V_VAR_DECL)
+            break;
          vlog_check_net_lvalue(vlog_ref(v), where);
          return;
       }
       else if (vlog_subkind(v) != V_PORT_INPUT)
          return;
-      else if (vlog_has_type(v) && vlog_kind(vlog_type(v)) == V_TYPE_DECL
-               && (vlog_flags(vlog_type(v)) & VLOG_F_NETTYPE))
-         return;    // Merged with the net connected to the port
-      else
-         break;
+      else if (vlog_has_type(v)) {
+         vlog_node_t dt = vlog_type(v);
+         if (is_implicit_data_type(dt)
+             || (!(vlog_flags(v) & VLOG_F_VAR_PORT)
+                 && vlog_kind(dt) == V_DATA_TYPE
+                 && vlog_subkind(dt) == DT_LOGIC)
+             || (vlog_kind(dt) == V_TYPE_DECL
+                 && (vlog_flags(dt) & VLOG_F_NETTYPE)))
+            return;    // Input net port (IEEE 1800-2017 23.2.2.3)
+      }
+      break;
    case V_REF:
       if (vlog_has_ref(v))
          vlog_check_net_lvalue(vlog_ref(v), v);

@@ -206,16 +206,27 @@ START_TEST(test_ports2)
 {
    input_from_file(TESTDIR "/vlog/ports2.v");
 
+   set_default_keywords(VLOG_1800_2023);
+
    const error_t expect[] = {
       {  5, "'o3' cannot be assigned in a procedural block" },
       { 17, "inconsistent dimensions for 'y'" },
       { 21, "missing port declaration for 'zz'" },
       { 29, "'i0' cannot be driven by continuous assignment" },
+      { 67, "'v0' cannot be driven by continuous assignment" },
+      { 68, "'v1' cannot be driven by continuous assignment" },
+      { 69, "'v2' cannot be driven by continuous assignment" },
+      { 70, "'v3' cannot be driven by continuous assignment" },
+      { 71, "'v4' cannot be driven by continuous assignment" },
+      { 72, "'v5' cannot be driven by continuous assignment" },
+      { 73, "'v6' cannot be driven by continuous assignment" },
+      { 80, "'a' cannot be driven by continuous assignment" },
+      { 81, "'b' cannot be driven by continuous assignment" },
       { -1, NULL }
    };
    expect_errors(expect);
 
-   for (int i = 0; i < 6; i++)
+   for (int i = 0; i < 10; i++)
       do_parse_check(V_MODULE);
 
    fail_unless(vlog_parse() == NULL);
