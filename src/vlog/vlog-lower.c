@@ -1481,8 +1481,11 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    const bool issigned = !!(vlog_flags(v) & VLOG_F_SIGNED);
 
    switch (vlog_subkind(v)) {
-   case DT_LOGIC:
    case DT_IMPLICIT:
+      if (vlog_params(v) == 1)
+         fatal_at(vlog_loc(v), "unbound hierarchical reference");
+      // Fall-through
+   case DT_LOGIC:
    case DT_INTEGER:
    case DT_TIME:
       ti->size = vlog_size(v);
@@ -62575,8 +62578,11 @@ static bool vlog_simple_vec_type(vlog_node_t v, bool two_state_all,
       return false;
 
    switch (vlog_subkind(v)) {
-   case DT_LOGIC:
    case DT_IMPLICIT:
+      if (vlog_params(v) == 1)
+         return false;
+      // Fall-through
+   case DT_LOGIC:
    case DT_INTEGER:
    case DT_TIME:
       if (size_out != NULL) *size_out = vlog_size(v);

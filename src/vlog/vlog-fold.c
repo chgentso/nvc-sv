@@ -117,6 +117,10 @@ static fold_state_t get_type_state(vlog_node_t t, fold_ctx_t *ctx)
    fold_state_t state = FOLD_CONST;
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
+      if (vlog_subkind(t) == DT_IMPLICIT && vlog_params(t) == 1) {
+         ctx->later++;
+         return FOLD_LATER;
+      }
       state = get_ranges_state(t, ctx);
       if (vlog_has_type(t))
          state = MAX(state, get_type_state(vlog_type(t), ctx));

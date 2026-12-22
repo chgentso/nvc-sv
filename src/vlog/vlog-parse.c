@@ -3113,6 +3113,16 @@ static vlog_node_t p_data_type(void)
          if (type != NULL)
             return type;
 
+         if (vlog_kind(e) == V_HIER_REF && !vlog_has_ref(e)) {
+            // Defer type(intf_pin.member) until interface ports are bound
+            vlog_node_t ref = vlog_new(V_DATA_TYPE);
+            vlog_set_subkind(ref, DT_IMPLICIT);
+            vlog_add_param(ref, e);
+            vlog_set_loc(ref, &state.last_loc);
+            vlog_set_global_flags(e, VLOG_GF_HIER_REF);
+            return ref;
+         }
+
          if (vlog_is_real(e)) {
             vlog_node_t real = vlog_new(V_DATA_TYPE);
             vlog_set_subkind(real, DT_REAL);
@@ -5344,6 +5354,9 @@ static bool type_has_const_size(vlog_node_t t)
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
       {
+         if (vlog_subkind(t) == DT_IMPLICIT && vlog_params(t) == 1)
+            return false;
+
          const int nranges = vlog_ranges(t);
          for (int i = 0; i < nranges; i++) {
             vlog_node_t r = vlog_range(t, i);

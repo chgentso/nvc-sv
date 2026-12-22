@@ -1887,20 +1887,15 @@ static bool is_aggregate_param(vlog_node_t d)
    return vlog_kind(t) == V_STRUCT_DECL || vlog_kind(t) == V_UNION_DECL;
 }
 
-static vlog_node_t resolve_href_cb(vlog_node_t v, void *ctx)
+static vlog_node_t resolve_href_owner(iface_res_t *res, vlog_node_t v)
 {
-   iface_res_t *res = ctx;
-
-   if (vlog_kind(v) != V_HIER_REF || vlog_ident(v) == ident_new("$self"))
-      return v;
-
    // The path of instance names that the member is selected from
    vlog_node_t path[8];
    int npath = 0;
    for (vlog_node_t it = vlog_value(v); ; it = vlog_value(it)) {
       if (vlog_kind(it) != V_MOD_REF || vlog_params(it) > 1
           || npath == ARRAY_LEN(path))
-         return v;
+         return NULL;
 
       path[npath++] = it;
       if (!vlog_has_value(it))
@@ -1910,8 +1905,74 @@ static vlog_node_t resolve_href_cb(vlog_node_t v, void *ctx)
    vlog_node_t cur = res->body;
    for (int i = npath - 1; i >= 0; i--) {
       if ((cur = iface_path_body(res, cur, path[i])) == NULL)
-         return v;
+         return NULL;
    }
+
+   return cur;
+}
+
+static vlog_node_t resolve_href_cb(vlog_node_t v, void *ctx)
+{
+   iface_res_t *res = ctx;
+
+   if (vlog_kind(v) == V_DATA_TYPE && vlog_subkind(v) == DT_IMPLICIT
+       && vlog_params(v) == 1) {
+      vlog_node_t href = vlog_param(v, 0);
+      if (vlog_kind(href) != V_HIER_REF || vlog_has_ref(href))
+         return v;
+
+      vlog_node_t cur = resolve_href_owner(res, href);
+      if (cur == NULL)
+         return v;
+
+      ident_t id = vlog_ident(href);
+      const int ndecls = vlog_decls(cur);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(cur, i);
+         switch (vlog_kind(d)) {
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_PORT_DECL:
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            if (vlog_ident(d) != id || !vlog_has_type(d))
+               continue;
+
+            vlog_node_t t = vlog_type(d);
+            if (vlog_kind(t) == V_TYPE_DECL
+                && (vlog_flags(t) & VLOG_F_TYPEPARAM)
+                && vlog_has_type(t))
+               t = vlog_type(t);
+
+            vlog_node_t copy = vlog_copy(t, copy_all_pred, NULL);
+            for (int r = vlog_ranges(d) - 1; r >= 0; r--) {
+               vlog_node_t rng = vlog_range(d, r);
+               if (vlog_subkind(rng) != V_DIM_UNPACKED)
+                  continue;
+
+               vlog_node_t wrap = vlog_new(V_DATA_TYPE);
+               vlog_set_subkind(wrap, DT_DYNARRAY);
+               vlog_set_type(wrap, copy);
+               vlog_add_range(wrap, vlog_copy(rng, copy_all_pred, NULL));
+               vlog_set_loc(wrap, vlog_loc(rng));
+               copy = wrap;
+            }
+            res->changed = true;
+            return copy;
+         default:
+            break;
+         }
+      }
+
+      return v;
+   }
+
+   if (vlog_kind(v) != V_HIER_REF || vlog_ident(v) == ident_new("$self"))
+      return v;
+
+   vlog_node_t cur = resolve_href_owner(res, v);
+   if (cur == NULL)
+      return v;
 
    ident_t id = vlog_ident(v);
    const int ndecls = vlog_decls(cur);
