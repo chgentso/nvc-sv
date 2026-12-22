@@ -5,7 +5,11 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
-- SystemVerilog: allow continuous assignments (including drive-strength forms such as `assign (weak0, weak1)`) to `input` net ports (`input`, `input wire`, `input logic`, ANSI and non-ANSI) while continuing to reject variable input ports such as `input reg`, `input var`, `input int`, `input bit`, and `input real`; preserve net resolution and prevent parent-variable aliasing across kernel, islands/`svsim`, and `svcore` (`vlog_input_net_assign1`).
+- SystemVerilog: allow continuous assignments (including drive-strength forms such as `assign (weak0, weak1)`) to `input`/`inout` net ports (`input`, `input wire`, `input logic`, `input integer`, `input time`, ANSI and non-ANSI) while continuing to reject variable input ports such as `input reg`, `input var`, `input int`, `input bit`, and `input real`; handle `DT_TIME` in `trans_type()`, and preserve net resolution and prevent parent-variable aliasing across kernel, islands/`svsim`, and `svcore` (`vlog_input_net_assign1`, `vlog_input_int_time_net1`).
+- SystemVerilog: defer constant folding of `V_CAST_TYPE` casts on parameter-dependent typedefs and untyped `localparam` shapes until their target type is resolved (`vlog_cast_typedef_param1`).
+- SystemVerilog: guard `x_sv_fork_disable*` helpers when no simulation process is active (such as during constant-function or static-initializer evaluation; `vlog_constfunc_disable1`).
+- VPI: format bare `real` and `realtime` arguments in `$display`/`$write` with `%#.6g`, write `x` for underscore-only numeric `$value$plusargs` inputs, and write associative arrays in `$writememh`/`$writememb` with `@addr` markers and ascending/descending ranges (`vlog_display_real1`, `vlog_plusargs_underscore1`, `vlog_writemem_assoc1`, `vlog_writemem_assoc2`).
+- JIT: validate two-hex-digit cache shard directory names via `is_cache_shard_dir()` (skipping non-hex entries such as `..` during shard scans) and guard `jit_cache_store()` against shutdown while serializing it with cache clear.
 
 ## nvc-sv 0.30.0 - 2026-12-21
 - SystemVerilog: evaluate kernel concurrent assertions in the Observed region (after active/NBA deltas settle and before Reactive/Postponed, in declaration order) so a `disable iff` reset settling in a later delta of the same time step suppresses the attempt (matching engine-owned C-cones and fixing `HummingbirdV2-E203` under `core` and `--rtl-islands=off`; `sva_disable_obs1`).
