@@ -4369,3 +4369,4 @@ vpi_packed_net1 verilog,vpi
 svcore_rst_bit1 shell
 sva_disable_obs1 shell
 vlog_input_net_assign1 verilog
+vlog_input_int_time_net1 verilog

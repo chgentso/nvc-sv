@@ -410,7 +410,9 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
          if (is_implicit_data_type(dt)
              || (!(vlog_flags(v) & VLOG_F_VAR_PORT)
                  && vlog_kind(dt) == V_DATA_TYPE
-                 && vlog_subkind(dt) == DT_LOGIC)
+                 && (vlog_subkind(dt) == DT_LOGIC
+                     || vlog_subkind(dt) == DT_INTEGER
+                     || vlog_subkind(dt) == DT_TIME))
              || (vlog_kind(dt) == V_TYPE_DECL
                  && (vlog_flags(dt) & VLOG_F_NETTYPE)))
             return;    // Input net port (IEEE 1800-2017 23.2.2.3)

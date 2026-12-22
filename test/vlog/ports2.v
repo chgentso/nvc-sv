@@ -35,7 +35,11 @@ module ports10 (
   input wire [3:0] c,
   input logic      d,
   input wire logic e,
-  input tri        f
+  input tri        f,
+  input integer    g,
+  input time       h,
+  inout integer    io_i,
+  inout time       io_t
 );
   assign a = 1'b0;                  // OK
   assign (weak0, weak1) b = 1'b1;   // OK
@@ -43,26 +47,36 @@ module ports10 (
   assign d = 1'b1;                  // OK
   assign (weak0, weak1) e = 1'b0;   // OK
   assign f = 1'b0;                  // OK
+  assign g = 32'd1;                 // OK
+  assign (weak0, weak1) h = 64'd2;  // OK
+  assign io_i = 32'd3;              // OK
+  assign io_t = 64'd4;              // OK
 endmodule // ports10
 
-module ports11 (a, b, c);
-  input      a;
-  input wire b;
-  input      c;
-  wire       c;
+module ports11 (a, b, c, d, e);
+  input         a;
+  input wire    b;
+  input         c;
+  wire          c;
+  input integer d;
+  input time    e;
   assign (weak0, weak1) a = 1'b0;   // OK
   assign (weak0, weak1) b = 1'b1;   // OK
   assign c = 1'b0;                  // OK
+  assign (weak0, weak1) d = 32'd5;  // OK
+  assign e = 64'd6;                 // OK
 endmodule // ports11
 
 module ports12 (
-  input reg        v0,
-  input reg [3:0]  v1,
-  input var logic  v2,
-  input var        v3,
-  input int        v4,
-  input bit        v5,
-  input real       v6
+  input reg         v0,
+  input reg [3:0]   v1,
+  input var logic   v2,
+  input var         v3,
+  input int         v4,
+  input bit         v5,
+  input real        v6,
+  input var integer v7,
+  input var time    v8
 );
   assign v0 = 1'b0;   // Error
   assign v1 = 4'h0;   // Error
@@ -71,6 +85,8 @@ module ports12 (
   assign v4 = 0;      // Error
   assign v5 = 1'b0;   // Error
   assign v6 = 0.0;    // Error
+  assign v7 = 0;      // Error
+  assign v8 = 64'd0;  // Error
 endmodule // ports12
 
 module ports13 (a, b);
