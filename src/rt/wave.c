@@ -2103,12 +2103,33 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          value = vlog_value(sel);
       }
 
+      unsigned member_off = 0;
+      vlog_node_t member_type = NULL;
+      while (vlog_kind(value) == V_MEMBER_REF && vlog_has_ref(value)) {
+         vlog_node_t base = vlog_value(value);
+         vlog_node_t btype = vlog_get_type(base);
+         if (btype == NULL
+             || (vlog_kind(btype) != V_STRUCT_DECL
+                 && vlog_kind(btype) != V_UNION_DECL)
+             || !(vlog_flags(btype) & VLOG_F_PACKED))
+            return NULL;
+
+         vlog_node_t mdecl = vlog_ref(value);
+         if (member_type == NULL)
+            member_type = vlog_type(mdecl);
+         member_off += vlog_packed_offset(btype, mdecl);
+         value = base;
+      }
+
       if (vlog_kind(value) != V_REF || !vlog_has_ref(value))
          return NULL;
 
       vlog_node_t decl = vlog_ref(value);
       if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
          decl = vlog_ref(decl);
+
+      if (member_type != NULL && vlog_ranges(decl) > 0)
+         return NULL;
 
       fst_data_t *pd = fst_vlog_data_enclosing(wd, decl);
       if (sel != NULL && vlog_ranges(decl) > 0) {
@@ -2184,11 +2205,30 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          return NULL;
       }
 
-      if (pd == NULL || sel == NULL)
-         return inner == NULL ? pd : NULL;
+      if (pd == NULL)
+         return NULL;
+
+      vlog_node_t type = member_type != NULL ? member_type : vlog_type(decl);
+      unsigned base_size = pd->size;
+      if (member_type != NULL) {
+         const unsigned total = vlog_size(vlog_type(decl));
+         base_size = vlog_size(member_type);
+         if (total != pd->size || base_size == 0
+             || (uint64_t)member_off + base_size > pd->size)
+            return NULL;
+      }
+
+      if (sel == NULL) {
+         if (inner != NULL)
+            return NULL;
+         if (member_type != NULL) {
+            *offset = member_off;
+            *width = base_size;
+         }
+         return pd;
+      }
 
       // The bits are numbered from the left of the declared range
-      vlog_node_t type = vlog_type(decl);
       while (vlog_kind(type) == V_TYPE_DECL || vlog_kind(type) == V_ENUM_DECL)
          type = vlog_type(type);
 
@@ -2218,9 +2258,9 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          if (nparams < 1 || nparams > nranges)
             return NULL;
 
-         uint64_t off = 0;
+         uint64_t off = member_off;
          unsigned cur = vlog_size(type);
-         if (cur == 0 || cur != pd->size)
+         if (cur == 0 || cur != base_size)
             return NULL;
 
          const int nfull = inner != NULL ? nparams
@@ -2273,12 +2313,12 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          return NULL;   // A select of a bit of a vector
 
       int64_t first, count;
-      if (!fst_select_bits(scope, sel, 0, dleft, dright, pd->size, &first,
+      if (!fst_select_bits(scope, sel, 0, dleft, dright, base_size, &first,
                            &count))
          return NULL;
 
-      *offset = first;
-      *width = count;
+      *offset = member_off + (unsigned)first;
+      *width = (unsigned)count;
       return pd;
    }
 
