@@ -4343,6 +4343,7 @@ vlog_sdf_ic_out1 shell
 vlog_sdf_escaped shell
 vlog_sdf_cond_group shell
 vlog_sdf_ic_x0 shell
+vlog_path_t0_z2x shell
 vlog_sdf_late shell
 vlog_str_hier1 verilog
 vlog_mos_strength1 verilog

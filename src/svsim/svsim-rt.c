@@ -4545,16 +4545,18 @@ svsim_t0_z2x_skip_delay(rt_svsim_mgr_t *mgr,
                         const uint32_t *srcs)
 {
    // Net/interconnect stages always settle z->x immediately at time 0.
-   // Module path stages only bypass their delay at time 0 when all path
-   // sources are unknown (x) (preserves vlog_path_t0 while letting
-   // uninitialized-x SDF chains settle at t=0).
+   // Module path stages bypass their delay at time 0 when no path source
+   // has a known 0/1 value: uninitialized SDF chains, upstream stages,
+   // and sequential UDP outputs (still z before time-0 settling) settle
+   // immediately to x, whereas cells with a known 0/1 source keep their
+   // IEEE 1800-2017 30.5.3 path delay (vlog_path_t0).
    if (shdr->kind == RT_PD_KIND_NET)
       return true;
    for (uint32_t i = 0; i < shdr->nsrcs; i++) {
       const uint32_t g = srcs[i];
       const uint32_t w = mgr->hot[g].width;
       for (uint32_t b = 0; b < w; b++) {
-         if (svsim_stage_read_bit(mgr, g, b) != 3u)
+         if (svsim_stage_read_bit(mgr, g, b) < 2u)
             return false;
       }
    }
