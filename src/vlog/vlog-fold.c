@@ -169,8 +169,12 @@ static fold_state_t get_shape_state(vlog_node_t arg, fold_ctx_t *ctx)
             state = MAX(state, get_type_state(d, ctx));
             break;
          case V_PARAM_DECL:
-            if (vlog_has_type(d) && is_implicit_data_type(vlog_type(d))
-                && vlog_ranges(vlog_type(d)) == 0) {
+         case V_LOCALPARAM:
+            if (vlog_has_type(d) && vlog_ranges(d) == 0
+                && is_implicit_data_type(vlog_type(d))
+                && vlog_ranges(vlog_type(d)) == 0
+                && !(vlog_kind(d) == V_LOCALPARAM && vlog_has_value(d)
+                     && vlog_kind(vlog_value(d)) == V_DOLLAR)) {
                ctx->later++;
                return FOLD_LATER;
             }
@@ -178,7 +182,6 @@ static fold_state_t get_shape_state(vlog_node_t arg, fold_ctx_t *ctx)
          case V_VAR_DECL:
          case V_NET_DECL:
          case V_PORT_DECL:
-         case V_LOCALPARAM:
             if (vlog_has_type(d))
                state = MAX(state, get_type_state(vlog_type(d), ctx));
             state = MAX(state, get_ranges_state(d, ctx));
@@ -301,9 +304,10 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
    case V_CAST:
       {
          fold_state_t state = get_fold_state(vlog_value(v), ctx);
-         if (vlog_subkind(v) == V_CAST_TYPEREF)
+         if (vlog_subkind(v) == V_CAST_TYPEREF
+             || vlog_subkind(v) == V_CAST_TYPE)
             state = MAX(state, get_type_state(vlog_type(v), ctx));
-         else if (vlog_subkind(v) != V_CAST_TYPE)
+         else
             state = MAX(state, get_fold_state(vlog_left(v), ctx));
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
