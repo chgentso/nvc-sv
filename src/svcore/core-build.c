@@ -4101,6 +4101,99 @@ static vlog_node_t find_block_port_for_decl(const blk_node_t *bn,
    return NULL;
 }
 
+static bool lhs_refs_decl(vlog_node_t lhs, vlog_node_t decl)
+{
+   if (lhs == NULL || decl == NULL)
+      return false;
+
+   switch (vlog_kind(lhs)) {
+   case V_REF:
+      return vlog_has_ref(lhs) && canonical_decl(vlog_ref(lhs)) == decl;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return lhs_refs_decl(vlog_value(lhs), decl);
+   case V_CONCAT:
+      for (unsigned i = 0; i < vlog_params(lhs); i++) {
+         if (lhs_refs_decl(vlog_param(lhs, i), decl))
+            return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+static bool blk_input_port_driven(const blk_node_t *bn, vlog_node_t decl,
+                                  int depth)
+{
+   if (bn == NULL || decl == NULL || bn->body == NULL
+       || vlog_kind(bn->body) != V_INST_BODY)
+      return false;
+   if (depth >= 16)
+      return true;
+
+   const unsigned nstmts = vlog_stmts(bn->body);
+   for (unsigned i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(bn->body, i);
+      switch (vlog_kind(s)) {
+      case V_ASSIGN:
+         if (lhs_refs_decl(vlog_target(s), decl))
+            return true;
+         break;
+      case V_GATE_INST:
+         if (vlog_has_target(s) && lhs_refs_decl(vlog_target(s), decl))
+            return true;
+         if (vlog_params(s) > 0) {
+            switch (vlog_subkind(s)) {
+            case V_GATE_ALIAS:
+            case V_GATE_TRAN:
+            case V_GATE_TRANIF0:
+            case V_GATE_TRANIF1:
+            case V_GATE_RTRAN:
+            case V_GATE_RTRANIF0:
+            case V_GATE_RTRANIF1:
+               if (lhs_refs_decl(vlog_param(s, 0), decl))
+                  return true;
+               break;
+            default:
+               break;
+            }
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   for (unsigned ci = 0; ci < bn->children.count; ci++) {
+      const blk_node_t *ch = bn->children.items[ci];
+      if (ch->is_gen) {
+         if (blk_input_port_driven(ch, decl, depth + 1))
+            return true;
+         continue;
+      }
+      const unsigned bdecls = tree_decls(ch->block);
+      for (unsigned j = 0; j < bdecls; j++) {
+         tree_t td = tree_decl(ch->block, j);
+         if (tree_kind(td) != T_VERILOG)
+            continue;
+         vlog_node_t pm = tree_vlog(td);
+         if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm)
+             || !vlog_has_value(pm))
+            continue;
+         if (!lhs_refs_decl(vlog_value(pm), decl))
+            continue;
+         vlog_node_t formal = vlog_ref(pm);
+         if (vlog_subkind(formal) != V_PORT_INPUT
+             || blk_input_port_driven(ch, canonical_decl(formal), depth + 1))
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static bool child_can_cutout(build_index_t *idx, blk_node_t *bn,
                              blk_node_t *ch, bool *uses_inout_out)
 {
@@ -4143,7 +4236,13 @@ static bool child_can_cutout(build_index_t *idx, blk_node_t *bn,
          continue;
       vlog_node_t actual = vlog_value(pm);
       const unsigned pk = vlog_subkind(formal);
-      if (pk == V_PORT_INPUT || pk == V_PORT_OUTPUT) {
+      if (pk == V_PORT_INPUT) {
+         if (blk_input_port_driven(ch, canonical_decl(formal), 0))
+            return false;
+         if (check_rtl_expr(idx, bn, actual, NULL) != NULL)
+            return false;
+      }
+      else if (pk == V_PORT_OUTPUT) {
          if (check_rtl_expr(idx, bn, actual, NULL) != NULL)
             return false;
       }
@@ -4556,6 +4655,23 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
       default:
          blk_disqualify(bn, "unsupported top stmt");
          return;
+      }
+   }
+
+   // An input port driven inside the block needs net resolution with its
+   // external driver
+   if (bn->eligible && (bn->drv_map != NULL || bn->cut_assign_decls != NULL)) {
+      for (unsigned i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(bn->body, i);
+         if (vlog_kind(d) != V_PORT_DECL || vlog_subkind(d) != V_PORT_INPUT)
+            continue;
+         vlog_node_t cd = canonical_decl(d);
+         if ((bn->drv_map != NULL && hash_get(bn->drv_map, cd) != NULL)
+             || (bn->cut_assign_decls != NULL
+                 && hset_contains(bn->cut_assign_decls, cd))) {
+            blk_disqualify(bn, "driven input port");
+            return;
+         }
       }
    }
 

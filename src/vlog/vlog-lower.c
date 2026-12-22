@@ -58652,8 +58652,8 @@ static bool vlog_port_can_collapse(vlog_node_t body, vlog_node_t port,
    // A variable output port is a continuous assignment to the
    // actual (IEEE 1800-2017 23.3.3) so forcing the actual must not
    // change the variable inside the instance.  Symmetrically, forcing
-   // an input port connected to a variable must not overwrite or
-   // corrupt that variable on release.
+   // or internally driving an input net port connected to a variable
+   // must not overwrite that variable and needs net resolution.
    if (pkind == V_PORT_OUTPUT
        && vlog_kind(pdecl) == V_VAR_DECL
        && root_decl != NULL
@@ -58663,8 +58663,11 @@ static bool vlog_port_can_collapse(vlog_node_t body, vlog_node_t port,
        && vlog_kind(pdecl) == V_NET_DECL
        && root_decl != NULL
        && vlog_kind(root_decl) == V_VAR_DECL
-       && (hset_contains(sv_forced_decls, pdecl)
-           || hset_contains(sv_forced_decls, port)))
+       && ((sv_forced_decls != NULL
+            && (hset_contains(sv_forced_decls, pdecl)
+                || hset_contains(sv_forced_decls, port)))
+           || (sv_assigned_nets != NULL
+               && hset_contains(sv_assigned_nets, pdecl))))
       return false;
 
    // A port connection is a continuous assignment (IEEE 1800-2017

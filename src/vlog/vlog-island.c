@@ -3251,6 +3251,7 @@ static bool check_lvalue(check_ctx_t *cc, vlog_node_t lhs, bool is_nba,
          }
 
          if (s->ext_written
+             || s->is_input_port
              || (s->eject_reason == ISIG_EJ_FORCE_HELD && !is_nba)) {
             fail_proc(cc, IPROC_EJ_MULTI_DRIVER_TARGET);
             return false;
@@ -4352,6 +4353,14 @@ static void check_assign_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
          return;
       }
       pm->delayed = true;
+   }
+
+   for (unsigned i = 0; i < vlog_params(s); i++) {
+      vlog_node_t p = vlog_param(s, i);
+      if (vlog_kind(p) == V_STRENGTH && vlog_subkind(p) != ST_STRONG) {
+         pm->eject_reason = IPROC_EJ_UNSUPPORTED_STMT;
+         return;
+      }
    }
 
    // Check net declaration delay if target is a net

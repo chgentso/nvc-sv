@@ -4,6 +4,9 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
+## Unreleased
+- SystemVerilog: allow continuous assignments (including drive-strength forms such as `assign (weak0, weak1)`) to `input` net ports (`input`, `input wire`, `input logic`, ANSI and non-ANSI) while continuing to reject variable input ports such as `input reg`, `input var`, `input int`, `input bit`, and `input real`; preserve net resolution and prevent parent-variable aliasing across kernel, islands/`svsim`, and `svcore` (`vlog_input_net_assign1`).
+
 ## nvc-sv 0.30.0 - 2026-12-21
 - SystemVerilog: evaluate kernel concurrent assertions in the Observed region (after active/NBA deltas settle and before Reactive/Postponed, in declaration order) so a `disable iff` reset settling in a later delta of the same time step suppresses the attempt (matching engine-owned C-cones and fixing `HummingbirdV2-E203` under `core` and `--rtl-islands=off`; `sva_disable_obs1`).
 - SystemVerilog: keep the last resolved `(net, bit)` pair in `svcore`'s `opt_resolve_signal_bit()` and `resolve_signal_bit()` when walking `EXTRACT`/`ZEXT`/`CONCAT`/`PART_INSERT` stops before reaching `CORE_OP_NET_RD`, fixing out-of-range async reset/clock bit indices such as `aon_io_moff_corerst[3]` on `HummingbirdV2-E203` (`svcore_rst_bit1`).
