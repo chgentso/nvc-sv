@@ -1715,7 +1715,64 @@ static bool gen_eval_number(vlog_node_t v, const gen_env_t *env, number_t *out)
    }
 }
 
-static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
+typedef struct {
+   int64_t  val;
+   uint32_t width;
+   bool     is_signed;
+} gen_val_t;
+
+static inline uint64_t gen_mask_u64(uint32_t width)
+{
+   return width >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << width) - 1u;
+}
+
+static bool gen_numbers_eq(number_t a, number_t b, bool *eq_out)
+{
+   if (!number_is_defined(a) || !number_is_defined(b))
+      return false;
+
+   const unsigned wa = number_width(a), wb = number_width(b);
+   if (wa == 0 || wb == 0)
+      return false;
+
+   const bool both_signed = number_signed(a) && number_signed(b);
+   const uint64_t ext_a =
+      (both_signed && number_bit(a, wa - 1) == LOGIC_1) ? ~UINT64_C(0) : 0;
+   const uint64_t ext_b =
+      (both_signed && number_bit(b, wb - 1) == LOGIC_1) ? ~UINT64_C(0) : 0;
+
+   const unsigned nw_a = (wa + 63) / 64;
+   const unsigned nw_b = (wb + 63) / 64;
+   const unsigned nwords = MAX(nw_a, nw_b);
+
+   const uint64_t *aa, *ab, *ba, *bb;
+   number_get(a, &aa, &ab);
+   number_get(b, &ba, &bb);
+
+   for (unsigned i = 0; i < nwords; i++) {
+      uint64_t aw = i < nw_a ? aa[i] : ext_a;
+      if (i == nw_a - 1 && (wa % 64) != 0) {
+         const uint64_t mask = (UINT64_C(1) << (wa % 64)) - 1u;
+         aw = (aw & mask) | (ext_a & ~mask);
+      }
+
+      uint64_t bw = i < nw_b ? ba[i] : ext_b;
+      if (i == nw_b - 1 && (wb % 64) != 0) {
+         const uint64_t mask = (UINT64_C(1) << (wb % 64)) - 1u;
+         bw = (bw & mask) | (ext_b & ~mask);
+      }
+
+      if (aw != bw) {
+         *eq_out = false;
+         return true;
+      }
+   }
+
+   *eq_out = true;
+   return true;
+}
+
+static bool gen_eval_val(vlog_node_t v, const gen_env_t *env, gen_val_t *out)
 {
    if (v == NULL)
       return false;
@@ -1726,7 +1783,12 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
          number_t n = vlog_number(v);
          if (!number_is_defined(n))
             return false;
-         *out = number_integer(n);
+         const unsigned w = number_width(n);
+         if (w == 0 || w > 64)
+            return false;
+         out->val = number_integer(n);
+         out->width = w;
+         out->is_signed = number_signed(n);
          return true;
       }
 
@@ -1738,7 +1800,10 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
          if (env != NULL) {
             for (int i = (int)env->count - 1; i >= 0; i--) {
                if (env->items[i].decl == d) {
-                  *out = env->items[i].val;
+                  const int64_t iv = env->items[i].val;
+                  out->val = iv;
+                  out->width = (iv >= INT32_MIN && iv <= INT32_MAX) ? 32 : 64;
+                  out->is_signed = true;
                   return true;
                }
             }
@@ -1746,9 +1811,17 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
          switch (vlog_kind(d)) {
          case V_PARAM_DECL:
          case V_LOCALPARAM:
-            return vlog_has_value(d) && gen_eval_const(vlog_value(d), env, out);
+            return vlog_has_value(d) && gen_eval_val(vlog_value(d), env, out);
          case V_ENUM_NAME:
-            return vlog_get_const(v, out);
+            {
+               int64_t iv;
+               if (!vlog_get_const(v, &iv))
+                  return false;
+               out->val = iv;
+               out->width = (iv >= INT32_MIN && iv <= INT32_MAX) ? 32 : 64;
+               out->is_signed = true;
+               return true;
+            }
          default:
             return false;
          }
@@ -1756,114 +1829,276 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
 
    case V_UNARY:
       {
-         int64_t a;
-         if (!gen_eval_const(vlog_value(v), env, &a))
+         gen_val_t a;
+         if (!gen_eval_val(vlog_value(v), env, &a))
             return false;
+         const uint64_t ua = (uint64_t)a.val & gen_mask_u64(a.width);
          switch (vlog_subkind(v)) {
-         case V_UNARY_IDENTITY: *out = a; return true;
-         case V_UNARY_NEG:      *out = -a; return true;
-         case V_UNARY_NOT:      *out = !a; return true;
-         case V_UNARY_BITNEG:   *out = ~a; return true;
-         case V_UNARY_OR:       *out = (a != 0); return true;
-         case V_UNARY_NOR:      *out = (a == 0); return true;
-         default:               return false;
+         case V_UNARY_IDENTITY:
+            *out = a;
+            return true;
+         case V_UNARY_NEG:
+            out->val = (int64_t)(-(uint64_t)a.val);
+            out->width = a.width;
+            out->is_signed = a.is_signed;
+            return true;
+         case V_UNARY_NOT:
+            out->val = (ua == 0);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         case V_UNARY_BITNEG:
+            out->val = a.is_signed ? ~a.val
+               : (int64_t)((~ua) & gen_mask_u64(a.width));
+            out->width = a.width;
+            out->is_signed = a.is_signed;
+            return true;
+         case V_UNARY_OR:
+            out->val = (ua != 0);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         case V_UNARY_NOR:
+            out->val = (ua == 0);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         default:
+            return false;
          }
       }
 
    case V_BINARY:
       {
-         int64_t a, b;
-         if (!gen_eval_const(vlog_left(v), env, &a)
-             || !gen_eval_const(vlog_right(v), env, &b)) {
-            const vlog_binary_t op = vlog_subkind(v);
-            if (op == V_BINARY_LOG_EQ || op == V_BINARY_CASE_EQ
-                || op == V_BINARY_WILD_EQ || op == V_BINARY_LOG_NEQ
-                || op == V_BINARY_CASE_NEQ || op == V_BINARY_WILD_NEQ) {
-               number_t na, nb;
-               if (gen_eval_number(vlog_left(v), env, &na)
-                   && gen_eval_number(vlog_right(v), env, &nb)) {
-                  const bool eq = number_equal(na, nb);
-                  *out = (op == V_BINARY_LOG_EQ || op == V_BINARY_CASE_EQ
-                          || op == V_BINARY_WILD_EQ) ? eq : !eq;
-                  return true;
-               }
+         const vlog_binary_t op = vlog_subkind(v);
+         const bool is_eq = (op == V_BINARY_LOG_EQ || op == V_BINARY_CASE_EQ
+                             || op == V_BINARY_WILD_EQ);
+         const bool is_neq = (op == V_BINARY_LOG_NEQ || op == V_BINARY_CASE_NEQ
+                              || op == V_BINARY_WILD_NEQ);
+         if (is_eq || is_neq) {
+            number_t na, nb;
+            bool eq;
+            if (gen_eval_number(vlog_left(v), env, &na)
+                && gen_eval_number(vlog_right(v), env, &nb)
+                && gen_numbers_eq(na, nb, &eq)) {
+               out->val = is_eq ? eq : !eq;
+               out->width = 1;
+               out->is_signed = false;
+               return true;
             }
-            return false;
          }
-         switch (vlog_subkind(v)) {
-         case V_BINARY_PLUS:     *out = a + b; return true;
-         case V_BINARY_MINUS:    *out = a - b; return true;
-         case V_BINARY_TIMES:    *out = a * b; return true;
-         case V_BINARY_DIVIDE:   if (b == 0) return false; *out = a / b; return true;
-         case V_BINARY_MOD:      if (b == 0) return false; *out = a % b; return true;
+
+         gen_val_t a, b;
+         if (!gen_eval_val(vlog_left(v), env, &a)
+             || !gen_eval_val(vlog_right(v), env, &b))
+            return false;
+
+         const bool both_signed = a.is_signed && b.is_signed;
+         const uint64_t ua = (uint64_t)a.val & gen_mask_u64(a.width);
+         const uint64_t ub = (uint64_t)b.val & gen_mask_u64(b.width);
+         const uint32_t maxw = MAX(a.width, b.width);
+
+         // Bail out on mixed signed/unsigned negative widening where
+         // extension semantics differ from simple masked comparison
+         const bool mixed_neg_widen =
+            (a.is_signed != b.is_signed)
+            && ((a.is_signed && a.val < 0 && a.width < b.width)
+                || (b.is_signed && b.val < 0 && b.width < a.width));
+
+         switch (op) {
+         case V_BINARY_PLUS:
+            out->val = (int64_t)((uint64_t)a.val + (uint64_t)b.val);
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
+         case V_BINARY_MINUS:
+            out->val = (int64_t)((uint64_t)a.val - (uint64_t)b.val);
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
+         case V_BINARY_TIMES:
+            out->val = (int64_t)((uint64_t)a.val * (uint64_t)b.val);
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
+         case V_BINARY_DIVIDE:
+            if (mixed_neg_widen)
+               return false;
+            if (both_signed) {
+               if (b.val == 0 || (a.val == INT64_MIN && b.val == -1))
+                  return false;
+               out->val = a.val / b.val;
+            }
+            else {
+               if (ub == 0)
+                  return false;
+               out->val = (int64_t)(ua / ub);
+            }
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
+         case V_BINARY_MOD:
+            if (mixed_neg_widen)
+               return false;
+            if (both_signed) {
+               if (b.val == 0 || (a.val == INT64_MIN && b.val == -1))
+                  return false;
+               out->val = a.val % b.val;
+            }
+            else {
+               if (ub == 0)
+                  return false;
+               out->val = (int64_t)(ua % ub);
+            }
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
          case V_BINARY_EXP:
-            if (b < 0 || b > 62)
+            if (b.is_signed && b.val < 0)
+               return false;
+            if (ub > 62)
                return false;
             {
-               int64_t r = 1, base = a;
-               int64_t e = b;
+               uint64_t r = 1, base = (uint64_t)a.val;
+               uint64_t e = ub;
                while (e > 0) {
                   if (e & 1) r *= base;
                   e >>= 1;
                   if (e > 0) base *= base;
                }
-               *out = r;
+               out->val = (int64_t)r;
+               out->width = a.width;
+               out->is_signed = a.is_signed;
                return true;
             }
          case V_BINARY_SHIFT_LL:
          case V_BINARY_SHIFT_LA:
-            if (b < 0 || b >= 63) return false;
-            *out = (int64_t)((uint64_t)a << b);
+            if ((b.is_signed && b.val < 0) || ub >= 63)
+               return false;
+            out->val = (int64_t)((uint64_t)a.val << ub);
+            out->width = a.width;
+            out->is_signed = a.is_signed;
             return true;
          case V_BINARY_SHIFT_RL:
-            if (b < 0 || b >= 63) return false;
-            *out = (int64_t)((uint64_t)a >> b);
+            if ((b.is_signed && b.val < 0) || ub >= 63)
+               return false;
+            out->val = (int64_t)(ua >> ub);
+            out->width = a.width;
+            out->is_signed = a.is_signed;
             return true;
          case V_BINARY_SHIFT_RA:
-            if (b < 0 || b >= 63) return false;
-            *out = a >> b;
+            if ((b.is_signed && b.val < 0) || ub >= 63)
+               return false;
+            out->val = a.is_signed ? (a.val >> ub) : (int64_t)(ua >> ub);
+            out->width = a.width;
+            out->is_signed = a.is_signed;
             return true;
-         case V_BINARY_LT:       *out = (a < b); return true;
-         case V_BINARY_LEQ:      *out = (a <= b); return true;
-         case V_BINARY_GT:       *out = (a > b); return true;
-         case V_BINARY_GEQ:      *out = (a >= b); return true;
+         case V_BINARY_LT:
+            if (mixed_neg_widen)
+               return false;
+            out->val = both_signed ? (a.val < b.val) : (ua < ub);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         case V_BINARY_LEQ:
+            if (mixed_neg_widen)
+               return false;
+            out->val = both_signed ? (a.val <= b.val) : (ua <= ub);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         case V_BINARY_GT:
+            if (mixed_neg_widen)
+               return false;
+            out->val = both_signed ? (a.val > b.val) : (ua > ub);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         case V_BINARY_GEQ:
+            if (mixed_neg_widen)
+               return false;
+            out->val = both_signed ? (a.val >= b.val) : (ua >= ub);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
          case V_BINARY_LOG_EQ:
          case V_BINARY_CASE_EQ:
-         case V_BINARY_WILD_EQ:  *out = (a == b); return true;
+         case V_BINARY_WILD_EQ:
+            if (mixed_neg_widen)
+               return false;
+            out->val = both_signed ? (a.val == b.val) : (ua == ub);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
          case V_BINARY_LOG_NEQ:
          case V_BINARY_CASE_NEQ:
-         case V_BINARY_WILD_NEQ: *out = (a != b); return true;
-         case V_BINARY_AND:      *out = (a & b); return true;
-         case V_BINARY_OR:       *out = (a | b); return true;
-         case V_BINARY_XOR:      *out = (a ^ b); return true;
-         case V_BINARY_XNOR:     *out = ~(a ^ b); return true;
-         case V_BINARY_LOG_AND:  *out = (a && b); return true;
-         case V_BINARY_LOG_OR:   *out = (a || b); return true;
-         default:                return false;
+         case V_BINARY_WILD_NEQ:
+            if (mixed_neg_widen)
+               return false;
+            out->val = both_signed ? (a.val != b.val) : (ua != ub);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         case V_BINARY_AND:
+            out->val = a.val & b.val;
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
+         case V_BINARY_OR:
+            out->val = a.val | b.val;
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
+         case V_BINARY_XOR:
+            out->val = a.val ^ b.val;
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
+         case V_BINARY_XNOR:
+            out->val = both_signed ? ~(a.val ^ b.val)
+               : (int64_t)((~(ua ^ ub)) & gen_mask_u64(maxw));
+            out->width = maxw;
+            out->is_signed = both_signed;
+            return true;
+         case V_BINARY_LOG_AND:
+            out->val = (ua != 0) && (ub != 0);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         case V_BINARY_LOG_OR:
+            out->val = (ua != 0) || (ub != 0);
+            out->width = 1;
+            out->is_signed = false;
+            return true;
+         default:
+            return false;
          }
       }
 
    case V_COND_EXPR:
       {
-         int64_t c;
-         if (!gen_eval_const(vlog_value(v), env, &c))
+         gen_val_t c;
+         if (!gen_eval_val(vlog_value(v), env, &c))
             return false;
-         return gen_eval_const(c ? vlog_left(v) : vlog_right(v), env, out);
+         const uint64_t uc = (uint64_t)c.val & gen_mask_u64(c.width);
+         return gen_eval_val(uc ? vlog_left(v) : vlog_right(v), env, out);
       }
 
    case V_CONCAT:
       if (!vlog_has_value(v) && vlog_params(v) == 1)
-         return gen_eval_const(vlog_param(v, 0), env, out);
+         return gen_eval_val(vlog_param(v, 0), env, out);
       if (vlog_has_value(v) && vlog_params(v) == 1) {
-         int64_t rep, elem;
-         if (gen_eval_const(vlog_value(v), env, &rep)
-             && gen_eval_const(vlog_param(v, 0), env, &elem)
-             && rep >= 1 && rep <= 63) {
+         gen_val_t rep, elem;
+         if (gen_eval_val(vlog_value(v), env, &rep)
+             && gen_eval_val(vlog_param(v, 0), env, &elem)
+             && rep.val >= 1 && rep.val <= 63) {
             const uint32_t ew = vlog_width(vlog_param(v, 0));
             if (ew == 1) {
-               const uint64_t mask = (rep == 64) ? ~UINT64_C(0)
-                                                 : ((UINT64_C(1) << rep) - 1u);
-               *out = (elem & 1) ? (int64_t)mask : 0;
+               const uint64_t mask = (rep.val == 64) ? ~UINT64_C(0)
+                  : ((UINT64_C(1) << rep.val) - 1u);
+               out->val = (elem.val & 1) ? (int64_t)mask : 0;
+               out->width = (uint32_t)rep.val;
+               out->is_signed = false;
                return true;
             }
          }
@@ -1872,10 +2107,10 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
 
    case V_BIT_SELECT:
       if (vlog_params(v) == 1) {
-         int64_t idx;
-         if (!gen_eval_const(vlog_param(v, 0), env, &idx))
+         gen_val_t idx;
+         if (!gen_eval_val(vlog_param(v, 0), env, &idx))
             return false;
-         const int64_t pos = gen_bit_position(v, idx);
+         const int64_t pos = gen_bit_position(v, idx.val);
          if (pos < 0)
             return false;
          number_t num;
@@ -1885,12 +2120,16 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
             const vlog_logic_t b = number_bit(num, (unsigned)pos);
             if (b != LOGIC_0 && b != LOGIC_1)
                return false;
-            *out = (b == LOGIC_1) ? 1 : 0;
+            out->val = (b == LOGIC_1) ? 1 : 0;
+            out->width = 1;
+            out->is_signed = false;
             return true;
          }
-         int64_t base;
-         if (pos < 63 && gen_eval_const(vlog_value(v), env, &base)) {
-            *out = ((uint64_t)base >> pos) & 1u;
+         gen_val_t base;
+         if (pos < 63 && gen_eval_val(vlog_value(v), env, &base)) {
+            out->val = ((uint64_t)base.val >> pos) & 1u;
+            out->width = 1;
+            out->is_signed = false;
             return true;
          }
       }
@@ -1899,32 +2138,45 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
    case V_CAST:
       if (vlog_subkind(v) == V_CAST_SIGN || vlog_subkind(v) == V_CAST_WIDTH
           || vlog_subkind(v) == V_CAST_TYPE)
-         return gen_eval_const(vlog_value(v), env, out);
+         return gen_eval_val(vlog_value(v), env, out);
       return false;
 
    case V_SYS_FCALL:
       if (vlog_params(v) == 1) {
-         int64_t a;
-         if (!gen_eval_const(vlog_param(v, 0), env, &a))
+         gen_val_t a;
+         if (!gen_eval_val(vlog_param(v, 0), env, &a))
             return false;
+         const uint64_t ua = (uint64_t)a.val & gen_mask_u64(a.width);
          switch (vlog_subkind(v)) {
          case V_SYSTF_SIGNED:
+            out->val = (a.width < 64)
+               ? ((int64_t)(ua << (64 - a.width)) >> (64 - a.width))
+               : (int64_t)ua;
+            out->width = a.width;
+            out->is_signed = true;
+            return true;
          case V_SYSTF_UNSIGNED:
-            *out = a;
+            out->val = (int64_t)ua;
+            out->width = a.width;
+            out->is_signed = false;
             return true;
          case V_SYSTF_CLOG2:
-            if (a <= 1) {
-               *out = 0;
+            if ((a.is_signed && a.val <= 1) || (!a.is_signed && ua <= 1)) {
+               out->val = 0;
+               out->width = 32;
+               out->is_signed = true;
                return true;
             }
             {
-               uint64_t u = (uint64_t)(a - 1);
+               uint64_t u = (a.is_signed ? (uint64_t)a.val : ua) - 1u;
                int64_t lg = 0;
                while (u > 0) {
                   lg++;
                   u >>= 1;
                }
-               *out = lg;
+               out->val = lg;
+               out->width = 32;
+               out->is_signed = true;
                return true;
             }
          default:
@@ -1936,6 +2188,15 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
    default:
       return false;
    }
+}
+
+static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
+{
+   gen_val_t gv;
+   if (!gen_eval_val(v, env, &gv))
+      return false;
+   *out = gv.val;
+   return true;
 }
 
 typedef struct {
