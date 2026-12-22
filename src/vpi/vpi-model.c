@@ -652,6 +652,8 @@ static bool is_value_type(PLI_INT32 type)
    switch (type) {
    case vpiNet:
    case vpiNetBit:
+   case vpiIntegerNet:
+   case vpiTimeNet:
    case vpiReg:
    case vpiRegBit:
    case vpiIntegerVar:
@@ -1175,6 +1177,21 @@ static PLI_INT32 vpi_data_type(vlog_node_t dtype)
    }
 }
 
+static PLI_INT32 vpi_net_type(vlog_node_t dtype)
+{
+   // The object type of a net with this data type (37.16)
+
+   if (dtype != NULL && vlog_kind(dtype) == V_DATA_TYPE) {
+      switch (vlog_subkind(dtype)) {
+      case DT_INTEGER: return vpiIntegerNet;
+      case DT_TIME:    return vpiTimeNet;
+      default:         break;
+      }
+   }
+
+   return vpiNet;
+}
+
 static bool vpi_is_packed_type(vlog_node_t dtype)
 {
    switch (vlog_kind(dtype)) {
@@ -1233,7 +1250,7 @@ static storage_t vpi_storage(c_abstractScope *scope, PLI_INT32 type,
 static c_abstractDecl *build_value(vlog_node_t where, c_abstractScope *scope,
                                    vlog_node_t dtype, bool is_net)
 {
-   PLI_INT32 type = is_net ? vpiNet : vpi_data_type(dtype);
+   PLI_INT32 type = is_net ? vpi_net_type(dtype) : vpi_data_type(dtype);
    if (type == 0)
       return NULL;
 
@@ -1347,7 +1364,7 @@ static c_abstractDecl *build_array(vlog_node_t where, c_abstractScope *scope,
 
    arr->decl.elems.fn = vpi_lazy_elems;
 
-   const PLI_INT32 etype = is_net ? vpiNet : vpi_data_type(dtype);
+   const PLI_INT32 etype = is_net ? vpi_net_type(dtype) : vpi_data_type(dtype);
    arr->decl.storage = vpi_storage(scope, etype, dtype, is_net);
    if (arr->decl.storage == STORE_RECORD) {
       // An array of unpacked structures is an array of references to
@@ -2644,7 +2661,7 @@ static c_abstractDecl *build_select(c_abstractDecl *base, int64_t index)
       if (base->is_net && vlog_kind(e->dtype) != V_STRUCT_DECL
           && vlog_kind(e->dtype) != V_UNION_DECL
           && vlog_kind(e->dtype) != V_ENUM_DECL)
-         e->object.type = vpiNet;
+         e->object.type = vpi_net_type(e->dtype);
       else
          e->object.type = vpi_data_type(e->dtype) ?: vpiReg;
    }
@@ -2669,9 +2686,6 @@ static c_abstractDecl *build_member(c_abstractDecl *base, vlog_node_t member)
    e->storage = base->storage;
    e->name    = vpi_name_str(istr(vlog_ident(member)), false);
    e->object.loc = *vlog_loc(member);
-
-   if (base->is_net)
-      e->object.type = vpiNet;
 
    return e;
 }
@@ -5161,6 +5175,7 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
          if (value_p->format == vpiObjTypeVal) {
             switch (d->object.type) {
             case vpiIntegerVar:
+            case vpiIntegerNet:
             case vpiIntVar:
             case vpiShortIntVar:
             case vpiByteVar:
@@ -5168,6 +5183,7 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
                value_p->format = d->size <= 32 ? vpiIntVal : vpiVectorVal;
                break;
             case vpiTimeVar:
+            case vpiTimeNet:
                value_p->format = vpiTimeVal;
                break;
             default:
@@ -8159,6 +8175,8 @@ static bool vpi_type_matches(PLI_INT32 rel, c_vpiObject *obj)
    case vpiVariables:
       return (is_valueDecl(obj) != NULL && !is_valueDecl(obj)->is_net
               && obj->type != vpiNamedEvent) || vpi_dyn_array(obj) != NULL;
+   case vpiNet:
+      return is_valueDecl(obj) != NULL && is_valueDecl(obj)->is_net;
    default:
       return obj->type == rel;
    }

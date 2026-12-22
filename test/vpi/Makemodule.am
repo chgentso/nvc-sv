@@ -70,7 +70,8 @@ lib_vpi_test_so_SOURCES = \
 	test/vpi/vpi_probe.c \
 	test/vpi/vlog_sparse_vpi1.c \
 	test/vpi/vlog_sparse_vpi2.c \
-	test/vpi/vpi_packed_net1.c
+	test/vpi/vpi_packed_net1.c \
+	test/vpi/vpi_int_time_net1.c
 
 lib_vpi_test_so_CFLAGS  = $(SHLIB_CFLAGS) -I$(top_srcdir)/src/vpi $(AM_CFLAGS)
 lib_vpi_test_so_LDFLAGS = $(SHLIB_LDFLAGS) $(AM_LDFLAGS)

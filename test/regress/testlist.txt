@@ -4375,3 +4375,4 @@ vlog_input_net_assign1 verilog
 vlog_input_int_time_net1 verilog
 vlog_cast_typedef_param1 verilog
 vlog_constfunc_disable1 verilog
+vpi_int_time_net1 verilog,vpi

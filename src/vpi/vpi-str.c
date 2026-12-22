@@ -44,6 +44,8 @@ const char *vpi_type_str(PLI_INT32 type)
    case vpiNet: return "vpiNet";
    case vpiNetBit: return "vpiNetBit";
    case vpiNetArray: return "vpiNetArray";
+   case vpiIntegerNet: return "vpiIntegerNet";
+   case vpiTimeNet: return "vpiTimeNet";
    case vpiReg: return "vpiReg";
    case vpiRegBit: return "vpiRegBit";
    case vpiRegArray: return "vpiRegArray";

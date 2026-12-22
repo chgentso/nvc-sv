@@ -178,6 +178,7 @@ void vpi_t0sched1_startup(void);
 void vlog_sparse_vpi1_startup(void);
 void vlog_sparse_vpi2_startup(void);
 void vpi_packed_net1_startup(void);
+void vpi_int_time_net1_startup(void);
 // The late-observer probe, for every test named vpi_probe*
 void vpi_probe_startup(void);
 
