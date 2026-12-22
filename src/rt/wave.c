@@ -2148,9 +2148,8 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          if (as == NULL || signal_width(as) != count * esize)
             return NULL;
 
-         *signal = as;
-         *offset = pos * esize;
-         *width = esize;
+         unsigned off = (unsigned)(pos * esize);
+         unsigned wid = esize;
 
          vlog_node_t esel = inner;
          int epi = 0;
@@ -2175,10 +2174,13 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
                                     &first, &ecount))
                return NULL;
 
-            *offset += first;
-            *width = ecount;
+            off += (unsigned)first;
+            wid = (unsigned)ecount;
          }
 
+         *signal = as;
+         *offset = off;
+         *width = wid;
          return NULL;
       }
 
@@ -2190,7 +2192,7 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
       while (vlog_kind(type) == V_TYPE_DECL || vlog_kind(type) == V_ENUM_DECL)
          type = vlog_type(type);
 
-      int64_t dleft, dright, sleft;
+      int64_t dleft, dright;
       const vlog_kind_t tkind = vlog_kind(type);
       if (tkind == V_DATA_TYPE && !vlog_has_type(type)
           && vlog_ranges(type) > 0) {
@@ -2207,37 +2209,63 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          return NULL;
 
       if (tkind == V_DATA_TYPE && vlog_ranges(type) > 1) {
-         // One index of a multi-dimensional packed array selects a slice,
-         // which a second index or a part select may select bits of
+         // One or more leading indices of a multi-dimensional packed array
+         // select a slice, which a further index or part select may select
+         // bits or sub-slices of
+         const int nranges = vlog_ranges(type);
          const int nparams = vlog_kind(sel) == V_BIT_SELECT
             ? vlog_params(sel) : 0;
-         if (nparams < 1 || nparams > 2 || (nparams == 2 && inner != NULL)
-             || !fst_const_expr(scope, vlog_param(sel, 0), &sleft))
+         if (nparams < 1 || nparams > nranges)
             return NULL;
 
-         const int64_t n = llabs(dleft - dright) + 1;
-         const int64_t pos = dleft >= dright ? dleft - sleft : sleft - dleft;
-         const unsigned total = vlog_size(type);
-         if (pos < 0 || pos >= n || total == 0 || total % n != 0
-             || (unsigned)total != pd->size)
+         uint64_t off = 0;
+         unsigned cur = vlog_size(type);
+         if (cur == 0 || cur != pd->size)
             return NULL;
 
-         *offset = pos * (total / n);
-         *width = total / n;
-
-         vlog_node_t esel = nparams == 2 ? sel : inner;
-         if (esel != NULL) {
-            int64_t eleft, eright, first, ecount;
-            if (vlog_ranges(type) != 2
-                || !vlog_bounds(vlog_range(type, 1), &eleft, &eright)
-                || !fst_select_bits(scope, esel, nparams == 2 ? 1 : 0, eleft,
-                                    eright, total / n, &first, &ecount))
+         const int nfull = inner != NULL ? nparams
+            : (nparams == nranges ? nparams - 1 : nparams);
+         for (int d = 0; d < nfull; d++) {
+            int64_t bl, br, idx;
+            if (!vlog_bounds(vlog_range(type, d), &bl, &br)
+                || !fst_const_expr(scope, vlog_param(sel, d), &idx))
                return NULL;
 
-            *offset += first;
-            *width = ecount;
+            const int64_t dn = llabs(bl - br) + 1;
+            const int64_t dpos = bl >= br ? bl - idx : idx - bl;
+            if (dpos < 0 || dpos >= dn || cur % dn != 0)
+               return NULL;
+
+            cur /= (unsigned)dn;
+            off += (uint64_t)dpos * cur;
          }
 
+         unsigned wid = cur;
+         vlog_node_t esel = inner != NULL ? inner
+            : (nfull < nparams ? sel : NULL);
+         if (esel != NULL) {
+            if (nfull >= nranges)
+               return NULL;
+
+            int64_t eleft, eright, first, ecount;
+            if (!vlog_bounds(vlog_range(type, nfull), &eleft, &eright))
+               return NULL;
+
+            const int64_t dn = llabs(eleft - eright) + 1;
+            if (cur % dn != 0)
+               return NULL;
+
+            const unsigned stride = cur / (unsigned)dn;
+            if (!fst_select_bits(scope, esel, inner != NULL ? 0 : nfull,
+                                 eleft, eright, (unsigned)dn, &first, &ecount))
+               return NULL;
+
+            off += (uint64_t)first * stride;
+            wid = (unsigned)ecount * stride;
+         }
+
+         *offset = (unsigned)off;
+         *width = wid;
          return pd;
       }
 
@@ -3351,6 +3379,8 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    if (s == NULL) {
       source = fst_port_source(wd, scope, block, v, &soff, &swidth, &ssig);
       if (source == NULL && ssig == NULL) {
+         soff = 0;
+         swidth = 0;
          rt_signal_t *csig = NULL;
          int32_t coff = 0;
          if (rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
