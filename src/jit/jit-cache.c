@@ -69,6 +69,9 @@ static inline void cache_cond_broadcast(cache_cond_t *c) { WakeAllConditionVaria
 static inline void cache_cond_wait(cache_cond_t *c, cache_mutex_t *m) {
    SleepConditionVariableCS(c, m, INFINITE);
 }
+static SRWLOCK cache_publish_lock = SRWLOCK_INIT;
+static inline void cache_publish_acquire(void) { AcquireSRWLockExclusive(&cache_publish_lock); }
+static inline void cache_publish_release(void) { ReleaseSRWLockExclusive(&cache_publish_lock); }
 #else
 #include <pthread.h>
 #ifndef O_BINARY
@@ -86,6 +89,9 @@ static inline void cache_cond_broadcast(cache_cond_t *c) { pthread_cond_broadcas
 static inline void cache_cond_wait(cache_cond_t *c, cache_mutex_t *m) {
    pthread_cond_wait(c, m);
 }
+static pthread_mutex_t cache_publish_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline void cache_publish_acquire(void) { pthread_mutex_lock(&cache_publish_lock); }
+static inline void cache_publish_release(void) { pthread_mutex_unlock(&cache_publish_lock); }
 #endif
 
 #define JIT_CACHE_MAGIC     UINT32_C(0x4e56434a)   // "NVCJ"
@@ -1745,9 +1751,11 @@ static void cache_disable_locked(jit_cache_t *cache)
 }
 
 void jit_cache_store(jit_cache_t *cache, const jit_cache_key_t *key,
-                     const void *data, size_t size)
+                     const void *data, size_t size, jit_t *jit)
 {
    if (data == NULL || size == 0 || size > JIT_CACHE_MAX_SIZE)
+      return;
+   if (jit != NULL && jit_is_shutdown(jit))
       return;
 
    char *dir LOCAL = cache_dup_dir(cache, true);
@@ -1786,7 +1794,16 @@ void jit_cache_store(jit_cache_t *cache, const jit_cache_key_t *key,
    jit_cache_sha256(data, size, hdr.payload_hash);
 
    const bool ok = write_all(fd, &hdr, sizeof(hdr)) && write_all(fd, data, size);
-   if (close(fd) != 0 || !ok || cache_rename(tmp, dst) != 0) {
+   bool published = false;
+   if (close(fd) == 0 && ok) {
+      cache_publish_acquire();
+      const bool live = opt_get_int(OPT_JIT_CACHE)
+         && (jit == NULL || !jit_is_shutdown(jit));
+      if (live && cache_rename(tmp, dst) == 0)
+         published = true;
+      cache_publish_release();
+   }
+   if (!published) {
       (void)unlink(tmp);
       return;
    }
@@ -1814,12 +1831,16 @@ void jit_cache_clear(void)
    if (dir == NULL)
       return;
 
+   cache_publish_acquire();
+
    char *hints LOCAL = xasprintf("%s/" JIT_HINT_FILE, dir);
    (void)unlink(hints);
 
    DIR *root = opendir(dir);
-   if (root == NULL)
+   if (root == NULL) {
+      cache_publish_release();
       return;
+   }
 
    struct dirent *de;
    while ((de = readdir(root)) != NULL) {
@@ -1848,4 +1869,5 @@ void jit_cache_clear(void)
    }
 
    closedir(root);
+   cache_publish_release();
 }

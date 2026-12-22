@@ -2335,7 +2335,7 @@ START_TEST(test_cache_eviction)
       memset(payload, i + 1, 2048);
       jit_cache_key_t k;
       memset(&k, i + 1, sizeof(k));
-      jit_cache_store(c, &k, payload, 2048);
+      jit_cache_store(c, &k, payload, 2048, NULL);
       if (i < 5)
          thread_sleep(2000);
    }
@@ -2394,7 +2394,7 @@ START_TEST(test_cache_ignores_parent_dir_objs)
       memset(payload, i + 1, 2048);
       jit_cache_key_t k;
       memset(&k, i + 1, sizeof(k));
-      jit_cache_store(c, &k, payload, 2048);
+      jit_cache_store(c, &k, payload, 2048, NULL);
       if (i < 3)
          thread_sleep(2000);
    }
@@ -3489,6 +3489,82 @@ START_TEST(test_cache_cold_warm_and_corrupt)
 }
 END_TEST
 
+#ifndef __MINGW32__
+START_TEST(test_cache_shutdown_no_late_store)
+{
+   char tmpl[] = "/tmp/nvc-jitcache-shut-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   ck_assert_ptr_nonnull(dir);
+
+   input_from_file(TESTDIR "/jit/context1.vhd");
+   parse_check_and_simplify(T_PACKAGE, T_PACK_BODY);
+
+   opt_set_int(OPT_JIT_CACHE, 1);
+   opt_set_str(OPT_JIT_CACHE_DIR, dir);
+   opt_set_int(OPT_JIT_THRESHOLD, 1);
+   opt_set_int(OPT_JIT_ASYNC, 1);
+   opt_set_int(OPT_SIM_THREADS, 1);
+   opt_set_int(OPT_JIT_WORKERS, 2);
+
+   fflush(NULL);
+   pid_t pid = fork();
+   ck_assert_int_ge(pid, 0);
+
+   if (pid == 0) {
+      setenv("NVC_JIT_SLOW_COMPILE", "300", 1);
+
+      jit_t *j = jit_new(get_registry(), get_mir());
+      jit_register_llvm_plugin(j);
+
+      jit_handle_t handle = jit_lazy_compile(j, ident_new("WORK.PACK"));
+      void *ctx = jit_link(j, handle);
+      if (ctx == NULL)
+         _Exit(2);
+
+      jit_handle_t fn1 = compile_for_test(j, "WORK.PACK.GET_ELT(N)I");
+      if (jit_call(j, fn1, ctx, 1).integer != 10)
+         _Exit(3);
+
+      // Give the worker time to pick up the job and enter the delay hook
+      usleep(30000);
+
+      // jit_free sets shutdown=true and abandons the worker after 200 ms
+      const bool freed = jit_free(j);
+      if (freed)
+         _Exit(4);
+
+      // Direct store for a shut-down jit_t must be rejected even while cached
+      jit_cache_cfg_t cfg = { .code_model = 1, .reloc_mode = 0 };
+      jit_cache_t *c = jit_cache_new("x86_64-pc-linux-gnu", "", "", "test", &cfg);
+      jit_cache_key_t k;
+      memset(&k, 0x5a, sizeof(k));
+      uint8_t payload[64];
+      memset(payload, 0xa5, sizeof(payload));
+      jit_cache_store(c, &k, payload, sizeof(payload), j);
+      jit_cache_free(c);
+      if (count_cache_objs(dir, NULL, NULL) != 0)
+         _Exit(5);
+
+      jit_cache_clear();
+      opt_set_int(OPT_JIT_CACHE, 0);
+
+      // Wait past the 300 ms compile delay and confirm no late .o appeared
+      usleep(350000);
+      if (count_cache_objs(dir, NULL, NULL) != 0)
+         _Exit(6);
+
+      _Exit(0);
+   }
+
+   int status = 0;
+   ck_assert_int_eq(waitpid(pid, &status, 0), pid);
+   rm_cache_dir(dir);
+   ck_assert(WIFEXITED(status));
+   ck_assert_int_eq(WEXITSTATUS(status), 0);
+}
+END_TEST
+#endif
+
 START_TEST(test_cache_hot_hints)
 {
    char tmpl[] = "/tmp/nvc-jitcache-hints-XXXXXX";
@@ -4349,6 +4425,9 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_llvm_huge_reopt);
    tcase_add_test(tc, test_llvm_huge_block_no_reopt);
    tcase_add_test(tc, test_cache_cold_warm_and_corrupt);
+#ifndef __MINGW32__
+   tcase_add_test(tc, test_cache_shutdown_no_late_store);
+#endif
    tcase_add_test(tc, test_cache_hot_hints);
    tcase_add_test(tc, test_loop_tier_up);
    tcase_add_test(tc, test_jit_pool_llvm_concurrent);

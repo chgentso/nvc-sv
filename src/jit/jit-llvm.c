@@ -5373,17 +5373,18 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    const void *objdata = LLVMGetBufferStart(buf);
    const size_t objsz = LLVMGetBufferSize(buf);
 
-   if (cache_on) {
+   if (cache_on && !jit_is_shutdown(f->jit)) {
       if (use_mir) {
          size_t packed_sz = 0;
          void *packed = jit_cache_pack_mir(f, can_reopt && !reopt,
                                            sym_relocs, sym_bytes, nrelocs,
                                            objdata, objsz, &packed_sz);
-         jit_cache_store(state->cache, &key, packed, packed_sz);
+         if (!jit_is_shutdown(f->jit))
+            jit_cache_store(state->cache, &key, packed, packed_sz, f->jit);
          free(packed);
       }
       else
-         jit_cache_store(state->cache, &key, objdata, objsz);
+         jit_cache_store(state->cache, &key, objdata, objsz, f->jit);
    }
    free(sym_relocs);
    sym_relocs = NULL;

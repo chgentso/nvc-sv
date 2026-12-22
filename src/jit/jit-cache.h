@@ -129,7 +129,7 @@ bool jit_cache_lookup_or_claim(jit_cache_t *cache, const jit_cache_key_t *key,
 void jit_cache_release_claim(jit_cache_t *cache, const jit_cache_key_t *key);
 
 void jit_cache_store(jit_cache_t *cache, const jit_cache_key_t *key,
-                     const void *data, size_t size);
+                     const void *data, size_t size, jit_t *jit);
 
 void jit_cache_clear(void);
 
