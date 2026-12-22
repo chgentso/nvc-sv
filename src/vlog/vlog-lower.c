@@ -51342,15 +51342,6 @@ static void vlog_lower_net_signal(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    vlog_cover_state_signal(g, v, signal);
 }
 
-static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
-                                mir_value_t resfn, unsigned extra_flags)
-{
-   vlog_lower_net_signal(g, v, wrap, resfn, extra_flags);
-
-   if (!sv_elab_only && vlog_has_value(v))
-      vlog_lower_net_assign(g, v, wrap);
-}
-
 static void vlog_hier_ref_cb(vlog_node_t v, void *ctx)
 {
    if (vlog_kind(v) == V_HIER_REF)
@@ -58253,7 +58244,7 @@ static void vlog_lower_inout_nets(vlog_gen_t *g, vlog_node_t port,
       fatal_at(vlog_loc(value), "sorry, an inout port connected to a "
                "concatenation must be a net");
 
-   vlog_lower_net_decl(g, d, wrap, resfn, NET_F_EFFECTIVE | NET_F_INOUT);
+   vlog_lower_net_signal(g, d, wrap, resfn, NET_F_EFFECTIVE | NET_F_INOUT);
 
    int hops;
    mir_value_t var = mir_search_object(g->mu, d, &hops);
