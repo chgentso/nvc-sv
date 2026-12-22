@@ -11527,6 +11527,128 @@ bool vpi_mem_read_sparse(vpiHandle mem, int64_t addr, bool binary,
    return true;
 }
 
+static void vpi_write_assoc_slot(c_regArray *arr, const uint8_t *data,
+                                 int32_t slot, int width, bool four,
+                                 uint64_t key_mask, bool binary,
+                                 text_buf_t *tb, FILE *f)
+{
+   const uint8_t *entry = data + (size_t)slot * arr->esize;
+   const uint64_t key = (*(const uint64_t *)entry) & key_mask;
+   const uint64_t *cell = (const uint64_t *)(entry + arr->valoff);
+   const uint64_t zero_word = 0;
+   const int nwords = (width + 63) / 64;
+   uint64_t *zero_buf LOCAL = (!four && width > 64)
+      ? xcalloc_array(nwords, sizeof(uint64_t)) : NULL;
+   const uint64_t *abits = width > 64 ? (const uint64_t *)cell[0] : &cell[0];
+   const uint64_t *bbits = four
+      ? (width > 64 ? (const uint64_t *)cell[1] : &cell[1])
+      : (width > 64 ? zero_buf : &zero_word);
+
+   tb_rewind(tb);
+   s_vpi_value val = { .format = binary ? vpiBinStrVal : vpiHexStrVal };
+   vpi_format_number(width, false, abits, bbits, &val, tb);
+   fprintf(f, "@%"PRIx64"\n%s\n", key, tb_get(tb));
+}
+
+bool vpi_mem_writemem_assoc(vpiHandle mem, FILE *f, bool binary,
+                            bool has_start, int64_t start,
+                            bool has_finish, int64_t finish)
+{
+   // IEEE 1800-2017 21.5.3: associative arrays are written with @addr
+   // specifiers and must have integral keys.
+   c_vpiObject *obj = from_handle(mem);
+   if (obj == NULL)
+      return false;
+
+   obj = vpi_memory_alias(obj);
+
+   c_port *p = is_port(obj);
+   if (p != NULL && p->low != NULL)
+      obj = p->low;
+
+   c_regArray *arr = vpi_dyn_array(obj);
+   if (arr == NULL || arr->dyn != vpiAssocArray)
+      return false;
+
+   unsigned esz;
+   const storage_t estore = arr->etype != NULL
+      ? vpi_mem_layout(arr->etype, &esz) : STORE_NONE;
+   if (arr->esize == 0 || vpi_assoc_key_kind(arr) != KEY_INT
+       || (estore != STORE_FVEC2 && estore != STORE_FVEC4)) {
+      jit_msg(NULL, DIAG_ERROR, "sorry, %s of an associative array with "
+              "this index or element type is not supported",
+              binary ? "$writememb" : "$writememh");
+      return true;
+   }
+
+   const int width = vlog_size(arr->etype);
+   if (width <= 0) {
+      jit_msg(NULL, DIAG_ERROR, "sorry, %s of an associative array with "
+              "this index or element type is not supported",
+              binary ? "$writememb" : "$writememh");
+      return true;
+   }
+
+   const ffi_uarray_t *u = vpi_dyn_uarray(arr);
+   if (u == NULL || u->ptr == NULL)
+      return true;
+
+   const int64_t count = ffi_array_length(u->dims[0].length);
+   if (count == 0)
+      return true;
+
+   const int kw = arr->key != NULL ? vlog_size(arr->key) : 64;
+   const uint64_t key_mask = kw >= 64 ? UINT64_MAX : (UINT64_C(1) << kw) - 1;
+   const bool key_signed = arr->key != NULL && vlog_is_signed(arr->key);
+   const bool four = estore == STORE_FVEC4;
+   const bool tree = arr->metaoff != 0;
+
+   const int64_t slo = has_start && has_finish ? MIN(start, finish)
+      : (has_start ? start : INT64_MIN);
+   const int64_t shi = has_start && has_finish ? MAX(start, finish)
+      : INT64_MAX;
+   const uint64_t ulo = has_start && has_finish
+      ? MIN((uint64_t)start, (uint64_t)finish)
+      : (has_start ? (uint64_t)start : 0);
+   const uint64_t uhi = has_start && has_finish
+      ? MAX((uint64_t)start, (uint64_t)finish)
+      : UINT64_MAX;
+   const bool descend = has_start && has_finish
+      && (key_signed ? finish < start : (uint64_t)finish < (uint64_t)start);
+
+   const uint8_t *data = u->ptr;
+   LOCAL_TEXT_BUF tb = tb_new();
+   int32_t *slots = descend ? xmalloc_array(count, sizeof(int32_t)) : NULL;
+   int64_t nmatch = 0;
+
+   for (int64_t i = 0, slot = tree ? vpi_assoc_first_slot(data, arr) : 0;
+        i < count; i++, slot = tree ? vpi_assoc_next_slot(data, arr, slot) : i) {
+      int64_t ival;
+      vpi_key_text(arr, data + (size_t)slot * arr->esize, &ival);
+      const uint64_t uval = (uint64_t)ival & key_mask;
+      const bool in_range = key_signed
+         ? (ival >= slo && ival <= shi)
+         : (uval >= ulo && uval <= uhi);
+      if (!in_range)
+         continue;
+
+      if (descend)
+         slots[nmatch++] = (int32_t)slot;
+      else
+         vpi_write_assoc_slot(arr, data, (int32_t)slot, width, four,
+                              key_mask, binary, tb, f);
+   }
+
+   if (descend) {
+      for (int64_t i = nmatch - 1; i >= 0; i--)
+         vpi_write_assoc_slot(arr, data, slots[i], width, four,
+                              key_mask, binary, tb, f);
+      free(slots);
+   }
+
+   return true;
+}
+
 void vpi_mem_bulk_close(vpi_mem_bulk_t *b)
 {
    if (b == NULL)

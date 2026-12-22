@@ -23,6 +23,8 @@
 #include "prim.h"
 #include "vpi/vpi_user.h"
 
+#include <stdio.h>
+
 const char *vpi_type_str(PLI_INT32 type);
 const char *vpi_method_str(PLI_INT32 type);
 const char *vpi_property_str(PLI_INT32 property);
@@ -53,5 +55,8 @@ bool vpi_mem_is_sparse(vpiHandle mem);
 bool vpi_mem_bounds64(vpiHandle mem, int64_t *left, int64_t *right);
 bool vpi_mem_read_sparse(vpiHandle mem, int64_t addr, bool binary,
                          text_buf_t *tb);
+bool vpi_mem_writemem_assoc(vpiHandle mem, FILE *f, bool binary,
+                            bool has_start, int64_t start,
+                            bool has_finish, int64_t finish);
 
 #endif  // _VPI_PRIV_H

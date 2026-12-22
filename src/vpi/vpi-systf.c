@@ -2480,21 +2480,19 @@ static PLI_INT32 writemem_tf(PLI_BYTE8 *userdata)
    char *file_name LOCAL = xstrdup(file.value.str);
    vpi_release_handle(file_arg);
 
-   int64_t left, right;
-   if (!vpi_mem_bounds64(mem_arg, &left, &right)) {
-      left = readmem_range_end(mem_arg, vpiLeftRange);
-      right = readmem_range_end(mem_arg, vpiRightRange);
-   }
-   int64_t first = MIN(left, right), last = MAX(left, right);
+   bool has_start = false, has_finish = false;
+   int64_t start = 0, finish = 0;
 
    vpiHandle start_arg = vpi_scan(argv);
    if (start_arg != NULL) {
-      first = get_int64_arg(start_arg);
+      start = get_int64_arg(start_arg);
+      has_start = true;
       vpi_release_handle(start_arg);
 
       vpiHandle finish_arg = vpi_scan(argv);
       if (finish_arg != NULL) {
-         last = get_int64_arg(finish_arg);
+         finish = get_int64_arg(finish_arg);
+         has_finish = true;
          vpi_release_handle(finish_arg);
       }
    }
@@ -2506,27 +2504,38 @@ static PLI_INT32 writemem_tf(PLI_BYTE8 *userdata)
               file_name, strerror(errno));
 
    const char radix = *(char *)userdata;
-   const bool is_sparse = vpi_mem_is_sparse(mem_arg);
-   LOCAL_TEXT_BUF linebuf = tb_new();
-   const int step = last < first ? -1 : 1;
-   for (int64_t addr = first;; addr += step) {
-      if (is_sparse) {
-         if (vpi_mem_read_sparse(mem_arg, addr, radix == 'b', linebuf))
-            fprintf(f, "%s\n", tb_get(linebuf));
+   if (!vpi_mem_writemem_assoc(mem_arg, f, radix == 'b',
+                               has_start, start, has_finish, finish)) {
+      int64_t left, right;
+      if (!vpi_mem_bounds64(mem_arg, &left, &right)) {
+         left = readmem_range_end(mem_arg, vpiLeftRange);
+         right = readmem_range_end(mem_arg, vpiRightRange);
       }
-      else {
-         vpiHandle elem = vpi_handle_by_index(mem_arg, addr);
-         if (elem != NULL) {
-            s_vpi_value val = { .format = radix == 'b' ? vpiBinStrVal
-                                : vpiHexStrVal };
-            vpi_get_value(elem, &val);
-            fprintf(f, "%s\n", val.value.str);
-            vpi_release_handle(elem);
-         }
-      }
+      const int64_t first = has_start ? start : MIN(left, right);
+      const int64_t last = has_finish ? finish : MAX(left, right);
 
-      if (addr == last)
-         break;
+      const bool is_sparse = vpi_mem_is_sparse(mem_arg);
+      LOCAL_TEXT_BUF linebuf = tb_new();
+      const int step = last < first ? -1 : 1;
+      for (int64_t addr = first;; addr += step) {
+         if (is_sparse) {
+            if (vpi_mem_read_sparse(mem_arg, addr, radix == 'b', linebuf))
+               fprintf(f, "%s\n", tb_get(linebuf));
+         }
+         else {
+            vpiHandle elem = vpi_handle_by_index(mem_arg, addr);
+            if (elem != NULL) {
+               s_vpi_value val = { .format = radix == 'b' ? vpiBinStrVal
+                                   : vpiHexStrVal };
+               vpi_get_value(elem, &val);
+               fprintf(f, "%s\n", val.value.str);
+               vpi_release_handle(elem);
+            }
+         }
+
+         if (addr == last)
+            break;
+      }
    }
 
    file_close(fh);

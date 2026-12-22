@@ -30,10 +30,10 @@ module vlog_writemem_assoc1;
     assoc[6] = 8'h66;
     $writememh("wm_assoc.hex", assoc, 5, 2);
     foreach (got[i]) got[i] = 8'hff;
-    $readmemh("wm_assoc.hex", got, 0, 1);
-    if ({got[0], got[1], got[2]} !== 24'h44_22_ff)
-      $fatal(1, "writememh assoc descend failed: %x %x %x",
-             got[0], got[1], got[2]);
+    $readmemh("wm_assoc.hex", got);
+    if ({got[2], got[3], got[4], got[6]} !== 32'h22_ff_44_ff)
+      $fatal(1, "writememh assoc descend failed: %x %x %x %x",
+             got[2], got[3], got[4], got[6]);
 
     $display("PASSED");
     $finish;
