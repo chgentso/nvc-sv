@@ -10621,13 +10621,14 @@ static int vlog_query_dims(vlog_node_t v, vlog_qdim_t *dims)
          case V_PARAM_DECL:
          case V_LOCALPARAM:
          case V_TYPE_DECL:
+         case V_FUNC_DECL:
             break;
          default:
             return 0;
          }
 
          int n = 0;
-         if (vlog_kind(decl) != V_TYPE_DECL) {
+         if (vlog_kind(decl) != V_TYPE_DECL && vlog_kind(decl) != V_FUNC_DECL) {
             const int nranges = vlog_ranges(decl);
             for (int i = 0; i < nranges && n < MAX_QUERY_DIMS; i++)
                dims[n++] = (vlog_qdim_t){ vlog_range(decl, i), false };
