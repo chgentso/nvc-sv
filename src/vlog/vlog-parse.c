@@ -7750,7 +7750,10 @@ static void p_assignment_pattern(vlog_node_t expr, bool deferred)
             member = vlog_decl(bt, items.count);
 
          vlog_node_t head;
-         if (!struct_pat && dt != NULL
+         vlog_node_t akey = assoc ? vlog_assoc_key(bt) : NULL;
+         if (assoc && akey != NULL && peek() == tTICK && peek_nth(2) == tLBRACE)
+            head = p_assignment_pattern_expression(akey);
+         else if (!struct_pat && dt != NULL
              && ((peek() == tTICK && peek_nth(2) == tLBRACE)
                  || (peek() == tLBRACE
                      && (array_depth > 1
@@ -16679,12 +16682,25 @@ static vlog_node_t p_associative_dimension(void)
             case DT_SHORTREAL:
             case DT_REALTIME:
             case DT_EVENT:
-            case DT_DYNARRAY:
-            case DT_QUEUE:
             case DT_MAILBOX:
             case DT_SEMAPHORE:
             case DT_VIRTUAL:
             case DT_ASSOC:
+               break;
+            case DT_DYNARRAY:
+            case DT_QUEUE:
+               {
+                  vlog_node_t et = vlog_get_type(vlog_type(kt));
+                  while (et != NULL && vlog_kind(et) == V_DATA_TYPE
+                         && (vlog_subkind(et) == DT_DYNARRAY
+                             || vlog_subkind(et) == DT_QUEUE))
+                     et = vlog_get_type(vlog_type(et));
+                  ok = et != NULL
+                     && !(vlog_kind(et) == V_DATA_TYPE
+                          && (vlog_subkind(et) == DT_REAL
+                              || vlog_subkind(et) == DT_SHORTREAL
+                              || vlog_subkind(et) == DT_REALTIME));
+               }
                break;
             default:
                ok = true;

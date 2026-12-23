@@ -1228,7 +1228,7 @@ static void vlog_type_sig(text_buf_t *tb, vlog_node_t type)
    }
 }
 
-static bool vlog_assoc_key_is_struct(vlog_node_t kt);
+static bool vlog_assoc_key_is_aggregate(vlog_node_t kt);
 static bool vlog_assoc_key_is_wide(vlog_node_t kt);
 static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v);
 
@@ -1275,7 +1275,7 @@ static mir_type_t vlog_assoc_key_type(vlog_gen_t *g, vlog_node_t aty,
       }
       else if (vlog_kind(kt) == V_CLASS_DECL)
          return mir_offset_type(g->mu);   // Address of the object
-      else if (vlog_assoc_key_is_struct(kt))
+      else if (vlog_assoc_key_is_aggregate(kt))
          return vlog_type_info(g, kt)->type;
       else if (vlog_assoc_key_is_wide(kt))
          return mir_vec2_type(g->mu, vlog_size(kt), false);
@@ -1341,7 +1341,7 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
             const type_info_t *elem = vlog_type_info(g, vlog_type(v));
             bool is_string;
             vlog_node_t kt = vlog_assoc_key(v);
-            const bool tree = !vlog_assoc_key_is_struct(kt)
+            const bool tree = !vlog_assoc_key_is_aggregate(kt)
                && !vlog_assoc_key_is_wide(kt);
             mir_type_t t_meta = mir_carray_type(
                g->mu, 4, mir_int_type(g->mu, INT32_MIN, INT32_MAX));
@@ -14522,20 +14522,15 @@ static mir_value_t vlog_lower_pattern_with_type(vlog_gen_t *g, vlog_node_t v,
                      "have an index for each element");
 
          mir_value_t key = vlog_assoc_key_value(g, base, vlog_left(item));
-         mir_value_t elem = vlog_lower_with_context(
-            g, vlog_right(item),
-            vlog_assign_context(g, eti->type, vlog_right(item)));
-         elem = vlog_copy_value(g, vlog_lower_cast(g, eti->type, elem),
-                                etype);
+         mir_value_t elem = vlog_lower_pattern_elem(g, vlog_right(item),
+                                                    etype, eti);
          mir_value_t ptr = vlog_assoc_element(g, tmp, base, key, true, NULL);
          mir_build_store(g->mu, ptr, elem);
       }
 
       if (default_item != NULL) {
-         mir_value_t dv = vlog_lower_with_context(
-            g, vlog_right(default_item),
-            vlog_assign_context(g, eti->type, vlog_right(default_item)));
-         dv = vlog_copy_value(g, vlog_lower_cast(g, eti->type, dv), etype);
+         mir_value_t dv = vlog_lower_pattern_elem(g, vlog_right(default_item),
+                                                  etype, eti);
          vlog_assoc_set_default(g, tmp, dv);
       }
 
@@ -25050,7 +25045,7 @@ static mir_value_t vlog_assoc_key_cast(vlog_gen_t *g, vlog_node_t aty,
    mir_type_t t_offset = mir_offset_type(g->mu);
 
    vlog_node_t kt = vlog_assoc_key(aty);
-   if (vlog_assoc_key_is_struct(kt))
+   if (vlog_assoc_key_is_aggregate(kt))
       return value;
    else if (kt != NULL && vlog_kind(kt) == V_CLASS_DECL)
       return mir_build_cast(g->mu, t_offset,
@@ -25115,8 +25110,21 @@ static mir_value_t vlog_assoc_key_value(vlog_gen_t *g, vlog_node_t aty,
       return vlog_str_arg(g, expr);
 
    vlog_node_t kt = vlog_assoc_key(aty);
-   if (vlog_assoc_key_is_struct(kt))
-      return vlog_copy_value(g, vlog_lower_rvalue(g, expr), kt);
+   if (vlog_assoc_key_is_aggregate(kt)) {
+      mir_value_t val = vlog_lower_rvalue(g, expr);
+      if (vlog_kind(kt) == V_DATA_TYPE
+          && (vlog_subkind(kt) == DT_DYNARRAY || vlog_subkind(kt) == DT_QUEUE)
+          && mir_is_vector(g->mu, val))
+         val = vlog_fixed_to_dynamic(g, kt, expr, val);
+      return vlog_copy_value(g, val, kt);
+   }
+
+   if (kt != NULL && vlog_kind(kt) != V_CLASS_DECL) {
+      mir_type_t ktype = vlog_type_info(g, kt)->type;
+      mir_value_t val = vlog_lower_with_context(
+         g, expr, vlog_assign_context(g, ktype, expr));
+      return vlog_assoc_key_cast(g, aty, val);
+   }
 
    return vlog_assoc_key_cast(g, aty, vlog_lower_rvalue(g, expr));
 }
@@ -25127,15 +25135,24 @@ static bool vlog_assoc_key_is_string(vlog_node_t kt)
       && vlog_subkind(kt) == DT_STRING;
 }
 
-static bool vlog_assoc_key_is_struct(vlog_node_t kt)
+static bool vlog_assoc_key_is_aggregate(vlog_node_t kt)
 {
-   return kt != NULL && vlog_kind(kt) == V_STRUCT_DECL
-      && !(vlog_flags(kt) & VLOG_F_PACKED);
+   if (kt == NULL)
+      return false;
+
+   if (vlog_kind(kt) == V_STRUCT_DECL && !(vlog_flags(kt) & VLOG_F_PACKED))
+      return true;
+
+   if (vlog_kind(kt) == V_DATA_TYPE
+       && (vlog_subkind(kt) == DT_DYNARRAY || vlog_subkind(kt) == DT_QUEUE))
+      return true;
+
+   return false;
 }
 
 static bool vlog_assoc_key_is_wide(vlog_node_t kt)
 {
-   if (kt == NULL || vlog_assoc_key_is_struct(kt))
+   if (kt == NULL || vlog_assoc_key_is_aggregate(kt))
       return false;
 
    switch (vlog_kind(kt)) {
@@ -25182,75 +25199,143 @@ static bool vlog_assoc_key_is_integral(vlog_node_t ft)
    }
 }
 
-static mir_value_t vlog_struct_key_compare(vlog_gen_t *g, vlog_node_t st,
-                                           mir_value_t a, mir_value_t b,
-                                           mir_value_t *less)
+static mir_value_t vlog_agg_key_compare(vlog_gen_t *g, vlog_node_t kt,
+                                        mir_value_t a, mir_value_t b,
+                                        mir_value_t *less)
 {
-   // Members are compared in order, returning whether all are equal
+   // Aggregate key (unpacked struct, unpacked/dynamic array, queue) compared
+   // lexicographically element by element, returning whether all are equal
 
    mir_type_t t_bool = mir_bool_type(g->mu);
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
 
-   mir_value_t rec_a = mir_build_all(g->mu, a);
-   mir_value_t rec_b = mir_build_all(g->mu, b);
+   if (vlog_kind(kt) == V_DATA_TYPE
+       && (vlog_subkind(kt) == DT_DYNARRAY || vlog_subkind(kt) == DT_QUEUE)) {
+      vlog_node_t et = vlog_get_type(vlog_type(kt));
+      mir_value_t la = mir_build_uarray_len(g->mu, a, 0);
+      mir_value_t lb = mir_build_uarray_len(g->mu, b, 0);
+      mir_value_t da = mir_build_unwrap(g->mu, a);
+      mir_value_t db = mir_build_unwrap(g->mu, b);
+      mir_value_t n = vlog_lower_offset_min(g, la, lb);
 
-   mir_value_t lt = mir_const(g->mu, t_bool, 0);
-   mir_value_t eq = mir_const(g->mu, t_bool, 1);
+      mir_value_t eq_var = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                                       ident_uniq("keq"), MIR_VAR_TEMP);
+      mir_value_t lt_var = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                                       ident_uniq("klt"), MIR_VAR_TEMP);
+      mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                     ident_uniq("ki"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, eq_var, mir_const(g->mu, t_bool, 1));
+      mir_build_store(g->mu, lt_var, mir_const(g->mu, t_bool, 0));
+      mir_build_store(g->mu, ivar, zero);
 
-   const int ndecls = vlog_decls(st);
-   for (int i = 0; i < ndecls; i++) {
-      vlog_node_t f = vlog_decl(st, i);
-      if (vlog_ranges(f) > 0)
-         fatal_at(vlog_loc(f), "sorry, a structure with an unpacked array "
-                  "member cannot be the index of an associative array");
+      mir_block_t test_bb = mir_add_block(g->mu);
+      mir_block_t body_bb = mir_add_block(g->mu);
+      mir_block_t done_bb = mir_add_block(g->mu);
+      mir_build_jump(g->mu, test_bb);
 
-      vlog_node_t ft = vlog_get_type(vlog_type(f));
-      mir_value_t fa = mir_build_load(
-         g->mu, mir_build_record_ref(g->mu, rec_a, i));
-      mir_value_t fb = mir_build_load(
-         g->mu, mir_build_record_ref(g->mu, rec_b, i));
+      mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+      mir_value_t i = mir_build_load(g->mu, ivar);
+      mir_value_t keep = mir_build_and(
+         g->mu, mir_build_load(g->mu, eq_var),
+         mir_build_cmp(g->mu, MIR_CMP_LT, i, n));
+      mir_build_cond(g->mu, keep, body_bb, done_bb);
 
-      mir_value_t flt, feq;
-      if (vlog_assoc_key_is_struct(ft))
-         feq = vlog_struct_key_compare(g, ft, fa, fb, &flt);
-      else if (vlog_assoc_key_is_string(ft)) {
-         mir_value_t args[] = { fa, fb, zero };
-         mir_value_t cmp = vlog_str_call(g, "__sv_str_cmp", t_offset, args, 3);
-         flt = mir_build_cmp(g->mu, MIR_CMP_LT, cmp, zero);
-         feq = mir_build_cmp(g->mu, MIR_CMP_EQ, cmp, zero);
-      }
-      else if (ft != NULL && vlog_kind(ft) == V_DATA_TYPE
-               && (vlog_subkind(ft) == DT_REAL
-                   || vlog_subkind(ft) == DT_SHORTREAL
-                   || vlog_subkind(ft) == DT_REALTIME)) {
-         flt = mir_build_cmp(g->mu, MIR_CMP_LT, fa, fb);
-         feq = mir_build_cmp(g->mu, MIR_CMP_EQ, fa, fb);
-      }
-      else if (vlog_assoc_key_is_integral(ft)) {
-         mir_value_t ia = vlog_lower_cast(g, t_offset, fa);
-         mir_value_t ib = vlog_lower_cast(g, t_offset, fb);
-         flt = mir_build_cmp(g->mu, MIR_CMP_LT, ia, ib);
-         feq = mir_build_cmp(g->mu, MIR_CMP_EQ, ia, ib);
-      }
-      else
-         fatal_at(vlog_loc(f), "sorry, a structure with this member type "
-                  "cannot be the index of an associative array");
+      mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+      mir_value_t ea = mir_build_load(g->mu, mir_build_array_ref(g->mu, da, i));
+      mir_value_t eb = mir_build_load(g->mu, mir_build_array_ref(g->mu, db, i));
+      mir_value_t elt;
+      mir_value_t eeq = vlog_agg_key_compare(g, et, ea, eb, &elt);
+      mir_build_store(g->mu, lt_var, elt);
+      mir_build_store(g->mu, eq_var, eeq);
+      mir_build_store(g->mu, ivar, mir_build_add(g->mu, t_offset, i, one));
+      mir_build_jump(g->mu, test_bb);
 
-      lt = mir_build_or(g->mu, lt, mir_build_and(g->mu, eq, flt));
-      eq = mir_build_and(g->mu, eq, feq);
+      mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+      mir_value_t eq = mir_build_load(g->mu, eq_var);
+      mir_value_t lt = mir_build_load(g->mu, lt_var);
+      mir_value_t len_lt = mir_build_cmp(g->mu, MIR_CMP_LT, la, lb);
+      mir_value_t len_eq = mir_build_cmp(g->mu, MIR_CMP_EQ, la, lb);
+      *less = mir_build_or(g->mu, lt, mir_build_and(g->mu, eq, len_lt));
+      return mir_build_and(g->mu, eq, len_eq);
    }
+   else if (vlog_kind(kt) == V_STRUCT_DECL
+            && !(vlog_flags(kt) & VLOG_F_PACKED)) {
+      mir_value_t rec_a = mir_build_all(g->mu, a);
+      mir_value_t rec_b = mir_build_all(g->mu, b);
 
-   *less = lt;
-   return eq;
+      mir_value_t lt = mir_const(g->mu, t_bool, 0);
+      mir_value_t eq = mir_const(g->mu, t_bool, 1);
+
+      const int ndecls = vlog_decls(kt);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t f = vlog_decl(kt, i);
+         if (vlog_ranges(f) > 0)
+            fatal_at(vlog_loc(f), "sorry, a structure with an unpacked array "
+                     "member cannot be the index of an associative array");
+
+         vlog_node_t ft = vlog_get_type(vlog_type(f));
+         mir_value_t fa = mir_build_load(
+            g->mu, mir_build_record_ref(g->mu, rec_a, i));
+         mir_value_t fb = mir_build_load(
+            g->mu, mir_build_record_ref(g->mu, rec_b, i));
+
+         mir_value_t flt;
+         mir_value_t feq = vlog_agg_key_compare(g, ft, fa, fb, &flt);
+
+         lt = mir_build_or(g->mu, lt, mir_build_and(g->mu, eq, flt));
+         eq = mir_build_and(g->mu, eq, feq);
+      }
+
+      *less = lt;
+      return eq;
+   }
+   else if (vlog_assoc_key_is_string(kt)) {
+      mir_value_t args[] = { a, b, zero };
+      mir_value_t cmp = vlog_str_call(g, "__sv_str_cmp", t_offset, args, 3);
+      *less = mir_build_cmp(g->mu, MIR_CMP_LT, cmp, zero);
+      return mir_build_cmp(g->mu, MIR_CMP_EQ, cmp, zero);
+   }
+   else if (kt != NULL && vlog_kind(kt) == V_CLASS_DECL) {
+      mir_value_t ia = mir_build_cast(g->mu, t_offset, a);
+      mir_value_t ib = mir_build_cast(g->mu, t_offset, b);
+      *less = mir_build_cmp(g->mu, MIR_CMP_LT, ia, ib);
+      return mir_build_cmp(g->mu, MIR_CMP_EQ, ia, ib);
+   }
+   else if (kt != NULL && vlog_kind(kt) == V_DATA_TYPE
+            && (vlog_subkind(kt) == DT_REAL
+                || vlog_subkind(kt) == DT_SHORTREAL
+                || vlog_subkind(kt) == DT_REALTIME)) {
+      *less = mir_build_cmp(g->mu, MIR_CMP_LT, a, b);
+      return mir_build_cmp(g->mu, MIR_CMP_EQ, a, b);
+   }
+   else if (vlog_assoc_key_is_wide(kt)) {
+      mir_type_t wt = mir_vec2_type(g->mu, vlog_size(kt), false);
+      mir_value_t wa = vlog_lower_cast(g, wt, a);
+      mir_value_t wb = vlog_lower_cast(g, wt, b);
+      *less = mir_build_test(g->mu, mir_build_binary(g->mu, MIR_VEC_LT,
+                                                     wt, wa, wb));
+      return mir_build_test(g->mu, mir_build_binary(g->mu, MIR_VEC_LOG_EQ,
+                                                    wt, wa, wb));
+   }
+   else if (vlog_assoc_key_is_integral(kt)) {
+      mir_value_t ia = vlog_lower_cast(g, t_offset, a);
+      mir_value_t ib = vlog_lower_cast(g, t_offset, b);
+      *less = mir_build_cmp(g->mu, MIR_CMP_LT, ia, ib);
+      return mir_build_cmp(g->mu, MIR_CMP_EQ, ia, ib);
+   }
+   else
+      fatal_at(vlog_loc(kt), "sorry, this aggregate type cannot be the index "
+               "of an associative array");
 }
 
 static mir_value_t vlog_assoc_key_less(vlog_gen_t *g, vlog_node_t kt,
                                        mir_value_t a, mir_value_t b)
 {
-   if (vlog_assoc_key_is_struct(kt)) {
+   if (vlog_assoc_key_is_aggregate(kt)) {
       mir_value_t less;
-      (void)vlog_struct_key_compare(g, kt, a, b, &less);
+      (void)vlog_agg_key_compare(g, kt, a, b, &less);
       return less;
    }
    else if (vlog_assoc_key_is_string(kt)) {
@@ -25271,9 +25356,9 @@ static mir_value_t vlog_assoc_key_less(vlog_gen_t *g, vlog_node_t kt,
 static mir_value_t vlog_assoc_key_equal(vlog_gen_t *g, vlog_node_t kt,
                                         mir_value_t a, mir_value_t b)
 {
-   if (vlog_assoc_key_is_struct(kt)) {
+   if (vlog_assoc_key_is_aggregate(kt)) {
       mir_value_t less;
-      return vlog_struct_key_compare(g, kt, a, b, &less);
+      return vlog_agg_key_compare(g, kt, a, b, &less);
    }
    else if (vlog_assoc_key_is_string(kt)) {
       mir_type_t t_offset = mir_offset_type(g->mu);
@@ -26106,7 +26191,7 @@ static mir_value_t vlog_assoc_element(vlog_gen_t *g, mir_value_t slot,
 static bool vlog_assoc_key_four_state(vlog_gen_t *g, vlog_node_t kt)
 {
    if (kt == NULL || vlog_assoc_key_is_string(kt)
-       || vlog_assoc_key_is_struct(kt) || vlog_kind(kt) == V_CLASS_DECL
+       || vlog_assoc_key_is_aggregate(kt) || vlog_kind(kt) == V_CLASS_DECL
        || vlog_assoc_key_is_wide(kt))
       return false;
 
@@ -26469,7 +26554,7 @@ static mir_value_t vlog_lower_assoc_method(vlog_gen_t *g, vlog_node_t v)
             g->mu, data, mir_build_load(g->mu, idxvar));
          mir_value_t found_key = mir_build_load(
             g->mu, mir_build_record_ref(g->mu, entry, 0));
-         if (is_string || vlog_assoc_key_is_struct(vlog_assoc_key(aty)))
+         if (is_string || vlog_assoc_key_is_aggregate(vlog_assoc_key(aty)))
             vlog_assign_variable(g, arg, found_key, NULL);
          else if (vlog_assoc_key(aty) != NULL
                   && vlog_kind(vlog_assoc_key(aty)) == V_CLASS_DECL) {
@@ -37190,7 +37275,7 @@ static void vlog_crv_foreach_assoc_objects_level(vlog_gen_t *g, vlog_node_t v,
       g->mu, mir_build_record_ref(g->mu, entry, 0));
 
    mir_value_t kv;
-   if (is_string || vlog_assoc_key_is_struct(kt))
+   if (is_string || vlog_assoc_key_is_aggregate(kt))
       kv = found_key;
    else if (vlog_kind(kt) == V_CLASS_DECL)
       kv = mir_build_cast(g->mu, kti->type, found_key);
@@ -44403,7 +44488,7 @@ static void vlog_lower_foreach_level(vlog_gen_t *g, vlog_node_t v,
          g->mu, mir_build_record_ref(g->mu, entry, 0));
 
       mir_value_t kv;
-      if (is_string || vlog_assoc_key_is_struct(kt))
+      if (is_string || vlog_assoc_key_is_aggregate(kt))
          kv = found_key;
       else if (vlog_kind(kt) == V_CLASS_DECL)
          kv = mir_build_cast(g->mu, kti->type, found_key);

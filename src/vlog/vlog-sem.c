@@ -4994,6 +4994,15 @@ static void vlog_check_assoc_key(vlog_node_t aty, vlog_node_t expr,
          error_at(vlog_loc(expr), "%s of an associative array with a "
                   "structure index must have the same structure type", what);
    }
+   else if (key != NULL && vlog_kind(key) == V_DATA_TYPE
+            && (vlog_subkind(key) == DT_DYNARRAY
+                || vlog_subkind(key) == DT_QUEUE)) {
+      if (!(mask & (TM(DT_DYNARRAY) | TM(DT_QUEUE)))
+          && vlog_unpacked_dims(expr) == 0
+          && vlog_kind(expr) != V_PATTERN_EXPR)
+         error_at(vlog_loc(expr), "%s of an associative array with an array "
+                  "index must be an unpacked array", what);
+   }
    else if (!(mask & TM_INTEGRAL))
       error_at(vlog_loc(expr), "%s of an associative array with an integral "
                "index must have an integral type", what);

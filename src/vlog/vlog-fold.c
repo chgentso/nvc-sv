@@ -1930,16 +1930,30 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_const_value(v, context);
    case V_ENUM_NAME:
       return fold_enum_name(v, context);
-   case V_PATTERN_ITEM:
-      if (vlog_has_left(v) && vlog_subkind(v) != 3) {
-         vlog_node_t key = vlog_left(v);
-         if (!(vlog_kind(key) == V_REF && vlog_has_ref(key)
-               && (vlog_kind(vlog_ref(key)) == V_VAR_DECL
-                   || is_data_type(vlog_ref(key))))
-             && get_fold_state(key, context) == FOLD_POSSIBLE) {
-            vlog_node_t folded = fold_const_expr(key, context);
-            if (folded != NULL)
-               vlog_set_left(v, folded);
+   case V_PATTERN_EXPR:
+      {
+         vlog_node_t bt = vlog_has_type(v)
+            ? vlog_get_type(vlog_type(v)) : NULL;
+         const bool is_assoc = bt != NULL && vlog_kind(bt) == V_DATA_TYPE
+            && vlog_subkind(bt) == DT_ASSOC;
+         if (!is_assoc) {
+            const int nparams = vlog_params(v);
+            for (int i = 0; i < nparams; i++) {
+               vlog_node_t item = vlog_param(v, i);
+               if (vlog_kind(item) != V_PATTERN_ITEM || !vlog_has_left(item)
+                   || vlog_subkind(item) == 3)
+                  continue;
+
+               vlog_node_t key = vlog_left(item);
+               if (!(vlog_kind(key) == V_REF && vlog_has_ref(key)
+                     && (vlog_kind(vlog_ref(key)) == V_VAR_DECL
+                         || is_data_type(vlog_ref(key))))
+                   && get_fold_state(key, context) == FOLD_POSSIBLE) {
+                  vlog_node_t folded = fold_const_expr(key, context);
+                  if (folded != NULL)
+                     vlog_set_left(item, folded);
+               }
+            }
          }
       }
       return v;
