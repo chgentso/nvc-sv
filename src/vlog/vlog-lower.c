@@ -2686,6 +2686,7 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
    case V_UNARY:
    case V_COND_EXPR:
    case V_PATTERN_EXPR:
+   case V_STREAM:
       {
          // Value with no storage: spill so it can be selected from
          mir_type_t t_offset = mir_offset_type(g->mu);
@@ -3103,7 +3104,7 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
          // though declared [size-1:0]
          const vlog_kind_t vkind = vlog_kind(value);
          const bool anonymous = vkind == V_BINARY || vkind == V_UNARY
-            || vkind == V_COND_EXPR;
+            || vkind == V_COND_EXPR || vkind == V_STREAM;
 
          vlog_node_t dim = NULL;
          mir_value_t base, index = MIR_NULL_VALUE;
@@ -63090,6 +63091,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                mir_put_object(mu, port, lvalue.obj);
                continue;
             }
+            else if (vlog_kind(root) != V_REF)
+               break;    // Part-select of an expression (e.g. streaming concat)
 
             vlog_select_t lvalue = vlog_lower_select(&g, vlog_value(v));
             if (!mir_is_signal(mu, lvalue.obj)

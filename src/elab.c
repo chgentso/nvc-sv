@@ -2329,7 +2329,6 @@ static bool elab_port_name_eq(ident_t a, ident_t b, bool nocase)
    return nocase ? ident_casecmp(a, b) : a == b;
 }
 
-static vlog_node_t elab_array_iface_value(vlog_node_t inst, vlog_node_t value);
 static vlog_node_t elab_iface_element(vlog_node_t value, int pos, int count);
 static int elab_instance_array_count(vlog_node_t inst);
 static int elab_array_indices(vlog_node_t decl, int pos, int count,
@@ -2388,13 +2387,19 @@ static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t body,
       return;
    }
 
-   vlog_node_t value = conn != NULL
-      ? elab_array_iface_value(inst, vlog_value(conn)) : NULL;
+   vlog_node_t value = conn != NULL ? vlog_value(conn) : NULL;
+
+   const int inst_count = vlog_ival(inst) != 0
+      ? (int)(vlog_ival(inst) >> 32) : 1;
+   const int inst_pos = vlog_ival(inst) != 0
+      ? (int)(vlog_ival(inst) & 0xffffffff) : 0;
 
    const int count = vlog_ranges(port) > 0
       ? elab_instance_array_count(port) : 0;
+   const int eff_count = MAX(count, 1);
+   const int total_count = inst_count * eff_count;
 
-   for (int i = 0; i < MAX(count, 1); i++) {
+   for (int i = 0; i < eff_count; i++) {
       ident_t id = name;
       vlog_node_t elem = value;
       if (count > 0) {
@@ -2406,13 +2411,15 @@ static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t body,
          for (int d = 0; d < ndims; d++)
             tb_printf(tb, "[%"PRIi64"]", index[d]);
          id = ident_new(tb_get(tb));
-         if (value != NULL) {
-            elem = elab_iface_element(value, i, count);
-            if (elem == value) {
-               error_at(vlog_loc(value), "interface port array %pQ must be "
-                        "connected to an array of interfaces", name);
-               return;
-            }
+      }
+
+      if (value != NULL && (vlog_ival(inst) != 0 || count > 0)) {
+         const int flat_pos = inst_pos * eff_count + i;
+         elem = elab_iface_element(value, flat_pos, total_count);
+         if (count > 0 && elem == value) {
+            error_at(vlog_loc(value), "interface port array %pQ must be "
+                     "connected to an array of interfaces", name);
+            return;
          }
       }
 
@@ -2622,23 +2629,23 @@ static vlog_node_t elab_bit_slice(vlog_node_t value, unsigned from,
    return ps;
 }
 
-static vlog_node_t elab_unpacked_element(vlog_node_t value, int pos,
-                                         int count)
+static vlog_node_t elab_unpacked_element(vlog_node_t port, vlog_node_t value,
+                                         int pos, int count)
 {
-   // An unpacked array with one element for each instance is connected
-   // element by element from the left (IEEE 1800-2017 23.3.3.5) or null if
-   // the connection is not such an array
+   // An unpacked array whose outermost unpacked dimensions match the
+   // instance array is connected element by element from the left
+   // (IEEE 1800-2017 23.3.3.5), or null if the connection is not sliced.
 
    vlog_node_t ref = value;
-   int64_t left, right;
+   int64_t sleft = 0, sright = 0;
    bool selected = false;
 
    if (vlog_kind(value) == V_PART_SELECT
        && vlog_subkind(value) == V_RANGE_CONST
        && vlog_kind(vlog_value(value)) == V_REF) {
       ref = vlog_value(value);
-      if (!vlog_get_const(vlog_left(value), &left)
-          || !vlog_get_const(vlog_right(value), &right))
+      if (!vlog_get_const(vlog_left(value), &sleft)
+          || !vlog_get_const(vlog_right(value), &sright))
          return NULL;
       selected = true;
    }
@@ -2656,25 +2663,90 @@ static vlog_node_t elab_unpacked_element(vlog_node_t value, int pos,
       return NULL;
    }
 
-   if (vlog_ranges(decl) != 1)
+   vlog_node_t pdecl = vlog_kind(port) == V_PORT_DECL && vlog_has_ref(port)
+      ? vlog_ref(port) : port;
+   int port_udims = 0;
+   const int pranges = vlog_ranges(pdecl);
+   for (int i = 0; i < pranges; i++) {
+      if (vlog_subkind(vlog_range(pdecl, i)) == V_DIM_UNPACKED)
+         port_udims++;
+   }
+   for (vlog_node_t t = vlog_get_type(pdecl);
+        t != NULL && vlog_kind(t) == V_DATA_TYPE
+           && vlog_subkind(t) == DT_DYNARRAY && vlog_ranges(t) == 1
+           && vlog_subkind(vlog_range(t, 0)) == V_DIM_UNPACKED;
+        t = vlog_get_type(vlog_type(t)))
+      port_udims++;
+
+   int64_t lefts[MAX_INST_DIMS], rights[MAX_INST_DIMS];
+   int decl_udims = 0;
+   const int dranges = vlog_ranges(decl);
+   for (int i = 0; i < dranges; i++) {
+      vlog_node_t dim = vlog_range(decl, i);
+      if (vlog_subkind(dim) != V_DIM_UNPACKED)
+         continue;
+      if (decl_udims >= MAX_INST_DIMS || !vlog_has_left(dim))
+         return NULL;
+      if (!vlog_get_const(vlog_left(dim), &lefts[decl_udims])
+          || !vlog_get_const(vlog_right(dim), &rights[decl_udims]))
+         return NULL;
+      decl_udims++;
+   }
+   for (vlog_node_t t = vlog_get_type(decl);
+        t != NULL && vlog_kind(t) == V_DATA_TYPE
+           && vlog_subkind(t) == DT_DYNARRAY && vlog_ranges(t) == 1
+           && vlog_subkind(vlog_range(t, 0)) == V_DIM_UNPACKED;
+        t = vlog_get_type(vlog_type(t))) {
+      vlog_node_t dim = vlog_range(t, 0);
+      if (decl_udims >= MAX_INST_DIMS || !vlog_has_left(dim))
+         return NULL;
+      if (!vlog_get_const(vlog_left(dim), &lefts[decl_udims])
+          || !vlog_get_const(vlog_right(dim), &rights[decl_udims]))
+         return NULL;
+      decl_udims++;
+   }
+
+   const int nslice = decl_udims - port_udims;
+   if (nslice <= 0)
       return NULL;
 
-   vlog_node_t dim = vlog_range(decl, 0);
-   if (vlog_subkind(dim) != V_DIM_UNPACKED || !vlog_has_left(dim))
-      return NULL;
+   if (selected) {
+      if (nslice != 1 || llabs(sleft - sright) + 1 != count)
+         return NULL;
 
-   if (!selected && (!vlog_get_const(vlog_left(dim), &left)
-                     || !vlog_get_const(vlog_right(dim), &right)))
-      return NULL;
+      vlog_node_t bs = vlog_new(V_BIT_SELECT);
+      vlog_set_loc(bs, vlog_loc(value));
+      vlog_set_value(bs, ref);
+      vlog_add_param(bs, elab_number(sleft >= sright ? sleft - pos : sleft + pos,
+                                     vlog_loc(value)));
+      return bs;
+   }
 
-   if (llabs(left - right) + 1 != count)
+   int64_t total = 1;
+   for (int d = 0; d < nslice; d++) {
+      const int64_t sz = llabs(lefts[d] - rights[d]) + 1;
+      if (sz <= 0 || total > INT32_MAX / sz)
+         return NULL;
+      total *= sz;
+   }
+
+   if (total != count)
       return NULL;
 
    vlog_node_t bs = vlog_new(V_BIT_SELECT);
    vlog_set_loc(bs, vlog_loc(value));
    vlog_set_value(bs, ref);
-   vlog_add_param(bs, elab_number(left >= right ? left - pos : left + pos,
-                                  vlog_loc(value)));
+
+   int rem = pos, rem_total = count;
+   for (int d = 0; d < nslice; d++) {
+      const int sz = (int)(llabs(lefts[d] - rights[d]) + 1);
+      rem_total /= sz;
+      const int j = rem / rem_total;
+      rem %= rem_total;
+      const int64_t idx = lefts[d] >= rights[d]
+         ? lefts[d] - j : lefts[d] + j;
+      vlog_add_param(bs, elab_number(idx, vlog_loc(value)));
+   }
    return bs;
 }
 
@@ -2689,8 +2761,8 @@ static vlog_node_t elab_array_port_value(vlog_node_t inst, vlog_node_t port,
    if (vlog_kind(value) == V_HIER_REF && !vlog_has_ref(value))
       return value;   // Bound later and takes the width of the port
 
-   if (count >= 2) {
-      vlog_node_t elem = elab_unpacked_element(value, pos, count);
+   if (count >= 1) {
+      vlog_node_t elem = elab_unpacked_element(port, value, pos, count);
       if (elem != NULL)
          return elem;
    }
@@ -2774,7 +2846,8 @@ static vlog_node_t elab_array_port_value(vlog_node_t inst, vlog_node_t port,
 static vlog_node_t elab_iface_element(vlog_node_t value, int pos, int count)
 {
    // Element of an array of interface instances or interface ports where
-   // the position is counted from the left
+   // the position is counted from the left.  Supports partial indexing
+   // (e.g. a row of a 2D array) and trailing constant slices (e.g. a[1][1:3]).
 
    if (vlog_kind(value) != V_HIER_REF)
       return value;
@@ -2783,31 +2856,56 @@ static vlog_node_t elab_iface_element(vlog_node_t value, int pos, int count)
    if (vlog_kind(mr) != V_MOD_REF || !vlog_has_ref(mr))
       return value;
 
-   // A slice of the array selects some of the elements
-   int64_t sleft = 0, sright = 0;
-   const bool slice = vlog_params(mr) == 1
-      && vlog_kind(vlog_param(mr, 0)) == V_DIMENSION;
-   if (vlog_params(mr) > 0 && !slice)
-      return value;
-
    vlog_node_t decl = vlog_ref(mr);
    if ((vlog_kind(decl) != V_MOD_INST && vlog_kind(decl) != V_IFACE_PORT)
        || vlog_ranges(decl) == 0)
       return value;
 
+   const int ndims = vlog_ranges(decl);
+   const int nparams = vlog_params(mr);
+   const bool slice = nparams > 0
+      && vlog_kind(vlog_param(mr, nparams - 1)) == V_DIMENSION;
+   const int nfixed = slice ? nparams - 1 : nparams;
+
+   for (int i = 0; i < nfixed; i++) {
+      if (vlog_kind(vlog_param(mr, i)) == V_DIMENSION) {
+         error_at(vlog_loc(value), "sorry, this slice of an array of "
+                  "interface instances is not supported");
+         return value;
+      }
+   }
+
+   if (!slice && nfixed >= ndims)
+      return value;
+
+   int64_t sleft = 0, sright = 0;
+   int64_t lefts[MAX_INST_DIMS], rights[MAX_INST_DIMS];
+   int total = 1;
+
    if (slice) {
-      vlog_node_t dim = vlog_param(mr, 0);
-      if (vlog_ranges(decl) != 1 || !vlog_get_const(vlog_left(dim), &sleft)
+      vlog_node_t dim = vlog_param(mr, nparams - 1);
+      if (nfixed + 1 != ndims || !vlog_get_const(vlog_left(dim), &sleft)
           || !vlog_get_const(vlog_right(dim), &sright)) {
          error_at(vlog_loc(value), "sorry, this slice of an array of "
                   "interface instances is not supported");
          return value;
       }
-
+      total = (int)(llabs(sleft - sright) + 1);
+   }
+   else {
+      const int rem_dims = ndims - nfixed;
+      if (rem_dims > MAX_INST_DIMS)
+         return value;
+      for (int d = 0; d < rem_dims; d++) {
+         if (!elab_instance_array_dim(decl, nfixed + d, &lefts[d], &rights[d]))
+            return value;
+         const int64_t sz = llabs(lefts[d] - rights[d]) + 1;
+         if (sz <= 0 || total > INT32_MAX / sz)
+            return value;
+         total *= (int)sz;
+      }
    }
 
-   const int total = slice ? (int)(llabs(sleft - sright) + 1)
-      : elab_instance_array_count(decl);
    if (total == 0)
       return value;
 
@@ -2818,23 +2916,32 @@ static vlog_node_t elab_iface_element(vlog_node_t value, int pos, int count)
       return value;
    }
 
-   int64_t index[MAX_INST_DIMS];
-   int ndims;
-   if (slice) {
-      index[0] = sleft >= sright ? sleft - pos : sleft + pos;
-      ndims = 1;
-   }
-   else
-      ndims = elab_array_indices(decl, pos, count, index);
-
    vlog_node_t emr = vlog_new(V_MOD_REF);
    vlog_set_ident(emr, vlog_ident(mr));
    vlog_set_ref(emr, decl);
    vlog_set_loc(emr, vlog_loc(mr));
    if (vlog_has_value(mr))
       vlog_set_value(emr, vlog_value(mr));
-   for (int i = 0; i < ndims; i++)
-      vlog_add_param(emr, elab_number(index[i], vlog_loc(mr)));
+   for (int i = 0; i < nfixed; i++)
+      vlog_add_param(emr, vlog_param(mr, i));
+
+   if (slice) {
+      const int64_t idx = sleft >= sright ? sleft - pos : sleft + pos;
+      vlog_add_param(emr, elab_number(idx, vlog_loc(mr)));
+   }
+   else {
+      const int rem_dims = ndims - nfixed;
+      int rem = pos, rem_total = count;
+      for (int d = 0; d < rem_dims; d++) {
+         const int sz = (int)(llabs(lefts[d] - rights[d]) + 1);
+         rem_total /= sz;
+         const int j = rem / rem_total;
+         rem %= rem_total;
+         const int64_t idx = lefts[d] >= rights[d]
+            ? lefts[d] - j : lefts[d] + j;
+         vlog_add_param(emr, elab_number(idx, vlog_loc(mr)));
+      }
+   }
 
    vlog_node_t href = vlog_new(V_HIER_REF);
    vlog_set_ident(href, vlog_ident(value));
@@ -2842,17 +2949,6 @@ static vlog_node_t elab_iface_element(vlog_node_t value, int pos, int count)
    vlog_set_loc(href, vlog_loc(value));
    vlog_set_global_flags(href, VLOG_GF_HIER_REF);
    return href;
-}
-
-static vlog_node_t elab_array_iface_value(vlog_node_t inst, vlog_node_t value)
-{
-   // An array of interface instances is connected one to one
-
-   if (vlog_ival(inst) == 0)
-      return value;
-
-   return elab_iface_element(value, vlog_ival(inst) & 0xffffffff,
-                             vlog_ival(inst) >> 32);
 }
 
 static hash_t *elab_ic_types = NULL;   // Interconnect to its port net type
@@ -5529,18 +5625,25 @@ static vlog_node_t elab_early_port_body(vlog_node_t port, void *arg)
    diag_consumer_t saved = diag_get_consumer(&saved_ctx);
    diag_set_consumer(elab_ignore_diag, NULL);
 
-   vlog_node_t value = conn != NULL
-      ? elab_array_iface_value(inst, vlog_value(conn)) : NULL;
+   vlog_node_t value = conn != NULL ? vlog_value(conn) : NULL;
 
-   if (vlog_ranges(port) > 0) {
+   const int inst_count = vlog_ival(inst) != 0
+      ? (int)(vlog_ival(inst) >> 32) : 1;
+   const int inst_pos = vlog_ival(inst) != 0
+      ? (int)(vlog_ival(inst) & 0xffffffff) : 0;
+
+   const int count = (vlog_ranges(port) > 0 && value != NULL)
+      ? elab_instance_array_count(port) : 0;
+   if (vlog_ranges(port) > 0 && count == 0) {
+      diag_set_consumer(saved, saved_ctx);
+      return NULL;
+   }
+
+   if (value != NULL && (vlog_ival(inst) != 0 || count > 0)) {
       // The elements of an array of ports all have the same layout
-      const int count = value != NULL ? elab_instance_array_count(port) : 0;
-      if (count == 0) {
-         diag_set_consumer(saved, saved_ctx);
-         return NULL;
-      }
-
-      value = elab_iface_element(value, 0, count);
+      const int eff_count = MAX(count, 1);
+      value = elab_iface_element(value, inst_pos * eff_count,
+                                 inst_count * eff_count);
    }
 
    elab_iface_conn_t c = {
@@ -15065,16 +15168,17 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 
    vlog_node_t prefix = vlog_value(v);
 
-   // The whole of an instance array is selected by the elements of the
-   // instance it is connected to
+   // An instance array or interface port array (whole, partially indexed, or
+   // sliced) is expanded into individual element connections by elaboration
    if (vlog_kind(prefix) == V_MOD_REF
-       && (vlog_params(prefix) == 0
-           || (vlog_params(prefix) == 1
-               && vlog_kind(vlog_param(prefix, 0)) == V_DIMENSION))
        && vlog_has_ref(prefix)
        && (vlog_kind(vlog_ref(prefix)) == V_MOD_INST
            || vlog_kind(vlog_ref(prefix)) == V_IFACE_PORT)
-       && vlog_ranges(vlog_ref(prefix)) > 0)
+       && vlog_ranges(vlog_ref(prefix)) > 0
+       && (vlog_params(prefix) < vlog_ranges(vlog_ref(prefix))
+           || (vlog_params(prefix) > 0
+               && vlog_kind(vlog_param(prefix, vlog_params(prefix) - 1))
+                  == V_DIMENSION)))
       return v;
 
    // A name before the member may be a structure variable or clocking block
