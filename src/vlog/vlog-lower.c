@@ -1621,6 +1621,36 @@ static mir_value_t vlog_lower_x(vlog_gen_t *g, mir_type_t type)
    }
 }
 
+static mir_value_t vlog_lower_z(vlog_gen_t *g, mir_type_t type)
+{
+   assert(mir_get_class(g->mu, type) == MIR_TYPE_VEC4);
+
+   const int width = mir_get_size(g->mu, type);
+   if (width <= 64) {
+      const uint64_t mask =
+         width < 64 ? (UINT64_C(1) << width) - 1 : ~UINT64_C(0);
+      return mir_const_vec(g->mu, type, 0, mask);
+   }
+   else {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_type_t t_word = mir_vec4_type(g->mu, 64, false);
+      mir_value_t full = mir_const_vec(g->mu, t_word, 0, ~UINT64_C(0));
+      full = mir_build_cast(g->mu, type, full);
+
+      for (int i = 64; i < width; i += 64) {
+         const int part_size = MIN(width - i, 64);
+         const uint64_t mask =
+            part_size < 64 ? (UINT64_C(1) << part_size) - 1 : ~UINT64_C(0);
+         mir_type_t t_part = mir_vec4_type(g->mu, part_size, false);
+         mir_value_t part = mir_const_vec(g->mu, t_part, 0, mask);
+         mir_value_t pos = mir_const(g->mu, t_offset, width - i - part_size);
+         full = mir_build_insert(g->mu, part, full, pos);
+      }
+
+      return full;
+   }
+}
+
 static mir_value_t vlog_lower_zero(vlog_gen_t *g, mir_type_t type)
 {
    if (mir_get_class(g->mu, type) == MIR_TYPE_REAL)
@@ -46802,11 +46832,41 @@ static mir_value_t vlog_lower_net_delay(vlog_gen_t *g, vlog_node_t ctrl,
 {
    if (vlog_params(ctrl) == 0)
       return vlog_lower_delay(g, ctrl);
-   else if (size != 1)
-      fatal_at(vlog_loc(ctrl), "sorry, separate rise, fall, and turn-off "
-               "delays are only supported for a single bit");
+   else if (size == 1)
+      return vlog_lower_gate_delay(g, ctrl, value);
 
-   return vlog_lower_gate_delay(g, ctrl, value);
+   // IEEE 1800-2017 10.3.3: for vector continuous assignments/nets,
+   // transition to zero uses fall delay, transition to z uses turn-off
+   // delay (or min(rise, fall) with 2 delays), and all other transitions
+   // use rise delay.
+   const int64_t ival = vlog_ival(ctrl);
+   mir_type_t t_time = mir_time_type(g->mu);
+   mir_value_t rise = vlog_lower_scaled_time(g, vlog_value(ctrl), ival);
+   mir_value_t fall = vlog_lower_scaled_time(g, vlog_param(ctrl, 0), ival);
+
+   mir_value_t toff;
+   if (vlog_params(ctrl) > 1)
+      toff = vlog_lower_scaled_time(g, vlog_param(ctrl, 1), ival);
+   else
+      toff = mir_build_select(
+         g->mu, t_time, mir_build_cmp(g->mu, MIR_CMP_LT, fall, rise),
+         fall, rise);
+
+   mir_type_t vtype = mir_get_type(g->mu, value);
+   mir_value_t is0 = vlog_lower_test(
+      g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, vtype, value,
+                          vlog_lower_zero(g, vtype)));
+
+   mir_value_t result = mir_build_select(g->mu, t_time, is0, fall, rise);
+
+   if (mir_get_class(g->mu, vtype) == MIR_TYPE_VEC4) {
+      mir_value_t isz = vlog_lower_test(
+         g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, vtype, value,
+                             vlog_lower_z(g, vtype)));
+      result = mir_build_select(g->mu, t_time, isz, toff, result);
+   }
+
+   return result;
 }
 
 static vlog_node_t vlog_decl_delay(vlog_node_t v)
