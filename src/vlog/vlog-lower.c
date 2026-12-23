@@ -2296,6 +2296,9 @@ static int vlog_dyn_depth(vlog_node_t value, vlog_node_t *elem)
       switch (vlog_kind(decl)) {
       case V_VAR_DECL:
       case V_LOCAL_DECL:
+      case V_TF_PORT_DECL:
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
          depth = vlog_ranges(decl);
          break;
       default:
@@ -13645,14 +13648,14 @@ static bool vlog_is_fill_literal(vlog_node_t v)
    return vlog_kind(v) == V_NUMBER && (vlog_flags(v) & VLOG_F_FILL);
 }
 
+static mir_value_t vlog_lower_pattern_elem(vlog_gen_t *g, vlog_node_t expr,
+                                           vlog_node_t etype,
+                                           const type_info_t *eti);
+
 static void vlog_store_array_member(vlog_gen_t *g, mir_value_t rec,
                                     int field, vlog_node_t fd,
                                     vlog_node_t value)
 {
-   if (vlog_kind(value) != V_PATTERN_EXPR)
-      fatal_at(vlog_loc(value), "sorry, only an assignment pattern "
-               "can initialise an array in a structure");
-
    const type_info_t *fti = vlog_type_info(g, vlog_type(fd));
 
    vlog_node_t dims[MAX_UNPACKED_DIMS];
@@ -13661,13 +13664,60 @@ static void vlog_store_array_member(vlog_gen_t *g, mir_value_t rec,
       dims[j] = vlog_range(fd, j);
 
    mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_value_t flat = vlog_lower_array_pattern(g, value, dims, ndims, fti);
    mir_value_t ptr = mir_build_array_ref(
       g->mu, mir_build_record_ref(g->mu, rec, field),
       mir_const(g->mu, t_offset, 0));
-   mir_type_t t_flat = mir_vec4_type(g->mu, vlog_size(fd) * fti->size, false);
-   vlog_store_flat_array(g, ptr, vlog_size(fd), fti,
-                         vlog_lower_cast(g, t_flat, flat));
+   const unsigned nelems = vlog_size(fd);
+
+   if (mir_is_vector_type(g->mu, fti->type)) {
+      mir_type_t t_flat = mir_vec4_type(g->mu, nelems * fti->size, false);
+      mir_value_t flat;
+      if (vlog_kind(value) == V_STRING && ndims == 1 && fti->size == 8)
+         flat = vlog_lower_string_bytes(g, value, nelems);
+      else
+         flat = vlog_lower_array_arm(g, value, dims, ndims, fti, t_flat);
+      vlog_store_flat_array(g, ptr, nelems, fti,
+                            vlog_lower_cast(g, t_flat, flat));
+      return;
+   }
+
+   if (vlog_kind(value) == V_PATTERN_EXPR && ndims == 1) {
+      vlog_node_t *which LOCAL = xmalloc_array(nelems, sizeof(vlog_node_t));
+      vlog_node_t def;
+      vlog_array_pattern_slots(value, dims[0], which, &def);
+      vlog_init_elements(g, ptr, mir_const(g->mu, t_offset, 0),
+                         mir_const(g->mu, t_offset, nelems), fti);
+      for (unsigned i = 0; i < nelems; i++) {
+         vlog_node_t expr = which[i] != NULL ? which[i] : def;
+         if (expr == NULL)
+            continue;
+         mir_value_t elem = vlog_lower_pattern_elem(g, expr, vlog_type(fd), fti);
+         mir_build_store(g->mu,
+                         mir_build_array_ref(g->mu, ptr,
+                                             mir_const(g->mu, t_offset, i)),
+                         elem);
+      }
+      return;
+   }
+
+   mir_value_t src = vlog_is_real_unpacked(g, value)
+      ? vlog_real_unpacked_to_dynamic(g, value)
+      : vlog_lower_rvalue(g, value);
+   if (mir_get_class(g->mu, mir_get_type(g->mu, src)) == MIR_TYPE_UARRAY) {
+      mir_value_t sdata = mir_build_unwrap(g->mu, src);
+      for (unsigned i = 0; i < nelems; i++) {
+         mir_value_t idx = mir_const(g->mu, t_offset, i);
+         mir_value_t ev = mir_build_load(g->mu,
+                                         mir_build_array_ref(g->mu, sdata, idx));
+         ev = vlog_copy_value(g, vlog_lower_cast(g, fti->type, ev),
+                              vlog_type(fd));
+         mir_build_store(g->mu, mir_build_array_ref(g->mu, ptr, idx), ev);
+      }
+      return;
+   }
+
+   fatal_at(vlog_loc(value), "sorry, cannot initialise array member in a "
+            "structure from this expression");
 }
 
 static mir_value_t vlog_lower_tagged_expr(vlog_gen_t *g, vlog_node_t v,
@@ -13888,9 +13938,17 @@ static mir_value_t vlog_lower_pattern_elem(vlog_gen_t *g, vlog_node_t expr,
       return acc;
    }
 
+   vlog_node_t expr_t = vlog_get_type(expr);
+   const bool expr_is_dyn = expr_t != NULL && vlog_kind(expr_t) == V_DATA_TYPE
+      && (vlog_subkind(expr_t) == DT_DYNARRAY
+          || vlog_subkind(expr_t) == DT_QUEUE);
+   vlog_node_t edims[MAX_UNPACKED_DIMS];
+   const bool expr_is_fixed = !expr_is_dyn && vlog_kind(expr) != V_PATTERN_EXPR
+      && vlog_unpacked_dims(expr, edims) > 0;
+
    if (et != NULL && vlog_kind(et) == V_DATA_TYPE
        && vlog_subkind(et) == DT_DYNARRAY && vlog_ranges(et) == 1
-       && vlog_kind(expr) != V_PATTERN_EXPR && vlog_get_type(expr) != et) {
+       && vlog_kind(expr) != V_PATTERN_EXPR && !expr_is_dyn && !expr_is_fixed) {
       const type_info_t *inner_eti = vlog_type_info(g, vlog_type(et));
       mir_type_t t_offset = mir_offset_type(g->mu);
       const unsigned nelems = vlog_size(vlog_range(et, 0));
@@ -13903,6 +13961,16 @@ static mir_value_t vlog_lower_pattern_elem(vlog_gen_t *g, vlog_node_t expr,
                             g->mu, data, mir_const(g->mu, t_offset, j)), elem);
       }
       return vlog_wrap_array(g, data, count);
+   }
+
+   if (et != NULL && vlog_kind(et) == V_DATA_TYPE
+       && vlog_subkind(et) == DT_DYNARRAY && expr_is_fixed) {
+      if (vlog_is_real_unpacked(g, expr))
+         return vlog_real_unpacked_to_dynamic(g, expr);
+      mir_value_t val = vlog_lower_rvalue(g, expr);
+      if (mir_is_vector(g->mu, val))
+         return vlog_fixed_to_dynamic(g, et, expr, val);
+      return vlog_copy_value(g, vlog_lower_cast(g, eti->type, val), etype);
    }
 
    mir_value_t elem = vlog_lower_with_context(
@@ -24313,6 +24381,9 @@ static mir_value_t vlog_lower_dyn_element(vlog_gen_t *g, vlog_node_t v,
       switch (vlog_kind(decl)) {
       case V_VAR_DECL:
       case V_LOCAL_DECL:
+      case V_TF_PORT_DECL:
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
          nfixed = MIN(vlog_ranges(decl), nparams);
          break;
       default:
@@ -52772,6 +52843,10 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
          break;
       case V_PARAM_DECL:
       case V_LOCALPARAM:
+         if (vlog_ranges(d) > 0) {
+            vlog_lower_one_local(g, d, vlog_ident(d));
+            break;
+         }
          {
             const type_info_t *ti = vlog_type_info(g, vlog_type(d));
 
