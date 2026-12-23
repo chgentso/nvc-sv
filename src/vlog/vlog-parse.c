@@ -3329,9 +3329,9 @@ static vlog_node_t p_data_type(void)
          else if (d != NULL && vlog_kind(d) == V_CLASS_DECL
              && (vlog_flags(d) & VLOG_F_GENERIC))
             return specialise_scoped(d, false);
-         else if (d != NULL && peek() == tHASH && vlog_kind(d) == V_TYPE_DECL
+         else if (d != NULL && vlog_kind(d) == V_TYPE_DECL
                   && generic_classes != NULL && hash_get(generic_classes, d))
-            return specialise_scoped(d, false);   // Own name
+            return specialise_scoped(d, false);   // Own name (Foo or Foo#(...))
          else if (d != NULL && peek() == tHASH && vlog_kind(d) == V_CLASS_DECL
                   && (vlog_flags(d) & VLOG_F_FORWARD))
             return specialise_scoped(d, true);
