@@ -14516,7 +14516,12 @@ static vlog_node_t elab_hier_ref_variable(vlog_node_t v,
          return v;
 
       ident_t id = vlog_ident(mods[i]);
-      ident_t mname = vlog_mod_ref_name(mods[i]);
+      bool const_idx = true;
+      for (int p = 0; p < vlog_params(mods[i]) && const_idx; p++) {
+         int64_t val;
+         const_idx = vlog_get_const(vlog_param(mods[i], p), &val);
+      }
+      ident_t mname = const_idx ? vlog_mod_ref_name(mods[i]) : id;
       if (elab_has_child_block(pb, mname)
           || vlog_iface_port_target(pb, NULL, mname) != NULL
           || elab_hier_ref_modport(pb, mname) != NULL)
