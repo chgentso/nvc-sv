@@ -807,6 +807,27 @@ static void skip_formal_space(void)
    }
 }
 
+static void trim_macro_arg(text_buf_t *tb)
+{
+   // IEEE 1800-2017 22.5.1: leading and trailing white space around an
+   // actual argument or default text is stripped before substitution.
+   // Preserve one trailing space if it terminates an escaped identifier.
+   const char *s = tb_get(tb);
+   size_t len = tb_len(tb);
+   while (len > 0 && isspace_iso88591(s[len - 1]))
+      len--;
+
+   if (len > 0 && len < tb_len(tb)) {
+      size_t start = len;
+      while (start > 0 && !isspace_iso88591(s[start - 1]))
+         start--;
+      if (s[start] == '\\')
+         len++;   // Keep single space terminating escaped identifier
+   }
+
+   tb_trim(tb, len);
+}
+
 static macro_arg_t p_formal_argument(void)
 {
    // simple_identifier [ = default_text ]
@@ -828,6 +849,7 @@ static macro_arg_t p_formal_argument(void)
       while (not_at_token(tCOMMA, tRPAREN))
          p_expression(tb);
 
+      trim_macro_arg(tb);
       arg.def = tb_claim(tb);
    }
 
@@ -1124,6 +1146,8 @@ static void p_actual_argument(macro_t *m, int pos)
    while (not_at_token(tCOMMA, tRPAREN))
       p_expression(tb);
 
+   trim_macro_arg(tb);
+
    if (pos >= m->args.count)
       return;
 
@@ -1317,20 +1341,26 @@ static void p_text_macro_usage(void)
       }
    }
 
-   // Only emit location tracking when the macro starts at a token
-   // boundary.  If the last character output was not whitespace or a
-   // newline, the macro is expanding in the middle of a token (e.g.
-   // 32'd`MACRO) and inserting directives would break the token.
+   // Only emit location tracking when the macro starts and ends at token
+   // boundaries.  If the last character output was not whitespace or a
+   // newline, or if the macro is immediately followed by token pasting
+   // (``) or an identifier character, inserting directives would split
+   // the token (e.g. 32'd`MACRO or `PREFIX``_``NAME).
    const size_t outlen = tb_len(output);
    const char last = outlen > 0 ? tb_get(output)[outlen - 1] : '\0';
-   const bool at_boundary = last == '\0' || last == ' '
+   const bool at_start_boundary = last == '\0' || last == ' '
       || last == '\t' || last == '\n';
+   scan_buf_t after = get_input_buffer();
+   char nextch = '\0';
+   const bool at_end_join = scan_peek(after, &nextch)
+      && (isalnum_iso88591(nextch) || nextch == '_' || nextch == '$'
+          || (nextch == '`' && after.cap >= 2 && after.ptr[1] == '`'));
    loc_t loc = state.last_loc;
    if (loc_invalid_p(&loc) && macro_locs.count > 0)
       loc = ATOP(macro_locs);
 
-   const bool emit_loc = emit_locs && at_boundary && !in_macro_quote
-      && !loc_invalid_p(&loc);
+   const bool emit_loc = emit_locs && at_start_boundary && !at_end_join
+      && !in_macro_quote && !loc_invalid_p(&loc);
 
    if (emit_loc)
       tb_printf(output, "\n`__nvc_push \"`%pi\",%d:%d,%d\n", name,
@@ -1670,7 +1700,11 @@ static void p_block_of_text(void)
             // Macros in the argument expand here and any arguments of the
             // calling macro were already replaced
             hash_t *saved_args = macro_args;
+            const bool saved_emit = emit_locs;
             macro_args = NULL;
+            scan_buf_t look = get_input_buffer();
+            if (look.cap >= 2 && look.ptr[0] == '`' && look.ptr[1] == '`')
+               emit_locs = false;
 
             push_buffer(rep, strlen(rep), FILE_INVALID);
 
@@ -1680,6 +1714,7 @@ static void p_block_of_text(void)
             consume(tEOF);
             pop_buffer();
 
+            emit_locs = saved_emit;
             macro_args = saved_args;
          }
          else if (rep != NULL)

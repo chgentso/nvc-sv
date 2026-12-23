@@ -4433,3 +4433,4 @@ vlog_inst_array_port1 verilog
 vlog_ref_port1 verilog
 vlog_packed_struct_arr1 verilog
 vlog_part_select_param1 verilog
+vlog_pp_paste_ws1 verilog
