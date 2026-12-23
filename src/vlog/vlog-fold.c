@@ -1220,6 +1220,23 @@ static vlog_node_t fold_part_select(vlog_node_t v, fold_ctx_t *ctx)
          error_at(vlog_loc(v), "sorry, part-select [%"PRIi64":%"PRIi64"] has "
                   "more than the maximum supported %d bits", lval, rval,
                   INT32_MAX);
+      else if (vlog_kind(ctx->mod) == V_INST_BODY && lval != rval) {
+         vlog_node_t base = vlog_value(v);
+         while (vlog_kind(base) == V_BIT_SELECT)
+            base = vlog_value(base);
+         if ((vlog_kind(base) == V_REF || vlog_kind(base) == V_MEMBER_REF
+              || vlog_kind(base) == V_HIER_REF) && vlog_has_ref(base)) {
+            vlog_node_t dim = vlog_get_dim(vlog_value(v), 0);
+            int64_t dl, dr;
+            if (dim != NULL && vlog_subkind(dim) != V_DIM_UNSIZED
+                && vlog_subkind(dim) != V_DIM_ASSOC
+                && vlog_bounds(dim, &dl, &dr) && dl != dr
+                && (lval > rval) != (dl > dr))
+               error_at(vlog_loc(v), "part-select direction [%"PRIi64":%"PRIi64"] "
+                        "does not match declared range [%"PRIi64":%"PRIi64"]",
+                        lval, rval, dl, dr);
+         }
+      }
    }
 
    return v;

@@ -63,6 +63,7 @@ static type_mask_t vlog_check_expr(vlog_node_t v);
 static void vlog_check_ref_ports(vlog_node_t v);
 static type_mask_t vlog_check_cast_call(vlog_node_t v);
 static bool in_constructor = false;
+static unsigned in_generate = 0;
 static unsigned check_depth = 0;
 static A(vlog_node_t) const_funcs = AINIT;
 
@@ -4453,6 +4454,8 @@ static void vlog_check_if(vlog_node_t v)
 
 static void vlog_check_if_generate(vlog_node_t v)
 {
+   in_generate++;
+
    const int nconds = vlog_conds(v);
    for (int i = 0; i < nconds; i++) {
       vlog_node_t c = vlog_cond(v, i);
@@ -4465,6 +4468,8 @@ static void vlog_check_if_generate(vlog_node_t v)
 
       vlog_check_stmts(c);
    }
+
+   in_generate--;
 }
 
 static void vlog_check_cond(vlog_node_t v)
@@ -5297,6 +5302,71 @@ static vlog_node_t vlog_select_dim(vlog_node_t v, int skip)
    }
 }
 
+static bool vlog_expr_has_param(vlog_node_t v, int depth)
+{
+   if (v == NULL || depth > 32)
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_PARAM_DECL:
+   case V_GENVAR_DECL:
+      return true;
+   case V_LOCALPARAM:
+      return vlog_has_value(v) && vlog_expr_has_param(vlog_value(v), depth + 1);
+   case V_REF:
+   case V_HIER_REF:
+      return vlog_has_ref(v) && vlog_expr_has_param(vlog_ref(v), depth + 1);
+   case V_BINARY:
+      return vlog_expr_has_param(vlog_left(v), depth + 1)
+         || vlog_expr_has_param(vlog_right(v), depth + 1);
+   case V_UNARY:
+   case V_CAST:
+      return vlog_has_value(v) && vlog_expr_has_param(vlog_value(v), depth + 1);
+   case V_COND_EXPR:
+      return vlog_expr_has_param(vlog_value(v), depth + 1)
+         || vlog_expr_has_param(vlog_left(v), depth + 1)
+         || vlog_expr_has_param(vlog_right(v), depth + 1);
+   case V_MIN_TYP_MAX:
+      return vlog_expr_has_param(vlog_left(v), depth + 1)
+         || vlog_expr_has_param(vlog_value(v), depth + 1)
+         || vlog_expr_has_param(vlog_right(v), depth + 1);
+   case V_SYS_FCALL:
+   case V_USER_FCALL:
+   case V_CONCAT:
+      {
+         if (vlog_kind(v) == V_CONCAT && vlog_has_value(v)
+             && vlog_expr_has_param(vlog_value(v), depth + 1))
+            return true;
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (vlog_expr_has_param(vlog_param(v, i), depth + 1))
+               return true;
+         }
+         return false;
+      }
+   case V_BIT_SELECT:
+      {
+         if (vlog_expr_has_param(vlog_value(v), depth + 1))
+            return true;
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (vlog_expr_has_param(vlog_param(v, i), depth + 1))
+               return true;
+         }
+         return false;
+      }
+   case V_PART_SELECT:
+      return vlog_expr_has_param(vlog_value(v), depth + 1)
+         || vlog_expr_has_param(vlog_left(v), depth + 1)
+         || vlog_expr_has_param(vlog_right(v), depth + 1);
+   case V_MEMBER_REF:
+      return vlog_expr_has_param(vlog_value(v), depth + 1)
+         || (vlog_has_ref(v) && vlog_expr_has_param(vlog_ref(v), depth + 1));
+   default:
+      return false;
+   }
+}
+
 static type_mask_t vlog_check_part_select(vlog_node_t v)
 {
    if (vlog_subkind(v) == V_RANGE_CONST) {
@@ -5311,12 +5381,16 @@ static type_mask_t vlog_check_part_select(vlog_node_t v)
 
    const type_mask_t mask = vlog_check_index(v);
 
-   if (vlog_subkind(v) == V_RANGE_CONST) {
+   if (vlog_subkind(v) == V_RANGE_CONST && in_generate == 0) {
       int64_t sl, sr, dl, dr;
-      if (vlog_get_const(vlog_left(v), &sl)
+      if (!vlog_expr_has_param(vlog_left(v), 0)
+          && !vlog_expr_has_param(vlog_right(v), 0)
+          && vlog_get_const(vlog_left(v), &sl)
           && vlog_get_const(vlog_right(v), &sr) && sl != sr) {
          vlog_node_t dim = vlog_select_dim(vlog_value(v), 0);
-         if (dim != NULL && vlog_bounds(dim, &dl, &dr) && dl != dr
+         if (dim != NULL && !vlog_expr_has_param(vlog_left(dim), 0)
+             && !vlog_expr_has_param(vlog_right(dim), 0)
+             && vlog_bounds(dim, &dl, &dr) && dl != dr
              && (sl > sr) != (dl > dr))
             error_at(vlog_loc(v), "part-select direction [%"PRIi64":%"PRIi64"] "
                      "does not match declared range [%"PRIi64":%"PRIi64"]",
@@ -7531,10 +7605,15 @@ void vlog_check(vlog_node_t v)
       }
       break;
    case V_SEQ_BLOCK:
-   case V_GEN_BLOCK:
    case V_PROGRAM:
       vlog_check_decls(v);
       vlog_check_stmts(v);
+      break;
+   case V_GEN_BLOCK:
+      in_generate++;
+      vlog_check_decls(v);
+      vlog_check_stmts(v);
+      in_generate--;
       break;
    case V_CONSTRUCTOR:
       {
@@ -7592,8 +7671,12 @@ void vlog_check(vlog_node_t v)
       vlog_check_case(v);
       break;
    case V_FOR_LOOP:
-   case V_FOR_GENERATE:
       vlog_check_for_loop(v);
+      break;
+   case V_FOR_GENERATE:
+      in_generate++;
+      vlog_check_for_loop(v);
+      in_generate--;
       break;
    case V_FOREACH:
       vlog_check_expr(vlog_value(v));
