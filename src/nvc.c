@@ -21,6 +21,7 @@
 #include "common.h"
 #include "cov/cov-api.h"
 #include "diag.h"
+#include "formal/formal-emit.h"
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit-cache.h"
@@ -209,6 +210,13 @@ static int scan_cmd(int start, int argc, char **argv)
    };
 
    for (int i = start; i < argc; i++) {
+      if (strncmp(argv[i], "--emit-formal-rtlil", 19) == 0
+          && (argv[i][19] == '\0' || argv[i][19] == '='))
+         return i;
+      if (strncmp(argv[i], "--emit-formal-sv", 16) == 0
+          && (argv[i][16] == '\0' || argv[i][16] == '='))
+         return i;
+
       for (size_t j = 0; j < ARRAY_LEN(commands); j++) {
          if (commands[j][1] == '-') {
             if (strcmp(argv[i], commands[j]) == 0)
@@ -4729,6 +4737,8 @@ static int process_command(int argc, char **argv, cmd_state_t *state)
       { "cover-report", no_argument, 0, 'p' },
       { "preprocess",   no_argument, 0, 'R' },
       { "scan",         no_argument, 0, 'Z' },
+      { "emit-formal-rtlil", required_argument, 0, 'F' },
+      { "emit-formal-sv", required_argument, 0, 'S' },
       { 0, 0, 0, 0 }
    };
 
@@ -4736,8 +4746,22 @@ static int process_command(int argc, char **argv, cmd_state_t *state)
    optind = 1;
 
    int index = 0;
-   const char *spec = "aerci";
+   const char *spec = "aerciF:S:";
    switch (getopt_long(MIN(argc, 2), argv, spec, long_options, &index)) {
+   case 'F':
+      {
+         const char *top = optind < argc ? argv[optind]
+            : (state->top_level != NULL ? istr(state->top_level) : NULL);
+         return formal_emit_rtlil(optarg, top) == 0
+            ? EXIT_SUCCESS : EXIT_FAILURE;
+      }
+   case 'S':
+      {
+         const char *top = optind < argc ? argv[optind]
+            : (state->top_level != NULL ? istr(state->top_level) : NULL);
+         return formal_emit_sv(optarg, top) == 0
+            ? EXIT_SUCCESS : EXIT_FAILURE;
+      }
    case 'a':
       return analyse(argc, argv, state);
    case 'e':

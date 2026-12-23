@@ -134,6 +134,7 @@ int main(int argc, char **argv)
    nfail += RUN_TESTS(blast);
    nfail += RUN_TESTS(sparse);
    nfail += RUN_TESTS(protect);
+   nfail += RUN_TESTS(formal_synth);
 
    return nfail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
