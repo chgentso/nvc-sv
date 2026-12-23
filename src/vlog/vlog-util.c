@@ -2598,25 +2598,38 @@ vlog_node_t vlog_get_type(vlog_node_t v)
          if (decl == NULL)
             return NULL;
 
-         if (vlog_has_type(decl)) {
-            vlog_node_t dt = vlog_type(decl);
-            while (vlog_kind(dt) == V_TYPE_DECL
-                   && !(vlog_flags(dt) & VLOG_F_TYPEPARAM)
-                   && vlog_has_type(dt))
-               dt = vlog_type(dt);
+         switch (vlog_kind(decl)) {
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_PORT_DECL:
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+         case V_TF_PORT_DECL:
+         case V_FUNC_DECL:
+         case V_TYPE_DECL:
+            if (vlog_has_type(decl)) {
+               vlog_node_t dt = vlog_type(decl);
+               while (vlog_kind(dt) == V_TYPE_DECL
+                      && !(vlog_flags(dt) & VLOG_F_TYPEPARAM)
+                      && vlog_has_type(dt))
+                  dt = vlog_type(dt);
 
-            if (vlog_kind(dt) == V_TYPE_DECL
-                && (vlog_flags(dt) & VLOG_F_TYPEPARAM)) {
-               vlog_node_t base_t = vlog_get_type(vlog_value(v));
-               if (base_t != NULL && vlog_kind(base_t) == V_DATA_TYPE
-                   && vlog_subkind(base_t) == DT_VIRTUAL
-                   && vlog_params(base_t) > 0) {
-                  vlog_node_t iface = vlog_virtual_iface(base_t);
-                  vlog_node_t ovr = resolve_virtual_typeparam(base_t, iface, dt);
-                  if (ovr != NULL)
-                     return vlog_get_type(ovr);
+               if (vlog_kind(dt) == V_TYPE_DECL
+                   && (vlog_flags(dt) & VLOG_F_TYPEPARAM)) {
+                  vlog_node_t base_t = vlog_get_type(vlog_value(v));
+                  if (base_t != NULL && vlog_kind(base_t) == V_DATA_TYPE
+                      && vlog_subkind(base_t) == DT_VIRTUAL
+                      && vlog_params(base_t) > 0) {
+                     vlog_node_t iface = vlog_virtual_iface(base_t);
+                     vlog_node_t ovr = resolve_virtual_typeparam(base_t, iface, dt);
+                     if (ovr != NULL)
+                        return vlog_get_type(ovr);
+                  }
                }
             }
+            break;
+         default:
+            break;
          }
          return vlog_get_type(decl);
       }

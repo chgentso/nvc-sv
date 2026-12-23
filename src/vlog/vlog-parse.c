@@ -21871,7 +21871,7 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
          if (mk != V_FUNC_DECL && mk != V_TASK_DECL && mk != V_CONSTRUCTOR)
             continue;
 
-         if (vlog_has_type(m)) {
+         if (mk == V_FUNC_DECL && vlog_has_type(m)) {
             vlog_node_t mt = vlog_type(m);
             if (vlog_kind(mt) == V_TYPE_DECL && mt != td
                 && vlog_ident(mt) == tid)
