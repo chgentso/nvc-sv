@@ -757,9 +757,33 @@ static bool is_unpacked_array_expr(vlog_node_t v)
             && vlog_subkind(vlog_range(rt, 0)) != V_DIM_UNSIZED;
       }
       return false;
+   case V_PATTERN_EXPR:
+      if (vlog_has_type(v)) {
+         vlog_node_t rt = vlog_get_type(vlog_type(v));
+         return rt != NULL && vlog_kind(rt) == V_DATA_TYPE
+            && vlog_subkind(rt) == DT_DYNARRAY && vlog_ranges(rt) == 1
+            && vlog_subkind(vlog_range(rt, 0)) != V_DIM_UNSIZED;
+      }
+      return false;
    default:
       return false;
    }
+}
+
+static bool pattern_has_spliced_item(vlog_node_t v)
+{
+   if (vlog_kind(v) != V_PATTERN_EXPR)
+      return false;
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i);
+      if (vlog_has_left(item) || vlog_subkind(item) != 0)
+         return false;
+      if (is_unpacked_array_expr(vlog_right(item)))
+         return true;
+   }
+   return false;
 }
 
 static vlog_node_t fold_unpack_array_pattern(number_t flat, vlog_node_t v,
@@ -805,15 +829,15 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
    case FOLD_CONST:
       break;
    case FOLD_POSSIBLE:
-      if (vlog_kind(value) == V_PATTERN_EXPR && vlog_ranges(v) > 0) {
+      if (vlog_kind(value) == V_PATTERN_EXPR && vlog_ranges(v) > 0
+          && !pattern_has_spliced_item(value)) {
          vlog_node_t result = fold_pattern_items(value, ctx);
-         if (result == NULL)
-            return v;
-
-         vlog_set_value(v, (value = result));
-         break;
+         if (result != NULL) {
+            vlog_set_value(v, (value = result));
+            break;
+         }
       }
-      else if (vlog_ranges(v) > 0) {
+      if (vlog_ranges(v) > 0) {
          if (!vlog_is_fixed_unpacked(v)
              || get_ranges_state(v, ctx) != FOLD_CONST
              || get_type_state(vlog_type(v), ctx) != FOLD_CONST)

@@ -1480,6 +1480,47 @@ static void vlog_check_param_pattern(vlog_node_t v)
       vlog_check_struct_pattern_keys(bt, value, false);
 }
 
+static int vlog_sem_sized_dims(vlog_node_t expr, vlog_node_t *outer)
+{
+   int ndims = 0;
+   *outer = NULL;
+   for (vlog_node_t t = vlog_get_type(expr);
+        t != NULL && vlog_kind(t) == V_DATA_TYPE
+           && vlog_subkind(t) == DT_DYNARRAY && vlog_ranges(t) == 1
+           && vlog_kind(vlog_range(t, 0)) == V_DIMENSION
+           && vlog_subkind(vlog_range(t, 0)) != V_DIM_UNSIZED;
+        t = vlog_get_type(vlog_type(t))) {
+      if (ndims == 0)
+         *outer = vlog_range(t, 0);
+      ndims++;
+      vlog_node_t et = vlog_get_type(vlog_type(t));
+      if (et == NULL || vlog_kind(et) != V_DATA_TYPE
+          || vlog_subkind(et) != DT_DYNARRAY)
+         return ndims;
+   }
+   return 0;
+}
+
+static int vlog_target_ndims(vlog_node_t target)
+{
+   switch (vlog_kind(target)) {
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_TF_PORT_DECL:
+      if (vlog_ranges(target) > 0)
+         return vlog_ranges(target);
+      if (vlog_has_type(target)) {
+         vlog_node_t outer;
+         return vlog_sem_sized_dims(vlog_type(target), &outer);
+      }
+      return 0;
+   default:
+      return vlog_unpacked_dims(target);
+   }
+}
+
 static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
 {
    if (vlog_kind(pat) != V_PATTERN_EXPR)
@@ -1533,6 +1574,7 @@ static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
       const int64_t size = hi - lo + 1;
 
       if (seen_pos) {
+         const int tndims = vlog_target_ndims(target);
          int64_t total = 0;
          bool known = true;
          for (int i = 0; i < nparams && known; i++) {
@@ -1548,6 +1590,25 @@ static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
                   else
                      total += rep * inner;
                }
+            }
+            else if (tndims > 0 && vlog_has_right(item)) {
+               vlog_node_t expr = vlog_right(item);
+               vlog_node_t edim = NULL;
+               int endims = vlog_unpacked_dims(expr);
+               if (endims > 0)
+                  edim = vlog_select_dim(expr, 0);
+               else
+                  endims = vlog_sem_sized_dims(expr, &edim);
+
+               if (endims == tndims && edim != NULL) {
+                  int64_t el, er;
+                  if (!vlog_eval_bounds(edim, &el, &er))
+                     known = false;
+                  else
+                     total += (el <= er ? er - el : el - er) + 1;
+               }
+               else
+                  total++;
             }
             else
                total++;

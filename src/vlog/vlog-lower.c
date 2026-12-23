@@ -3669,9 +3669,39 @@ static void vlog_array_pattern_slots(vlog_node_t v, vlog_node_t dim,
 }
 
 static unsigned vlog_unpacked_count(vlog_node_t *dims, int ndims);
+static unsigned vlog_sized_count(vlog_node_t type);
+static int vlog_sized_dims(vlog_node_t type, vlog_node_t *dims);
+static vlog_node_t vlog_sized_elem_type(vlog_node_t type);
+static mir_value_t vlog_load_nested_array(vlog_gen_t *g, mir_value_t ua,
+                                          vlog_node_t type,
+                                          const type_info_t *eti);
 static mir_value_t vlog_load_array_of(vlog_gen_t *g, mir_value_t ua,
                                       vlog_node_t expr, unsigned count,
                                       const type_info_t *eti);
+
+static bool vlog_pattern_needs_splice(vlog_node_t v, int ndims)
+{
+   if (vlog_kind(v) != V_PATTERN_EXPR || ndims <= 0)
+      return false;
+
+   bool any = false;
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i);
+      if (vlog_has_left(item) || vlog_subkind(item) != 0)
+         return false;
+
+      vlog_node_t expr = vlog_right(item);
+      vlog_node_t edims[MAX_UNPACKED_DIMS];
+      int en = vlog_unpacked_dims(expr, edims);
+      if (en == 0)
+         en = vlog_sized_dims(expr, edims);
+      if (en == ndims)
+         any = true;
+   }
+
+   return any;
+}
 
 static mir_value_t vlog_lower_string_bytes(vlog_gen_t *g, vlog_node_t str,
                                            unsigned nelems)
@@ -4194,9 +4224,6 @@ static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_type_t t_total = mir_vec4_type(g->mu, total, false);
 
-   vlog_node_t *which LOCAL = xmalloc_array(nelems, sizeof(vlog_node_t)), def;
-   vlog_array_pattern_slots_nd(v, dims[0], ndims, which, &def);
-
    mir_value_t result;
    if (total <= 64)
       result = mir_const_vec(g->mu, t_total, 0, 0);
@@ -4207,6 +4234,106 @@ static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
    }
 
    mir_type_t t_vec4 = mir_vec4_type(g->mu, stride, false);
+
+   if (vlog_pattern_needs_splice(v, ndims)) {
+      unsigned next = 0;
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t item = vlog_param(v, i);
+         vlog_node_t expr = vlog_right(item);
+         vlog_node_t edims[MAX_UNPACKED_DIMS];
+         int en = vlog_unpacked_dims(expr, edims);
+         if (en == 0)
+            en = vlog_sized_dims(expr, edims);
+
+         if (en == ndims) {
+            const unsigned span = vlog_size(edims[0]);
+            if (next + span > nelems)
+               fatal_at(vlog_loc(item), "too many elements in assignment "
+                        "pattern");
+
+            const unsigned ecount = vlog_unpacked_count(edims, en);
+            mir_value_t elem = vlog_lower_rvalue(g, expr);
+            if (mir_get_class(g->mu, mir_get_type(g->mu, elem))
+                == MIR_TYPE_UARRAY)
+               elem = vlog_load_array_of(g, elem, expr, ecount, eti);
+
+            mir_type_t t_span = mir_vec4_type(g->mu, span * stride, false);
+            elem = vlog_lower_cast(g, t_span, elem);
+            mir_value_t pos = mir_const(g->mu, t_offset, next * stride);
+            result = mir_build_insert(g->mu, elem, result, pos);
+            next += span;
+            continue;
+         }
+
+         if (next >= nelems)
+            fatal_at(vlog_loc(item), "too many elements in assignment pattern");
+
+         mir_value_t elem;
+         if (ndims > 1 && vlog_kind(expr) == V_PATTERN_EXPR)
+            elem = vlog_lower_array_pattern(g, expr, dims + 1, ndims - 1, eti);
+         else if (ndims == 2 && vlog_kind(expr) == V_STRING && eti->size == 8
+                  && mir_is_vector_type(g->mu, eti->type))
+            elem = vlog_lower_string_bytes(g, expr, vlog_size(dims[1]));
+         else if (ndims > 1 && en > 0
+                  && (stride / eti->size) % vlog_unpacked_count(edims, en) == 0) {
+            const unsigned ecount = vlog_unpacked_count(edims, en);
+            const unsigned esize = ecount * eti->size;
+            elem = vlog_lower_rvalue(g, expr);
+            if (mir_get_class(g->mu, mir_get_type(g->mu, elem))
+                == MIR_TYPE_UARRAY)
+               elem = vlog_load_array_of(g, elem, expr, ecount, eti);
+            mir_type_t t_sub = mir_vec4_type(g->mu, esize, false);
+            elem = vlog_lower_cast(g, t_sub, elem);
+            if (esize < stride) {
+               mir_value_t rep = vlog_lower_cast(
+                  g, t_vec4, mir_const_vec(g->mu, t_sub, 0, 0));
+               for (unsigned j = 0; j < stride / esize; j++)
+                  rep = mir_build_insert(
+                     g->mu, elem, rep, mir_const(g->mu, t_offset, j * esize));
+               elem = rep;
+            }
+         }
+         else {
+            mir_value_t value = vlog_lower_with_context(
+               g, expr, vlog_assign_context(g, eti->type, expr));
+            elem = vlog_lower_cast(g, eti->type, value);
+
+            if (ndims > 1) {
+               mir_type_t t_single = mir_vec4_type(g->mu, eti->size, false);
+               if (mir_get_class(g->mu, mir_get_type(g->mu, elem))
+                   != MIR_TYPE_VEC4
+                   || mir_get_signed(g->mu, mir_get_type(g->mu, elem)))
+                  elem = mir_build_cast(g->mu, t_single, elem);
+
+               mir_value_t rep = vlog_lower_cast(
+                  g, t_vec4, mir_const_vec(g->mu, t_single, 0, 0));
+               for (unsigned j = 0; j < stride / eti->size; j++)
+                  rep = mir_build_insert(
+                     g->mu, elem, rep,
+                     mir_const(g->mu, t_offset, j * eti->size));
+               elem = rep;
+            }
+         }
+
+         if (mir_get_class(g->mu, mir_get_type(g->mu, elem)) != MIR_TYPE_VEC4
+             || mir_get_signed(g->mu, mir_get_type(g->mu, elem)))
+            elem = mir_build_cast(g->mu, t_vec4, elem);
+
+         mir_value_t pos = mir_const(g->mu, t_offset, next * stride);
+         result = mir_build_insert(g->mu, elem, result, pos);
+         next++;
+      }
+
+      if (next != nelems)
+         fatal_at(vlog_loc(v), "assignment pattern has %u elements but the "
+                  "array has %u", next, nelems);
+
+      return result;
+   }
+
+   vlog_node_t *which LOCAL = xmalloc_array(nelems, sizeof(vlog_node_t)), def;
+   vlog_array_pattern_slots_nd(v, dims[0], ndims, which, &def);
 
    for (int i = 0; i < nelems; i++) {
       vlog_node_t expr = which[i] != NULL ? which[i] : def;
@@ -4402,6 +4529,43 @@ static unsigned vlog_sized_count(vlog_node_t type)
    }
 
    return 0;
+}
+
+static int vlog_sized_dims(vlog_node_t type, vlog_node_t *dims)
+{
+   int ndims = 0;
+   for (vlog_node_t t = vlog_get_type(type);
+        t != NULL && vlog_kind(t) == V_DATA_TYPE
+           && vlog_subkind(t) == DT_DYNARRAY && vlog_ranges(t) == 1
+           && vlog_kind(vlog_range(t, 0)) == V_DIMENSION
+           && vlog_subkind(vlog_range(t, 0)) != V_DIM_UNSIZED
+           && ndims < MAX_UNPACKED_DIMS;
+        t = vlog_get_type(vlog_type(t))) {
+      dims[ndims++] = vlog_range(t, 0);
+      vlog_node_t et = vlog_get_type(vlog_type(t));
+      if (et == NULL || vlog_kind(et) != V_DATA_TYPE
+          || vlog_subkind(et) != DT_DYNARRAY)
+         return ndims;
+   }
+
+   return 0;
+}
+
+static vlog_node_t vlog_sized_elem_type(vlog_node_t type)
+{
+   for (vlog_node_t t = vlog_get_type(type);
+        t != NULL && vlog_kind(t) == V_DATA_TYPE
+           && vlog_subkind(t) == DT_DYNARRAY && vlog_ranges(t) == 1
+           && vlog_kind(vlog_range(t, 0)) == V_DIMENSION
+           && vlog_subkind(vlog_range(t, 0)) != V_DIM_UNSIZED;
+        t = vlog_get_type(vlog_type(t))) {
+      vlog_node_t et = vlog_get_type(vlog_type(t));
+      if (et == NULL || vlog_kind(et) != V_DATA_TYPE
+          || vlog_subkind(et) != DT_DYNARRAY)
+         return vlog_type(t);
+   }
+
+   return NULL;
 }
 
 static mir_value_t vlog_load_nested_array(vlog_gen_t *g, mir_value_t ua,
@@ -15177,7 +15341,17 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
 
          bool all_vec2 = g->two_state;
          for (int i = 0; i < nparams; i++) {
-            inputs[i] = vlog_lower_rvalue(g, vlog_param(v, i));
+            vlog_node_t p = vlog_param(v, i);
+            inputs[i] = vlog_lower_rvalue(g, p);
+            if (mir_get_class(g->mu, mir_get_type(g->mu, inputs[i]))
+                == MIR_TYPE_UARRAY && vlog_sized_count(p) > 0) {
+               vlog_node_t et = vlog_sized_elem_type(p);
+               if (et != NULL) {
+                  const type_info_t *eti = vlog_type_info(g, et);
+                  if (mir_is_vector_type(g->mu, eti->type))
+                     inputs[i] = vlog_load_nested_array(g, inputs[i], p, eti);
+               }
+            }
             assert(mir_is_vector(g->mu, inputs[i]));
 
             mir_type_t part_type = mir_get_type(g->mu, inputs[i]);
@@ -52798,6 +52972,13 @@ static void vlog_store_local_init(vlog_gen_t *g, vlog_node_t d, mir_value_t var)
          return;
       }
 
+      if (is_vec && vlog_pattern_needs_splice(vlog_value(d), ndims)) {
+         mir_value_t flat =
+            vlog_lower_array_pattern(g, vlog_value(d), dims, ndims, ti);
+         vlog_store_flat_array(g, var, nelems, ti, flat);
+         return;
+      }
+
       vlog_node_t *which LOCAL =
          xmalloc_array(vlog_size(dims[0]), sizeof(vlog_node_t)), def;
       vlog_array_pattern_slots_nd(vlog_value(d), dims[0], ndims, which, &def);
@@ -64619,8 +64800,7 @@ mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v)
                 && nelems > 0 && ti->size > 0) {
                mir_type_t t_flat = mir_vec4_type(mu, ti->size * nelems, false);
                mir_value_t packed;
-               if (vlog_kind(vlog_value(v)) == V_COND_EXPR
-                   && vlog_is_array_pattern(vlog_value(v))) {
+               if (vlog_is_array_pattern(vlog_value(v))) {
                   vlog_node_t dims[MAX_UNPACKED_DIMS];
                   const int ndims = MIN(vlog_ranges(v), MAX_UNPACKED_DIMS);
                   for (int i = 0; i < ndims; i++)
