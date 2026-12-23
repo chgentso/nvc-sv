@@ -37,6 +37,6 @@ module vlog_cond_fmt1;
     vec = c ? "AB" : "CD";
     if (vec !== 128'h4142) $fatal(1, "FAIL integral ctx: %h", vec);
 
-    $display(c ? "PASS %0s" : "FAIL %0s", "OK");
+    $display(c ? "%0s" : "FAIL %0s", "PASSED");
   end
 endmodule
