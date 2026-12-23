@@ -2161,8 +2161,23 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
          if (result.pointer != NULL)
             hash_put(m->ctx_scopes, result.pointer, s);
       }
-      else
+      else {
+         // A fatal diagnostic inside a composite signal or package
+         // initialiser unwinds past x_pop_scope, leaving nested scopes
+         // active on the thread stack.
+         while (thread->active_scope != NULL && thread->active_scope != s) {
+            rt_scope_t *pop = thread->active_scope;
+            rt_scope_t *old = pop->parent;
+            thread->active_scope = old;
+            if (pop->kind == SCOPE_PACKAGE)
+               pop->parent = m->root;
+            if (pop->parent != NULL)
+               APUSH(pop->parent->children, pop);
+            else
+               cleanup_scope(m, pop);
+         }
          m->force_stop = true;
+      }
 
       if (vlog_wrapper)
          jit_release_run_once(m->jit, handle, !m->preserve_mir);
