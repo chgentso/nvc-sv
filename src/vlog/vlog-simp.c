@@ -1599,6 +1599,8 @@ static vlog_node_t simp_format_struct(vlog_node_t v, int fmt, const char *text)
 }
 
 
+static vlog_node_t pfmt_number(int64_t value, const loc_t *loc);
+
 static bool pfmt_array(vlog_node_t arg, bool *dynamic, int64_t *count,
                        int64_t *left, int64_t *step, vlog_node_t *key,
                        bool *late)
@@ -1685,8 +1687,21 @@ static bool pfmt_array(vlog_node_t arg, bool *dynamic, int64_t *count,
    case DT_ASSOC:
       {
          *key = vlog_assoc_key(type);
-         if (*key == NULL)
-            return false;
+         if (*key == NULL) {
+            // Wildcard index: integral keys stored as unsigned 64-bit values
+            const loc_t *loc = vlog_loc(arg);
+            vlog_node_t dim = vlog_new(V_DIMENSION);
+            vlog_set_subkind(dim, V_DIM_PACKED);
+            vlog_set_left(dim, pfmt_number(63, loc));
+            vlog_set_right(dim, pfmt_number(0, loc));
+
+            vlog_node_t wkey = vlog_new(V_DATA_TYPE);
+            vlog_set_subkind(wkey, DT_LONGINT);
+            vlog_set_flags(wkey, VLOG_F_UNSIGNED);
+            vlog_add_range(wkey, dim);
+            vlog_set_loc(wkey, loc);
+            *key = wkey;
+         }
 
          switch (vlog_kind(*key)) {
          case V_ENUM_DECL:
