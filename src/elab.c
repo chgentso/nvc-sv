@@ -14513,11 +14513,61 @@ static vlog_node_t elab_hier_ref_variable(vlog_node_t v,
          return v;
 
       ident_t id = vlog_ident(mods[i]);
-      if (elab_has_child_block(pb, id))
+      ident_t mname = vlog_mod_ref_name(mods[i]);
+      if (elab_has_child_block(pb, mname)
+          || vlog_iface_port_target(pb, NULL, mname) != NULL
+          || elab_hier_ref_modport(pb, mname) != NULL)
          continue;
 
       vlog_node_t vd = elab_hier_ref_decl(pb, id);
       if (vd == NULL) {
+         vlog_node_t pdecl = NULL;
+         vlog_node_t param = elab_hier_ref_param(pb, id, hctx->parents, &pdecl);
+         if (param != NULL && pdecl != NULL && vlog_has_type(pdecl)) {
+            elab_href_ctx_t sub = *hctx;
+            sub.where = pb;
+            sub.root = NULL;
+            sub.gen_depth = 0;
+            vlog_node_t rewritten = vlog_rewrite(
+               param, elab_rewrite_hier_ref_pre_cb,
+               elab_rewrite_hier_ref_cb, &sub);
+
+            vlog_node_t lp = vlog_new(V_LOCALPARAM);
+            vlog_set_loc(lp, vlog_loc(pdecl));
+            vlog_set_ident(lp, vlog_ident(pdecl));
+            vlog_set_type(lp, vlog_type(pdecl));
+            vlog_set_value(lp, rewritten);
+            const int nranges = vlog_ranges(pdecl);
+            for (int r = 0; r < nranges; r++)
+               vlog_add_range(lp, vlog_range(pdecl, r));
+
+            vlog_node_t base = vlog_new(V_REF);
+            vlog_set_loc(base, vlog_loc(mods[i]));
+            vlog_set_ident(base, id);
+            vlog_set_ref(base, lp);
+
+            base = elab_hier_ref_select(base, mods[i]);
+            for (int j = i + 1; j < nmods; j++) {
+               vlog_node_t m = elab_hier_ref_member(base, vlog_ident(mods[j]),
+                                                    vlog_loc(mods[j]));
+               if (m == NULL) {
+                  error_at(vlog_loc(mods[j]), "%pQ has no member named %pQ",
+                           vlog_ident(mods[j - 1]), vlog_ident(mods[j]));
+                  return v;
+               }
+               base = elab_hier_ref_select(m, mods[j]);
+            }
+
+            vlog_node_t m = elab_hier_ref_member(base, vlog_ident(v),
+                                                 vlog_loc(v));
+            if (m != NULL)
+               return m;
+
+            error_at(vlog_loc(v), "%pQ has no member named %pQ",
+                     vlog_ident(mods[nmods - 1]), vlog_ident(v));
+            return v;
+         }
+
          if (i == nmods - 1 && vlog_params(mods[i]) == 0) {
             ident_t cbsig = ident_sprintf("%s$%s", istr(id),
                                           istr(vlog_ident(v)));
@@ -14959,9 +15009,14 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       sub.gen_depth = 0;
       vlog_node_t rewritten = vlog_rewrite(param, elab_rewrite_hier_ref_pre_cb,
                                            elab_rewrite_hier_ref_cb, &sub);
-      if (pdecl != NULL && vlog_ranges(pdecl) > 0) {
-         // Preserve the unpacked dimensions of the parameter so selections
-         // and element accesses know its bounds and element layout
+      vlog_node_t pt = pdecl != NULL && vlog_has_type(pdecl)
+         ? vlog_get_type(pdecl) : NULL;
+      if (pdecl != NULL
+          && (vlog_ranges(pdecl) > 0
+              || (pt != NULL && (vlog_kind(pt) == V_STRUCT_DECL
+                                 || vlog_kind(pt) == V_UNION_DECL)))) {
+         // Preserve the unpacked dimensions or struct/union type of the
+         // parameter so selections and member accesses know its layout
          vlog_node_t lp = vlog_new(V_LOCALPARAM);
          vlog_set_loc(lp, vlog_loc(pdecl));
          vlog_set_ident(lp, vlog_ident(pdecl));
