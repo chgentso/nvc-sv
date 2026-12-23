@@ -9988,6 +9988,50 @@ static mir_value_t vlog_lower_plusarg_string(vlog_gen_t *g, vlog_node_t v)
    return mir_build_load(g->mu, result);
 }
 
+static int vlog_format_arg_index(vlog_node_t v)
+{
+   static const struct {
+      const char *name;
+      int         index;
+   } tab[] = {
+      { "$display", 0 }, { "$displayb", 0 }, { "$displayh", 0 },
+      { "$displayo", 0 }, { "$write", 0 }, { "$writeb", 0 },
+      { "$writeh", 0 }, { "$writeo", 0 }, { "$strobe", 0 },
+      { "$strobeb", 0 }, { "$strobeh", 0 }, { "$strobeo", 0 },
+      { "$monitor", 0 }, { "$monitorb", 0 }, { "$monitorh", 0 },
+      { "$monitoro", 0 }, { "$sformatf", 0 }, { "$psprintf", 0 },
+      { "$error", 0 }, { "$warning", 0 }, { "$info", 0 },
+      { "$fdisplay", 1 }, { "$fdisplayb", 1 }, { "$fdisplayh", 1 },
+      { "$fdisplayo", 1 }, { "$fwrite", 1 }, { "$fwriteb", 1 },
+      { "$fwriteh", 1 }, { "$fwriteo", 1 }, { "$fstrobe", 1 },
+      { "$fmonitor", 1 }, { "$sformat", 1 }, { "$swrite", 1 },
+      { "$swriteb", 1 }, { "$swriteh", 1 }, { "$swriteo", 1 },
+      { "$fatal", 1 }, { "$__swriteb", 0 }, { "$__swriteo", 0 },
+      { "$__swriteh", 0 },
+   };
+
+   ident_t id = vlog_ident(v);
+   for (int i = 0; i < ARRAY_LEN(tab); i++) {
+      if (id == ident_new(tab[i].name))
+         return tab[i].index;
+   }
+
+   return -1;
+}
+
+static bool vlog_is_string_lit_cond(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_STRING:
+      return true;
+   case V_COND_EXPR:
+      return vlog_is_string_lit_cond(vlog_left(v))
+         && vlog_is_string_lit_cond(vlog_right(v));
+   default:
+      return vlog_is_string(v);
+   }
+}
+
 static bool vlog_is_string_target(vlog_node_t v, int n)
 {
    // A string variable which the system task assigns
@@ -10331,6 +10375,7 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
       strbuf[i] = intbuf[i] = MIR_NULL_VALUE;
    mir_type_t t_char = mir_char_type(g->mu);
    mir_type_t t_sbuf = mir_carray_type(g->mu, STR_TARGET_MAX, t_char);
+   const int fmt_idx = vlog_format_arg_index(v);
 
    for (int i = 0; i < nparams; i++) {
       if (vlog_is_string_target(v, i)) {
@@ -10390,8 +10435,14 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
          continue;
       }
 
-      mir_value_t arg = vlog_lower_systf_param(g, vlog_param(v, i),
-                                               !!(vlog_flags(v) & VLOG_F_IN_SUBR));
+      mir_value_t arg;
+      if (i == fmt_idx && vlog_kind(sp) == V_COND_EXPR
+          && vlog_is_string_lit_cond(sp)) {
+         mir_type_t t_str = mir_uarray_type(g->mu, 1, t_char);
+         arg = vlog_lower_with_context(g, sp, t_str);
+      }
+      else
+         arg = vlog_lower_systf_param(g, sp, !!(vlog_flags(v) & VLOG_F_IN_SUBR));
       if (mir_is_null(arg))
          continue;
 
@@ -15425,6 +15476,13 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
                      }
                      else
                         vlog_lower_cond_merge(g, result, l, r, ti, eti);
+                  }
+                  else if (mir_get_class(g->mu, type) == MIR_TYPE_UARRAY
+                           && mir_get_class(g->mu, mir_get_elem(g->mu, type))
+                              == MIR_TYPE_INT) {
+                     vlog_store_choice(g, result,
+                                       vlog_cond_same(g, l, r, NULL), l,
+                                       vlog_empty_array(g, type));
                   }
                   else
                      mir_build_store(g->mu, result, r);
