@@ -2515,6 +2515,45 @@ void vlog_pop_type_override(void)
    ntype_overrides--;
 }
 
+static vlog_node_t resolve_virtual_typeparam(vlog_node_t vtype,
+                                             vlog_node_t iface,
+                                             vlog_node_t tp)
+{
+   if (iface == NULL)
+      return NULL;
+
+   int pidx = -1, nth = 0;
+   const int ndecls = vlog_decls(iface);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(iface, i);
+      if (vlog_kind(d) == V_PARAM_DECL
+          || (vlog_kind(d) == V_TYPE_DECL
+              && (vlog_flags(d) & VLOG_F_TYPEPARAM))) {
+         if (d == tp || vlog_ident(d) == vlog_ident(tp)) {
+            pidx = nth;
+            break;
+         }
+         nth++;
+      }
+   }
+
+   const int nparams = vlog_params(vtype);
+   if (pidx >= 0 && pidx < nparams) {
+      vlog_node_t p = vlog_param(vtype, pidx);
+      if (!vlog_has_ident(p))
+         return vlog_has_value(p) ? vlog_value(p) : NULL;
+   }
+
+   ident_t id = vlog_ident(tp);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(vtype, i);
+      if (vlog_has_ident(p) && vlog_ident(p) == id)
+         return vlog_has_value(p) ? vlog_value(p) : NULL;
+   }
+
+   return NULL;
+}
+
 vlog_node_t vlog_get_type(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
@@ -2556,7 +2595,30 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_MEMBER_REF:
       {
          vlog_node_t decl = member_decl_or_null(v);
-         return decl != NULL ? vlog_get_type(decl) : NULL;
+         if (decl == NULL)
+            return NULL;
+
+         if (vlog_has_type(decl)) {
+            vlog_node_t dt = vlog_type(decl);
+            while (vlog_kind(dt) == V_TYPE_DECL
+                   && !(vlog_flags(dt) & VLOG_F_TYPEPARAM)
+                   && vlog_has_type(dt))
+               dt = vlog_type(dt);
+
+            if (vlog_kind(dt) == V_TYPE_DECL
+                && (vlog_flags(dt) & VLOG_F_TYPEPARAM)) {
+               vlog_node_t base_t = vlog_get_type(vlog_value(v));
+               if (base_t != NULL && vlog_kind(base_t) == V_DATA_TYPE
+                   && vlog_subkind(base_t) == DT_VIRTUAL
+                   && vlog_params(base_t) > 0) {
+                  vlog_node_t iface = vlog_virtual_iface(base_t);
+                  vlog_node_t ovr = resolve_virtual_typeparam(base_t, iface, dt);
+                  if (ovr != NULL)
+                     return vlog_get_type(ovr);
+               }
+            }
+         }
+         return vlog_get_type(decl);
       }
    case V_REF:
    case V_USER_FCALL:

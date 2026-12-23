@@ -4407,3 +4407,4 @@ vlog_class_pkg_self1 verilog
 vlog_class_fwd_typedef1 verilog
 vlog_cov_label_method1 verilog
 vlog_iface_generic_typedef1 verilog
+vlog_vif_typeparam2 verilog
