@@ -413,6 +413,8 @@ void emit_index_check(vcode_reg_t reg, vcode_reg_t left, vcode_reg_t right,
 void emit_dir_check(vcode_reg_t reg, vcode_reg_t dir, vcode_reg_t locus);
 vcode_reg_t emit_index(vcode_var_t var, vcode_reg_t offset);
 vcode_reg_t emit_cast(vcode_type_t type, vcode_reg_t bounds, vcode_reg_t reg);
+vcode_reg_t emit_cast_unchecked(vcode_type_t type, vcode_stamp_t stamp,
+                                vcode_reg_t reg);
 void emit_return(vcode_reg_t reg);
 void emit_sched_waveform(vcode_reg_t nets, vcode_reg_t nnets,
                          vcode_reg_t values, vcode_reg_t reject,

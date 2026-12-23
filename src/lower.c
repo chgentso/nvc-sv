@@ -2739,6 +2739,171 @@ static vcode_reg_t lower_std_ulogic_op(lower_unit_t *lu, tree_t fcall,
    return result_reg;
 }
 
+static vcode_type_t lower_int_base_type(type_t type)
+{
+   // IEEE 1076 §5.2.3.1: every user-defined integer type defines a
+   // signed base type covering at least the standard INTEGER range
+   type_t base = type_base_recur(type);
+   tree_t r = type_dim(base, 0);
+   int64_t low, high;
+   if (standard() < STD_19 && folded_bounds(r, &low, &high)
+       && low >= INT32_MIN && high <= INT32_MAX)
+      return vtype_int(INT32_MIN, INT32_MAX);
+   else
+      return vtype_int(INT64_MIN, INT64_MAX);
+}
+
+static bool needs_int_base_widening(type_t type)
+{
+   if (!type_is_integer(type))
+      return false;
+
+   vcode_type_t vt = lower_type(type);
+   vtype_repr_t repr = vtype_repr(vt);
+   const int min_bits = standard() >= STD_19 ? 64 : 32;
+   return vtype_repr_bits(repr) < min_bits || !vtype_repr_signed(repr);
+}
+
+static vcode_reg_t lower_int_base_expr(lower_unit_t *lu, tree_t expr,
+                                       vcode_type_t base_vtype)
+{
+   switch (tree_kind(expr)) {
+   case T_LITERAL:
+      if (tree_subkind(expr) == L_INT)
+         return emit_const(base_vtype, tree_ival(expr));
+      break;
+
+   case T_FCALL:
+      {
+         tree_t decl = tree_ref(expr);
+         if (!(tree_flags(decl) & TREE_F_PREDEFINED))
+            break;
+
+         const subprogram_kind_t kind = tree_subkind(decl);
+         switch (kind) {
+         case S_ADD:
+         case S_SUB:
+         case S_MUL:
+            {
+               vcode_reg_t r0 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 0)), base_vtype);
+               vcode_reg_t r1 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 1)), base_vtype);
+               return lower_arith(expr, kind, r0, r1);
+            }
+         case S_DIV:
+         case S_MOD:
+         case S_REM:
+            {
+               vcode_reg_t r0 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 0)), base_vtype);
+               vcode_reg_t r1 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 1)), base_vtype);
+               emit_zero_check(r1, lower_debug_locus(expr));
+               return lower_arith(expr, kind, r0, r1);
+            }
+         case S_EXP:
+            {
+               vcode_reg_t r0 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 0)), base_vtype);
+               vcode_reg_t r1 = lower_rvalue(lu, tree_value(tree_param(expr, 1)));
+               emit_exponent_check(r1, lower_debug_locus(expr));
+               r1 = emit_cast(base_vtype, VCODE_INVALID_STAMP, r1);
+               return lower_arith(expr, S_EXP, r0, r1);
+            }
+         case S_NEGATE:
+            {
+               vcode_reg_t r0 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 0)), base_vtype);
+               return emit_trap_neg(r0, lower_debug_locus(expr));
+            }
+         case S_ABS:
+            {
+               vcode_reg_t r0 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 0)), base_vtype);
+               return emit_abs(r0);
+            }
+         case S_IDENTITY:
+            return lower_int_base_expr(
+               lu, tree_value(tree_param(expr, 0)), base_vtype);
+         case S_MINIMUM:
+         case S_MAXIMUM:
+            if (tree_params(expr) == 2) {
+               vcode_reg_t r0 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 0)), base_vtype);
+               vcode_reg_t r1 = lower_int_base_expr(
+                  lu, tree_value(tree_param(expr, 1)), base_vtype);
+               vcode_cmp_t cmp = kind == S_MINIMUM ? VCODE_CMP_LT : VCODE_CMP_GT;
+               return emit_select(emit_cmp(cmp, r0, r1), r0, r1);
+            }
+            break;
+         default:
+            break;
+         }
+      }
+      break;
+
+   default:
+      break;
+   }
+
+   vcode_reg_t reg = lower_rvalue(lu, expr);
+   int64_t vlow, vhigh;
+   vcode_stamp_t stamp = vcode_reg_bounds(reg, &vlow, &vhigh)
+      ? vstamp_int(vlow, vhigh) : VCODE_INVALID_STAMP;
+   return emit_cast(base_vtype, stamp, reg);
+}
+
+static bool vtype_repr_contains(vtype_repr_t repr, int64_t low, int64_t high)
+{
+   switch (repr) {
+   case VCODE_REPR_U1:  return low >= 0 && high <= 1;
+   case VCODE_REPR_U8:  return low >= 0 && high <= UINT8_MAX;
+   case VCODE_REPR_U16: return low >= 0 && high <= UINT16_MAX;
+   case VCODE_REPR_U32: return low >= 0 && high <= UINT32_MAX;
+   case VCODE_REPR_I8:  return low >= INT8_MIN && high <= INT8_MAX;
+   case VCODE_REPR_I16: return low >= INT16_MIN && high <= INT16_MAX;
+   case VCODE_REPR_I32: return low >= INT32_MIN && high <= INT32_MAX;
+   case VCODE_REPR_I64: return true;
+   default:             return false;
+   }
+}
+
+static vcode_reg_t lower_narrow_int_base(lower_unit_t *lu, vcode_reg_t wide,
+                                         type_t type, tree_t where)
+{
+   vcode_type_t narrow_vtype = lower_type(type);
+   vtype_repr_t narrow_repr = vtype_repr(narrow_vtype);
+
+   // If the widened value's proven bounds already fit in the narrow
+   // machine representation, narrow directly and preserve its stamp so
+   // the caller performs any subtype check with its full object hint.
+   int64_t wlow, whigh;
+   if (vcode_reg_bounds(wide, &wlow, &whigh)
+       && vtype_repr_contains(narrow_repr, wlow, whigh))
+      return emit_cast_unchecked(narrow_vtype, vstamp_int(wlow, whigh), wide);
+
+   // Otherwise check against the declared integer type bounds before
+   // narrowing so an out-of-range value cannot silently wrap into range.
+   type_t base = type_base_recur(type);
+   vcode_type_t btype = vcode_reg_type(wide);
+
+   vcode_reg_t left_reg, right_reg, dir_reg;
+   lower_get_scalar_type_bounds(lu, base, &left_reg, &right_reg, &dir_reg);
+
+   vcode_reg_t left_w  = emit_cast(btype, VCODE_INVALID_STAMP, left_reg);
+   vcode_reg_t right_w = emit_cast(btype, VCODE_INVALID_STAMP, right_reg);
+   vcode_reg_t locus   = lower_debug_locus(where);
+   emit_range_check(wide, left_w, right_w, dir_reg, locus, locus);
+
+   vcode_stamp_t stamp = VCODE_INVALID_STAMP;
+   int64_t low, high;
+   if (folded_bounds(range_of(base, 0), &low, &high) && low <= high)
+      stamp = vstamp_int(low, high);
+
+   return emit_cast(narrow_vtype, stamp, wide);
+}
+
 static vcode_reg_t lower_builtin(lower_unit_t *lu, tree_t fcall,
                                  subprogram_kind_t builtin,
                                  vcode_reg_t *out_r0, vcode_reg_t *out_r1)
@@ -2746,13 +2911,52 @@ static vcode_reg_t lower_builtin(lower_unit_t *lu, tree_t fcall,
    if (vhdl_is_short_circuit(builtin))
       return lower_short_circuit(lu, fcall, builtin);
 
+   type_t r0_type = lower_arg_type(fcall, 0);
+
+   switch (builtin) {
+   case S_SCALAR_EQ:
+   case S_SCALAR_NEQ:
+   case S_SCALAR_LT:
+   case S_SCALAR_GT:
+   case S_SCALAR_LE:
+   case S_SCALAR_GE:
+      if (needs_int_base_widening(r0_type)) {
+         vcode_type_t btype = lower_int_base_type(r0_type);
+         vcode_reg_t r0 = lower_int_base_expr(
+            lu, tree_value(tree_param(fcall, 0)), btype);
+         vcode_reg_t r1 = lower_int_base_expr(
+            lu, tree_value(tree_param(fcall, 1)), btype);
+         if (out_r0 != NULL) *out_r0 = r0;
+         if (out_r1 != NULL) *out_r1 = r1;
+         return lower_comparison(lu, fcall, builtin, r0, r1);
+      }
+      break;
+   case S_ADD:
+   case S_SUB:
+   case S_MUL:
+   case S_DIV:
+   case S_MOD:
+   case S_REM:
+   case S_EXP:
+   case S_NEGATE:
+   case S_ABS:
+   case S_IDENTITY:
+      if (needs_int_base_widening(tree_type(fcall))) {
+         vcode_type_t btype = lower_int_base_type(tree_type(fcall));
+         vcode_reg_t wide = lower_int_base_expr(lu, fcall, btype);
+         return lower_narrow_int_base(lu, wide, tree_type(fcall), fcall);
+      }
+      break;
+   default:
+      break;
+   }
+
    vcode_reg_t r0 = lower_subprogram_arg(lu, fcall, 0, VCODE_INVALID_REG);
    vcode_reg_t r1 = lower_subprogram_arg(lu, fcall, 1, VCODE_INVALID_REG);
 
    if (out_r0 != NULL) *out_r0 = r0;
    if (out_r1 != NULL) *out_r1 = r1;
 
-   type_t r0_type = lower_arg_type(fcall, 0);
    type_t r1_type = lower_arg_type(fcall, 1);
 
    switch (builtin) {
@@ -3137,6 +3341,15 @@ static vcode_reg_t lower_fcall(lower_unit_t *lu, tree_t fcall,
    if (is_open_coded_builtin(kind))
       return lower_builtin(lu, fcall, kind, NULL, NULL);
 
+   if ((kind == S_MINIMUM || kind == S_MAXIMUM)
+       && (tree_flags(decl) & TREE_F_PREDEFINED)
+       && tree_params(fcall) == 2
+       && needs_int_base_widening(tree_type(fcall))) {
+      vcode_type_t btype = lower_int_base_type(tree_type(fcall));
+      vcode_reg_t wide = lower_int_base_expr(lu, fcall, btype);
+      return lower_narrow_int_base(lu, wide, tree_type(fcall), fcall);
+   }
+
    const int nparams = tree_params(fcall);
    SCOPED_A(vcode_reg_t) args = AINIT;
 
@@ -3271,6 +3484,25 @@ static vcode_reg_t lower_logical(lower_unit_t *lu, tree_t t, int *nth,
    tree_t p0 = tree_value(tree_param(t, 0)), p1 = NULL;
    if (kind != S_SCALAR_NOT)
       p1 = tree_value(tree_param(t, 1));
+
+   switch (kind) {
+   case S_SCALAR_EQ:
+   case S_SCALAR_NEQ:
+   case S_SCALAR_LT:
+   case S_SCALAR_GT:
+   case S_SCALAR_LE:
+   case S_SCALAR_GE:
+      if (needs_int_base_widening(tree_type(p0))) {
+         vcode_type_t btype = lower_int_base_type(tree_type(p0));
+         vcode_reg_t r0 = lower_int_base_expr(lu, p0, btype);
+         vcode_reg_t r1 = lower_int_base_expr(lu, p1, btype);
+         vcode_reg_t result = lower_comparison(lu, t, kind, r0, r1);
+         return lower_expr_coverge(lu, item, result, r0, r1, 0);
+      }
+      break;
+   default:
+      break;
+   }
 
    vcode_reg_t r0 = lower_logical(lu, p0, nth, gs);
 
@@ -6077,7 +6309,12 @@ static vcode_reg_t lower_type_conv(lower_unit_t *lu, tree_t expr)
    type_t from = tree_type(value);
    type_t to   = tree_type(expr);
 
-   vcode_reg_t value_reg = lower_rvalue(lu, value);
+   vcode_reg_t value_reg;
+   if (needs_int_base_widening(from))
+      value_reg = lower_int_base_expr(lu, value, lower_int_base_type(from));
+   else
+      value_reg = lower_rvalue(lu, value);
+
    return lower_conversion(lu, value_reg, expr, from, to);
 }
 
@@ -6558,7 +6795,12 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
       {
          type_t name_type = tree_type(name);
          tree_t value = tree_value(tree_param(expr, 0));
-         vcode_reg_t arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
+         vcode_reg_t arg_reg;
+         if (standard() < STD_19 && needs_int_base_widening(tree_type(value)))
+            arg_reg = lower_int_base_expr(lu, value,
+                                          lower_int_base_type(tree_type(value)));
+         else
+            arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
          if (standard() >= STD_19 && type_is_scalar(name_type))
             lower_check_scalar_bounds(lu, arg_reg, name_type, expr, NULL);
 

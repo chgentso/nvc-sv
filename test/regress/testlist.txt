@@ -4385,3 +4385,5 @@ vlog_gate_concat1 verilog
 vlog_inout_net_init1 verilog
 vlog_net_cycle_copy1 verilog
 vlog_island_gen_cmp1 shell
+intbase1        normal,2008
+intbase2        gold,fail

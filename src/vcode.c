@@ -4251,7 +4251,8 @@ vcode_reg_t emit_index(vcode_var_t var, vcode_reg_t offset)
    return op->result;
 }
 
-vcode_reg_t emit_cast(vcode_type_t type, vcode_stamp_t stamp, vcode_reg_t reg)
+static vcode_reg_t emit_cast_op(vcode_type_t type, vcode_stamp_t stamp,
+                                vcode_reg_t reg, bool clamp)
 {
    if (vtype_eq(vcode_reg_type(reg), type))
       return reg;
@@ -4268,9 +4269,11 @@ vcode_reg_t emit_cast(vcode_type_t type, vcode_stamp_t stamp, vcode_reg_t reg)
       return emit_const(type, value);
 
    // Try to find a previous cast of this register to this type
-   VCODE_FOR_EACH_MATCHING_OP(other, VCODE_OP_CAST) {
-      if (vtype_eq(other->type, type) && other->args.items[0] == reg)
-         return other->result;
+   if (clamp) {
+      VCODE_FOR_EACH_MATCHING_OP(other, VCODE_OP_CAST) {
+         if (vtype_eq(other->type, type) && other->args.items[0] == reg)
+            return other->result;
+      }
    }
 
    op_t *op = vcode_add_op(VCODE_OP_CAST);
@@ -4288,7 +4291,7 @@ vcode_reg_t emit_cast(vcode_type_t type, vcode_stamp_t stamp, vcode_reg_t reg)
       { VCODE_TYPE_CONTEXT, VCODE_TYPE_CONTEXT },
    };
 
-   if (integral) {
+   if (integral && clamp) {
       vtype_t *vt = vcode_type_data(type);
       int64_t low = vt->low, high = vt->high;
 
@@ -4317,6 +4320,17 @@ vcode_reg_t emit_cast(vcode_type_t type, vcode_stamp_t stamp, vcode_reg_t reg)
    }
 
    VCODE_ASSERT(false, "invalid type conversion in cast");
+}
+
+vcode_reg_t emit_cast(vcode_type_t type, vcode_stamp_t stamp, vcode_reg_t reg)
+{
+   return emit_cast_op(type, stamp, reg, true);
+}
+
+vcode_reg_t emit_cast_unchecked(vcode_type_t type, vcode_stamp_t stamp,
+                                vcode_reg_t reg)
+{
+   return emit_cast_op(type, stamp, reg, false);
 }
 
 void emit_return(vcode_reg_t reg)

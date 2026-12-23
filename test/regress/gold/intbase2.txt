@@ -1,0 +1,5 @@
+value 65536 outside of NARROW_S range -500 to 500
+intbase2.vhd
+   |
+15 |         c := a * b;
+   |              ^^^^^
