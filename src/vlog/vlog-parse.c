@@ -945,6 +945,8 @@ static bool is_unit_scope(void)
       && state.tokenq[state.tokenq_tail].lval.ident == ident_new("$unit");
 }
 
+static ident_t current_unit_ns_prefix(const loc_t *loc);
+
 static vlog_node_t lookup_unit_decl(ident_t id, const loc_t *loc)
 {
    vlog_node_t d = vlog_symtab_query_unit(symtab, id);
@@ -6683,9 +6685,39 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
    if (scope != NULL)
       vlog_symtab_lookup_in(symtab, v, scope);
    else if (qunit) {
-      vlog_node_t d = lookup_unit_decl(vlog_ident(v), vlog_loc(v));
+      vlog_node_t d = vlog_symtab_query_unit(symtab, vlog_ident(v));
       if (d != NULL)
          vlog_set_ref(v, d);
+      else if (vlog_symtab_design_unit(symtab) != NULL
+               && (kind == V_USER_FCALL || kind == V_USER_TCALL)) {
+         // A subroutine in $unit may be declared later in the compilation unit
+         ident_t prefix = current_unit_ns_prefix(vlog_loc(v));
+
+         vlog_node_t mr = vlog_new(V_MOD_REF);
+         vlog_set_ident(mr, ident_sprintf("$unit_fwd:%s", istr(prefix)));
+         vlog_set_loc(mr, vlog_loc(v));
+
+         vlog_node_t h = vlog_new(V_HIER_REF);
+         vlog_set_value(h, mr);
+         vlog_set_ident(h, vlog_ident(v));
+         vlog_set_loc(h, vlog_loc(v));
+         vlog_set_global_flags(h, VLOG_GF_HIER_REF | VLOG_GF_UPWARD_CALL);
+
+         vlog_node_t call = vlog_new(V_METHOD_CALL);
+         vlog_set_value(call, h);
+         vlog_set_ident(call, vlog_ident(v));
+         vlog_set_loc(call, vlog_loc(v));
+         vlog_set_global_flags(call, VLOG_GF_HIER_REF | VLOG_GF_UPWARD_CALL);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            vlog_add_param(call, vlog_param(v, i));
+
+         return call;
+      }
+      else
+         error_at(vlog_loc(v), "%pQ is not declared in compilation unit $unit",
+                  vlog_ident(v));
    }
    else if (!failed)
       vlog_symtab_lookup(symtab, v);   // Otherwise reported already

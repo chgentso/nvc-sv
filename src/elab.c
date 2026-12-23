@@ -14770,6 +14770,9 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          else if (!resolved)
             vlog_resolve_method(v);
       }
+      else if (!resolved && vlog_kind(member) == V_METHOD_CALL
+               && vlog_get_type(member) != NULL)
+         vlog_resolve_method(v);
       elab_check_handle_call(v, hctx);
       return v;
    }
@@ -14831,6 +14834,24 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       vlog_set_ident(mr, tree_ident(found));
       vlog_set_loc(mr, vlog_loc(v));
       vlog_set_value(v, mr);
+   }
+
+   if (vlog_kind(vlog_value(v)) == V_MOD_REF && !vlog_has_ref(vlog_value(v))
+       && ident_starts_with(vlog_ident(vlog_value(v)), ident_new("$unit_fwd:"))) {
+      ident_t unit_prefix = ident_new(istr(vlog_ident(vlog_value(v))) + 10);
+      vlog_node_t ud = elab_find_unit_subr(unit_prefix, vlog_ident(v));
+      if (ud != NULL) {
+         vlog_node_t mr = vlog_new(V_MOD_REF);
+         vlog_set_ident(mr, ident_new("$unit"));
+         vlog_set_loc(mr, vlog_loc(v));
+         vlog_set_value(v, mr);
+         vlog_set_ref(v, ud);
+         return v;
+      }
+
+      error_at(vlog_loc(v), "%pQ is not declared in compilation unit $unit",
+               vlog_ident(v));
+      return v;
    }
 
    if (vlog_kind(vlog_value(v)) == V_MOD_REF && !vlog_has_ref(vlog_value(v))

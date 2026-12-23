@@ -368,7 +368,9 @@ static bool is_deferred_prefix(vlog_scope_t *s, vlog_node_t prefix)
       return !vlog_has_ref(prefix);
    case V_METHOD_CALL:
       return !vlog_has_ref(prefix)
-         && node_list_contains(&(s->deferred_methods), prefix);
+         && (node_list_contains(&(s->deferred_methods), prefix)
+             || (vlog_kind(vlog_value(prefix)) == V_HIER_REF
+                 && !vlog_has_ref(vlog_value(prefix))));
    default:
       return false;
    }
@@ -388,18 +390,19 @@ static void resolve_deferred_methods(vlog_symtab_t *st)
       vlog_node_t prefix = vlog_value(v);
       if (vlog_kind(prefix) == V_USER_FCALL && !vlog_has_ref(prefix)) {
          if (vlog_symtab_is_upward(st, prefix))
-            error_at(vlog_loc(prefix), "%pQ is not declared in this module "
-                     "and a method of the result of a call to a subroutine "
-                     "of an enclosing module is not supported",
-                     vlog_ident(prefix));
+            vlog_set_global_flags(v, VLOG_GF_HIER_REF);   // Bound at elab
          else if (parent != NULL
                   && node_list_contains(&(parent->deferred), prefix))
             APUSH(parent->deferred_methods, v);   // Still deferred
          // Otherwise the call is reported as not declared
       }
-      else if (vlog_kind(prefix) == V_METHOD_CALL && parent != NULL
-               && node_list_contains(&(parent->deferred_methods), prefix))
-         APUSH(parent->deferred_methods, v);
+      else if (vlog_kind(prefix) == V_METHOD_CALL && !vlog_has_ref(prefix)) {
+         if (parent != NULL
+             && node_list_contains(&(parent->deferred_methods), prefix))
+            APUSH(parent->deferred_methods, v);
+         else
+            vlog_set_global_flags(v, VLOG_GF_HIER_REF);   // Bound at elab
+      }
       else
          lookup_method_call(NULL, v);   // Not deferred again
    }
