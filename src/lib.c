@@ -26,6 +26,7 @@
 #include "lib.h"
 #include "object.h"
 #include "option.h"
+#include "sha256.h"
 #include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
@@ -1127,6 +1128,8 @@ static void lib_encode_file_name(ident_t id, text_buf_t *tb)
    // value of the ISO-8859-1 code points to avoid illegal characters
    // and case sensitivity issues on Windows and macOS
 
+   const size_t start = tb_len(tb);
+
    bool esc = false;
    for (const char *p = istr(id); *p; p++) {
       if (*p == '\\') {
@@ -1143,6 +1146,21 @@ static void lib_encode_file_name(ident_t id, text_buf_t *tb)
       }
       else
          tb_append(tb, toupper_iso88591(*p));
+   }
+
+   // Keep encoded unit file names well under NAME_MAX (255) so suffixes
+   // such as .mir, variant digests, and temporary extensions always fit.
+   // Short names are left untouched to preserve library compatibility.
+   const size_t max_len = 192;
+   const size_t len = tb_len(tb) - start;
+   if (len > max_len) {
+      uint8_t digest[32];
+      sha256_hash(tb_get(tb) + start, len, digest);
+
+      tb_trim(tb, start + max_len - 17);
+      tb_append(tb, '_');
+      for (int i = 0; i < 8; i++)
+         tb_printf(tb, "%02x", digest[i]);
    }
 }
 
