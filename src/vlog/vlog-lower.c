@@ -51638,8 +51638,14 @@ static bool vlog_init_has_hier_ref(vlog_node_t decl)
    if (class == NULL || vlog_kind(class) != V_CLASS_DECL)
       class = vlog_get_type(decl);
 
-   return class != NULL && vlog_kind(class) == V_CLASS_DECL
-      && vlog_has_hier_ref(class);
+   for (vlog_node_t c = class;
+        c != NULL && vlog_kind(c) == V_CLASS_DECL;
+        c = vlog_has_ref(c) ? vlog_ref(c) : NULL) {
+      if (vlog_has_hier_ref(c))
+         return true;
+   }
+
+   return false;
 }
 
 typedef struct {
