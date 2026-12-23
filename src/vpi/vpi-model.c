@@ -7741,13 +7741,14 @@ static c_vpiObject *vpi_memory_alias(c_vpiObject *obj)
    }
 
    const ident_t last = vlog_ident(v);
-   ident_t names[16];
-   int nnames = 0;
-   for (vlog_node_t mr = vlog_value(v); nnames < ARRAY_LEN(names); ) {
-      if (vlog_kind(mr) != V_MOD_REF || vlog_params(mr) > 0)
+   A(vlog_node_t) segs = AINIT;
+   for (vlog_node_t mr = vlog_value(v); ; ) {
+      if (vlog_kind(mr) != V_MOD_REF) {
+         ACLEAR(segs);
          return obj;
+      }
 
-      names[nnames++] = vlog_ident(mr);
+      APUSH(segs, mr);
       if (!vlog_has_value(mr))
          break;
 
@@ -7755,8 +7756,21 @@ static c_vpiObject *vpi_memory_alias(c_vpiObject *obj)
    }
 
    LOCAL_TEXT_BUF tb = tb_new();
-   for (int i = nnames - 1; i >= 0; i--)
-      tb_printf(tb, "%s.", istr(names[i]));
+   for (int i = segs.count - 1; i >= 0; i--) {
+      vlog_node_t mr = segs.items[i];
+      tb_cat(tb, istr(vlog_ident(mr)));
+      const int nparams = vlog_params(mr);
+      for (int j = 0; j < nparams; j++) {
+         int64_t idx;
+         if (!vlog_get_const_index(vlog_param(mr, j), &idx)) {
+            ACLEAR(segs);
+            return obj;
+         }
+         tb_printf(tb, "[%"PRIi64"]", idx);
+      }
+      tb_append(tb, '.');
+   }
+   ACLEAR(segs);
    tb_cat(tb, istr(last));
 
    // The first name is found in the scope of the call, an enclosing

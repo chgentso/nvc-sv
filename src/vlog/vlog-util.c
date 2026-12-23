@@ -3027,7 +3027,7 @@ static bool vlog_block_has_modport(tree_t b, ident_t id)
    return false;
 }
 
-static bool vlog_get_const_index(vlog_node_t v, int64_t *value)
+bool vlog_get_const_index(vlog_node_t v, int64_t *value)
 {
    // The index of an instance array or generate block is folded here as
    // the expression may not have been simplified yet
