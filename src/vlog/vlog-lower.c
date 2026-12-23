@@ -46485,7 +46485,9 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
       any_unpacked = !vlog_is_packed_signal(g->mu, lvalues[i].obj);
 
    mir_value_t unpacked = MIR_NULL_VALUE;
-   if (any_unpacked) {
+   if (mir_is(g->mu, resize, MIR_TYPE_REAL))
+      unpacked = resize;
+   else if (any_unpacked) {
       mir_value_t tmp = MIR_NULL_VALUE;
       if (targetsz != 1) {
          mir_type_t t_elem = mir_logic_type(g->mu);
@@ -46810,6 +46812,15 @@ static void vlog_lower_net_process(vlog_gen_t *g, vlog_node_t v)
             mir_value_t after =
                vlog_lower_net_delay(g, vlog_delay(v), resize, ti->size);
             mir_build_sched_deposit(g->mu, nets, count, resize, after);
+         }
+         else
+            mir_build_put_driver(g->mu, nets, count, resize);
+      }
+      else if (mir_get_class(g->mu, ti->unpacked) == MIR_TYPE_REAL) {
+         if (vlog_has_delay(v)) {
+            mir_value_t after =
+               vlog_lower_net_delay(g, vlog_delay(v), resize, ti->size);
+            mir_build_sched_waveform(g->mu, nets, count, resize, after, after);
          }
          else
             mir_build_put_driver(g->mu, nets, count, resize);
@@ -53013,18 +53024,19 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 
    assert(wrap != NULL);
 
-   const bool unlowered_ref = !sv_elab_only && vlog_has_value(v)
+   const bool has_init = vlog_kind(v) != V_NET_DECL && vlog_has_value(v);
+   const bool unlowered_ref = !sv_elab_only && has_init
       && ({ unlowered_ref_ctx_t _u = { g->mu, false };
             vlog_visit(vlog_value(v), vlog_unlowered_ref_cb, &_u);
             _u.missing; });
-   const bool defer_init =
-      sv_elab_only || vlog_init_has_hier_ref(v) || unlowered_ref;
+   const bool defer_init = has_init
+      && (sv_elab_only || vlog_init_has_hier_ref(v) || unlowered_ref);
    const bool emit_defer = defer_init && !sv_elab_only
       && !(unlowered_ref && g->in_port_var);
 
    if (allow_pack && vlog_var_can_pack(g, v)) {
       mir_value_t value;
-      if (vlog_has_value(v) && !defer_init) {
+      if (has_init && !defer_init) {
          mir_value_t packed = vlog_lower_with_context(
             g, vlog_value(v), vlog_assign_context(g, ti->type, vlog_value(v)));
          value = vlog_lower_cast(g, ti->type, packed);
@@ -53073,7 +53085,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    }
 
    mir_value_t value;
-   if (vlog_has_value(v) && !defer_init) {
+   if (has_init && !defer_init) {
       mir_value_t tmp = MIR_NULL_VALUE;
       if (total_size > 1) {
          mir_type_t t_elem = mir_logic_type(g->mu);
@@ -53146,7 +53158,7 @@ static void vlog_lower_port_decl(vlog_gen_t *g, vlog_node_t v)
    vlog_node_t d = vlog_ref(v), nt = vlog_nettype_of(v);
    if (nt != NULL)
       type = vlog_type_info(g, vlog_type(nt))->signal;
-   else if (vlog_kind(d) == V_NET_DECL) {
+   else if (vlog_kind(d) == V_NET_DECL && !vlog_is_real(d)) {
       mir_type_t t_net_value = mir_int_type(g->mu, 0, 255);
       type = mir_signal_type(g->mu, t_net_value);
    }
@@ -55544,6 +55556,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
          if (mir_is_null(mir_search_object(mu, d, &hops))) {
             if (vlog_nettype_of(d) != NULL)
                vlog_lower_var_decl(&st->g, d, hash_get(map, d), 0);
+            else if (vlog_is_real(d))
+               vlog_lower_var_decl(&st->g, d, hash_get(map, d), SIG_F_INIT_EVENT);
             else
                vlog_lower_net_signal(&st->g, d, hash_get(map, d), resfn, 0);
          }
@@ -59424,9 +59438,12 @@ static mir_value_t vlog_lower_port_fallback(vlog_gen_t *g, tree_t t,
    vlog_node_t d = vlog_ref(port);
    switch (vlog_kind(d)) {
    case V_NET_DECL:
-      vlog_lower_net_signal(g, d, wrap, resfn,
-                            inout_deferred
-                            ? NET_F_EFFECTIVE | NET_F_INOUT : 0);
+      if (vlog_is_real(d))
+         vlog_lower_var_decl(g, d, wrap, SIG_F_INIT_EVENT);
+      else
+         vlog_lower_net_signal(g, d, wrap, resfn,
+                               inout_deferred
+                               ? NET_F_EFFECTIVE | NET_F_INOUT : 0);
       break;
    case V_VAR_DECL:
       vlog_lower_port_var(g, body, port, wrap);

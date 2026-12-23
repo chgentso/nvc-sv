@@ -7,13 +7,14 @@ module netdtype1;
   typedef struct { logic m_bit; } ok_unpk_t;
   typedef struct packed { logic m_bit; } ok_t;
   typedef enum logic [1:0] { A, B } ok_enum_t;
-  wire real_t bad_real;                         // Error
+  wand real_t bad_real;                         // Error
   wire Cls bad_class;                           // Error
   wire string bad_string;                       // Error
   wire bit bad_bit;                             // Error
   wire bit [7:0] bad_vec;                       // Error
   wire int bad_int;                             // Error
   wire bad_t bad_struct;                        // Error
+  wire real_t ok_real;                          // OK (compatibility extension)
   wire ok_unpk_t ok_unpk;                       // OK
   wire ok_t ok_struct;                          // OK
   wire ok_enum_t ok_enum;                       // OK

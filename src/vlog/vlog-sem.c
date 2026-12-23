@@ -2422,20 +2422,23 @@ static void vlog_check_net_decl(vlog_node_t v)
    if (vlog_has_type(v)) {
       const char *bad = vlog_bad_net_type(vlog_get_type(vlog_type(v)));
       if (bad != NULL) {
-         // Real nets are not supported (IEEE 1800-2017 6.7.1); reject with a
-         // clean sorry error rather than warning and silently evaluating to 0.
+         // Compatibility extension beyond IEEE 1800-2017 6.7.1: allow
+         // real/shortreal/realtime on wire/tri/uwire nets for mixed-signal
+         // and Verilog-AMS-adjacent testbenches. Wired-logic/supply nets
+         // still require 4-state integral types.
          const bool is_real = strcmp(bad, "real") == 0;
-         diag_t *d = diag_new(relaxed_rules() && !is_real ? DIAG_WARN
-                              : DIAG_ERROR, vlog_loc(v));
-         if (is_real)
-            diag_printf(d, "sorry, net %pQ cannot have a %s data type",
-                        vlog_ident(v), bad);
-         else
+         const vlog_net_kind_t nk = vlog_subkind(v);
+         const bool allow_real = is_real
+            && (nk == V_NET_WIRE || nk == V_NET_TRI || nk == V_NET_UWIRE);
+         if (!allow_real) {
+            diag_t *d = diag_new(relaxed_rules() && !is_real ? DIAG_WARN
+                                 : DIAG_ERROR, vlog_loc(v));
             diag_printf(d, "net %pQ cannot have a %s data type", vlog_ident(v),
                         bad);
-         diag_hint(d, NULL, "the data type of a net must be 4-state integral "
-                   "or an array, union or structure of such");
-         diag_emit(d);
+            diag_hint(d, NULL, "the data type of a net must be 4-state "
+                      "integral or an array, union or structure of such");
+            diag_emit(d);
+         }
       }
    }
 

@@ -1183,9 +1183,12 @@ static PLI_INT32 vpi_net_type(vlog_node_t dtype)
 
    if (dtype != NULL && vlog_kind(dtype) == V_DATA_TYPE) {
       switch (vlog_subkind(dtype)) {
-      case DT_INTEGER: return vpiIntegerNet;
-      case DT_TIME:    return vpiTimeNet;
-      default:         break;
+      case DT_INTEGER:   return vpiIntegerNet;
+      case DT_TIME:      return vpiTimeNet;
+      case DT_REAL:
+      case DT_REALTIME:  return vpiRealVar;
+      case DT_SHORTREAL: return vpiShortRealVar;
+      default:           break;
       }
    }
 
@@ -1217,8 +1220,11 @@ static storage_t vpi_storage(c_abstractScope *scope, PLI_INT32 type,
 {
    const bool in_package = scope != NULL && scope->object.type == vpiPackage;
 
-   if (is_net)
+   if (is_net) {
+      if (type == vpiRealVar || type == vpiShortRealVar)
+         return in_package ? STORE_PREAL : STORE_REAL;
       return in_package ? STORE_NONE : STORE_SIGNAL;
+   }
 
    switch (type) {
    case vpiStringVar:
