@@ -14245,6 +14245,108 @@ static vlog_node_t elab_find_block_static(tree_t b, const ident_t *path,
    return NULL;
 }
 
+static bool elab_find_named_proc_path_rec(vlog_node_t n, const ident_t *path,
+                                          int npath)
+{
+   if (n == NULL || npath <= 0)
+      return false;
+
+   const vlog_kind_t k = vlog_kind(n);
+   if (k == V_GEN_BLOCK || k == V_MOD_INST || k == V_INST_LIST)
+      return false;
+
+   if ((k == V_SEQ_BLOCK || k == V_FORK) && vlog_has_ident(n)) {
+      if (vlog_ident(n) == path[0]) {
+         if (npath == 1)
+            return true;
+         path++;
+         npath--;
+      }
+      else
+         return false;
+   }
+
+   switch (k) {
+   case V_INITIAL:
+   case V_ALWAYS:
+   case V_FINAL:
+   case V_SEQ_BLOCK:
+   case V_FORK:
+   case V_TIMING:
+   case V_FOR_LOOP:
+   case V_FOREACH:
+   case V_WHILE:
+   case V_DO_WHILE:
+   case V_REPEAT:
+   case V_FOREVER:
+   case V_CASE_ITEM:
+      {
+         const int nstmts = vlog_stmts(n);
+         for (int i = 0; i < nstmts; i++) {
+            if (elab_find_named_proc_path_rec(vlog_stmt(n, i), path, npath))
+               return true;
+         }
+      }
+      break;
+   case V_IF:
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      {
+         const int nconds = vlog_conds(n);
+         for (int i = 0; i < nconds; i++) {
+            if (elab_find_named_proc_path_rec(vlog_cond(n, i), path, npath))
+               return true;
+         }
+      }
+      break;
+   case V_CASE:
+      {
+         const int nstmts = vlog_stmts(n);
+         for (int i = 0; i < nstmts; i++) {
+            if (elab_find_named_proc_path_rec(vlog_stmt(n, i), path, npath))
+               return true;
+         }
+      }
+      break;
+   default:
+      break;
+   }
+
+   return false;
+}
+
+static bool elab_has_named_proc_path(tree_t b, const ident_t *path, int npath)
+{
+   if (npath <= 0)
+      return false;
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) != T_VERILOG)
+         continue;
+      if (elab_find_named_proc_path_rec(tree_vlog(s), path, npath))
+         return true;
+   }
+   return false;
+}
+
+static ident_t elab_block_scope_name(tree_t b, hash_t *parents)
+{
+   tree_t chain[32];
+   int depth = 0;
+   for (tree_t it = b; it != NULL && tree_kind(it) == T_BLOCK
+           && depth < (int)ARRAY_LEN(chain);
+        it = hash_get(parents, it))
+      chain[depth++] = it;
+
+   ident_t name = lib_name(lib_work());
+   for (int i = depth - 1; i >= 0; i--)
+      name = ident_prefix(name, tree_ident(chain[i]), '.');
+   return name;
+}
+
 static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg)
 {
    // A nested generate block is rewritten from its own scope
@@ -14260,15 +14362,15 @@ static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg)
    else if (vlog_kind(v) == V_DISABLE && hctx->gen_depth == 0
             && tree_kind(hctx->where) == T_BLOCK
             && vlog_has_value(v) && vlog_kind(vlog_value(v)) == V_HIER_REF) {
-      // Same-instance hierarchical disable of a named block or fork
-      // (e.g. disable t.named; or disable fork_blk.begin_blk;)
+      // Hierarchical disable of a named procedural block or fork, either in
+      // this instance (e.g. disable t.named; or disable fork_blk.begin_blk;)
+      // or in another instance (e.g. disable child0.init.fork_blk;).
       vlog_node_t target = vlog_value(v);
       vlog_node_t mods[16];
       int nmods = 0;
-      bool plain = true;
       for (vlog_node_t it = vlog_value(target); ; it = vlog_value(it)) {
-         if (nmods == ARRAY_LEN(mods) || vlog_params(it) > 0) {
-            plain = false;
+         if (nmods == (int)ARRAY_LEN(mods)) {
+            nmods = 0;
             break;
          }
          mods[nmods++] = it;
@@ -14276,17 +14378,56 @@ static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg)
             break;
       }
 
-      if (plain && nmods > 0) {
-         vlog_node_t root = mods[nmods - 1];
-         ident_t rname = vlog_ident(root);
-         const bool same_inst =
-            vlog_block_is_named(hctx->where, rname)
-            || (!elab_has_child_block(hctx->where, rname)
-                && elab_has_named_proc_block(hctx->where, rname));
-         if (same_inst
-             && elab_hier_ref_decl(hctx->where, vlog_ident(target)) == NULL
-             && elab_has_named_proc_block(hctx->where, vlog_ident(target))) {
-            vlog_set_value(v, NULL);
+      if (nmods > 0) {
+         for (int i = 0; i < nmods / 2; i++) {
+            vlog_node_t tmp = mods[i];
+            mods[i] = mods[nmods - 1 - i];
+            mods[nmods - 1 - i] = tmp;
+         }
+
+         int consumed = 0;
+         tree_t pb = elab_walk_mod_refs(mods[0], hctx->where, hctx->parents);
+         if (pb != NULL) {
+            consumed = 1;
+            while (consumed < nmods
+                   && elab_mod_ref_has_block(pb, mods[consumed])) {
+               tree_t next = elab_walk_mod_refs(mods[consumed], hctx->where,
+                                                hctx->parents);
+               if (next == NULL)
+                  break;
+               pb = next;
+               consumed++;
+            }
+         }
+         else {
+            pb = hctx->where;
+         }
+
+         bool proc_plain = true;
+         ident_t proc_path[17];
+         int nproc = 0;
+         for (int i = consumed; i < nmods; i++) {
+            if (vlog_params(mods[i]) > 0) {
+               proc_plain = false;
+               break;
+            }
+            proc_path[nproc++] = vlog_ident(mods[i]);
+         }
+         proc_path[nproc++] = vlog_ident(target);
+
+         if (proc_plain
+             && elab_hier_ref_decl(pb, vlog_ident(target)) == NULL
+             && (elab_has_named_proc_path(pb, proc_path, nproc)
+                 || (pb == hctx->where
+                     && elab_has_named_proc_block(pb, vlog_ident(target))))) {
+            if (pb == hctx->where)
+               vlog_set_value(v, NULL);
+            else {
+               vlog_node_t mref = vlog_new(V_MOD_REF);
+               vlog_set_ident(mref, elab_block_scope_name(pb, hctx->parents));
+               vlog_set_loc(mref, vlog_loc(target));
+               vlog_set_value(v, mref);
+            }
             return;
          }
       }

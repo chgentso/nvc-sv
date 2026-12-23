@@ -295,6 +295,7 @@ void x_sv_fork_name(void *group, int64_t label);
 void x_sv_fork_block(void *group, int64_t label);
 void x_sv_fork_detach(void *group);
 int64_t x_sv_fork_disable_name(int64_t label);
+int64_t x_sv_fork_disable_scope(int64_t label, int64_t scope_hash);
 int64_t x_sv_fork_disable_block(int64_t label);
 int64_t x_sv_defer_disable(int64_t label);
 void x_sv_fork_finish(void);

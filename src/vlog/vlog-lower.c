@@ -21104,9 +21104,12 @@ static bool vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    ident_t label = name;
 
    vlog_node_t task = NULL;
+   ident_t target_scope = NULL;
    if (vlog_has_value(v)) {
       vlog_node_t target = vlog_value(v);
-      if (!vlog_has_ref(target))
+      if (vlog_kind(target) == V_MOD_REF)
+         target_scope = vlog_ident(target);
+      else if (!vlog_has_ref(target))
          fatal_at(vlog_loc(v), "unbound hierarchical reference");
       else if (vlog_kind(vlog_ref(target)) == V_TASK_DECL)
          task = vlog_ref(target);
@@ -21126,6 +21129,19 @@ static bool vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_value_t dres = mir_build_fcall(g->mu, ident_new("__sv_defer_disable"),
                                       t_defer, MIR_NULL_STAMP, dargs, 1);
    mir_build_consume(g->mu, dres);
+
+   if (target_scope != NULL) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_value_t args[] = {
+         mir_const(g->mu, t_offset, vlog_label_hash(label)),
+         mir_const(g->mu, t_offset, vlog_label_hash(target_scope)),
+      };
+      mir_value_t res = mir_build_fcall(g->mu,
+                                        ident_new("__sv_fork_disable_scope"),
+                                        t_offset, MIR_NULL_STAMP, args, 2);
+      mir_build_consume(g->mu, res);
+      return false;
+   }
 
    for (gen_stack_t *it = gs; it != NULL; it = it->up) {
       if (it->block != NULL && it->block->name == name) {

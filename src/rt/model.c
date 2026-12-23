@@ -16874,20 +16874,33 @@ static void sv_task_interrupt(rt_model_t *m, sv_task_t *t);
 static bool sv_task_in_block(const sv_task_t *t, int64_t label);
 static void sv_task_defer_disable(sv_task_t *t, int64_t label);
 
-int64_t x_sv_fork_disable_name(int64_t label)
+static rt_scope_t *sv_find_scope_by_hash(rt_scope_t *s, int64_t scope_hash)
 {
-   // Returns non-zero if the caller has been stopped
+   if (s == NULL)
+      return NULL;
+   if (s->name != NULL && vlog_label_hash(s->name) == scope_hash)
+      return s;
+   for (unsigned i = 0; i < s->children.count; i++) {
+      rt_scope_t *found = sv_find_scope_by_hash(s->children.items[i], scope_hash);
+      if (found != NULL)
+         return found;
+   }
+   return NULL;
+}
 
-   rt_proc_t *proc = get_active_proc();
-   if (proc == NULL)
+static int64_t sv_fork_disable_in_scope(rt_proc_t *proc, rt_scope_t *scope,
+                                        int64_t label)
+{
+   if (proc == NULL || scope == NULL)
       return 0;
+
+   rt_model_t *m = get_model();
 
    for (int i = 0; i < sv_named_groups.count; i++) {
       const sv_named_t *n = &(sv_named_groups.items[i]);
-      if (n->scope != proc->scope || n->label != label)
+      if (n->scope != scope || n->label != label)
          continue;
 
-      rt_model_t *m = get_model();
       sv_group_t *g = n->group;
       sv_task_t *parent = g->parent;
       for (sv_task_t *c = parent->first_child; c != NULL;
@@ -16900,9 +16913,8 @@ int64_t x_sv_fork_disable_name(int64_t label)
    }
 
    // A named block executed by a forked process
-   rt_model_t *m = get_model();
-   for (int i = proc->scope->procs.count - 1; i >= 0; i--) {
-      rt_proc_t *p = proc->scope->procs.items[i];
+   for (int i = scope->procs.count - 1; i >= 0; i--) {
+      rt_proc_t *p = scope->procs.items[i];
       if (p == proc || !p->wakeable.forked || p->task == NULL)
          continue;
 
@@ -16911,21 +16923,42 @@ int64_t x_sv_fork_disable_name(int64_t label)
          sv_task_kill_tree(m, t);
    }
 
-   // A named block of another process of the same scope which is
+   // A named block of another process of the target scope which is
    // suspended inside it (9.6.2)
    sv_task_t *self = sv_task_for(proc);
    for (unsigned i = 0; i < sv_marked_tasks.count; i++) {
       sv_task_t *t = sv_marked_tasks.items[i];
-      if (t == self || t->proc->scope != proc->scope || t->done
+      if (t == self || t->proc->scope != scope || t->done
           || t->killed || !sv_task_in_block(t, label))
          continue;
 
       t->disabled = label;
       sv_task_defer_disable(t, label);
-      sv_task_interrupt(get_model(), t);
+      sv_task_interrupt(m, t);
    }
 
    return self->killed;
+}
+
+int64_t x_sv_fork_disable_name(int64_t label)
+{
+   // Returns non-zero if the caller has been stopped
+
+   rt_proc_t *proc = get_active_proc();
+   if (proc == NULL)
+      return 0;
+
+   return sv_fork_disable_in_scope(proc, proc->scope, label);
+}
+
+int64_t x_sv_fork_disable_scope(int64_t label, int64_t scope_hash)
+{
+   rt_proc_t *proc = get_active_proc();
+   if (proc == NULL)
+      return 0;
+
+   rt_scope_t *target = sv_find_scope_by_hash(get_model()->root, scope_hash);
+   return sv_fork_disable_in_scope(proc, target, label);
 }
 
 void x_sv_fork_block(void *arg, int64_t label)
