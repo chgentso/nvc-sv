@@ -4411,3 +4411,4 @@ vlog_vif_typeparam2 verilog
 vlog_typeparam_class_scope1 verilog
 vlog_hier_gen_struct_param1 verilog
 vlog_unit_fwd_call1 verilog
+vlog_modport_export1 verilog

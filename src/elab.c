@@ -69,6 +69,7 @@ typedef struct _elab_ctx elab_ctx_t;
 
 typedef struct {
    tree_t      wrap;     // Holds the instance connected to the port
+   tree_t      owner;    // Block owning the interface port
    tree_t      parent;   // Block where the connection was written
    vlog_node_t port;
    vlog_node_t value;    // NULL for implicit connection by name
@@ -95,12 +96,13 @@ typedef struct {
 typedef A(elab_gen_island_t) gen_island_list_t;
 
 typedef struct {
-   tree_t      where;
-   hash_t     *parents;
-   hash_t     *iface_first;
-   hset_t     *iface_values;
-   vlog_node_t root;
-   unsigned    gen_depth;
+   tree_t                  where;
+   hash_t                 *parents;
+   hash_t                 *iface_first;
+   hset_t                 *iface_values;
+   const iface_conn_list_t *iface_conns;
+   vlog_node_t             root;
+   unsigned                gen_depth;
 } elab_href_ctx_t;
 typedef struct _generic_list generic_list_t;
 
@@ -2425,6 +2427,7 @@ static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t body,
 
       elab_iface_conn_t c = {
          .wrap   = wrap,
+         .owner  = ctx->out,
          .parent = ctx->parent->out,
          .port   = port,
          .value  = elem,
@@ -14766,6 +14769,8 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
                vlog_set_ref(v, decl);
                vlog_set_subkind(v, V_METHOD_CLASS);
             }
+            else if (vlog_ident(v) != vlog_ident(decl))
+               vlog_set_ident(v, vlog_ident(decl));
          }
          else if (!resolved)
             vlog_resolve_method(v);
@@ -15130,6 +15135,54 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       }
    }
 
+   // Check tasks/functions exported into this interface via a modport export
+   // declaration (IEEE 1800-2017 25.7.2) in a connected provider module.
+   if (hctx->iface_conns != NULL) {
+      for (unsigned i = 0; i < hctx->iface_conns->count; i++) {
+         const elab_iface_conn_t *c = &(hctx->iface_conns->items[i]);
+         if (!tree_has_ref(c->wrap) || tree_ref(c->wrap) != b)
+            continue;
+
+         ident_t exp_name = ident_sprintf("$mpexp$%s$%s",
+                                          istr(vlog_ident(c->port)), istr(id));
+         vlog_node_t vd = elab_hier_ref_decl(c->owner, exp_name);
+         if (vd == NULL || (vlog_kind(vd) != V_TASK_DECL
+                            && vlog_kind(vd) != V_FUNC_DECL))
+            continue;
+
+         A(tree_t) path = AINIT;
+         for (tree_t it = c->owner; it != NULL && tree_kind(it) == T_BLOCK;
+              it = hash_get(hctx->parents, it))
+            APUSH(path, it);
+
+         vlog_node_t mr = NULL;
+         for (int j = path.count - 1; j >= 0; j--) {
+            vlog_node_t step = vlog_new(V_MOD_REF);
+            vlog_set_ident(step, tree_ident(path.items[j]));
+            vlog_set_loc(step, vlog_loc(v));
+            if (mr != NULL)
+               vlog_set_value(step, mr);
+            mr = step;
+         }
+         ACLEAR(path);
+
+         vlog_set_value(v, mr);
+         vlog_set_ident(v, exp_name);
+         vlog_set_ref(v, vd);
+
+         if (call_values == NULL || !hset_contains(call_values, v)) {
+            vlog_node_t call = vlog_new(V_METHOD_CALL);
+            vlog_set_value(call, v);
+            vlog_set_ident(call, exp_name);
+            vlog_set_loc(call, vlog_loc(v));
+            vlog_set_global_flags(call, VLOG_GF_HIER_REF);
+            return call;
+         }
+
+         return v;
+      }
+   }
+
    tree_t h = tree_decl(b, 0);
    assert(tree_kind(h) == T_HIER);
 
@@ -15161,11 +15214,12 @@ static void elab_fold_hrefs(mod_cache_t *mc, const elab_ctx_t *ctx)
            ghash_iter(tab, &it, &key, &value); ) {
          for (elab_instance_t *ei = value; ei != NULL; ei = ei->chain) {
             elab_href_ctx_t hctx = {
-               .where   = ei->first,
-               .parents = ctx->block_parents,
+               .where        = ei->first,
+               .parents      = ctx->block_parents,
                .iface_first  = ctx->iface_first,
                .iface_values = ctx->iface_values,
-               .root    = ei->body,
+               .iface_conns  = ctx->iface_conns,
+               .root         = ei->body,
             };
             vlog_rewrite(ei->body, elab_rewrite_hier_ref_pre_cb,
                          elab_rewrite_hier_ref_cb, &hctx);

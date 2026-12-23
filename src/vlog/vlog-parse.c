@@ -18359,12 +18359,26 @@ static void p_task_body_declaration(vlog_node_t task)
       return;
    }
 
-   ident_t id = p_identifier();
-   vlog_set_ident(task, id);
-   vlog_set_loc(task, &state.last_loc);
+   ident_t mp_port = NULL;
+   if (peek() == tID && peek_nth(2) == tDOT) {
+      mp_port = p_identifier();
+      vlog_node_t ifp = vlog_symtab_query(symtab, mp_port);
+      if (ifp == NULL || vlog_kind(ifp) != V_IFACE_PORT)
+         error_at(&state.last_loc, "%pQ is not an interface port", mp_port);
+      consume(tDOT);
+   }
 
-   vlog_symtab_put(symtab, task);
-   note_block_name(id);
+   ident_t id = p_identifier();
+   if (mp_port != NULL) {
+      vlog_set_ident(task, ident_sprintf("$mpexp$%s$%s", istr(mp_port), istr(id)));
+      vlog_set_loc(task, &state.last_loc);
+   }
+   else {
+      vlog_set_ident(task, id);
+      vlog_set_loc(task, &state.last_loc);
+      vlog_symtab_put(symtab, task);
+      note_block_name(id);
+   }
 
    vlog_symtab_push(symtab, task);
 
@@ -18597,12 +18611,27 @@ static void p_function_body_declaration(vlog_node_t func)
 
    vlog_set_type(func, rtype);
 
-   ident_t id = p_identifier();
-   vlog_set_ident(func, id);
-   vlog_set_ident2(func, vlog_symtab_qualified(symtab));
-   vlog_set_loc(func, &state.last_loc);
+   ident_t mp_port = NULL;
+   if (peek() == tID && peek_nth(2) == tDOT) {
+      mp_port = p_identifier();
+      vlog_node_t ifp = vlog_symtab_query(symtab, mp_port);
+      if (ifp == NULL || vlog_kind(ifp) != V_IFACE_PORT)
+         error_at(&state.last_loc, "%pQ is not an interface port", mp_port);
+      consume(tDOT);
+   }
 
-   vlog_symtab_put(symtab, func);
+   ident_t id = p_identifier();
+   if (mp_port != NULL) {
+      vlog_set_ident(func, ident_sprintf("$mpexp$%s$%s", istr(mp_port), istr(id)));
+      vlog_set_ident2(func, vlog_symtab_qualified(symtab));
+      vlog_set_loc(func, &state.last_loc);
+   }
+   else {
+      vlog_set_ident(func, id);
+      vlog_set_ident2(func, vlog_symtab_qualified(symtab));
+      vlog_set_loc(func, &state.last_loc);
+      vlog_symtab_put(symtab, func);
+   }
 
    if (!parsing_prototype && !proc_automatic && class_depth == 0
        && rtype != NULL && !(vlog_flags(func) & VLOG_F_DPI))
