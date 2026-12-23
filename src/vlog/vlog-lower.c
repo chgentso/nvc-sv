@@ -24651,6 +24651,15 @@ static mir_value_t vlog_lower_decl_ptr(vlog_gen_t *g, vlog_node_t decl)
           && mir_points_to(g->mu, ptr, MIR_TYPE_POINTER))
          return mir_build_load(g->mu, ptr);
 
+      if (vlog_kind(decl) == V_VAR_DECL
+          && mir_points_to(g->mu, ptr, MIR_TYPE_POINTER)) {
+         const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
+         mir_type_t slot_type = mir_get_elem(g->mu, mir_get_type(g->mu, ptr));
+         if (!mir_equals(slot_type, ti->type)
+             && mir_equals(mir_get_elem(g->mu, slot_type), ti->type))
+            return mir_build_load(g->mu, ptr);
+      }
+
       return ptr;
    }
 
@@ -47611,6 +47620,14 @@ static bool vlog_is_event_port(vlog_node_t port)
       && vlog_subkind(type) == DT_EVENT;
 }
 
+static bool vlog_is_ref_memory_port(vlog_node_t port)
+{
+   return vlog_kind(port) == V_PORT_DECL
+      && vlog_subkind(port) == V_PORT_REF
+      && vlog_is_memory_port(port)
+      && !vlog_is_event_port(port);
+}
+
 static void vlog_lower_memory_port_map(vlog_gen_t *g, vlog_node_t v)
 {
    // The process which continuously assigns an input variable port from
@@ -55270,6 +55287,16 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       }
       else if (!vlog_is_memory_port(d))
          vlog_lower_port_decl(&st->g, d);
+      else if (vlog_is_ref_memory_port(d)) {
+         // A ref port of a memory variable holds a pointer to its actual
+         vlog_node_t var = vlog_ref(d);
+         const type_info_t *ti = vlog_type_info(&st->g, vlog_type(var));
+         mir_type_t t_ptr = mir_pointer_type(mu, ti->type);
+         mir_value_t slot = mir_add_var(mu, t_ptr, ti->stamp,
+                                        vlog_ident(var), 0);
+         mir_build_store(mu, slot, mir_build_null(mu, t_ptr));
+         mir_put_object(mu, var, slot);
+      }
       else {
          // Created before any temporary which could have the same name
          // as the variable is found by name when it is connected
@@ -59313,6 +59340,23 @@ static void vlog_lower_memory_port_conn(vlog_gen_t *g, vlog_node_t v,
    vlog_node_t port = vlog_ref(v);
    vlog_node_t d = vlog_ref(port);
    const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+
+   if (vlog_is_ref_memory_port(port)) {
+      mir_type_t t_ptr = mir_pointer_type(g->mu, ti->type);
+      mir_value_t ptr = mir_build_link_var(g->mu, inst, vlog_ident(d), t_ptr);
+
+      const bool saved_for_write = g->for_write;
+      g->for_write = true;
+      vlog_select_t actual = vlog_lower_select(g, vlog_value(v));
+      g->for_write = saved_for_write;
+
+      if (!mir_equals(mir_get_type(g->mu, actual.obj), t_ptr))
+         fatal_at(vlog_loc(v), "sorry, a ref port connected to this "
+                  "expression is not supported");
+
+      mir_build_store(g->mu, ptr, actual.obj);
+      return;
+   }
 
    mir_value_t ptr = mir_build_link_var(g->mu, inst, vlog_ident(d), ti->type);
 

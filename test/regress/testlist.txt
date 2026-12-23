@@ -4430,3 +4430,4 @@ vlog_static_task_args1 verilog
 vlog_disable_intra1 verilog
 vlog_disable_hier1 verilog
 vlog_inst_array_port1 verilog
+vlog_ref_port1 verilog
