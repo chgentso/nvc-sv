@@ -4408,3 +4408,4 @@ vlog_class_fwd_typedef1 verilog
 vlog_cov_label_method1 verilog
 vlog_iface_generic_typedef1 verilog
 vlog_vif_typeparam2 verilog
+vlog_typeparam_class_scope1 verilog

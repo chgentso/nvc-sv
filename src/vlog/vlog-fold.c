@@ -117,7 +117,8 @@ static fold_state_t get_type_state(vlog_node_t t, fold_ctx_t *ctx)
    fold_state_t state = FOLD_CONST;
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
-      if (vlog_subkind(t) == DT_IMPLICIT && vlog_params(t) == 1) {
+      if (vlog_subkind(t) == DT_IMPLICIT
+          && (vlog_params(t) == 1 || (vlog_has_ident(t) && vlog_has_type(t)))) {
          ctx->later++;
          return FOLD_LATER;
       }

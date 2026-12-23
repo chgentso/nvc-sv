@@ -3275,6 +3275,28 @@ static vlog_node_t p_data_type(void)
          }
 
          if (peek_nth(2) == tSCOPE && !is_process_name()) {
+            vlog_node_t tp = class_depth == 0
+               ? vlog_symtab_query(symtab, peek_ident_nth(1)) : NULL;
+            if (tp != NULL && vlog_kind(tp) == V_TYPE_DECL
+                && vlog_uses_typeparam(tp)) {
+               // Defer T::member until the module/interface type parameter is
+               // bound at specialisation time
+               consume(tID);
+               vlog_node_t cur = tp;
+               while (optional(tSCOPE)) {
+                  ident_t mid = p_identifier();
+                  vlog_node_t ref = vlog_new(V_DATA_TYPE);
+                  vlog_set_subkind(ref, DT_IMPLICIT);
+                  vlog_set_type(ref, cur);
+                  vlog_set_ident(ref, mid);
+                  vlog_set_loc(ref, &state.last_loc);
+                  cur = ref;
+               }
+               if (peek() == tLSQUARE)
+                  cur = p_typedef_dimensions(cur);
+               return cur;
+            }
+
             vlog_node_t scope = p_scope_prefix();
             ident_t id = p_identifier();
             vlog_node_t d = scope ? vlog_scope_member(scope, id) : NULL;
@@ -5377,7 +5399,8 @@ static bool type_has_const_size(vlog_node_t t)
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
       {
-         if (vlog_subkind(t) == DT_IMPLICIT && vlog_params(t) == 1)
+         if (vlog_subkind(t) == DT_IMPLICIT
+             && (vlog_params(t) == 1 || (vlog_has_ident(t) && vlog_has_type(t))))
             return false;
 
          const int nranges = vlog_ranges(t);

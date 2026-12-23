@@ -533,6 +533,9 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
    case V_PATTERN_EXPR:
       return copy_scope == NULL
          && (!vlog_has_type(v) || vlog_uses_typeparam(vlog_type(v)));
+   case V_DATA_TYPE:
+      return copy_scope == NULL && vlog_subkind(v) == DT_IMPLICIT
+         && vlog_has_ident(v) && vlog_has_type(v);
    case V_TYPE_DECL:
       return copy_scope == NULL && (vlog_flags(v) & VLOG_F_TYPEPARAM);
    case V_SYS_TCALL:
@@ -718,6 +721,30 @@ static vlog_node_t fixup_refs_cb(vlog_node_t v, void *ctx)
          vlog_node_t new = hash_get(map, vlog_ref(v));
          if (new != NULL)
             vlog_set_ref(v, new);
+      }
+      break;
+   case V_DATA_TYPE:
+      if (vlog_subkind(v) == DT_IMPLICIT && vlog_has_ident(v)
+          && vlog_has_type(v)) {
+         // Deferred T::member where T is a module/interface type parameter
+         vlog_node_t base = vlog_get_type(vlog_type(v));
+         if (base != NULL && vlog_kind(base) == V_CLASS_DECL) {
+            ident_t mid = vlog_ident(v);
+            vlog_node_t d = vlog_scope_member(base, mid);
+            if (d == NULL)
+               error_at(vlog_loc(v), "%pQ is not a member of class %pQ",
+                        mid, vlog_ident(base));
+            else if ((vlog_kind(d) == V_TYPE_DECL && vlog_has_type(d))
+                     || vlog_kind(d) == V_CLASS_DECL
+                     || vlog_kind(d) == V_STRUCT_DECL
+                     || vlog_kind(d) == V_UNION_DECL
+                     || vlog_kind(d) == V_ENUM_DECL)
+               return d;
+            else
+               error_at(vlog_loc(v), "%pQ is not a data type", mid);
+         }
+         else if (base != NULL)
+            error_at(vlog_loc(v), "type parameter is not a class");
       }
       break;
    case V_MEMBER_REF:
@@ -1555,9 +1582,39 @@ static void key_append_type(text_buf_t *tb, vlog_node_t t)
    case V_DATA_TYPE:
       tb_printf(tb, "%d.%u.%u", vlog_subkind(t), vlog_size(t),
                 (unsigned)(vlog_flags(t) & (VLOG_F_SIGNED | VLOG_F_PACKED)));
+      if (vlog_has_type(t)) {
+         tb_append(tb, '<');
+         key_append_type(tb, vlog_type(t));
+         tb_append(tb, '>');
+      }
+      break;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      tb_printf(tb, "%c%u{", vlog_kind(t) == V_STRUCT_DECL ? 'S' : 'U',
+                (unsigned)(vlog_flags(t) & (VLOG_F_SIGNED | VLOG_F_PACKED)));
+      for (int i = 0; i < vlog_decls(t); i++) {
+         vlog_node_t f = vlog_decl(t, i);
+         if (vlog_has_ident(f))
+            tb_printf(tb, "%s:", istr(vlog_ident(f)));
+         if (vlog_has_type(f))
+            key_append_type(tb, vlog_type(f));
+         tb_append(tb, ',');
+      }
+      tb_append(tb, '}');
+      break;
+   case V_ENUM_DECL:
+      tb_cat(tb, "E{");
+      if (vlog_has_type(t))
+         key_append_type(tb, vlog_type(t));
+      for (int i = 0; i < vlog_decls(t); i++)
+         tb_printf(tb, ",%s", istr(vlog_ident(vlog_decl(t, i))));
+      tb_append(tb, '}');
       break;
    default:
-      tb_printf(tb, "%s", vlog_has_ident(t) ? istr(vlog_ident(t)) : "?");
+      if (vlog_has_ident(t))
+         tb_printf(tb, "%s", istr(vlog_ident(t)));
+      else
+         tb_printf(tb, "?%"PRIxPTR, (uintptr_t)t);
       break;
    }
 }
