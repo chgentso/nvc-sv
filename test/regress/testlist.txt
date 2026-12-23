@@ -4412,3 +4412,5 @@ vlog_typeparam_class_scope1 verilog
 vlog_hier_gen_struct_param1 verilog
 vlog_unit_fwd_call1 verilog
 vlog_modport_export1 verilog
+psl_inner_clock1 normal,2008
+psl_inner_clock2 fail,gold,2008

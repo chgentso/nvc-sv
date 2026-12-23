@@ -3622,6 +3622,37 @@ static tree_t make_stable_expr(psl_node_t p, tree_t call)
    return solve_types(nametab, eq, std_type(NULL, STD_BOOLEAN));
 }
 
+static psl_node_t hoist_inner_clock(psl_node_t prop)
+{
+   // When there is no default clock declaration, an invariance or
+   // eventuality operator directly wrapping a clocked property
+   // (e.g. "always (P) @ clk", "never {S} @ clk", or
+   // "always (P) abort (R) @ clk") is clocked by that inner clock.
+   const psl_kind_t kind = psl_kind(prop);
+   if (kind != P_ALWAYS && kind != P_NEVER && kind != P_EVENTUALLY)
+      return prop;
+
+   psl_node_t inner = hoist_inner_clock(psl_value(prop));
+   if (psl_kind(inner) != P_CLOCKED)
+      return prop;
+
+   psl_node_t wrap = psl_new(kind);
+   if (kind == P_EVENTUALLY)
+      psl_set_flag(wrap, psl_flags(prop));
+   psl_set_value(wrap, psl_value(inner));
+   psl_set_loc(wrap, psl_loc(prop));
+
+   psl_node_t clk = psl_new(P_CLOCKED);
+   psl_set_value(clk, wrap);
+   if (psl_has_ref(inner))
+      psl_set_ref(clk, psl_ref(inner));
+   if (psl_has_tree(inner))
+      psl_set_tree(clk, psl_tree(inner));
+   psl_set_loc(clk, psl_loc(prop));
+
+   return clk;
+}
+
 static psl_node_t with_default_clock(psl_node_t prop)
 {
    if (psl_kind(prop) == P_CLOCKED)
@@ -3629,7 +3660,7 @@ static psl_node_t with_default_clock(psl_node_t prop)
 
    psl_node_t def = find_default_clock(nametab);
    if (def == NULL)
-      return prop;
+      return hoist_inner_clock(prop);
 
    psl_node_t p = psl_new(P_CLOCKED);
    psl_set_value(p, prop);
