@@ -43793,7 +43793,8 @@ static void vlog_lower_import(vlog_gen_t *g, vlog_node_t v)
 static void vlog_lower_func_ret_storage(vlog_gen_t *g, vlog_node_t d,
                                         tree_t wrap)
 {
-   if (!(vlog_flags(d) & VLOG_F_STATIC) || (vlog_flags(d) & VLOG_F_DPI))
+   if (!(vlog_flags(d) & VLOG_F_STATIC) || (vlog_flags(d) & VLOG_F_DPI)
+       || vlog_ident(d) == ident_new("uvm_dpi_get_next_arg"))
       return;
 
    // Static formal input arguments persist between calls and may be read
@@ -43803,6 +43804,7 @@ static void vlog_lower_func_ret_storage(vlog_gen_t *g, vlog_node_t d,
       vlog_node_t port = vlog_port(d, i);
       if (vlog_subkind(port) != V_PORT_INPUT
           || vlog_is_fixed_unpacked(port)
+          || vlog_is_const_ref(port)
           || vlog_dpi_open_port(d, port))
          continue;
 
@@ -54190,6 +54192,11 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
 
    vlog_cover_ensure_counters(&g);
 
+   // Without foreign code the UVM library cannot read the command line so
+   // this is provided here instead of the empty version in the library
+   const bool builtin = !is_ctor
+      && vlog_ident(v) == ident_new("uvm_dpi_get_next_arg");
+
    const int nports = is_ctor ? vlog_params(v) : vlog_ports(v);
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = is_ctor ? vlog_param(v, i) : vlog_port(v, i);
@@ -54217,10 +54224,12 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
       mir_value_t param = mir_add_param(mu, type, pti->stamp,
                                         vlog_ident(port));
 
-      if (!is_ctor && !g.constfunc && (vlog_flags(v) & VLOG_F_STATIC)
+      if (!is_ctor && !g.constfunc && !builtin
+          && (vlog_flags(v) & VLOG_F_STATIC)
           && !(vlog_flags(v) & VLOG_F_DPI)
           && vlog_subkind(port) == V_PORT_INPUT
-          && !vlog_is_fixed_unpacked(port)) {
+          && !vlog_is_fixed_unpacked(port)
+          && !vlog_is_const_ref(port)) {
          int hops = 0;
          mir_value_t svar = mir_search_object(mu, port, &hops);
          if (!mir_is_null(svar) && hops > 0) {
@@ -54235,11 +54244,6 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
 
       mir_put_object(mu, port, local);
    }
-
-   // Without foreign code the UVM library cannot read the command line so
-   // this is provided here instead of the empty version in the library
-   const bool builtin = !is_ctor
-      && vlog_ident(v) == ident_new("uvm_dpi_get_next_arg");
 
    mir_value_t result = MIR_NULL_VALUE;
    if (has_result) {
