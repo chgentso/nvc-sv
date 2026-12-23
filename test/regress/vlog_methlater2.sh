@@ -8,6 +8,7 @@ module t;
 endmodule
 EOS
 
-nvc -a t.sv > err.txt 2>&1 && exit 1
-grep "'status' is not declared in this module" err.txt
+nvc -a t.sv
+nvc -e t > err.txt 2>&1 && exit 1
+grep "no visible declaration for 'status'" err.txt
 echo PASSED
