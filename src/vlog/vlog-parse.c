@@ -18396,6 +18396,10 @@ static void p_task_body_declaration(vlog_node_t task)
       note_block_name(id);
    }
 
+   if (!parsing_prototype && !proc_automatic && class_depth == 0
+       && !(vlog_flags(task) & VLOG_F_DPI))
+      vlog_set_flags(task, vlog_flags(task) | VLOG_F_STATIC);
+
    vlog_symtab_push(symtab, task);
 
    const vlog_kind_t old_param_kind = param_kind;

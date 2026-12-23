@@ -43584,6 +43584,30 @@ static void vlog_lower_func_ret_storage(vlog_gen_t *g, vlog_node_t d,
    mir_put_object(g->mu, d, var);
 }
 
+static void vlog_lower_task_port_storage(vlog_gen_t *g, vlog_node_t d)
+{
+   // IEEE 1800-2017 13.3.2: formal arguments of a static task (input,
+   // output, inout) have static storage shared across concurrent calls
+   // and retaining their values between invocations.
+   if (!(vlog_flags(d) & VLOG_F_STATIC) || (vlog_flags(d) & VLOG_F_DPI))
+      return;
+
+   const int nports = vlog_ports(d);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t port = vlog_port(d, i);
+      if (vlog_subkind(port) == V_PORT_REF || vlog_is_const_ref(port)
+          || vlog_is_fixed_unpacked(port) || vlog_dpi_open_port(d, port))
+         continue;
+
+      const type_info_t *pti = vlog_type_info(g, vlog_type(port));
+      ident_t name = ident_sprintf("%s$%s", istr(vlog_ident(d)),
+                                   istr(vlog_ident(port)));
+      mir_value_t var = mir_add_var(g->mu, pti->type, pti->stamp, name, 0);
+      mir_build_store(g->mu, var, vlog_lower_default_value(g, pti));
+      mir_put_object(g->mu, port, var);
+   }
+}
+
 static void vlog_lower_sparse_var(vlog_gen_t *g, vlog_node_t v,
                                   const type_info_t *ti, ident_t name)
 {
@@ -43670,6 +43694,10 @@ static void vlog_lower_namespace_vars(vlog_gen_t *g, vlog_node_t container)
       case V_FUNC_DECL:
          if (vlog_kind(container) != V_CLASS_DECL)
             vlog_lower_func_ret_storage(g, d, NULL);
+         break;
+      case V_TASK_DECL:
+         if (vlog_kind(container) != V_CLASS_DECL)
+            vlog_lower_task_port_storage(g, d);
          break;
       default:
          break;
@@ -54030,8 +54058,15 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
          continue;
       }
 
+      int shops = 0;
+      mir_value_t svar = (vlog_flags(v) & VLOG_F_STATIC)
+         ? mir_search_object(mu, port, &shops) : MIR_NULL_VALUE;
+      const bool static_port = !mir_is_null(svar) && shops > 0;
+
       mir_value_t slot;
-      if (g.fork_escape != NULL && hash_get(g.fork_escape, port) != NULL) {
+      if (static_port)
+         slot = mir_build_var_upref(mu, shops, svar.id);
+      else if (g.fork_escape != NULL && hash_get(g.fork_escape, port) != NULL) {
          mir_value_t acc = mir_build_new(mu, pti->type, pti->stamp,
                                          MIR_NULL_VALUE);
          slot = mir_build_all(mu, acc);
@@ -54053,8 +54088,10 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
          mir_type_t t_pointer = mir_pointer_type(mu, pti->type);
          mir_value_t param = mir_add_param(mu, t_pointer, pti->stamp, name);
 
-         mir_value_t init = mir_build_load(mu, param);
-         mir_build_store(mu, slot, init);
+         if (!static_port || vlog_subkind(port) == V_PORT_INOUT) {
+            mir_value_t init = mir_build_load(mu, param);
+            mir_build_store(mu, slot, init);
+         }
 
          // The parameter does not survive the task suspending
          mir_value_t saved = mir_add_var(mu, t_pointer, pti->stamp,
@@ -54098,13 +54135,14 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
       int hops;
       mir_value_t local = mir_search_object(mu, port, &hops);
       assert(!mir_is_null(local));
-      assert(hops == 0);
+      mir_value_t ptr = hops > 0
+         ? mir_build_var_upref(mu, hops, local.id) : local;
 
       mir_value_t saved = mir_search_object(mu, vlog_ident(port), &hops);
       assert(!mir_is_null(saved));
 
-      mir_value_t src = mir_points_to(mu, local, MIR_TYPE_POINTER)
-         ? mir_build_load(mu, local) : local;
+      mir_value_t src = mir_points_to(mu, ptr, MIR_TYPE_POINTER)
+         ? mir_build_load(mu, ptr) : ptr;
       mir_value_t result = mir_build_load(mu, src);
       mir_build_store(mu, mir_build_load(mu, saved), result);
    }
@@ -55422,6 +55460,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       vlog_node_t d = vlog_decl(body, i);
       if (vlog_kind(d) == V_FUNC_DECL)
          vlog_lower_func_ret_storage(&st->g, d, hash_get(map, d) ?: trans);
+      else if (vlog_kind(d) == V_TASK_DECL)
+         vlog_lower_task_port_storage(&st->g, d);
       else if (vlog_kind(d) == V_VAR_DECL && !vlog_has_value(d)
                && (vlog_flags(d) & VLOG_F_SIGNAL_STATIC)
                && mir_is_null(mir_search_object(mu, d, &hops)))
