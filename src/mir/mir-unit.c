@@ -778,6 +778,7 @@ void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
             assert(mu->kind == kind);
             if (mu->object == object)
                return;
+            mir_unit_free_memory(mu);
          }
          break;   // Redefined by a later design unit
       case UNIT_LAZY_PERSIST:
