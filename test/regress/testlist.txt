@@ -4437,3 +4437,4 @@ vlog_pp_paste_ws1 verilog
 vlog_wire_real1 verilog
 svdpiexp_unpack1 verilog
 crv_solve_before_array1 verilog
+crv_std_array_index1 verilog

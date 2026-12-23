@@ -33202,6 +33202,52 @@ static void vlog_crv_signal_array_load(vlog_gen_t *g, mir_value_t array,
    mir_set_cursor(g->mu, done_bb, MIR_APPEND);
 }
 
+static void vlog_crv_signal_array_store(vlog_gen_t *g, mir_value_t ctx,
+                                        mir_value_t array, mir_value_t data,
+                                        mir_value_t len, const type_info_t *eti)
+{
+   // Write back solver values for a fixed-size unpacked array held as signals
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                  ident_uniq("crv_i"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, ivar, vlog_crv_int(g, 0));
+
+   mir_value_t tmp = MIR_NULL_VALUE;
+   if (eti->size > 1) {
+      mir_type_t t_array = mir_carray_type(g->mu, eti->size,
+                                           mir_logic_type(g->mu));
+      tmp = vlog_get_temp(g, t_array);
+   }
+
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, test_bb);
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+
+   mir_value_t i = mir_build_load(g->mu, ivar);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, i, len), body_bb,
+                  done_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+
+   mir_value_t elem = vlog_crv_from_offset(
+      g, CRV3(g, CRV_OP_ARRAY_VALUE, ctx, array, i), eti->type);
+   mir_value_t src = mir_build_unpack(g->mu, elem, 0, tmp);
+   mir_value_t pos = mir_build_mul(g->mu, t_offset, i,
+                                   vlog_crv_int(g, eti->size));
+   mir_value_t nets = mir_build_array_ref(g->mu, data, pos);
+   mir_build_deposit_signal(g->mu, nets, vlog_crv_int(g, eti->size), src);
+
+   mir_build_store(g->mu, ivar, mir_build_add(g->mu, t_offset, i,
+                                              vlog_crv_int(g, 1)));
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+}
+
 static mir_value_t vlog_crv_state_array(vlog_gen_t *g, vlog_node_t v)
 {
    // Read only copy of an array which is not being randomized
@@ -33821,6 +33867,64 @@ static mir_value_t vlog_crv_array_index(vlog_gen_t *g, vlog_node_t base,
    }
 
    return pos;
+}
+
+static bool vlog_crv_array_slice(vlog_gen_t *g, vlog_node_t v,
+                                 vlog_node_t *base_out, mir_value_t *pos_out,
+                                 unsigned *count_out, unsigned *width_out,
+                                 bool *signed_out)
+{
+   // Fixed-size unpacked integral array or partial-indexed sub-array slice
+
+   vlog_node_t base = NULL;
+   unsigned count = 0;
+   bool partial = false;
+
+   if (vlog_crv_is_array_ref(v)) {
+      vlog_node_t decl = vlog_ref(v);
+      if (vlog_crv_is_dynamic_array(decl) || vlog_crv_assoc_type(decl) != NULL
+          || vlog_crv_elem_struct(decl) != NULL || vlog_ranges(decl) == 0)
+         return false;
+      base = v;
+      count = vlog_size(decl);
+   }
+   else if (vlog_kind(v) == V_BIT_SELECT
+            && vlog_crv_is_array_ref(vlog_value(v))) {
+      base = vlog_value(v);
+      vlog_node_t decl = vlog_ref(base);
+      const int nidx = vlog_params(v);
+      if (vlog_crv_is_dynamic_array(decl) || vlog_crv_assoc_type(decl) != NULL
+          || vlog_crv_elem_struct(decl) != NULL || vlog_ranges(decl) <= nidx)
+         return false;
+      count = vlog_crv_elems_per(decl, nidx - 1);
+      partial = true;
+   }
+   else
+      return false;
+
+   vlog_node_t etype = vlog_crv_elem_type(vlog_ref(base));
+   if (!vlog_crv_is_integral(g, etype))
+      return false;
+
+   const type_info_t *eti = vlog_type_info(g, etype);
+   if (eti->size > 64)
+      return false;
+
+   if (base_out != NULL)
+      *base_out = base;
+   if (count_out != NULL)
+      *count_out = count;
+   if (width_out != NULL)
+      *width_out = eti->size;
+   if (signed_out != NULL)
+      *signed_out = mir_get_signed(g->mu, eti->type);
+   if (pos_out != NULL)
+      *pos_out = partial
+         ? vlog_crv_array_index(g, base, v)
+         : CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0),
+                vlog_crv_flags(g, 32, true));
+
+   return true;
 }
 
 static bool vlog_crv_assoc_key_ok(vlog_node_t aty)
@@ -34918,6 +35022,11 @@ static bool vlog_crv_needs_wide(vlog_gen_t *g, vlog_node_t v)
       case V_BINARY_LOG_NEQ:
       case V_BINARY_CASE_EQ:
       case V_BINARY_CASE_NEQ:
+         if (vlog_crv_array_slice(g, vlog_left(v), NULL, NULL, NULL, NULL, NULL)
+             && vlog_crv_array_slice(g, vlog_right(v), NULL, NULL, NULL, NULL,
+                                     NULL))
+            return false;
+         // Fallthrough
       case V_BINARY_LT:
       case V_BINARY_LEQ:
       case V_BINARY_GT:
@@ -36101,6 +36210,62 @@ static mir_value_t vlog_crv_dist(vlog_gen_t *g, vlog_node_t v)
 static mir_value_t vlog_crv_binary(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_node_t left = vlog_left(v), right = vlog_right(v);
+
+   const vlog_binary_t subkind = vlog_subkind(v);
+   if (subkind == V_BINARY_LOG_EQ || subkind == V_BINARY_CASE_EQ
+       || subkind == V_BINARY_LOG_NEQ || subkind == V_BINARY_CASE_NEQ) {
+      vlog_node_t lbase, rbase;
+      mir_value_t lpos, rpos;
+      unsigned lcount, rcount, lwid, rwid;
+      bool lsgn, rsgn;
+      if (vlog_crv_array_slice(g, left, &lbase, &lpos, &lcount, &lwid, &lsgn)
+          && vlog_crv_array_slice(g, right, &rbase, &rpos, &rcount, &rwid,
+                                  &rsgn)) {
+         const bool is_eq =
+            subkind == V_BINARY_LOG_EQ || subkind == V_BINARY_CASE_EQ;
+         mir_value_t bflags = vlog_crv_flags(g, 1, false);
+         if (lcount != rcount)
+            return CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                        vlog_crv_int(g, is_eq ? 0 : 1), bflags);
+
+         mir_value_t larr = vlog_crv_array(g, lbase);
+         mir_value_t rarr = vlog_crv_array(g, rbase);
+         mir_value_t flags32 = vlog_crv_flags(g, 32, true);
+         const unsigned cw = MAX(lwid, rwid);
+         const bool cs = lsgn && rsgn;
+
+         mir_value_t acc = MIR_NULL_VALUE;
+         for (unsigned k = 0; k < lcount; k++) {
+            mir_value_t lk = k == 0 ? lpos
+               : CRV5(g, CRV_OP_BINARY, g->crv_ctx, vlog_crv_int(g, CRV_ADD),
+                      lpos, CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                                 vlog_crv_int(g, k), flags32), flags32);
+            mir_value_t rk = k == 0 ? rpos
+               : CRV5(g, CRV_OP_BINARY, g->crv_ctx, vlog_crv_int(g, CRV_ADD),
+                      rpos, CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                                 vlog_crv_int(g, k), flags32), flags32);
+
+            mir_value_t le = vlog_crv_cast(
+               g, CRV3(g, CRV_OP_ARRAY_ELEM, g->crv_ctx, larr, lk),
+               lwid, lsgn, cw, cs);
+            mir_value_t re = vlog_crv_cast(
+               g, CRV3(g, CRV_OP_ARRAY_ELEM, g->crv_ctx, rarr, rk),
+               rwid, rsgn, cw, cs);
+            mir_value_t cmp = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                                   vlog_crv_int(g, is_eq ? CRV_EQ : CRV_NE),
+                                   le, re, bflags);
+            acc = mir_is_null(acc) ? cmp
+               : CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                      vlog_crv_int(g, is_eq ? CRV_LOG_AND : CRV_LOG_OR),
+                      acc, cmp, bflags);
+         }
+
+         return mir_is_null(acc)
+            ? CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                   vlog_crv_int(g, is_eq ? 1 : 0), bflags)
+            : acc;
+      }
+   }
 
    const unsigned lw = vlog_crv_width(g, left), rw = vlog_crv_width(g, right);
    const bool ls = vlog_crv_signed(g, left), rs = vlog_crv_signed(g, right);
@@ -42362,6 +42527,7 @@ static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
    mir_value_t *vars LOCAL = NULL;
    int *firstvar LOCAL = xmalloc_array(nparams + 1, sizeof(int));
    bool *is_array LOCAL = xcalloc_array(nparams, sizeof(bool));
+   bool *is_fixed LOCAL = xcalloc_array(nparams, sizeof(bool));
    bool *is_assoc LOCAL = xcalloc_array(nparams, sizeof(bool));
    bool *generic LOCAL = xcalloc_array(nparams, sizeof(bool));
    mir_type_t *gtype LOCAL = xcalloc_array(nparams, sizeof(mir_type_t));
@@ -42451,6 +42617,37 @@ static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
          vlog_crv_array_load(g, ctx, array, data, len, false);
 
          is_array[i] = true;
+         firstvar[i] = nvars;
+         vars = xrealloc_array(vars, nvars + 1, sizeof(mir_value_t));
+         vars[nvars++] = array;
+         continue;
+      }
+
+      if (vlog_kind(p) == V_REF && vlog_has_ref(p)
+          && vlog_crv_is_array_decl(vlog_ref(p))
+          && !vlog_crv_is_dynamic_array(vlog_ref(p))
+          && vlog_crv_assoc_type(vlog_ref(p)) == NULL
+          && vlog_crv_elem_struct(vlog_ref(p)) == NULL
+          && vlog_crv_is_integral(g, vlog_crv_elem_type(vlog_ref(p)))) {
+         vlog_node_t decl = vlog_ref(p);
+         const type_info_t *eti = vlog_type_info(g, vlog_crv_elem_type(decl));
+         if (eti->size > 64)
+            fatal_at(vlog_loc(p), "sorry, this type of array is not supported "
+                     "by randomize");
+
+         mir_value_t data, len;
+         vlog_crv_array_data(g, p, &data, &len);
+
+         const int fl = CRV_FLAGS(eti->size, mir_get_signed(g->mu, eti->type));
+         mir_value_t array = CRV6(g, CRV_OP_ARRAY, ctx, vlog_crv_int(g, 0),
+                                  vlog_crv_key(g, decl), vlog_crv_int(g, fl),
+                                  len, vlog_crv_int(g, 1));
+         if (mir_is_signal(g->mu, data))
+            vlog_crv_signal_array_load(g, array, data, len, eti);
+         else
+            vlog_crv_array_load(g, ctx, array, data, len, false);
+
+         is_fixed[i] = true;
          firstvar[i] = nvars;
          vars = xrealloc_array(vars, nvars + 1, sizeof(mir_value_t));
          vars[nvars++] = array;
@@ -42709,6 +42906,19 @@ static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
          mir_value_t len = CRV2(g, CRV_OP_ARRAY_LEN, ctx, array);
          vlog_crv_array_store(g, ctx, array, mir_build_unwrap(g->mu, ua), len,
                               eti, false, true);
+         continue;
+      }
+
+      if (is_fixed[i]) {
+         vlog_node_t decl = vlog_ref(p);
+         const type_info_t *eti = vlog_type_info(g, vlog_crv_elem_type(decl));
+         mir_value_t array = vars[firstvar[i]];
+         mir_value_t data, len;
+         vlog_crv_array_data(g, p, &data, &len);
+         if (mir_is_signal(g->mu, data))
+            vlog_crv_signal_array_store(g, ctx, array, data, len, eti);
+         else
+            vlog_crv_array_store(g, ctx, array, data, len, eti, false, false);
          continue;
       }
 
