@@ -11003,6 +11003,31 @@ void get_verilog_path_name(rt_scope_t *s, text_buf_t *tb)
    tb_istr(tb, tree_ident(s->where));
 }
 
+void get_verilog_lib_name(rt_scope_t *s, text_buf_t *tb)
+{
+   for (rt_scope_t *cur = s; cur != NULL && cur->kind != SCOPE_ROOT;
+        cur = cur->parent) {
+      if (cur->where == NULL || tree_kind(cur->where) != T_BLOCK
+          || tree_decls(cur->where) == 0)
+         continue;
+
+      tree_t hier = tree_decl(cur->where, 0);
+      if (tree_kind(hier) != T_HIER || tree_kind(tree_ref(hier)) != T_VERILOG)
+         continue;
+
+      vlog_node_t v = tree_vlog(tree_ref(hier));
+      ident_t full = vlog_ident(v);
+      ident_t lib = ident_until(full, '.');
+      if (lib != NULL) {
+         tb_istr(tb, lib);
+         tb_downcase(tb);
+         tb_append(tb, '.');
+      }
+      tb_istr(tb, vlog_has_ident2(v) ? vlog_ident2(v) : ident_rfrom(full, '.'));
+      return;
+   }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Entry points from compiled code
 

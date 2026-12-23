@@ -375,6 +375,20 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
    case 'x':
    case 'h':
       {
+         if (vpi_get(vpiType, arg) == vpiOperation
+             && vpi_get(vpiSize, arg) == -2) {
+            s_vpi_value strval = { .format = vpiStringVal };
+            vpi_get_value(arg, &strval);
+            if (!vpi_chk_error(NULL)) {
+               LOCAL_TEXT_BUF tb = tb_new();
+               const unsigned char *s = (const unsigned char *)strval.value.str;
+               for (size_t i = 0; s != NULL && s[i] != '\0'; i++)
+                  tb_printf(tb, "%02x", s[i]);
+               format_radix_string(out, tb_get(tb), fwidth);
+            }
+            break;
+         }
+
          s_vpi_value argval = { .format = vpiHexStrVal };
          vpi_get_value(arg, &argval);
 
@@ -510,6 +524,24 @@ static void format_hier_name(ostream_t *out, const char *suffix, int len)
    ostream_write(out, tb_get(tb), tb_len(tb));
 }
 
+static void format_lib_name(ostream_t *out)
+{
+   rt_model_t *m = get_model_or_null();
+   rt_scope_t *scope = m != NULL ? get_active_scope(m) : NULL;
+
+   if (m != NULL && hier_context != NULL) {
+      rt_scope_t *s = scope_for_context(root_scope(m), hier_context);
+      if (s != NULL)
+         scope = s;
+   }
+
+   if (scope != NULL) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      get_verilog_lib_name(scope, tb);
+      ostream_write(out, tb_get(tb), tb_len(tb));
+   }
+}
+
 // Internal conversion produced by the simplifier for %p
 #define FORMAT_QUOTE '\x02'
 
@@ -638,7 +670,7 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
          LOCAL_TEXT_BUF field = left ? tb_new() : NULL;
          ostream_t tmp = { tb_ostream_write, field, CHARSET_ISO88591 };
          ostream_t *dst = left ? &tmp : out;
-         const int wanted = spec == 'm' ? 0 : fwidth;
+         const int wanted = (spec == 'm' || spec == 'l') ? 0 : fwidth;
          if (left && (spec == 'd' || fwidth >= 0))
             fwidth = 0;
          else if (left)
@@ -647,6 +679,9 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
          switch (spec) {
          case 'm':
             format_hier_name(dst, suffix, suffix_len);
+            break;
+         case 'l':
+            format_lib_name(dst);
             break;
          case 's':
             format_string(dst, it, fwidth);
