@@ -2867,6 +2867,29 @@ static vlog_node_t p_hier_type(void)
    }
 
    if (iface == NULL) {
+      vlog_node_t root = prefix;
+      while (vlog_kind(root) == V_MOD_REF && vlog_has_value(root))
+         root = vlog_value(root);
+
+      if (vlog_kind(root) == V_MOD_REF && vlog_has_ref(root)
+          && vlog_kind(vlog_ref(root)) == V_IFACE_PORT) {
+         // Generic interface port: defer resolution until interface ports are bound
+         vlog_node_t href = vlog_new(V_HIER_REF);
+         vlog_set_ident(href, last);
+         vlog_set_value(href, prefix);
+         vlog_set_loc(href, &last_loc);
+         vlog_set_global_flags(prefix, VLOG_GF_HIER_REF);
+
+         vlog_node_t ref = vlog_new(V_DATA_TYPE);
+         vlog_set_subkind(ref, DT_IMPLICIT);
+         vlog_add_param(ref, href);
+         vlog_set_loc(ref, &last_loc);
+
+         if (peek() == tLSQUARE)
+            ref = p_typedef_dimensions(ref);
+         return ref;
+      }
+
       error_at(&last_loc, "sorry, cannot find the interface that %pQ is "
                "declared in", last);
       return logic_type();

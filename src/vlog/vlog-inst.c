@@ -1930,6 +1930,20 @@ static vlog_node_t resolve_href_cb(vlog_node_t v, void *ctx)
       for (int i = 0; i < ndecls; i++) {
          vlog_node_t d = vlog_decl(cur, i);
          switch (vlog_kind(d)) {
+         case V_TYPE_DECL:
+            if (vlog_ident(d) != id || !vlog_has_type(d))
+               continue;
+
+            res->changed = true;
+            return vlog_copy(vlog_type(d), copy_all_pred, NULL);
+         case V_STRUCT_DECL:
+         case V_UNION_DECL:
+         case V_ENUM_DECL:
+            if (vlog_ident(d) != id)
+               continue;
+
+            res->changed = true;
+            return vlog_copy(d, copy_all_pred, NULL);
          case V_VAR_DECL:
          case V_NET_DECL:
          case V_PORT_DECL:
