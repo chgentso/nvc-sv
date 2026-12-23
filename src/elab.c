@@ -14450,6 +14450,42 @@ static ident_t elab_block_scope_name(tree_t b, hash_t *parents)
    return name;
 }
 
+static bool elab_can_walk_mod_root(vlog_node_t root, tree_t where,
+                                   hash_t *parents)
+{
+   assert(!vlog_has_value(root));
+
+   if (vlog_has_ref(root)) {
+      const bool is_port = vlog_kind(vlog_ref(root)) == V_IFACE_PORT;
+      for (tree_t it = where; it != NULL; it = hash_get(parents, it)) {
+         if (tree_kind(it) != T_BLOCK)
+            break;
+         else if (is_port
+                  ? vlog_iface_port_target(
+                     it, vlog_ref(root), vlog_ranges(vlog_ref(root)) > 0
+                     ? vlog_mod_ref_name(root) : NULL) != NULL
+                  : elab_has_child_block(it, vlog_mod_ref_name(root)))
+            return true;
+      }
+      return false;
+   }
+
+   if (vlog_kind(root) != V_MOD_REF)
+      return false;
+
+   ident_t name = vlog_mod_ref_name(root);
+   for (tree_t it = where; it != NULL; it = hash_get(parents, it)) {
+      if (tree_kind(it) != T_BLOCK)
+         break;
+      else if (elab_has_child_block(it, name) || vlog_block_is_named(it, name))
+         return true;
+   }
+
+   tree_t top = tree_container(where);
+   return top != NULL && tree_kind(top) == T_ELAB
+      && elab_has_child_block(top, name);
+}
+
 static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg)
 {
    // A nested generate block is rewritten from its own scope
@@ -14489,7 +14525,8 @@ static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg)
          }
 
          int consumed = 0;
-         tree_t pb = elab_walk_mod_refs(mods[0], hctx->where, hctx->parents);
+         tree_t pb = elab_can_walk_mod_root(mods[0], hctx->where, hctx->parents)
+            ? elab_walk_mod_refs(mods[0], hctx->where, hctx->parents) : NULL;
          if (pb != NULL) {
             consumed = 1;
             while (consumed < nmods
