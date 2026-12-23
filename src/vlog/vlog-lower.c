@@ -14161,25 +14161,69 @@ static mir_value_t vlog_lower_pattern_with_type(vlog_gen_t *g, vlog_node_t v,
          return vlog_wrap_array(g, data, count);
       }
 
+      bool has_key_or_def = false;
+      int64_t max_key = -1;
+      for (int i = 0; i < nitems; i++) {
+         vlog_node_t item = items[i];
+         if (vlog_subkind(item) == 1)
+            has_key_or_def = true;
+         else if (vlog_has_left(item)) {
+            has_key_or_def = true;
+            int64_t key;
+            if (!vlog_get_const(vlog_left(item), &key))
+               fatal_at(vlog_loc(item), "sorry, only constant array pattern "
+                        "keys are supported");
+            if (key > max_key)
+               max_key = key;
+         }
+      }
+
+      if (has_key_or_def) {
+         const unsigned nelems = max_key >= 0 ? (unsigned)(max_key + 1) : 0;
+         vlog_node_t *which LOCAL =
+            xcalloc_array(MAX(nelems, 1), sizeof(vlog_node_t));
+         vlog_node_t def = NULL;
+         for (int i = 0; i < nitems; i++) {
+            vlog_node_t item = items[i];
+            if (vlog_subkind(item) == 1)
+               def = vlog_right(item);
+            else if (vlog_has_left(item)) {
+               const int64_t key = vlog_must_be_const(vlog_left(item));
+               if (key >= 0 && (unsigned)key < nelems)
+                  which[key] = vlog_right(item);
+            }
+         }
+
+         mir_value_t count = mir_const(g->mu, t_offset, nelems);
+         mir_value_t data = vlog_alloc_array(g, eti->type, count);
+         vlog_init_elements(g, data, mir_const(g->mu, t_offset, 0), count, eti);
+
+         for (unsigned i = 0; i < nelems; i++) {
+            vlog_node_t expr = which[i] != NULL ? which[i] : def;
+            if (expr == NULL)
+               continue;
+
+            mir_value_t elem = vlog_lower_pattern_elem(g, expr,
+                                                       vlog_type(base), eti);
+            mir_value_t pos = mir_const(g->mu, t_offset, i);
+            mir_build_store(g->mu, mir_build_array_ref(g->mu, data, pos), elem);
+         }
+
+         return vlog_clamp_queue(g, vlog_wrap_array(g, data, count), base);
+      }
+
       mir_value_t count = mir_const(g->mu, t_offset, nitems);
       mir_value_t data = vlog_alloc_array(g, eti->type, count);
 
       for (int i = 0; i < nitems; i++) {
          vlog_node_t item = items[i];
-         if (vlog_has_left(item))
-            fatal_at(vlog_loc(item), "sorry, only positional patterns are "
-                     "supported for arrays");
-
-         mir_value_t elem = vlog_lower_with_context(
-            g, vlog_right(item),
-            vlog_assign_context(g, eti->type, vlog_right(item)));
+         mir_value_t elem = vlog_lower_pattern_elem(g, vlog_right(item),
+                                                    vlog_type(base), eti);
          mir_value_t pos = mir_const(g->mu, t_offset, i);
-         mir_build_store(g->mu, mir_build_array_ref(g->mu, data, pos),
-                         vlog_copy_value(g, vlog_lower_cast(g, eti->type, elem),
-                                         vlog_type(base)));
+         mir_build_store(g->mu, mir_build_array_ref(g->mu, data, pos), elem);
       }
 
-      return vlog_wrap_array(g, data, count);
+      return vlog_clamp_queue(g, vlog_wrap_array(g, data, count), base);
    }
 
    mir_value_t result = vlog_lower_x(g, ti->type);
@@ -14463,8 +14507,40 @@ static mir_value_t vlog_queue_concat(vlog_gen_t *g, vlog_node_t v,
    for (int i = 0; i < nparams; i++) {
       if (isarr[i]) {
          mir_value_t len = mir_build_uarray_len(g->mu, parts[i], 0);
-         mir_build_copy(g->mu, mir_build_array_ref(g->mu, data, pos),
-                        mir_build_unwrap(g->mu, parts[i]), len);
+         mir_type_t p_elem =
+            mir_get_elem(g->mu, mir_get_type(g->mu, parts[i]));
+         if (mir_equals(p_elem, t_elem))
+            mir_build_copy(g->mu, mir_build_array_ref(g->mu, data, pos),
+                           mir_build_unwrap(g->mu, parts[i]), len);
+         else {
+            mir_value_t src = mir_build_unwrap(g->mu, parts[i]);
+            mir_value_t k_var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                            ident_uniq("k"), MIR_VAR_TEMP);
+            mir_build_store(g->mu, k_var, mir_const(g->mu, t_offset, 0));
+
+            mir_block_t test_bb = mir_add_block(g->mu);
+            mir_block_t body_bb = mir_add_block(g->mu);
+            mir_block_t done_bb = mir_add_block(g->mu);
+
+            mir_build_jump(g->mu, test_bb);
+            mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+            mir_value_t k = mir_build_load(g->mu, k_var);
+            mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, k, len),
+                           body_bb, done_bb);
+
+            mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+            mir_value_t ev = mir_build_load(
+               g->mu, mir_build_array_ref(g->mu, src, k));
+            mir_value_t dst_idx = mir_build_add(g->mu, t_offset, pos, k);
+            mir_build_store(g->mu, mir_build_array_ref(g->mu, data, dst_idx),
+                            vlog_lower_cast(g, t_elem, ev));
+            mir_build_store(g->mu, k_var,
+                            mir_build_add(g->mu, t_offset, k,
+                                          mir_const(g->mu, t_offset, 1)));
+            mir_build_jump(g->mu, test_bb);
+
+            mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+         }
          pos = mir_build_add(g->mu, t_offset, pos, len);
       }
       else {
@@ -29117,43 +29193,91 @@ static mir_value_t vlog_lower_dynamic_new(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t start = mir_const(g->mu, t_offset, 0);
 
-   if (vlog_has_value(v) && vlog_kind(vlog_value(v)) == V_PATTERN_EXPR
-       && vlog_params(vlog_value(v)) == 1
-       && vlog_subkind(vlog_param(vlog_value(v), 0)) == 1) {
-      // A pattern with only a default gives every element of the new array
-      // that value (10.9.1)
-      vlog_node_t expr = vlog_right(vlog_param(vlog_value(v), 0));
-      mir_value_t def = vlog_lower_cast(
-         g, eti->type,
-         vlog_lower_with_context(g, expr,
-                                 vlog_assign_context(g, eti->type, expr)));
+   if (vlog_has_value(v) && vlog_kind(vlog_value(v)) == V_PATTERN_EXPR) {
+      vlog_node_t pat = vlog_value(v);
+      vlog_node_t pt = vlog_has_type(pat) ? vlog_get_type(vlog_type(pat)) : NULL;
+      const bool is_queue_pat = pt != NULL && vlog_kind(pt) == V_DATA_TYPE
+         && vlog_subkind(pt) == DT_QUEUE;
 
-      mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
-                                     ident_uniq("i"), 0);
-      mir_build_store(g->mu, ivar, start);
+      int nitems;
+      vlog_node_t *items LOCAL = vlog_pattern_items(pat, &nitems);
 
-      mir_block_t test_bb = mir_add_block(g->mu);
-      mir_block_t body_bb = mir_add_block(g->mu);
-      mir_block_t done_bb = mir_add_block(g->mu);
+      bool has_key_or_def = false;
+      vlog_node_t def_expr = NULL;
+      for (int i = 0; i < nitems; i++) {
+         if (vlog_subkind(items[i]) == 1) {
+            has_key_or_def = true;
+            def_expr = vlog_right(items[i]);
+         }
+         else if (vlog_has_left(items[i]))
+            has_key_or_def = true;
+      }
 
-      mir_build_jump(g->mu, test_bb);
-      mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+      if (has_key_or_def && !is_queue_pat) {
+         // A keyed and/or default pattern gives the new array its elements
+         // (IEEE 1800-2023 10.9.1); indices >= count are ignored
+         if (def_expr != NULL) {
+            mir_value_t def = vlog_lower_pattern_elem(g, def_expr,
+                                                      vlog_type(type), eti);
 
-      mir_value_t i = mir_build_load(g->mu, ivar);
-      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, i, count),
-                     body_bb, done_bb);
+            mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                           ident_uniq("i"), 0);
+            mir_build_store(g->mu, ivar, start);
 
-      mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+            mir_block_t test_bb = mir_add_block(g->mu);
+            mir_block_t body_bb = mir_add_block(g->mu);
+            mir_block_t done_bb = mir_add_block(g->mu);
 
-      mir_build_store(g->mu, mir_build_array_ref(g->mu, data, i),
-                      vlog_copy_value(g, def, vlog_type(type)));
-      mir_build_store(g->mu, ivar,
-                      mir_build_add(g->mu, t_offset, i,
-                                    mir_const(g->mu, t_offset, 1)));
-      mir_build_jump(g->mu, test_bb);
+            mir_build_jump(g->mu, test_bb);
+            mir_set_cursor(g->mu, test_bb, MIR_APPEND);
 
-      mir_set_cursor(g->mu, done_bb, MIR_APPEND);
-      return vlog_wrap_array(g, data, count);
+            mir_value_t i = mir_build_load(g->mu, ivar);
+            mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, i, count),
+                           body_bb, done_bb);
+
+            mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+
+            mir_build_store(g->mu, mir_build_array_ref(g->mu, data, i),
+                            vlog_copy_value(g, def, vlog_type(type)));
+            mir_build_store(g->mu, ivar,
+                            mir_build_add(g->mu, t_offset, i,
+                                          mir_const(g->mu, t_offset, 1)));
+            mir_build_jump(g->mu, test_bb);
+
+            mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+         }
+         else
+            vlog_init_elements(g, data, start, count, eti);
+
+         for (int i = 0; i < nitems; i++) {
+            vlog_node_t item = items[i];
+            if (!vlog_has_left(item) || vlog_subkind(item) != 0)
+               continue;
+
+            int64_t key;
+            if (!vlog_get_const(vlog_left(item), &key))
+               fatal_at(vlog_loc(item), "sorry, only constant array pattern "
+                        "keys are supported");
+            if (key < 0)
+               continue;
+
+            mir_value_t pos = mir_const(g->mu, t_offset, key);
+            mir_block_t set_bb = mir_add_block(g->mu);
+            mir_block_t next_bb = mir_add_block(g->mu);
+            mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, pos, count),
+                           set_bb, next_bb);
+
+            mir_set_cursor(g->mu, set_bb, MIR_APPEND);
+            mir_value_t elem = vlog_lower_pattern_elem(g, vlog_right(item),
+                                                       vlog_type(type), eti);
+            mir_build_store(g->mu, mir_build_array_ref(g->mu, data, pos), elem);
+            mir_build_jump(g->mu, next_bb);
+
+            mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+         }
+
+         return vlog_wrap_array(g, data, count);
+      }
    }
 
    if (vlog_has_value(v)) {

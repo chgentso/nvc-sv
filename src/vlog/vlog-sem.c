@@ -6050,9 +6050,6 @@ static type_mask_t vlog_check_pattern_expr_ex(vlog_node_t v, bool sized_dyn)
             error_at(vlog_loc(item), "duplicate default item in assignment "
                      "pattern");
          seen_default = true;
-         if (unsized_arr)
-            error_at(vlog_loc(item), "keyed or default item is not allowed "
-                     "in a dynamic array or queue assignment pattern");
       }
       else if (subk == 3)
          seen_keyed = true;
@@ -6072,10 +6069,7 @@ static type_mask_t vlog_check_pattern_expr_ex(vlog_node_t v, bool sized_dyn)
       }
       else if (vlog_has_left(item)) {
          seen_keyed = true;
-         if (unsized_arr)
-            error_at(vlog_loc(item), "keyed or default item is not allowed "
-                     "in a dynamic array or queue assignment pattern");
-         else if (!assoc) {
+         if (!assoc) {
             vlog_node_t key = vlog_left(item);
             bool is_field = false;
             if ((is_struct || deferred_tp) && vlog_kind(key) == V_REF) {
@@ -6126,6 +6120,9 @@ static type_mask_t vlog_check_pattern_expr_ex(vlog_node_t v, bool sized_dyn)
    if (seen_pos && seen_keyed)
       error_at(vlog_loc(v), "cannot mix positional and keyed items in "
                "assignment pattern");
+   else if (unsized_arr && seen_default && !seen_keyed)
+      error_at(vlog_loc(v), "default item without an index key is not allowed "
+               "in a dynamic array or queue assignment pattern");
 
    return deferred_tp ? ~TM_CONST : get_type_mask(type);
 }
