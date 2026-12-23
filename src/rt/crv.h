@@ -165,6 +165,9 @@ void crv_foreach_at(crv_t *c, crv_array_t a, crv_node_t index,
 // Solve a before b
 void crv_solve_before(crv_t *c, crv_var_t before, crv_var_t after);
 void crv_array_solve_before(crv_t *c, crv_array_t before, crv_var_t after);
+void crv_solve_before_array(crv_t *c, crv_var_t before, crv_array_t after);
+void crv_array_solve_before_array(crv_t *c, crv_array_t before,
+                                  crv_array_t after);
 
 // There is no solution in which case nothing changes, or the search ran
 // out of work before finding one although there may be one

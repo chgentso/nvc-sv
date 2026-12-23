@@ -639,15 +639,28 @@ int64_t crv_generated(crv_op_t op, const int64_t *args)
       return 0;
    case CRV_OP_SOLVE_BEFORE:
       {
+         bool after_arr = false;
          const crv_entry_t *after = crv_gen_find(g, args[3], args[4], false);
+         if (after == NULL) {
+            after = crv_gen_find(g, args[3], args[4], true);
+            after_arr = true;
+         }
          if (after == NULL)
             return 0;
 
          const crv_entry_t *before = crv_gen_find(g, args[1], args[2], false);
-         if (before != NULL)
-            crv_solve_before(c, before->id, after->id);
-         else if ((before = crv_gen_find(g, args[1], args[2], true)) != NULL)
-            crv_array_solve_before(c, before->id, after->id);
+         if (before != NULL) {
+            if (after_arr)
+               crv_solve_before_array(c, before->id, after->id);
+            else
+               crv_solve_before(c, before->id, after->id);
+         }
+         else if ((before = crv_gen_find(g, args[1], args[2], true)) != NULL) {
+            if (after_arr)
+               crv_array_solve_before_array(c, before->id, after->id);
+            else
+               crv_array_solve_before(c, before->id, after->id);
+         }
          return 0;
       }
    case CRV_OP_VALUE:

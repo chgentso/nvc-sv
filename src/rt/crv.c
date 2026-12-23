@@ -862,7 +862,10 @@ void crv_foreach_at(crv_t *c, crv_array_t a, crv_node_t index,
 
 void crv_solve_before(crv_t *c, crv_var_t before, crv_var_t after)
 {
-   edge_t e = { false, before, after };
+   if (before == after)
+      return;
+
+   edge_t e = { false, false, before, after };
    VEC_PUSH(c->edges, c->nedges, c->cedges, e);
 }
 
@@ -871,7 +874,26 @@ void crv_array_solve_before(crv_t *c, crv_array_t before, crv_var_t after)
    if (!array_valid(c, before))
       return;
 
-   edge_t e = { true, before, after };
+   edge_t e = { true, false, before, after };
+   VEC_PUSH(c->edges, c->nedges, c->cedges, e);
+}
+
+void crv_solve_before_array(crv_t *c, crv_var_t before, crv_array_t after)
+{
+   if (!array_valid(c, after))
+      return;
+
+   edge_t e = { false, true, before, after };
+   VEC_PUSH(c->edges, c->nedges, c->cedges, e);
+}
+
+void crv_array_solve_before_array(crv_t *c, crv_array_t before,
+                                  crv_array_t after)
+{
+   if (!array_valid(c, before) || !array_valid(c, after) || before == after)
+      return;
+
+   edge_t e = { true, true, before, after };
    VEC_PUSH(c->edges, c->nedges, c->cedges, e);
 }
 
@@ -5345,7 +5367,7 @@ static void compute_levels(prob_t *P)
       for (unsigned i = 0; i < c->nedges; i++) {
          const edge_t *e = &c->edges[i];
          unsigned bl = 0;
-         if (!e->array)
+         if (!e->before_array)
             bl = P->vars[e->before].level;
          else {
             bl = P->vars[P->nsc + e->before].level;
@@ -5355,9 +5377,25 @@ static void compute_levels(prob_t *P)
                   bl = P->vars[base + k].level;
             }
          }
-         if (P->vars[e->after].level < bl + 1) {
-            P->vars[e->after].level = bl + 1;
-            changed = true;
+         if (!e->after_array) {
+            if (P->vars[e->after].level < bl + 1) {
+               P->vars[e->after].level = bl + 1;
+               changed = true;
+            }
+         }
+         else {
+            const int asz = P->nsc + e->after;
+            if (P->vars[asz].level < bl + 1) {
+               P->vars[asz].level = bl + 1;
+               changed = true;
+            }
+            const int base = P->ebase[e->after];
+            for (int k = 0; base >= 0 && k < (int)P->sizes[e->after]; k++) {
+               if (P->vars[base + k].level < bl + 1) {
+                  P->vars[base + k].level = bl + 1;
+                  changed = true;
+               }
+            }
          }
       }
       if (!changed)
@@ -6549,12 +6587,30 @@ static void stats_components(const prob_t *P, crv_call_stat_t *out)
    }
 
    for (unsigned e = 0; e < c->nedges; e++) {
-      const int b = c->edges[e].array ? P->nsc + c->edges[e].before
-         : c->edges[e].before;
-      const int a = c->edges[e].after;
+      const edge_t *ed = &c->edges[e];
+      const int b = ed->before_array ? P->nsc + ed->before : ed->before;
+      const int a = ed->after_array ? P->nsc + ed->after : ed->after;
       if (a < nv && b < nv) {
          used[a] = used[b] = true;
          uf_union(uf, a, b);
+         if (ed->before_array) {
+            const int base = P->ebase[ed->before];
+            for (int k = 0; base >= 0 && k < (int)P->sizes[ed->before]; k++) {
+               if (base + k < nv) {
+                  used[base + k] = true;
+                  uf_union(uf, b, base + k);
+               }
+            }
+         }
+         if (ed->after_array) {
+            const int base = P->ebase[ed->after];
+            for (int k = 0; base >= 0 && k < (int)P->sizes[ed->after]; k++) {
+               if (base + k < nv) {
+                  used[base + k] = true;
+                  uf_union(uf, a, base + k);
+               }
+            }
+         }
       }
    }
 
@@ -6692,12 +6748,30 @@ static void build_components(prob_t *P)
    }
 
    for (unsigned e = 0; e < c->nedges; e++) {
-      const int b = c->edges[e].array ? P->nsc + c->edges[e].before
-         : c->edges[e].before;
-      const int a = c->edges[e].after;
+      const edge_t *ed = &c->edges[e];
+      const int b = ed->before_array ? P->nsc + ed->before : ed->before;
+      const int a = ed->after_array ? P->nsc + ed->after : ed->after;
       if (a < nv && b < nv) {
          used[a] = used[b] = true;
          uf_union(uf, a, b);
+         if (ed->before_array) {
+            const int base = P->ebase[ed->before];
+            for (int k = 0; base >= 0 && k < (int)P->sizes[ed->before]; k++) {
+               if (base + k < nv) {
+                  used[base + k] = true;
+                  uf_union(uf, b, base + k);
+               }
+            }
+         }
+         if (ed->after_array) {
+            const int base = P->ebase[ed->after];
+            for (int k = 0; base >= 0 && k < (int)P->sizes[ed->after]; k++) {
+               if (base + k < nv) {
+                  used[base + k] = true;
+                  uf_union(uf, a, base + k);
+               }
+            }
+         }
       }
    }
 
@@ -6984,9 +7058,17 @@ static void rj_levels(prob_t *P, int comp, int *lvl)
 
    for (unsigned e = 0; e < c->nedges; e++) {
       const edge_t *ed = &c->edges[e];
-      if (ed->after < P->nv)
-         ment[ed->after] = 1;
-      if (!ed->array) {
+      if (!ed->after_array) {
+         if (ed->after < P->nv)
+            ment[ed->after] = 1;
+      }
+      else if (P->nsc + ed->after < P->nv) {
+         ment[P->nsc + ed->after] = 1;
+         const int base = P->ebase[ed->after];
+         for (int k = 0; base >= 0 && k < (int)P->sizes[ed->after]; k++)
+            ment[base + k] = 1;
+      }
+      if (!ed->before_array) {
          if (ed->before < P->nv)
             ment[ed->before] = 1;
       }

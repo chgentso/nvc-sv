@@ -37194,6 +37194,14 @@ static void vlog_crv_solve_items(vlog_gen_t *g, vlog_node_t v,
                   vlog_crv_object(g, v), vlog_crv_key(g, vlog_ref(v))
                };
          }
+         else if (vlog_crv_is_struct_elem(v)) {
+            vlog_node_t base = vlog_value(vlog_value(v));
+            if (*count < CRV_MAX_LEAVES)
+               items[(*count)++] = (crv_solve_item_t){
+                  vlog_crv_object(g, base),
+                  vlog_crv_leaf_key(g, vlog_ref(base), vlog_ref(v))
+               };
+         }
          else if (vlog_crv_is_packed_member(v)) {
             unsigned off;
             vlog_node_t root = vlog_crv_packed_root(v, &off);

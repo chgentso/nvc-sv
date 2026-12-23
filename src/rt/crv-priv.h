@@ -114,9 +114,10 @@ typedef struct {
 } ccons_t;
 
 typedef struct {
-   bool        array;
+   bool        before_array;
+   bool        after_array;
    int         before;
-   crv_var_t   after;
+   int         after;
 } edge_t;
 
 struct _crv {
