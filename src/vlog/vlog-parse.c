@@ -21878,10 +21878,11 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
                vlog_set_type(m, td);
          }
 
-         const int nports = vlog_ports(m);
+         const int nports = (mk == V_CONSTRUCTOR) ? vlog_params(m) : vlog_ports(m);
          for (int p = 0; p < nports; p++) {
-            vlog_node_t port = vlog_port(m, p);
-            if (vlog_has_type(port)) {
+            vlog_node_t port = (mk == V_CONSTRUCTOR)
+               ? vlog_param(m, p) : vlog_port(m, p);
+            if (vlog_kind(port) == V_TF_PORT_DECL && vlog_has_type(port)) {
                vlog_node_t pt = vlog_type(port);
                if (vlog_kind(pt) == V_TYPE_DECL && pt != td
                    && vlog_ident(pt) == tid)
