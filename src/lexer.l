@@ -671,7 +671,7 @@ PROTECT           ?i:protect
 <*>"["                   { TOKEN(tLSQUARE); }
 <*>"]"                   { TOKEN(tRSQUARE); }
 <*>"="                   { TOKEN(tEQ); }
-<VLOG>"#"/{SPACE}*{INTEGER}{SPACE}+\'[sS]?[bhdoBHDO]  {
+<VLOG>"#"/{SPACE}*{INTEGER}{SPACE}*\'[sS]?[bhdoBHDO]  {
                            delay_before_base = true;
                            TOKEN(tHASH);
                          }

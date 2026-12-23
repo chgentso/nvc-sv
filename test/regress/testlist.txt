@@ -4423,3 +4423,4 @@ vlog_assoc_method_agg1 verilog
 vlog_assoc_wildcard_pfmt1 verilog
 svcov_island1 verilog
 vlog_fork_finish1 verilog
+vlog_parse_delay1 verilog
