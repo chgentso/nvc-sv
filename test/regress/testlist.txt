@@ -4427,3 +4427,4 @@ vlog_parse_delay1 verilog
 vlog_vec_delay1 verilog
 vlog_net_delay1 verilog
 vlog_static_task_args1 verilog
+vlog_disable_intra1 verilog

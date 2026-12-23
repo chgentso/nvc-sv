@@ -19733,9 +19733,11 @@ static void vlog_lower_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
       mir_build_sched_process(g->mu, vlog_lower_delay(g, delay));
 
       mir_block_t delay_bb = mir_add_block(g->mu);
+      vlog_wait_mark(g);
       mir_build_wait(g->mu, delay_bb);
 
       mir_set_cursor(g->mu, delay_bb, MIR_APPEND);
+      vlog_wait_resume(g);
    }
    else {
       assert(vlog_kind(delay) == V_EVENT_CONTROL);
@@ -44955,7 +44957,12 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       vlog_lower_force(g, s);
       break;
    case V_BASSIGN:
-      vlog_lower_blocking_assignment(g, s);
+      {
+         gen_stack_t *saved = g->wait_gs;
+         g->wait_gs = gs;
+         vlog_lower_blocking_assignment(g, s);
+         g->wait_gs = saved;
+      }
       break;
    case V_NBASSIGN:
       vlog_lower_non_blocking_assignment(g, s);
