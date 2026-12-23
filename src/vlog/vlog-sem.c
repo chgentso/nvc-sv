@@ -1509,13 +1509,27 @@ static int vlog_target_ndims(vlog_node_t target)
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_TF_PORT_DECL:
-      if (vlog_ranges(target) > 0)
-         return vlog_ranges(target);
-      if (vlog_has_type(target)) {
-         vlog_node_t outer;
-         return vlog_sem_sized_dims(vlog_type(target), &outer);
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      {
+         int n = vlog_ranges(target);
+         if (vlog_has_type(target)) {
+            vlog_node_t outer;
+            n += vlog_sem_sized_dims(vlog_type(target), &outer);
+         }
+         return n;
       }
-      return 0;
+   case V_REF:
+   case V_MEMBER_REF:
+      return vlog_has_ref(target) ? vlog_target_ndims(vlog_ref(target)) : 0;
+   case V_BIT_SELECT:
+      {
+         const int d = vlog_target_ndims(vlog_value(target))
+            - vlog_params(target);
+         return d > 0 ? d : 0;
+      }
+   case V_PART_SELECT:
+      return vlog_target_ndims(vlog_value(target));
    default:
       return vlog_unpacked_dims(target);
    }
@@ -1594,10 +1608,10 @@ static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
             else if (tndims > 0 && vlog_has_right(item)) {
                vlog_node_t expr = vlog_right(item);
                vlog_node_t edim = NULL;
-               int endims = vlog_unpacked_dims(expr);
+               int endims = vlog_target_ndims(expr);
                if (endims > 0)
                   edim = vlog_select_dim(expr, 0);
-               else
+               if (edim == NULL)
                   endims = vlog_sem_sized_dims(expr, &edim);
 
                if (endims == tndims && edim != NULL) {
