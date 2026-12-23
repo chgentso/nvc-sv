@@ -4399,4 +4399,5 @@ vlog_cond_real_arr1 verilog
 vlog_func_query1 verilog
 vlog_cond_fmt1  verilog
 vlog_fmt_lib1   verilog
-vlog_longname1  verilog
+vlog_longname1 verilog
+vlog_class_escaped1 verilog

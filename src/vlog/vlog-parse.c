@@ -21314,13 +21314,17 @@ static void add_pfmt_methods(vlog_node_t class)
    if (at != NULL)
       *at = '\0';
 
-   if (strchr(cname, '"') != NULL || strchr(cname, '\\') != NULL)
-      return;
+   LOCAL_TEXT_BUF cstr = tb_new();
+   for (const char *c = cname; *c != '\0'; c++) {
+      if (*c == '\\' || *c == '"')
+         tb_append(cstr, '\\');
+      tb_append(cstr, *c);
+   }
 
    LOCAL_TEXT_BUF tb = tb_new();
 
    tb_printf(tb, "virtual function string __cname();\nreturn \"%s\";\n"
-             "endfunction\n", cname);
+             "endfunction\n", tb_get(cstr));
    tb_cat(tb, "function int __oidn();\nreturn $__clsoid;\nendfunction\n");
    tb_cat(tb, "virtual function __pfmt_self __cl();\n__pfmt_self __r = new this;\n"
           "return __r;\nendfunction\n");
@@ -21350,28 +21354,34 @@ static void add_pfmt_methods(vlog_node_t class)
 
             // A name which is not a simple identifier is escaped
             LOCAL_TEXT_BUF idtb = tb_new();
+            LOCAL_TEXT_BUF strtb = tb_new();
             bool simple = isalpha((unsigned char)name[0]) || name[0] == '_';
-            for (const char *c = name; *c != '\0'; c++)
+            for (const char *c = name; *c != '\0'; c++) {
                simple &= isalnum((unsigned char)*c) || *c == '_' || *c == '$';
+               if (*c == '\\' || *c == '"')
+                  tb_append(strtb, '\\');
+               tb_append(strtb, *c);
+            }
             if (simple)
                tb_cat(idtb, name);
             else
                tb_printf(idtb, "\\%s ", name);
             const char *id = tb_get(idtb);
+            const char *sname = tb_get(strtb);
 
             tb_printf(tb, "if (__r != \"\") __r = {__r, \"%s\"};\n",
                       plain ? "," : ", ");
 
             vlog_node_t t = vlog_get_type(vlog_type(d));
             if (vlog_kind(t) == V_DATA_TYPE && vlog_subkind(t) == DT_EVENT)
-               tb_printf(tb, "__r = {__r, \"%s:<no-events>\"};\n", name);
+               tb_printf(tb, "__r = {__r, \"%s:<no-events>\"};\n", sname);
             else if (vlog_kind(t) == V_CLASS_DECL && vlog_ranges(d) == 0) {
                tb_printf(tb, "__s = $__pn(%s);\n", id);
-               tb_printf(tb, "__r = {__r, \"%s:\", __s};\n", name);
+               tb_printf(tb, "__r = {__r, \"%s:\", __s};\n", sname);
             }
             else
                tb_printf(tb, "__r = {__r, \"%s:\", $sformatf(\"%s\", %s)};\n",
-                         name, plain ? "%0p" : "%p", id);
+                         sname, plain ? "%0p" : "%p", id);
          }
       }
 
