@@ -43793,8 +43793,28 @@ static void vlog_lower_import(vlog_gen_t *g, vlog_node_t v)
 static void vlog_lower_func_ret_storage(vlog_gen_t *g, vlog_node_t d,
                                         tree_t wrap)
 {
-   if (!(vlog_flags(d) & VLOG_F_STATIC) || !vlog_has_type(d)
-       || (vlog_flags(d) & VLOG_F_DPI))
+   if (!(vlog_flags(d) & VLOG_F_STATIC) || (vlog_flags(d) & VLOG_F_DPI))
+      return;
+
+   // Static formal input arguments persist between calls and may be read
+   // hierarchically as func.arg (IEEE 1800-2017 13.3.1, 23.6).
+   const int nports = vlog_ports(d);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t port = vlog_port(d, i);
+      if (vlog_subkind(port) != V_PORT_INPUT
+          || vlog_is_fixed_unpacked(port)
+          || vlog_dpi_open_port(d, port))
+         continue;
+
+      const type_info_t *pti = vlog_type_info(g, vlog_type(port));
+      ident_t pname = ident_sprintf("%s$%s", istr(vlog_ident(d)),
+                                    istr(vlog_ident(port)));
+      mir_value_t pvar = mir_add_var(g->mu, pti->type, pti->stamp, pname, 0);
+      mir_build_store(g->mu, pvar, vlog_lower_default_value(g, pti));
+      mir_put_object(g->mu, port, pvar);
+   }
+
+   if (!vlog_has_type(d))
       return;
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(d));
@@ -54196,6 +54216,19 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
 
       mir_value_t param = mir_add_param(mu, type, pti->stamp,
                                         vlog_ident(port));
+
+      if (!is_ctor && !g.constfunc && (vlog_flags(v) & VLOG_F_STATIC)
+          && !(vlog_flags(v) & VLOG_F_DPI)
+          && vlog_subkind(port) == V_PORT_INPUT
+          && !vlog_is_fixed_unpacked(port)) {
+         int hops = 0;
+         mir_value_t svar = mir_search_object(mu, port, &hops);
+         if (!mir_is_null(svar) && hops > 0) {
+            mir_value_t up = mir_build_var_upref(mu, hops, svar.id);
+            mir_build_store(mu, up, param);
+            continue;
+         }
+      }
 
       mir_value_t local = mir_add_var(mu, type, pti->stamp, name, 0);
       mir_build_store(mu, local, param);

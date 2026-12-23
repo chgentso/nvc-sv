@@ -4957,6 +4957,19 @@ static vlog_node_t p_select(ident_t id)
                       && ident_starts_with(vlog_ident(d), prefix_id))
                      found = d;
                }
+               if (found == NULL && vlog_kind(sub) == V_FUNC_DECL
+                   && (vlog_flags(sub) & VLOG_F_STATIC)) {
+                  const int nports = vlog_ports(sub);
+                  for (int i = 0; i < nports; i++) {
+                     vlog_node_t p = vlog_port(sub, i);
+                     if (vlog_ident(p) == id
+                         && vlog_subkind(p) == V_PORT_INPUT
+                         && !vlog_is_fixed_unpacked(p)) {
+                        found = p;
+                        break;
+                     }
+                  }
+               }
 
                if (found != NULL) {
                   consume(tID);
@@ -18683,7 +18696,7 @@ static void p_function_body_declaration(vlog_node_t func)
    }
 
    if (!parsing_prototype && !proc_automatic && class_depth == 0
-       && rtype != NULL && !(vlog_flags(func) & VLOG_F_DPI))
+       && !(vlog_flags(func) & VLOG_F_DPI))
       vlog_set_flags(func, VLOG_F_STATIC);
 
    vlog_symtab_push(symtab, func);
