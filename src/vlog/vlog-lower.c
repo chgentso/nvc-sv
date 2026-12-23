@@ -47292,14 +47292,14 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
                                mir_get_signed(g->mu, ti->type))
                : flat_output ? vlog_vec_type_for(g->mu, ti->type, osize, false)
                : ti->type;
-            bool any_vec4 = !g->two_state;
-            for (int i = 0; !any_vec4 && i < nlvalues; i++) {
-               if (mir_get_class(g->mu, lvalues[i].type) == MIR_TYPE_VEC4)
-                  any_vec4 = true;
+            bool all_vec2 = nlvalues > 0;
+            for (int i = 0; all_vec2 && i < nlvalues; i++) {
+               if (mir_get_class(g->mu, lvalues[i].type) != MIR_TYPE_VEC2)
+                  all_vec2 = false;
             }
-            mir_type_t t_vec = any_vec4
-               ? mir_vec4_type(g->mu, targetsz, false)
-               : mir_vec2_type(g->mu, targetsz, false);
+            mir_type_t t_vec = all_vec2
+               ? mir_vec2_type(g->mu, targetsz, false)
+               : mir_vec4_type(g->mu, targetsz, false);
             mir_value_t value = mir_build_pack(g->mu, t_pack, resolved);
 
             assert(mir_is_vector(g->mu, value));
@@ -58990,6 +58990,7 @@ static bool vlog_port_can_collapse(vlog_node_t body, vlog_node_t port,
                                    bool islands_enabled,
                                    bool port_two_state,
                                    bool actual_four_state,
+                                   bool actual_two_state,
                                    bool actual_starts_known,
                                    bool port_var_starts_known)
 {
@@ -59067,9 +59068,14 @@ static bool vlog_port_can_collapse(vlog_node_t body, vlog_node_t port,
             && !vlog_has_net_driver(body, pdecl, port))
       return false;
 
-   // Unknown bits of a four-state actual become zero in a
-   // two-state port so the nets cannot be shared
-   if (pkind == V_PORT_INPUT && port_two_state && actual_four_state)
+   // A two-state port and four-state actual (or vice versa on output)
+   // have different initial values and value domains so cannot share a
+   // signal: unknown bits convert to zero across the port boundary and
+   // a two-state output variable starts at zero rather than X/Z.
+   if ((pkind == V_PORT_INPUT || pkind == V_PORT_OUTPUT)
+       && port_two_state && actual_four_state)
+      return false;
+   if (pkind == V_PORT_OUTPUT && !port_two_state && actual_two_state)
       return false;
 
    return true;
@@ -62511,6 +62517,13 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                     && g.two_state)
                    || mir_get_class(
                       mu, vlog_type_info(&g, atype)->type) == MIR_TYPE_VEC4);
+            const bool actual_two_state =
+               atype != NULL
+               && !(root_decl != NULL
+                    && vlog_kind(root_decl) == V_NET_DECL
+                    && g.two_state)
+               && mir_get_class(
+                  mu, vlog_type_info(&g, atype)->type) == MIR_TYPE_VEC2;
             const bool actual_starts_known =
                vlog_subkind(port) == V_PORT_INPUT
                && root_decl != NULL
@@ -62522,7 +62535,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                && vlog_var_starts_known(&g, vlog_ref(port));
             if (!vlog_port_can_collapse(body, port, root_decl, islands_enabled,
                                         port_two_state, actual_four_state,
-                                        actual_starts_known,
+                                        actual_two_state, actual_starts_known,
                                         port_var_starts_known))
                break;
             else if (lvalue.size != ti->size * vlog_size(port)) {
@@ -64416,6 +64429,7 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
          const bool port_two_state =
             vlog_kind(d) != V_NET_DECL && port_type_vec2;
          const bool actual_four_state = sel.is_vec4;
+         const bool actual_two_state = sel.is_vec2;
          const bool actual_starts_known =
             vlog_subkind(port) == V_PORT_INPUT
             && sel.root_decl != NULL
@@ -64428,7 +64442,8 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
 
          if (!vlog_port_can_collapse(body, port, sel.root_decl, islands_enabled,
                                      port_two_state, actual_four_state,
-                                     actual_starts_known, port_var_starts_known)
+                                     actual_two_state, actual_starts_known,
+                                     port_var_starts_known)
              || sel.size != port_width) {
             ok = false;
             break;

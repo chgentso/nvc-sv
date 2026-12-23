@@ -4414,3 +4414,4 @@ vlog_unit_fwd_call1 verilog
 vlog_modport_export1 verilog
 psl_inner_clock1 normal,2008
 psl_inner_clock2 fail,gold,2008
+vlog_port_2state_collapse1 verilog
