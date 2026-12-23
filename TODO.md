@@ -54,9 +54,6 @@ with a small example.
   28.8) are a sorry ("switch primitives are not supported").  The MOS switches (`nmos`, `pmos`, `cmos` and the
   resistive forms) and `pullup`/`pulldown` are supported.  A MOS switch still accepts an optional drive strength,
   which the IEEE 1800 grammar does not allow.
-- Separate rise, fall and turn-off delays (`assign #(1, 2, 3) y = d;`) on a net wider than one bit are a sorry.
-- An array of queues or dynamic arrays with more than one fixed-size unpacked dimension (`int q[2][2][$]`) is a
-  sorry.
 - Conditional compilation with an expression (`` `ifdef (A && B) ``, IEEE 1800-2023 22.6) is a sorry.
 - `--sv-engine=core` compile reuse: partition boundaries and state offsets are global, so a one-line edit in one module changes the cache key of about 40% of the units on C906 (583 of 917 keep their key) although 915 keep their shape; stable partitioning and a stable state layout are needed for incremental recompiles. Identical repeated subtrees (C910: 59% distinct by content, 46% by shape) would need a base-pointer argument per unit.
 - `--sv-engine=core` remaining follow-ups:
@@ -65,7 +62,7 @@ with a small example.
   - remaining whole-cell cut-outs for vendor netlist cells with mixed `initial` blocks (`SRL16E`, `DSP48E1`), `inout` pads, or unsupported gates (`OBUF`) (see Gate level and SDF below);
   - waveform dumping of ports connected to expression actuals (such as concatenations or slices): core regions
     currently dump extra expression-port names compared with the common dumper path.
-- An associative array with a struct or wide (>64-bit) key is still a sorted array; inserting a non-ascending key or deleting copies the array (integral, class, wildcard and string keys use a pool-indexed AVL tree with O(log n) insert/delete/lookup).
+- An associative array with an aggregate (struct, unpacked array, queue, dynamic array) or wide (>64-bit) key is still a sorted array; inserting a non-ascending key or deleting copies the array (integral, class, wildcard and string keys use a pool-indexed AVL tree with O(log n) insert/delete/lookup).
 - randsequence: a recursive production and `rand join` of more than three productions are a sorry.
 - VPI: an element of an array of interface ports with more than one unpacked dimension (`sv_if p[2][3]`)
   cannot be selected through the port (`vpi_handle_by_index`, `p[1][2]` in `vpi_handle_by_name`); the
