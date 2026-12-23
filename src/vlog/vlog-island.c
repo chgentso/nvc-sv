@@ -1283,6 +1283,53 @@ static void scan_wildcard_conns(analyze_ctx_t *ctx, vlog_node_t inst,
    }
 }
 
+static void scan_level_watch_cb(vlog_node_t v, void *arg)
+{
+   analyze_ctx_t *ctx = arg;
+   if (vlog_kind(v) != V_EVENT || vlog_subkind(v) != V_EVENT_LEVEL)
+      return;
+   vlog_node_t val = vlog_value(v);
+   while (vlog_kind(val) == V_BIT_SELECT || vlog_kind(val) == V_PART_SELECT
+          || vlog_kind(val) == V_MEMBER_REF)
+      val = vlog_value(val);
+   if (vlog_kind(val) == V_REF && vlog_has_ref(val)) {
+      const int idx = find_sig_idx(ctx, vlog_ref(val));
+      if (idx >= 0)
+         ctx->sigs[idx].level_watched = true;
+   }
+}
+
+static void prescan_class_decl(analyze_ctx_t *ctx, vlog_node_t cls)
+{
+   // Class declarations inside a module (including generated covergroup
+   // classes) always run in the kernel, so any module signal they read,
+   // write, or wait on must cross the island boundary.
+   ref_scan_t rs = {
+      .ctx           = ctx,
+      .mark_ext_read = true,
+   };
+   vlog_visit(cls, scan_refs_cb, &rs);
+   vlog_visit_only(cls, scan_level_watch_cb, ctx, V_EVENT);
+
+   const int ndecls = vlog_decls(cls);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(cls, i);
+      switch (vlog_kind(d)) {
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+      case V_CONSTRUCTOR:
+         for (unsigned j = 0; j < vlog_stmts(d); j++)
+            collect_stmt_writes_ext(ctx, vlog_stmt(d, j));
+         break;
+      case V_CLASS_DECL:
+         prescan_class_decl(ctx, d);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                                  bool in_generate)
 {
@@ -1536,6 +1583,8 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
             const vlog_kind_t dk = vlog_kind(d);
             if ((dk == V_NET_DECL || dk == V_VAR_DECL) && vlog_has_value(d))
                vlog_visit(vlog_value(d), scan_refs_cb, &rs);
+            else if (dk == V_CLASS_DECL)
+               prescan_class_decl(ctx, d);
          }
          const int nstmts = vlog_stmts(s);
          for (int j = 0; j < nstmts; j++)
@@ -1614,6 +1663,13 @@ static void prescan_external_and_drivers(analyze_ctx_t *ctx)
             vlog_visit(init, scan_refs_cb, &rs);
          }
       }
+   }
+
+   const int ndecls = vlog_decls(ctx->body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(ctx->body, i);
+      if (vlog_kind(d) == V_CLASS_DECL)
+         prescan_class_decl(ctx, d);
    }
 
    const int nstmts = vlog_stmts(ctx->body);
@@ -10435,7 +10491,8 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
          const vlog_kind_t dk = vlog_kind(d);
          if ((dk == V_NET_DECL || dk == V_VAR_DECL) && vlog_has_value(d))
             vlog_visit(vlog_value(d), ccone_scan_kernel_use_cb, &ku);
-         else if (dk == V_FUNC_DECL || dk == V_TASK_DECL)
+         else if (dk == V_FUNC_DECL || dk == V_TASK_DECL
+                  || dk == V_CLASS_DECL)
             vlog_visit(d, ccone_scan_kernel_use_cb, &ku);
       }
 

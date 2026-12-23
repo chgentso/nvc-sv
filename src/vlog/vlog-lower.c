@@ -55936,6 +55936,9 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
             continue;
          if ((dk == V_NET_DECL || dk == V_VAR_DECL) && vlog_has_value(d))
             vlog_visit(vlog_value(d), vlog_collect_unfused_reads_cb, &rc);
+         else if (dk == V_CLASS_DECL)
+            vlog_visit_prepost(d, vlog_collect_unfused_reads_pre,
+                               vlog_collect_unfused_reads_post, &rc);
       }
       for (int i = 0; i < nstmts; i++) {
          tree_t wrap = tree_stmt(trans, i);
