@@ -2269,8 +2269,8 @@ START_TEST(test_pp14)
    ck_assert_str_eq(
       tb_get(tb),
       "\n"
-      "$display(5,,2,,3 );\n"
-      "$display(1 ,,\"B\",,3 );\n"
+      "$display(5,,2,,3);\n"
+      "$display(1,,\"B\",,3);\n"
       "$display(5,,2,,);\n"
       "\n"
       "\n"
@@ -2279,10 +2279,10 @@ START_TEST(test_pp14)
       "$display(5,,2,,\"C\");\n"
       "\n"
       "\n"
-      "$display(1 ,,0,,\"C\");\n"
+      "$display(1,,0,,\"C\");\n"
       "$display(5,,0,,\"C\");\n"
       "\n"
-      "$display(1 ,,\"B\",,c);       // ILLEGAL: b and c omitted, no default for c\n"
+      "$display(1,,\"B\",,c);       // ILLEGAL: b and c omitted, no default for c\n"
       "$display(5,,,,3); // ILLEGAL: more argument than declared\n"
       "$display(a,,b,,c);             // ILLEGAL: parentheses required\n");
 
