@@ -4395,3 +4395,4 @@ vpi_t0sched2    shell
 vlog_finish_str1 shell
 vlog_dynpat1    verilog
 vlog_struct_arrmem1 verilog
+vlog_cond_real_arr1 verilog

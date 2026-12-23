@@ -15275,8 +15275,16 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
             const type_info_t *aeti = vlog_array_elem_info(g, arr);
             if (mir_is_vector_type(g->mu, aeti->type))
                return vlog_lower_cond_flat(g, v, value, adims, andims, aeti);
-            else if (andims == 1 && vlog_cond_mergeable(g, aeti)
-                     && mir_get_class(g->mu, aeti->type) != MIR_TYPE_REAL)
+            else if (mir_get_class(g->mu, aeti->type) == MIR_TYPE_REAL) {
+               const unsigned count = vlog_unpacked_count(adims, andims);
+               mir_type_t t_offset = mir_offset_type(g->mu);
+               mir_value_t n = mir_const(g->mu, t_offset, count);
+               mir_value_t src = vlog_real_array_ptr(g, v, adims, andims, aeti);
+               mir_value_t data = vlog_alloc_array(g, aeti->type, n);
+               mir_build_copy(g->mu, data, src, n);
+               return vlog_wrap_array(g, data, n);
+            }
+            else if (andims == 1 && vlog_cond_mergeable(g, aeti))
                eti = aeti;
          }
 
