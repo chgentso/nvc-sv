@@ -14697,8 +14697,11 @@ static vlog_node_t p_procedural_concurrent_assertion(void)
    BEGIN("procedural concurrent assertion");
 
    vlog_node_t v = p_concurrent_assertion_statement(NULL);
-   if (v == NULL)
-      return NULL;
+   if (v == NULL) {
+      vlog_node_t empty = vlog_new(V_SEQ_BLOCK);
+      vlog_set_loc(empty, CURRENT_LOC);
+      return empty;
+   }
 
    vlog_node_t stub = vlog_new(vlog_kind(v));
    vlog_set_subkind(stub, V_ASSERT_PROCEDURAL);
@@ -15989,7 +15992,9 @@ static vlog_node_t p_statement_item(ident_t id)
    case tASSERT:
    case tASSUME:
    case tCOVER:
-      if (peek_nth(2) == tPROPERTY || peek_nth(2) == tSEQUENCE)
+   case tRESTRICT:
+      if (peek() == tRESTRICT || peek_nth(2) == tPROPERTY
+          || peek_nth(2) == tSEQUENCE)
          return p_procedural_concurrent_assertion();
       if (id != NULL)
          note_block_name(id);
@@ -16042,7 +16047,8 @@ static vlog_node_t p_statement(void)
    case tASSERT:
    case tASSUME:
    case tCOVER:
-      wrap = id != NULL && peek_nth(2) != tPROPERTY
+   case tRESTRICT:
+      wrap = id != NULL && peek() != tRESTRICT && peek_nth(2) != tPROPERTY
          && peek_nth(2) != tSEQUENCE;
       if (id != NULL && !wrap)
          check_assertion_label(id, &state.tokenq[state.tokenq_tail].loc);
@@ -27150,6 +27156,7 @@ static void p_module_common_item(vlog_node_t mod)
    case tASSERT:
    case tASSUME:
    case tCOVER:
+   case tRESTRICT:
       {
          vlog_node_t a = p_assertion_item();
          if (a != NULL)
@@ -27165,7 +27172,8 @@ static void p_module_common_item(vlog_node_t mod)
          bool is_assert = false;
          if (peek_nth(2) == tCOLON) {
             const token_t tok3 = peek_nth(3);
-            is_assert = tok3 == tASSERT || tok3 == tASSUME || tok3 == tCOVER;
+            is_assert = tok3 == tASSERT || tok3 == tASSUME || tok3 == tCOVER
+               || tok3 == tRESTRICT;
          }
 
          if (is_assert)
@@ -27185,7 +27193,8 @@ static void p_module_common_item(vlog_node_t mod)
              tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME, tTIME, tTASK,
              tFUNCTION, tPARAMETER, tLOCALPARAM, tEVENT, tID, tGENVAR, tVAR,
              tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE, tSTRINGK, tIMPORT,
-             tASSIGN, tFOR, tIF, tCASE, tFINAL, tASSERT, tASSUME, tCOVER);
+             tASSIGN, tFOR, tIF, tCASE, tFINAL, tASSERT, tASSUME, tCOVER,
+             tRESTRICT);
       drop_tokens_until(&state, tSEMI);
    }
 }
@@ -30442,6 +30451,7 @@ static void p_module_or_generate_item_1(vlog_node_t mod)
    case tASSERT:
    case tASSUME:
    case tCOVER:
+   case tRESTRICT:
    case tSEQUENCE:
    case tPROPERTY:
    case tCLOCKING:
@@ -30551,6 +30561,7 @@ static void p_module_or_generate_item_1(vlog_node_t mod)
              tREALTIME, tTIME, tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tIF,
              tFOR, tEVENT, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT,
              tBYTE, tSTRINGK, tIMPORT, tFINAL, tASSERT, tASSUME, tCOVER,
+             tRESTRICT,
              tPULLDOWN, tPULLUP, tID, tAND, tNAND, tOR, tNOR, tXOR, tXNOR,
              tNOT, tBUF, tBUFIF0, tBUFIF1, tNOTIF0, tNOTIF1,
              tNMOS, tPMOS, tRNMOS, tRPMOS, tCMOS, tRCMOS, tDEFPARAM, tID);
@@ -30689,6 +30700,7 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tASSERT:
    case tASSUME:
    case tCOVER:
+   case tRESTRICT:
    case tSEQUENCE:
    case tPROPERTY:
    case tCLOCKING:
@@ -30734,7 +30746,8 @@ static void p_non_port_module_item(vlog_node_t mod)
              tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME, tTIME,
              tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tEVENT, tIF, tFOR,
              tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE, tSTRINGK,
-             tIMPORT, tDEFPARAM, tFINAL, tASSERT, tASSUME, tCOVER, tSPECIFY,
+             tIMPORT, tDEFPARAM, tFINAL, tASSERT, tASSUME, tCOVER, tRESTRICT,
+             tSPECIFY,
              tGENERATE);
       parse_sync(&state, 3);
    }
@@ -33678,6 +33691,7 @@ static void p_non_port_program_item(vlog_node_t parent)
    case tASSERT:
    case tASSUME:
    case tCOVER:
+   case tRESTRICT:
       {
          vlog_node_t a = p_assertion_item();
          if (a != NULL)
