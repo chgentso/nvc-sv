@@ -4763,9 +4763,8 @@ END_TEST
 
 START_TEST(test_crash11)
 {
+   // Coverpoint label matching a name in its own expression is supported
    const error_t expect[] = {
-      {  3, "sorry, a coverpoint label that is also a name in its expression "
-         "is not supported in a covergroup" },
       { -1, NULL }
    };
    expect_errors(expect);
