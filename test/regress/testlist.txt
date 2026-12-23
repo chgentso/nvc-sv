@@ -4416,3 +4416,5 @@ psl_inner_clock1 normal,2008
 psl_inner_clock2 fail,gold,2008
 vlog_port_2state_collapse1 verilog
 vlog_unpacked_concat_splice1 verilog
+vlog_multidim_queue_foreach1 verilog
+vlog_unpacked_to_queue_nested1 verilog

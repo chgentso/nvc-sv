@@ -4837,8 +4837,9 @@ static mir_value_t vlog_fixed_to_dynamic(vlog_gen_t *g, vlog_node_t dyn_type,
 {
    // Copy a fixed size unpacked array held as a vector to a dynamic array
 
+   vlog_node_t rsrc = vlog_array_source(src);
    vlog_node_t dims[MAX_UNPACKED_DIMS];
-   const int ndims = vlog_unpacked_dims(src, dims);
+   const int ndims = rsrc != NULL ? vlog_unpacked_dims(rsrc, dims) : 0;
    if (ndims < 1)
       fatal_at(vlog_loc(src), "sorry, only a fixed size unpacked array "
                "can be converted to a dynamic array");
@@ -4859,6 +4860,114 @@ static mir_value_t vlog_flat_to_dynamic(vlog_gen_t *g, vlog_node_t src,
    mir_value_t data = vlog_alloc_array(g, eti->type, n);
    vlog_store_flat_array(g, data, count, eti, flat);
    return vlog_wrap_array(g, data, n);
+}
+
+static mir_value_t vlog_clamp_queue(vlog_gen_t *g, mir_value_t arr,
+                                    vlog_node_t type);
+
+static mir_value_t vlog_carray_to_uarray(vlog_gen_t *g, mir_value_t ptr,
+                                         vlog_node_t *dims, int ndims,
+                                         vlog_node_t elem_sv_type,
+                                         mir_type_t t_uarray)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const unsigned n = vlog_size(dims[0]);
+   mir_type_t t_elem = mir_get_elem(g->mu, t_uarray);
+   mir_value_t count = mir_const(g->mu, t_offset, n);
+   mir_value_t data = vlog_alloc_array(g, t_elem, count);
+
+   if (ndims == 1) {
+      for (unsigned i = 0; i < n; i++) {
+         mir_value_t idx = mir_const(g->mu, t_offset, i);
+         mir_value_t elem = mir_build_load(
+            g->mu, mir_build_array_ref(g->mu, ptr, idx));
+         elem = vlog_copy_value(g, vlog_lower_cast(g, t_elem, elem),
+                                elem_sv_type);
+         mir_build_store(g->mu, mir_build_array_ref(g->mu, data, idx), elem);
+      }
+   }
+   else {
+      const unsigned stride = vlog_unpacked_count(dims + 1, ndims - 1);
+      for (unsigned i = 0; i < n; i++) {
+         mir_value_t sub_ptr = mir_build_array_ref(
+            g->mu, ptr, mir_const(g->mu, t_offset, i * stride));
+         mir_value_t sub = vlog_carray_to_uarray(
+            g, sub_ptr, dims + 1, ndims - 1, elem_sv_type, t_elem);
+         mir_build_store(g->mu, mir_build_array_ref(
+                            g->mu, data, mir_const(g->mu, t_offset, i)), sub);
+      }
+   }
+
+   return vlog_wrap_array(g, data, count);
+}
+
+static void vlog_uarray_to_carray(vlog_gen_t *g, mir_value_t dst_ptr,
+                                  mir_value_t ua, vlog_node_t *dims, int ndims,
+                                  vlog_node_t elem_sv_type, mir_type_t t_elem)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const unsigned n = vlog_size(dims[0]);
+   mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
+   mir_value_t src_data = mir_build_unwrap(g->mu, ua);
+
+   if (ndims == 1) {
+      for (unsigned i = 0; i < n; i++) {
+         mir_value_t idx = mir_const(g->mu, t_offset, i);
+         mir_value_t dst = mir_build_array_ref(g->mu, dst_ptr, idx);
+
+         mir_block_t in_bb = mir_add_block(g->mu);
+         mir_block_t out_bb = mir_add_block(g->mu);
+         mir_block_t done_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, idx, len),
+                        in_bb, out_bb);
+
+         mir_set_cursor(g->mu, in_bb, MIR_APPEND);
+         mir_value_t elem = mir_build_load(
+            g->mu, mir_build_array_ref(g->mu, src_data, idx));
+         elem = vlog_copy_value(g, vlog_lower_cast(g, t_elem, elem),
+                                elem_sv_type);
+         elem = vlog_clamp_queue(g, elem, elem_sv_type);
+         mir_build_store(g->mu, dst, elem);
+         mir_build_jump(g->mu, done_bb);
+
+         mir_set_cursor(g->mu, out_bb, MIR_APPEND);
+         mir_build_store(g->mu, dst, vlog_empty_array(g, t_elem));
+         mir_build_jump(g->mu, done_bb);
+
+         mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+      }
+   }
+   else {
+      const unsigned stride = vlog_unpacked_count(dims + 1, ndims - 1);
+      mir_type_t t_sub_ua = mir_get_elem(g->mu, mir_get_type(g->mu, ua));
+      mir_value_t sub_var = mir_add_var(g->mu, t_sub_ua, MIR_NULL_STAMP,
+                                        ident_uniq("sub_ua"), MIR_VAR_TEMP);
+      for (unsigned i = 0; i < n; i++) {
+         mir_value_t idx = mir_const(g->mu, t_offset, i);
+         mir_value_t sub_dst = mir_build_array_ref(
+            g->mu, dst_ptr, mir_const(g->mu, t_offset, i * stride));
+
+         mir_block_t in_bb = mir_add_block(g->mu);
+         mir_block_t out_bb = mir_add_block(g->mu);
+         mir_block_t done_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, idx, len),
+                        in_bb, out_bb);
+
+         mir_set_cursor(g->mu, in_bb, MIR_APPEND);
+         mir_build_store(g->mu, sub_var,
+                         mir_build_load(g->mu, mir_build_array_ref(
+                                           g->mu, src_data, idx)));
+         mir_build_jump(g->mu, done_bb);
+
+         mir_set_cursor(g->mu, out_bb, MIR_APPEND);
+         mir_build_store(g->mu, sub_var, vlog_empty_array(g, t_sub_ua));
+         mir_build_jump(g->mu, done_bb);
+
+         mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+         vlog_uarray_to_carray(g, sub_dst, mir_build_load(g->mu, sub_var),
+                               dims + 1, ndims - 1, elem_sv_type, t_elem);
+      }
+   }
 }
 
 static bool vlog_is_real_unpacked(vlog_gen_t *g, vlog_node_t src)
@@ -7836,6 +7945,16 @@ static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
       value = vlog_real_unpacked_to_dynamic(g, rhs);
 
    if (ttype != NULL && vlog_is_dynamic_type(ttype)) {
+      vlog_node_t tdims[MAX_UNPACKED_DIMS];
+      const int tndims = vlog_kind(target) != V_CONCAT
+         ? vlog_unpacked_dims(target, tdims) : 0;
+      if (tndims > 0 && mir_is(g->mu, value, MIR_TYPE_UARRAY)
+          && !mir_equals(type, mir_get_type(g->mu, value))) {
+         vlog_uarray_to_carray(g, lvalues[0].obj, value, tdims, tndims,
+                               ttype, type);
+         return;
+      }
+
       mir_value_t cast = vlog_lower_cast(g, type, value);
       if (copy && vlog_kind(rhs) != V_DYNAMIC_NEW && vlog_kind(rhs) != V_CONCAT
           && vlog_kind(rhs) != V_PATTERN_EXPR)
@@ -13452,6 +13571,19 @@ static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
       return vlog_load_flat_array(g, select.obj,
                                   vlog_unpacked_count(dims, ndims),
                                   vlog_array_elem_info(g, v), false);
+
+   if (select.island_sig_plus1 == 0 && ndims > 0
+       && mir_is(g->mu, select.obj, MIR_TYPE_POINTER)) {
+      vlog_node_t et = vlog_get_type(v);
+      if (et != NULL && vlog_kind(et) == V_DATA_TYPE
+          && (vlog_subkind(et) == DT_QUEUE || vlog_subkind(et) == DT_DYNARRAY
+              || vlog_subkind(et) == DT_ASSOC)) {
+         mir_type_t t_ua = select.type;
+         for (int i = ndims - 1; i >= 0; i--)
+            t_ua = mir_uarray_type(g->mu, 1, t_ua);
+         return vlog_carray_to_uarray(g, select.obj, dims, ndims, et, t_ua);
+      }
+   }
 
    int64_t dst_count_const;
    if (mir_get_const(g->mu, select.count, &dst_count_const)) {
@@ -24614,7 +24746,8 @@ static mir_value_t vlog_lower_dyn_element(vlog_gen_t *g, vlog_node_t v,
 
    // The first indices select an element of an unpacked array of queues
    // or dynamic arrays
-   int nfixed = 0;
+   int nfixed = 0, total_fixed = 0;
+   vlog_node_t fdecl = NULL;
    if ((vlog_kind(value) == V_REF || vlog_kind(value) == V_HIER_REF
            || vlog_kind(value) == V_MEMBER_REF)
        && vlog_has_ref(value)) {
@@ -24625,22 +24758,30 @@ static mir_value_t vlog_lower_dyn_element(vlog_gen_t *g, vlog_node_t v,
       case V_TF_PORT_DECL:
       case V_PARAM_DECL:
       case V_LOCALPARAM:
-         nfixed = MIN(vlog_ranges(decl), nparams);
+         total_fixed = vlog_ranges(decl);
+         nfixed = MIN(total_fixed, nparams);
+         fdecl = decl;
          break;
       default:
          break;
       }
    }
 
-   if (nfixed > 1)
-      fatal_at(vlog_loc(v), "sorry, only one unpacked dimension is supported "
-               "for an array of queues or dynamic arrays");
-
-   for (int i = 0; i < nfixed; i++) {
-      vlog_node_t dim = vlog_range(vlog_ref(value), i);
-      mir_value_t index = vlog_lower_rvalue(g, vlog_param(v, i));
-      mir_value_t off = vlog_lower_array_off(g, dim, index);
-      slot = mir_build_array_ref(g->mu, slot, off);
+   if (nfixed > 0) {
+      mir_value_t linear = mir_const(g->mu, t_offset, 0);
+      for (int i = 0; i < nfixed; i++) {
+         vlog_node_t dim = vlog_range(fdecl, i);
+         mir_value_t index = vlog_lower_rvalue(g, vlog_param(v, i));
+         mir_value_t off = vlog_lower_array_off(g, dim, index);
+         uint64_t stride = 1;
+         for (int j = i + 1; j < total_fixed; j++)
+            stride *= vlog_size(vlog_range(fdecl, j));
+         if (stride > 1)
+            off = mir_build_mul(g->mu, t_offset, off,
+                                mir_const(g->mu, t_offset, stride));
+         linear = mir_build_add(g->mu, t_offset, linear, off);
+      }
+      slot = mir_build_array_ref(g->mu, slot, linear);
       *out = vlog_type_info(g, type);
    }
 
@@ -44129,6 +44270,8 @@ typedef struct {
    vlog_node_t          assoc;
    vlog_node_t          left;
    vlog_node_t          right;
+   bool                 flat_next;
+   uint64_t             flat_stride;
 } lower_foreach_dim_t;
 
 static int vlog_lower_foreach_dims(vlog_node_t decl, lower_foreach_dim_t *dims,
@@ -44139,10 +44282,15 @@ static int vlog_lower_foreach_dims(vlog_node_t decl, lower_foreach_dim_t *dims,
    const int nranges = vlog_kind(decl) == V_FUNC_DECL ? 0 : vlog_ranges(decl);
    for (int i = 0; i < nranges && n < maxdims; i++) {
       vlog_node_t r = vlog_range(decl, i);
+      uint64_t stride = 1;
+      for (int j = i + 1; j < nranges; j++)
+         stride *= vlog_size(vlog_range(decl, j));
       dims[n++] = (lower_foreach_dim_t) {
-         .kind  = vlog_subkind(r) == V_DIM_UNSIZED ? LFD_DYN : LFD_FIXED,
-         .left  = vlog_left(r),
-         .right = vlog_right(r),
+         .kind        = vlog_subkind(r) == V_DIM_UNSIZED ? LFD_DYN : LFD_FIXED,
+         .left        = vlog_left(r),
+         .right       = vlog_right(r),
+         .flat_next   = (i + 1 < nranges),
+         .flat_stride = stride,
       };
    }
 
@@ -44386,8 +44534,16 @@ static void vlog_lower_foreach_level(vlog_gen_t *g, vlog_node_t v,
       if (mir_get_class(g->mu, ct) == MIR_TYPE_UARRAY)
          next_cur = mir_build_load(
             g->mu, mir_build_array_ref(g->mu, mir_build_unwrap(g->mu, cur), k));
-      else if (mir_get_class(g->mu, ct) == MIR_TYPE_POINTER)
-         next_cur = mir_build_load(g->mu, mir_build_array_ref(g->mu, cur, k));
+      else if (mir_get_class(g->mu, ct) == MIR_TYPE_POINTER) {
+         if (dim->flat_next) {
+            mir_value_t off = mir_build_mul(
+               g->mu, t_offset, k,
+               mir_const(g->mu, t_offset, dim->flat_stride));
+            next_cur = mir_build_array_ref(g->mu, cur, off);
+         }
+         else
+            next_cur = mir_build_load(g->mu, mir_build_array_ref(g->mu, cur, k));
+      }
    }
 
    mir_block_t break_bb = mir_is_null(outer_exit) ? exit_bb : outer_exit;
@@ -44452,9 +44608,11 @@ static void vlog_lower_foreach(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    }
 
    mir_value_t cur = MIR_NULL_VALUE;
-   if (need_cur && nselected == 0 && vlog_kind(arr) == V_MEMBER_REF
-       && vlog_is_fixed_unpacked(decl) && vlog_size(decl) > 1) {
-      // The elements of a fixed size array member are in memory
+   if (need_cur && vlog_kind(decl) != V_FUNC_DECL
+       && vlog_ranges(decl) > nselected
+       && vlog_is_fixed_unpacked(decl)) {
+      // The elements of a fixed size unpacked array of dynamic arrays/queues/
+      // associative arrays are stored contiguously in memory
       cur = vlog_lower_select(g, arr).obj;
    }
    else if (need_cur)
