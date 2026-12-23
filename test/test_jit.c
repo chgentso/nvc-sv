@@ -380,9 +380,9 @@ START_TEST(test_overflow)
       { 23, "result of -2147483648 - 53 cannot be represented as INTEGER" },
       { 28, "result of -1942444142 * 128910 cannot be represented as INTEGER" },
       { 33, "result of 5 ** 60 cannot be represented as INTEGER" },
-      { 38, "result of 255 + 128 cannot be represented as UINT8" },
-      { 43, "result of 2 - 3 cannot be represented as UINT8" },
-      { 48, "result of 255 * 2 cannot be represented as UINT8" },
+      { 38, "value 383 outside of UINT8 range 0 to 255" },
+      { 43, "value -1 outside of UINT8 range 0 to 255" },
+      { 48, "value 510 outside of UINT8 range 0 to 255" },
       { 53, "result of 15 ** 26 cannot be represented as UINT8" },
       { -1, NULL },
    };
