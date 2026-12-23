@@ -275,17 +275,20 @@ static void gen_cp_init(gen_t *s, int i)
    const cov_cp_t *cp = &(s->g->cps[i]);
    text_buf_t *tb = s->tb;
 
-   tb_printf(tb, "h.__cp_new(%d, \"%s\", $bits(", i, istr(cp->label));
-   put_slot(s, cp->expr);
-   tb_cat(tb, "), ");
-   if (cp->is_enum)
-      tb_cat(tb, "1'b1");
-   else {
-      tb_cat(tb, "(1'b0 ? (");
+   if (cp->is_enum) {
+      tb_cat(tb, "begin\n");
+      put_enum_type(s, cp);
+      tb_printf(tb, "h.__cp_new(%d, \"%s\", $bits(", i, istr(cp->label));
       put_slot(s, cp->expr);
-      tb_cat(tb, ") : -1) < 0");
+      tb_cat(tb, "), __cv_et'(-1) < 0);\nend\n");
    }
-   tb_cat(tb, ");\n");
+   else {
+      tb_printf(tb, "h.__cp_new(%d, \"%s\", $bits(", i, istr(cp->label));
+      put_slot(s, cp->expr);
+      tb_cat(tb, "), (1'b0 ? (");
+      put_slot(s, cp->expr);
+      tb_cat(tb, ") : -1) < 0);\n");
+   }
 
    for (int j = 0; j < cp->nopts; j++) {
       char target[32];
@@ -808,10 +811,7 @@ const char *cov_generate(cov_group_t *g, cov_text_t *out)
    const char *name = istr(g->name);
 
    char core[96];
-   if (class_mode)
-      checked_sprintf(core, sizeof(core), "__cvk_%s", name);
-   else
-      checked_sprintf(core, sizeof(core), "%s", name);
+   checked_sprintf(core, sizeof(core), "__cvk_%s", name);
 
    s->cg = core;
    checked_sprintf(s->cpo, sizeof(s->cpo), "__cvc_%s", name);
@@ -855,13 +855,47 @@ const char *cov_generate(cov_group_t *g, cov_text_t *out)
    s->tb = eval;
    gen_eval(s);
 
-   s->tb = body;
+   LOCAL_TEXT_BUF cpobjs = tb_new();
    for (int i = 0; i < g->ncps; i++) {
-      if (!g->cps[i].implicit && g->cps[i].label != NULL)
-         tb_printf(body, "%s %s;\n", s->cpo, istr(g->cps[i].label));
+      if (!g->cps[i].implicit && g->cps[i].label != NULL) {
+         bool dup = false;
+         for (int j = 0; j < i && !dup; j++)
+            dup = !g->cps[j].implicit && g->cps[j].label == g->cps[i].label;
+         if (!dup)
+            tb_printf(cpobjs, "%s %s;\n", s->cpo, istr(g->cps[i].label));
+      }
    }
-   for (int x = 0; x < g->ncrosses; x++)
-      tb_printf(body, "%s %s;\n", s->cpo, istr(g->crosses[x].label));
+   for (int x = 0; x < g->ncrosses; x++) {
+      bool dup = false;
+      for (int i = 0; i < g->ncps && !dup; i++)
+         dup = !g->cps[i].implicit && g->cps[i].label == g->crosses[x].label;
+      for (int j = 0; j < x && !dup; j++)
+         dup = g->crosses[j].label == g->crosses[x].label;
+      if (!dup)
+         tb_printf(cpobjs, "%s %s;\n", s->cpo, istr(g->crosses[x].label));
+   }
+
+   tb_cat(cpobjs, "function void __mkobjs();\n");
+   for (int i = 0; i < g->ncps; i++) {
+      if (!g->cps[i].implicit && g->cps[i].label != NULL) {
+         bool dup = false;
+         for (int j = 0; j < i && !dup; j++)
+            dup = !g->cps[j].implicit && g->cps[j].label == g->cps[i].label;
+         if (!dup)
+            tb_printf(cpobjs, "%s = __cpo[%d];\n", istr(g->cps[i].label), i);
+      }
+   }
+   for (int x = 0; x < g->ncrosses; x++) {
+      bool dup = false;
+      for (int i = 0; i < g->ncps && !dup; i++)
+         dup = !g->cps[i].implicit && g->cps[i].label == g->crosses[x].label;
+      for (int j = 0; j < x && !dup; j++)
+         dup = g->crosses[j].label == g->crosses[x].label;
+      if (!dup)
+         tb_printf(cpobjs, "%s = __cpo[%d];\n", istr(g->crosses[x].label),
+                   g->ncps + x);
+   }
+   tb_cat(cpobjs, "endfunction\n");
 
    // A copy of each argument is visible to the expressions and a
    // reference stays bound to its variable
@@ -875,16 +909,6 @@ const char *cov_generate(cov_group_t *g, cov_text_t *out)
       put_slot(s, g->ctor_decls[i]);
       tb_cat(body, ";\n");
    }
-
-   tb_cat(body, "function void __mkobjs();\n");
-   for (int i = 0; i < g->ncps; i++) {
-      if (!g->cps[i].implicit && g->cps[i].label != NULL)
-         tb_printf(body, "%s = __cpo[%d];\n", istr(g->cps[i].label), i);
-   }
-   for (int x = 0; x < g->ncrosses; x++)
-      tb_printf(body, "%s = __cpo[%d];\n", istr(g->crosses[x].label),
-                g->ncps + x);
-   tb_cat(body, "endfunction\n");
 
    tb_cat(body, "function bit __xp(int sel, ref int c[$]);\ncase (sel)\n");
    {
@@ -1005,12 +1029,13 @@ const char *cov_generate(cov_group_t *g, cov_text_t *out)
 
       tb_printf(tb, "class __cvp_%s extends %s;\n%s __owner;\n", name, core,
                 owner);
+      tb_cat(tb, tb_get(cpobjs));
       tb_printf(tb, "function new(%s owner", owner);
       put_arg_list(s, g->ctor_args, ", ");
       tb_printf(tb, ");\nsuper.new();\n__owner = owner;\n"
                 "owner.__cv_init_%s(this", name);
       put_names(s, g->ctor_names, g->nctor, true);
-      tb_cat(tb, ");\n__fin();\nendfunction\n");
+      tb_cat(tb, ");\n__fin();\n__mkobjs();\nendfunction\n");
       tb_printf(tb, "virtual function int __na();\nreturn __owner.__cv_all_%s.size();\n"
                 "endfunction\n", name);
       tb_printf(tb, "virtual function %s __ai(int i);\nreturn __owner.__cv_all_%s[i];\n"
@@ -1022,12 +1047,22 @@ const char *cov_generate(cov_group_t *g, cov_text_t *out)
       tb_cat(tb, ");\nendfunction\nendclass\n");
       tb_printf(tb, "__cvp_%s %s;\n", name, name);
    }
-   else if (g->has_event) {
+   else {
       s->tb = tb;
-      tb_printf(tb, "always @(");
-      put_slot(s, g->event);
-      tb_printf(tb, ") for (int __cvi = 0; __cvi < %s::__all.size(); "
-                "__cvi++) %s::__all[__cvi].sample();\n", name, name);
+      tb_printf(tb, "class %s extends %s;\n", name, core);
+      tb_cat(tb, tb_get(cpobjs));
+      tb_cat(tb, "function new(");
+      put_arg_list(s, g->ctor_args, "");
+      tb_cat(tb, ");\nsuper.new(");
+      put_names(s, g->ctor_names, g->nctor, false);
+      tb_cat(tb, ");\n__mkobjs();\nendfunction\nendclass\n");
+
+      if (g->has_event) {
+         tb_printf(tb, "always @(");
+         put_slot(s, g->event);
+         tb_printf(tb, ") for (int __cvi = 0; __cvi < %s::__all.size(); "
+                   "__cvi++) %s::__all[__cvi].sample();\n", core, core);
+      }
    }
 
    return NULL;

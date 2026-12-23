@@ -19539,25 +19539,14 @@ static bool p_cov_coverpoint(cov_parse_t *cp, ident_t label)
    if (peek() == tIFFKW)
       p_cov_iff(&c.iff, &c.has_iff);
 
-   if (label != NULL) {
-      // The label becomes a variable of the covergroup which would hide
-      // the name in the expression
-      for (int i = 0; i < c.expr.n; i++) {
-         if (c.expr.t[i].token == tID && c.expr.t[i].lval.ident == label)
-            return cov_sorry(cp, "a coverpoint label that is also a name in "
-                             "its expression");
-      }
-
+   if (label != NULL)
       c.label = label;
-   }
    else if (c.expr.n == 1 && c.expr.t[0].token == tID)
       c.label = c.expr.t[0].lval.ident;
    else {
       c.label = ident_sprintf("cp_%d", cp->group.ncps + 1);
       c.implicit = true;
    }
-
-   c.implicit |= label == NULL;
 
    if (optional(tLBRACE)) {
       while (not_at_token(tRBRACE, tEOF)) {
@@ -19917,6 +19906,8 @@ static void cov_arg_names(cov_parse_t *cp, cov_toks_t args, ident_t **names,
    // value and its type is the identifier before that
 
    int depth = 0, seg = 0;
+   bool prev_ref = false;
+   cov_toks_t prev_type = {};
    for (int i = 0; i <= args.n; i++) {
       token_t tok = tCOMMA;
       if (i < args.n) {
@@ -19953,23 +19944,47 @@ static void cov_arg_names(cov_parse_t *cp, cov_toks_t args, ident_t **names,
             int start = seg, end = seg;
             for (int j = seg; j < i && args.t[j].token != tEQ; j++)
                end = j + 1;
+            bool has_dir = false, is_ref = false;
             while (start < end
                    && (args.t[start].token == tINPUT
                        || args.t[start].token == tOUTPUT
                        || args.t[start].token == tINOUT
-                       || args.t[start].token == tREF))
+                       || args.t[start].token == tCONST
+                       || args.t[start].token == tREF)) {
+               has_dir = true;
+               if (args.t[start].token == tREF)
+                  is_ref = true;
                start++;
+            }
 
-            cov_toks_t decl = { args.t + start, end - start };
+            if (has_dir)
+               prev_ref = is_ref;
+            else if (start < last)
+               prev_ref = false;
+            else
+               is_ref = prev_ref;
+
+            cov_toks_t decl;
+            if (start < last) {
+               prev_type = (cov_toks_t){ args.t + start, last - start };
+               decl = (cov_toks_t){ args.t + start, end - start };
+            }
+            else if (prev_type.n > 0) {
+               // Inherit the data type of the previous formal (IEEE 1800 13.5)
+               const int ntoks = prev_type.n + (end - start);
+               tokenq_t *buf = pool_calloc(cov_pool, ntoks * sizeof(tokenq_t));
+               memcpy(buf, prev_type.t, prev_type.n * sizeof(tokenq_t));
+               memcpy(buf + prev_type.n, args.t + start,
+                      (end - start) * sizeof(tokenq_t));
+               decl = (cov_toks_t){ buf, ntoks };
+            }
+            else
+               decl = (cov_toks_t){ args.t + start, end - start };
+
             COV_APUSH(*decls, *ndecls, decl);
 
-            if (refs != NULL) {
-               // A reference is a variable which is not copied
-               bool is_ref = false;
-               for (int j = seg; j < start; j++)
-                  is_ref |= args.t[j].token == tREF;
+            if (refs != NULL)
                COV_APUSH(*refs, *nrefs, is_ref);
-            }
          }
 
          if (prev >= 0) {
@@ -20375,9 +20390,16 @@ static void p_covergroup_declaration(vlog_node_t parent)
    const loc_t loc = state.last_loc;
 
    if (vlog_kind(parent) == V_CLASS_DECL) {
-      // Inside the body of a specialisation the name of the class without
-      // the parameters refers to the specialisation
-      g->owner = ident_until(vlog_ident(parent), '@');
+      // Bind a local alias to the current specialisation so generated
+      // covergroup helpers do not trigger default specialisation via the
+      // bare generic class name (IEEE 1800-2017 8.25.1).
+      ident_t owner_id = ident_sprintf("__cv_owner_%s", istr(g->name));
+      vlog_node_t owner_td = vlog_new(V_TYPE_DECL);
+      vlog_set_ident(owner_td, owner_id);
+      vlog_set_type(owner_td, parent);
+      vlog_set_loc(owner_td, &loc);
+      vlog_symtab_put(symtab, owner_td);
+      g->owner = owner_id;
    }
 
    static const token_t stops_rparen[] = { tRPAREN, tEOF };

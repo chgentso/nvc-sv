@@ -4405,3 +4405,4 @@ vlog_nonansi_struct_port1 verilog
 vlog_class_self_default1 verilog
 vlog_class_pkg_self1 verilog
 vlog_class_fwd_typedef1 verilog
+vlog_cov_label_method1 verilog
