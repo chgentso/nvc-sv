@@ -4419,3 +4419,4 @@ vlog_unpacked_concat_splice1 verilog
 vlog_multidim_queue_foreach1 verilog
 vlog_unpacked_to_queue_nested1 verilog
 vlog_assoc_agg_key1 verilog
+vlog_assoc_method_agg1 verilog

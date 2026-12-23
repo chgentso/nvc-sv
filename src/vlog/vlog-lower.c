@@ -26991,8 +26991,9 @@ static mir_value_t vlog_arr_less(vlog_gen_t *g, const vlog_arr_t *a,
    return mir_build_test(g->mu, cmp);
 }
 
-static mir_value_t vlog_arr_equal(vlog_gen_t *g, mir_type_t type,
-                                  mir_value_t left, mir_value_t right)
+static mir_value_t vlog_arr_equal(vlog_gen_t *g, const vlog_arr_t *a,
+                                  mir_type_t type, mir_value_t left,
+                                  mir_value_t right)
 {
    if (mir_get_class(g->mu, type) == MIR_TYPE_REAL)
       return mir_build_cmp(g->mu, MIR_CMP_EQ, left, right);
@@ -27002,6 +27003,14 @@ static mir_value_t vlog_arr_equal(vlog_gen_t *g, mir_type_t type,
       mir_value_t args[] = { left, right, zero };
       mir_value_t sc = vlog_str_call(g, "__sv_str_cmp", t_offset, args, 3);
       return mir_build_cmp(g->mu, MIR_CMP_EQ, sc, zero);
+   }
+   else if (mir_get_class(g->mu, type) == MIR_TYPE_CONTEXT)
+      return mir_build_cmp(g->mu, MIR_CMP_EQ, left, right);
+   else if (mir_get_class(g->mu, type) == MIR_TYPE_ACCESS
+            && a->eti != NULL && vlog_struct_comparable(g, a->eti->node, 0)) {
+      vlog_cmp_t cmp = vlog_struct_compare(g, a->eti->node, a->eti->node,
+                                           left, right, false);
+      return mir_build_not(g->mu, mir_build_or(g->mu, cmp.diff, cmp.unknown));
    }
 
    mir_value_t cmp = mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, left,
@@ -27018,9 +27027,19 @@ static mir_value_t vlog_arr_const(vlog_gen_t *g, mir_type_t type, int kind)
       return mir_const_real(g->mu, type, kind == 1 ? 1.0 : 0.0);
 
    const int size = mir_get_size(g->mu, type);
-   if (size > 64)
-      fatal_at(NULL, "sorry, array reductions on elements wider than 64 bits "
-               "are not supported");
+   if (size > 64) {
+      mir_value_t z = mir_build_cast(
+         g->mu, type,
+         mir_const_vec(g->mu, mir_vec2_type(g->mu, 1, false), 0, 0));
+      if (kind == 0)
+         return z;
+      else if (kind == 1)
+         return mir_build_cast(
+            g->mu, type,
+            mir_const_vec(g->mu, mir_vec2_type(g->mu, 2, false), 1, 0));
+      else
+         return mir_build_unary(g->mu, MIR_VEC_BIT_NOT, type, z);
+   }
 
    uint64_t bits = 0;
    if (kind == 1)
@@ -27243,7 +27262,14 @@ static mir_value_t vlog_lower_array_method(vlog_gen_t *g, vlog_node_t v)
              || method == V_METHOD_ARR_UNIQUE
              || method == V_METHOD_ARR_UNIQUE_INDEX);
 
-      if (!ordered && (fixed || (method != V_METHOD_ARR_REVERSE
+      const bool equatable = !fixed
+         && (method == V_METHOD_ARR_UNIQUE
+             || method == V_METHOD_ARR_UNIQUE_INDEX)
+         && ((eclass == MIR_TYPE_ACCESS
+              && vlog_struct_comparable(g, a.eti->node, 0))
+             || eclass == MIR_TYPE_CONTEXT);
+
+      if (!ordered && !equatable && (fixed || (method != V_METHOD_ARR_REVERSE
                     && method != V_METHOD_ARR_SHUFFLE
                     && method != V_METHOD_ARR_INSERT
                     && !((is_locator || keyed) && vlog_stmts(v) == 3))))
@@ -27495,7 +27521,12 @@ static mir_value_t vlog_lower_array_method(vlog_gen_t *g, vlog_node_t v)
          mir_build_store(g->mu, acc, next);
          vlog_loop_end(g, &l);
 
-         return mir_build_load(g->mu, acc);
+         mir_value_t res = mir_build_load(g->mu, acc);
+         if (kind != 0)
+            res = mir_build_select(
+               g->mu, rtype, mir_build_cmp(g->mu, MIR_CMP_EQ, len, zero),
+               vlog_arr_const(g, rtype, 0), res);
+         return res;
       }
 
    case V_METHOD_ARR_MIN:
@@ -27595,7 +27626,7 @@ static mir_value_t vlog_lower_array_method(vlog_gen_t *g, vlog_node_t v)
          vlog_loop_begin(g, &inner, zero, outer.i);
          mir_value_t kj = vlog_arr_elem(g, keys, inner.i);
          mir_block_t dup_bb = mir_add_block(g->mu);
-         mir_build_cond(g->mu, vlog_arr_equal(g, a.ktype, ki, kj), dup_bb,
+         mir_build_cond(g->mu, vlog_arr_equal(g, &a, a.ktype, ki, kj), dup_bb,
                         inner.next_bb);
          mir_set_cursor(g->mu, dup_bb, MIR_APPEND);
          mir_build_store(g->mu, seen, mir_const(g->mu, t_bool, 1));
@@ -27613,8 +27644,10 @@ static mir_value_t vlog_lower_array_method(vlog_gen_t *g, vlog_node_t v)
          vlog_loop_end(g, &outer);
 
          mir_value_t total = mir_build_load(g->mu, count);
-         vlog_arr_insertion_sort(g, &a, firsts, fkeys, true, a.ktype, total,
-                                 false);
+         const mir_class_t kclass = mir_get_class(g->mu, a.ktype);
+         if (kclass != MIR_TYPE_ACCESS && kclass != MIR_TYPE_CONTEXT)
+            vlog_arr_insertion_sort(g, &a, firsts, fkeys, true, a.ktype, total,
+                                    false);
 
          mir_type_t t_res = vlog_type_info(
             g, vlog_type(vlog_ref(v)))->type;   // Element of result queue
