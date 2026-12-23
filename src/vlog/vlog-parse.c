@@ -21726,6 +21726,42 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
       p_class_item(v);
    }
 
+   // A class-local typedef declared after an earlier method prototype (such
+   // as an extern method) shadows an outer typedef of the same name for the
+   // whole class scope.
+   const int ndecls = vlog_decls(v);
+   for (int j = 0; j < ndecls; j++) {
+      vlog_node_t td = vlog_decl(v, j);
+      if (vlog_kind(td) != V_TYPE_DECL)
+         continue;
+
+      ident_t tid = vlog_ident(td);
+      for (int i = 0; i < j; i++) {
+         vlog_node_t m = vlog_decl(v, i);
+         const vlog_kind_t mk = vlog_kind(m);
+         if (mk != V_FUNC_DECL && mk != V_TASK_DECL && mk != V_CONSTRUCTOR)
+            continue;
+
+         if (vlog_has_type(m)) {
+            vlog_node_t mt = vlog_type(m);
+            if (vlog_kind(mt) == V_TYPE_DECL && mt != td
+                && vlog_ident(mt) == tid)
+               vlog_set_type(m, td);
+         }
+
+         const int nports = vlog_ports(m);
+         for (int p = 0; p < nports; p++) {
+            vlog_node_t port = vlog_port(m, p);
+            if (vlog_has_type(port)) {
+               vlog_node_t pt = vlog_type(port);
+               if (vlog_kind(pt) == V_TYPE_DECL && pt != td
+                   && vlog_ident(pt) == tid)
+                  vlog_set_type(port, td);
+            }
+         }
+      }
+   }
+
    in_subroutine = saved_in_subroutine;
 
    class_depth--;
