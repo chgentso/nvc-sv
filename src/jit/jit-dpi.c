@@ -754,19 +754,14 @@ static size_t dpi_elem_stride(const dpi_arg_t *e)
       : sizeof(uint64_t);
 }
 
-static void dpi_oa_pack(dpi_oa_t *oa)
+static void dpi_oa_pack_into(dpi_oa_t *oa, void *buf)
 {
-   // Convert the elements to the layout seen by foreign code
+   // Convert the elements from simulator memory into the C buffer
 
    const dpi_arg_t *e = &(oa->elem);
 
-   oa->buf = xcalloc_array(MAX(oa->count, 1), oa->esize);
-
-   if (oa->dir == 1)
-      return;   // An output has no value to pass in
-
    for (size_t k = 0; k < oa->count; k++) {
-      char *dst = (char *)oa->buf + k * oa->esize;
+      char *dst = (char *)buf + k * oa->esize;
       void *src = oa->mem + k * oa->stride;
 
       dpi_slot_t slot = {};
@@ -800,6 +795,18 @@ static void dpi_oa_pack(dpi_oa_t *oa)
          should_not_reach_here();
       }
    }
+}
+
+static void dpi_oa_pack(dpi_oa_t *oa)
+{
+   // Convert the elements to the layout seen by foreign code
+
+   oa->buf = xcalloc_array(MAX(oa->count, 1), oa->esize);
+
+   if (oa->dir == 1)
+      return;   // An output has no value to pass in
+
+   dpi_oa_pack_into(oa, oa->buf);
 }
 
 static void dpi_oa_unpack(dpi_oa_t *oa)
@@ -1553,6 +1560,8 @@ static void dpi_export_trampoline(ffi_cif *cif, void *ret, void **cargs,
 
    jit_scalar_t in[JIT_MAX_ARGS];
    jit_scalar_t mems[DPI_MAX_ARGS][3];
+   dpi_oa_t sized[DPI_MAX_ARGS];
+   void *sized_mem[DPI_MAX_ARGS];
    int pos = 0;
 
    if (e->is_task)
@@ -1562,6 +1571,7 @@ static void dpi_export_trampoline(ffi_cif *cif, void *ret, void **cargs,
 
    for (int i = 0; i < e->nargs; i++) {
       const dpi_arg_t *a = &(e->args[i]);
+      sized_mem[i] = NULL;
 
       if (pos + 3 >= JIT_MAX_ARGS)
          jit_msg(NULL, DIAG_FATAL, "too many arguments in call to exported "
@@ -1569,7 +1579,20 @@ static void dpi_export_trampoline(ffi_cif *cif, void *ret, void **cargs,
 
       memset(mems[i], 0, sizeof(mems[i]));
 
-      if (a->dir == '<') {
+      if (a->kind == 'S') {
+         dpi_arg_t elem = {
+            .kind = a->ekind,
+            .width = a->width,
+            .issigned = a->issigned,
+         };
+         sized_mem[i] = xcalloc_array(MAX(a->count, 1), dpi_elem_stride(&elem));
+         dpi_sized_make(&sized[i], a, sized_mem[i]);
+         sized[i].buf = *(void **)cargs[i];
+         if (a->dir != '>')
+            dpi_oa_unpack(&sized[i]);
+         in[pos++].pointer = sized_mem[i];
+      }
+      else if (a->dir == '<') {
          const void *cval = cargs[i];
          if (a->kind == 'B' || a->kind == 'L')
             cval = *(void *const *)cargs[i];
@@ -1654,7 +1677,12 @@ static void dpi_export_trampoline(ffi_cif *cif, void *ret, void **cargs,
 
    for (int i = 0; i < e->nargs; i++) {
       const dpi_arg_t *a = &(e->args[i]);
-      if (a->dir != '<')
+      if (a->kind == 'S') {
+         if (a->dir != '<')
+            dpi_oa_pack_into(&sized[i], *(void **)cargs[i]);
+         free(sized_mem[i]);
+      }
+      else if (a->dir != '<')
          dpi_mem_to_c(*(void **)cargs[i], a, mems[i], i);
    }
 

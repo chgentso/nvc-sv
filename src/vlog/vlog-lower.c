@@ -43805,7 +43805,7 @@ static void vlog_lower_dpi_export(vlog_gen_t *g, vlog_node_t exp,
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = vlog_port(sub, i);
 
-      if (vlog_subkind(port) == V_PORT_REF || vlog_is_fixed_unpacked(port))
+      if (vlog_subkind(port) == V_PORT_REF)
          fatal_at(vlog_loc(port), "sorry, DPI arguments of this kind are "
                   "not supported");
 
@@ -43818,7 +43818,13 @@ static void vlog_lower_dpi_export(vlog_gen_t *g, vlog_node_t exp,
 
       tb_append(tb, ' ');
       tb_append(tb, dir);
-      vlog_dpi_kind(g, port, vlog_type(port), tb);
+      if (vlog_is_fixed_unpacked(port)) {
+         tb_append(tb, 'S');
+         vlog_dpi_kind(g, port, vlog_type(port), tb);
+         tb_printf(tb, "x%u", vlog_size(port));
+      }
+      else
+         vlog_dpi_kind(g, port, vlog_type(port), tb);
    }
 
    tb_cat(tb, " @");
