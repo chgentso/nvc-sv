@@ -1709,14 +1709,39 @@ static PLI_INT32 finish_tf(PLI_BYTE8 *userdata)
    vpiHandle status = vpi_scan(argv);
 
    if (status != NULL) {
-      PLI_INT32 val = get_int_arg(status);
+      const PLI_INT32 stype = vpi_get(vpiType, status);
+      const bool is_string =
+         (stype == vpiConstant
+          && vpi_get(vpiConstType, status) == vpiStringConst)
+         || stype == vpiStringVar
+         || (stype == vpiOperation && vpi_get(vpiSize, status) == -2);
 
-      vpi_release_handle(argv);
-      vpi_release_handle(status);
+      if (is_string) {
+         s_vpi_value str = { .format = vpiStringVal };
+         vpi_get_value(status, &str);
+         const char *msg = str.value.str != NULL ? str.value.str : "";
 
-      notef("$finish called with status %d", val);
-      vpi_abort_call();
-      jit_abort_with_status(val);
+         if (*msg != '\0')
+            notef("$finish called: %s", msg);
+         else
+            notef("$finish called");
+
+         vpi_release_handle(argv);
+         vpi_release_handle(status);
+
+         vpi_abort_call();
+         jit_abort();
+      }
+      else {
+         PLI_INT32 val = get_int_arg(status);
+
+         vpi_release_handle(argv);
+         vpi_release_handle(status);
+
+         notef("$finish called with status %d", val);
+         vpi_abort_call();
+         jit_abort_with_status(val);
+      }
    }
    else {
       notef("$finish called");
