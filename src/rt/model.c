@@ -828,7 +828,7 @@ static void run_spawned(rt_model_t *m)
    // spawn queue is first in, first out, so they start in the order they
    // were created, and those they fork in turn start after them
 
-   for (int i = 0; i < m->spawnq.count; i++)
+   for (int i = 0; i < m->spawnq.count && !m->force_stop; i++)
       (*m->spawnq.tasks[i].fn)(m, m->spawnq.tasks[i].arg);
    m->spawnq.count = 0;
 }
@@ -846,7 +846,7 @@ static void flush_deferred(rt_model_t *m);
 __attribute__((noinline))
 static void run_spawned_ctx(rt_model_t *m, deferq_guard_ctx_t *ctx)
 {
-   while (ctx->spawn_idx < m->spawnq.count) {
+   while (ctx->spawn_idx < m->spawnq.count && !m->force_stop) {
       const int si = ctx->spawn_idx++;
       (*m->spawnq.tasks[si].fn)(m, m->spawnq.tasks[si].arg);
    }
