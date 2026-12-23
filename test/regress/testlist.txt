@@ -4439,3 +4439,4 @@ svdpiexp_unpack1 verilog
 crv_solve_before_array1 verilog
 crv_std_array_index1 verilog
 vlog_restrict_prop1 verilog
+vlog_soft_packed_union1 verilog

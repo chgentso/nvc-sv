@@ -2404,7 +2404,7 @@ static vlog_node_t p_non_integer_type(void)
 
 static vlog_node_t p_struct_union(void)
 {
-   // struct | union [ tagged ]
+   // struct | union [ tagged | soft ]
 
    BEGIN("struct or union");
 
@@ -2414,6 +2414,8 @@ static vlog_node_t p_struct_union(void)
          vlog_node_t v = vlog_new(V_UNION_DECL);
          if (optional(tTAGGED))
             vlog_set_flags(v, VLOG_F_TAGGED);
+         else if (optional(tSOFT))
+            vlog_set_flags(v, VLOG_F_PACKED);
          return v;
       }
    case tSTRUCT:
@@ -2995,6 +2997,8 @@ static vlog_node_t p_data_type(void)
             if (scan(tSIGNED, tUNSIGNED))
                vlog_set_flags(v, p_signing());
          }
+         else if ((vlog_flags(v) & VLOG_F_PACKED) && scan(tSIGNED, tUNSIGNED))
+            vlog_set_flags(v, p_signing());
 
          consume(tLBRACE);
 

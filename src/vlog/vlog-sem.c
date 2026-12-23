@@ -2825,8 +2825,17 @@ static void vlog_check_union_decl(vlog_node_t v)
    vlog_check_decls(v);
 
    if ((vlog_flags(v) & VLOG_F_PACKED)
-       && !(vlog_flags(v) & VLOG_F_UNPACKED_VIEW))
+       && !(vlog_flags(v) & VLOG_F_UNPACKED_VIEW)) {
+      const int ndecls = vlog_decls(v);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (vlog_kind(d) == V_VAR_DECL && vlog_has_value(d))
+            error_at(vlog_loc(d), "a member of a packed union cannot have "
+                     "a default value");
+      }
+
       vlog_check_packed_members(v);
+   }
 }
 
 typedef struct {
