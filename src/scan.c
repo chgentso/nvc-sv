@@ -168,6 +168,13 @@ bool is_verilog_file(const char *file)
    return is_verilog_ext(file, &unused);
 }
 
+void set_verilog_file_keywords(const char *file)
+{
+   vlog_version_t keywords;
+   if (is_verilog_ext(file, &keywords))
+      set_default_keywords(keywords);
+}
+
 static void input_from_file_kind(const char *file, bool force_sdf)
 {
    // TODO: need a more sophisticated mechanism to determine HDL type

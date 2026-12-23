@@ -21,6 +21,7 @@
 #include "common.h"
 #include "cov/cov-api.h"
 #include "diag.h"
+#include "hash.h"
 #include "ident.h"
 #include "jit/jit-cache.h"
 #include "jit/jit-dpi.h"
@@ -578,48 +579,224 @@ static bool parse_warn_option(char *optarg)
    }
 }
 
+static bool is_sv_ident_start(unsigned char c)
+{
+   return isalpha_iso88591(c) || c == '_' || c == '$';
+}
+
 static bool is_sv_ident_char(unsigned char c)
 {
    return isalnum_iso88591(c) || c == '_' || c == '$';
 }
 
-static bool vlog_split_forward_packages(const char *buf, size_t len,
-                                        text_buf_t *pkgs, text_buf_t *rest)
+static bool match_nvc_dir(const char *buf, size_t len, size_t pos,
+                          const char *dir, size_t dlen)
 {
-   // Only needed when a package appears after an import in the same file
-   if (strstr(buf, "package") == NULL || strstr(buf, "import") == NULL)
+   if (pos + dlen > len || strncmp(buf + pos, dir, dlen) != 0)
       return false;
+   if (pos + dlen == len)
+      return true;
+   const unsigned char next = buf[pos + dlen];
+   return next == ' ' || next == '\t' || next == '\r' || next == '\n';
+}
 
-   typedef struct { size_t start, end; } pkg_span_t;
-   A(pkg_span_t) spans = AINIT;
-   bool saw_import = false, need_split = false;
+static size_t peek_skip_sv_ws(const char *buf, size_t len, size_t p)
+{
+   while (p < len) {
+      if (isspace_iso88591((unsigned char)buf[p])) {
+         p++;
+         continue;
+      }
+      if (p + 1 < len && buf[p] == '/' && buf[p + 1] == '/') {
+         while (p < len && buf[p] != '\n')
+            p++;
+         continue;
+      }
+      if (p + 1 < len && buf[p] == '/' && buf[p + 1] == '*') {
+         p += 2;
+         while (p + 1 < len && !(buf[p] == '*' && buf[p + 1] == '/'))
+            p++;
+         p = (p + 2 <= len) ? p + 2 : len;
+         continue;
+      }
+      if (buf[p] == '`'
+          && (match_nvc_dir(buf, len, p, "`__nvc_push", 11)
+              || match_nvc_dir(buf, len, p, "`__nvc_pop", 10)
+              || match_nvc_dir(buf, len, p, "`__nvc_protect_push", 19)
+              || match_nvc_dir(buf, len, p, "`__nvc_protect_pop", 18))) {
+         while (p < len && buf[p] != '\n')
+            p++;
+         continue;
+      }
+      break;
+   }
+   return p;
+}
+
+typedef struct {
+   size_t start, end;
+   bool   is_protect;
+   size_t lineno;
+} vlog_dir_frame_t;
+
+typedef struct {
+   unsigned          file_idx;
+   ident_t           name;
+   size_t            start, end;
+   size_t            lineno;
+   size_t            ts_start, ts_end;
+   bool              has_ts;
+   unsigned          start_depth, end_depth;
+   vlog_dir_frame_t *dirs;
+   unsigned          ndirs;
+   A(ident_t)        deps;
+} vlog_pkg_span_t;
+
+typedef struct {
+   unsigned file_idx;
+   size_t   offset;
+   ident_t  pkg_name;
+} vlog_pkg_ref_t;
+
+typedef A(vlog_pkg_span_t) vlog_pkg_span_list_t;
+typedef A(vlog_pkg_ref_t) vlog_pkg_ref_list_t;
+typedef A(unsigned) vlog_uint_list_t;
+
+static void vlog_scan_packages(unsigned file_idx, const char *buf, size_t len,
+                               vlog_pkg_span_list_t *pkgs, hash_t *pkg_map,
+                               vlog_pkg_ref_list_t *ext_refs)
+{
+   A(vlog_dir_frame_t) dirs = AINIT;
+   size_t root_lineno = 0;
+   size_t ts_start = 0, ts_end = 0;
+   bool has_ts = false;
+
+   char prev_ch = '\0';
+   bool prev_scope = false;
+   bool in_pkg = false;
 
    for (size_t i = 0; i < len; ) {
-      if (i + 1 < len && buf[i] == '/' && buf[i + 1] == '/') {
+      const char ch = buf[i];
+      if (ch == '\n') {
+         if (dirs.count > 0)
+            dirs.items[dirs.count - 1].lineno++;
+         else
+            root_lineno++;
+         i++;
+         continue;
+      }
+      if (isspace_iso88591((unsigned char)ch)) {
+         i++;
+         continue;
+      }
+      if (i + 1 < len && ch == '/' && buf[i + 1] == '/') {
          while (i < len && buf[i] != '\n')
             i++;
          continue;
       }
-      if (i + 1 < len && buf[i] == '/' && buf[i + 1] == '*') {
+      if (i + 1 < len && ch == '/' && buf[i + 1] == '*') {
          i += 2;
-         while (i + 1 < len && !(buf[i] == '*' && buf[i + 1] == '/'))
+         while (i + 1 < len && !(buf[i] == '*' && buf[i + 1] == '/')) {
+            if (buf[i] == '\n') {
+               if (dirs.count > 0)
+                  dirs.items[dirs.count - 1].lineno++;
+               else
+                  root_lineno++;
+            }
             i++;
+         }
          i = (i + 2 <= len) ? i + 2 : len;
          continue;
       }
-      if (buf[i] == '"') {
+      if (ch == '"') {
          i++;
          while (i < len && buf[i] != '"') {
-            if (buf[i] == '\\' && i + 1 < len)
+            if (buf[i] == '\\' && i + 1 < len) {
+               if (buf[i + 1] == '\n') {
+                  if (dirs.count > 0)
+                     dirs.items[dirs.count - 1].lineno++;
+                  else
+                     root_lineno++;
+               }
+               i += 2;
+            }
+            else {
+               if (buf[i] == '\n') {
+                  if (dirs.count > 0)
+                     dirs.items[dirs.count - 1].lineno++;
+                  else
+                     root_lineno++;
+               }
                i++;
-            i++;
+            }
          }
          if (i < len)
             i++;
+         prev_ch = '"';
+         prev_scope = false;
          continue;
       }
-      if (!is_sv_ident_char((unsigned char)buf[i])) {
+      if (ch == '\\') {
          i++;
+         while (i < len && !isspace_iso88591((unsigned char)buf[i]))
+            i++;
+         prev_ch = 'I';
+         prev_scope = false;
+         continue;
+      }
+      if (ch == '`') {
+         const bool is_push = match_nvc_dir(buf, len, i, "`__nvc_push", 11);
+         const bool is_ppush =
+            !is_push && match_nvc_dir(buf, len, i, "`__nvc_protect_push", 19);
+         if (is_push || is_ppush) {
+            size_t eol = i;
+            while (eol < len && buf[eol] != '\n')
+               eol++;
+            APUSH(dirs, ((vlog_dir_frame_t){
+               .start      = i,
+               .end        = eol,
+               .is_protect = is_ppush,
+               .lineno     = 0,
+            }));
+            i = (eol < len) ? eol + 1 : len;
+            continue;
+         }
+         if (match_nvc_dir(buf, len, i, "`__nvc_pop", 10)
+             || match_nvc_dir(buf, len, i, "`__nvc_protect_pop", 18)) {
+            size_t eol = i;
+            while (eol < len && buf[eol] != '\n')
+               eol++;
+            if (dirs.count > 0)
+               APOP(dirs);
+            i = (eol < len) ? eol + 1 : len;
+            continue;
+         }
+         if (match_nvc_dir(buf, len, i, "`timescale", 10)) {
+            size_t eol = i;
+            while (eol < len && buf[eol] != '\n')
+               eol++;
+            ts_start = i;
+            ts_end = eol;
+            has_ts = true;
+            i = eol;
+            continue;
+         }
+         i++;
+         while (i < len && is_sv_ident_char((unsigned char)buf[i]))
+            i++;
+         continue;
+      }
+      if (!is_sv_ident_start((unsigned char)ch)) {
+         if (ch == ':' && i + 1 < len && buf[i + 1] == ':') {
+            prev_ch = ':';
+            prev_scope = true;
+            i += 2;
+         }
+         else {
+            prev_ch = ch;
+            prev_scope = false;
+            i++;
+         }
          continue;
       }
 
@@ -628,80 +805,403 @@ static bool vlog_split_forward_packages(const char *buf, size_t len,
          i++;
       const size_t wlen = i - wstart;
 
-      if (wlen == 6 && strncmp(buf + wstart, "import", 6) == 0)
-         saw_import = true;
-      else if (wlen == 7 && strncmp(buf + wstart, "package", 7) == 0) {
-         if (saw_import)
-            need_split = true;
-
-         // Scan forward to matching endpackage
-         size_t end = len;
-         for (size_t j = i; j < len; ) {
-            if (j + 1 < len && buf[j] == '/' && buf[j + 1] == '/') {
-               while (j < len && buf[j] != '\n')
-                  j++;
-               continue;
-            }
-            if (j + 1 < len && buf[j] == '/' && buf[j + 1] == '*') {
-               j += 2;
-               while (j + 1 < len && !(buf[j] == '*' && buf[j + 1] == '/'))
-                  j++;
-               j = (j + 2 <= len) ? j + 2 : len;
-               continue;
-            }
-            if (buf[j] == '"') {
-               j++;
-               while (j < len && buf[j] != '"') {
-                  if (buf[j] == '\\' && j + 1 < len)
-                     j++;
-                  j++;
+      if (!in_pkg && prev_ch != '.' && !prev_scope
+          && wlen == 7 && strncmp(buf + wstart, "package", 7) == 0) {
+         // Confirm 'package [automatic|static] <name> ;'
+         size_t p = peek_skip_sv_ws(buf, len, i);
+         if (p < len && is_sv_ident_start((unsigned char)buf[p])) {
+            size_t nstart = p;
+            while (p < len && is_sv_ident_char((unsigned char)buf[p]))
+               p++;
+            size_t nlen = p - nstart;
+            if ((nlen == 9 && strncmp(buf + nstart, "automatic", 9) == 0)
+                || (nlen == 6 && strncmp(buf + nstart, "static", 6) == 0)) {
+               p = peek_skip_sv_ws(buf, len, p);
+               if (p < len && is_sv_ident_start((unsigned char)buf[p])) {
+                  nstart = p;
+                  while (p < len && is_sv_ident_char((unsigned char)buf[p]))
+                     p++;
+                  nlen = p - nstart;
                }
-               if (j < len)
-                  j++;
-               continue;
+               else
+                  nlen = 0;
             }
-            if (!is_sv_ident_char((unsigned char)buf[j])) {
-               j++;
-               continue;
+            if (nlen > 0) {
+               const size_t semi = peek_skip_sv_ws(buf, len, p);
+               if (semi < len && buf[semi] == ';') {
+                  vlog_pkg_span_t span = {
+                     .file_idx    = file_idx,
+                     .name        = ident_new_n(buf + nstart, nlen),
+                     .start       = wstart,
+                     .end         = len,
+                     .lineno      = dirs.count > 0
+                        ? dirs.items[dirs.count - 1].lineno : root_lineno,
+                     .ts_start    = ts_start,
+                     .ts_end      = ts_end,
+                     .has_ts      = has_ts,
+                     .start_depth = dirs.count,
+                     .end_depth   = dirs.count,
+                     .ndirs       = dirs.count,
+                     .deps        = AINIT,
+                  };
+                  if (dirs.count > 0) {
+                     span.dirs = xmalloc_array(dirs.count,
+                                               sizeof(vlog_dir_frame_t));
+                     memcpy(span.dirs, dirs.items,
+                            dirs.count * sizeof(vlog_dir_frame_t));
+                  }
+                  const unsigned idx = pkgs->count;
+                  APUSH(*pkgs, span);
+                  if (hash_get(pkg_map, span.name) == NULL)
+                     hash_put(pkg_map, span.name,
+                              (void *)(uintptr_t)(idx + 1));
+                  in_pkg = true;
+                  prev_ch = 'I';
+                  prev_scope = false;
+                  continue;
+               }
             }
-            const size_t s2 = j;
-            while (j < len && is_sv_ident_char((unsigned char)buf[j]))
-               j++;
-            if (j - s2 == 10 && strncmp(buf + s2, "endpackage", 10) == 0) {
-               // Include optional trailing ': name' label
-               end = j;
+         }
+      }
+      else if (in_pkg && prev_ch != '.' && !prev_scope
+               && wlen == 10 && strncmp(buf + wstart, "endpackage", 10) == 0) {
+         // Include optional trailing ': package_name' label
+         size_t end = i;
+         size_t p = peek_skip_sv_ws(buf, len, i);
+         if (p < len && buf[p] == ':'
+             && !(p + 1 < len && buf[p + 1] == ':')) {
+            p = peek_skip_sv_ws(buf, len, p + 1);
+            if (p < len && is_sv_ident_start((unsigned char)buf[p])) {
+               while (p < len && is_sv_ident_char((unsigned char)buf[p]))
+                  p++;
+               end = p;
+               // Advance main loop cursor past label, accounting for newlines
+               while (i < end) {
+                  if (buf[i] == '\n') {
+                     if (dirs.count > 0)
+                        dirs.items[dirs.count - 1].lineno++;
+                     else
+                        root_lineno++;
+                  }
+                  i++;
+               }
+            }
+         }
+         vlog_pkg_span_t *cur = &(pkgs->items[pkgs->count - 1]);
+         cur->end = end;
+         cur->end_depth = dirs.count;
+         in_pkg = false;
+         prev_ch = 'I';
+         prev_scope = false;
+         continue;
+      }
+
+      // Check for package scope reference '<ident> ::'
+      const size_t after = peek_skip_sv_ws(buf, len, i);
+      if (after + 1 < len && buf[after] == ':' && buf[after + 1] == ':') {
+         ident_t id = ident_new_n(buf + wstart, wlen);
+         if (in_pkg)
+            APUSH(pkgs->items[pkgs->count - 1].deps, id);
+         else
+            APUSH(*ext_refs, ((vlog_pkg_ref_t){
+               .file_idx = file_idx,
+               .offset   = wstart,
+               .pkg_name = id,
+            }));
+      }
+
+      prev_ch = 'I';
+      prev_scope = false;
+   }
+
+   ACLEAR(dirs);
+}
+
+static bool vlog_file_contains_any(const char *path, bool *has_pkg_or_inc,
+                                   bool *has_ref)
+{
+   FILE *f = fopen(path, "rb");
+   if (f == NULL)
+      return false;
+
+   char buf[65536 + 16];
+   size_t carry = 0;
+   bool pkg = false, ref = false;
+
+   for (;;) {
+      const size_t n = fread(buf + carry, 1, 65536, f);
+      const size_t total = carry + n;
+      if (total == 0)
+         break;
+
+      if (!pkg && (memmem(buf, total, "package", 7) != NULL
+                   || memmem(buf, total, "`include", 8) != NULL))
+         pkg = true;
+      if (!ref && (memmem(buf, total, "::", 2) != NULL
+                   || memmem(buf, total, "import", 6) != NULL
+                   || memmem(buf, total, "`include", 8) != NULL))
+         ref = true;
+
+      if ((pkg && ref) || n < 65536)
+         break;
+
+      carry = 15;
+      memmove(buf, buf + total - carry, carry);
+   }
+
+   fclose(f);
+   *has_pkg_or_inc = pkg;
+   *has_ref = ref;
+   return true;
+}
+
+static bool vlog_run_may_need_pkg_reorder(char *const *files, unsigned nfiles)
+{
+   if (nfiles <= 1)
+      return false;
+
+   bool saw_ref = false;
+   for (unsigned i = 0; i < nfiles; i++) {
+      bool has_pkg_or_inc = false, has_ref = false;
+      if (!vlog_file_contains_any(files[i], &has_pkg_or_inc, &has_ref))
+         return true;
+      if (has_pkg_or_inc && saw_ref)
+         return true;
+      if (has_ref)
+         saw_ref = true;
+   }
+   return false;
+}
+
+static void vlog_blank_packages(const char *buf, size_t len,
+                                const vlog_pkg_span_t *pkgs, unsigned npkgs,
+                                unsigned file_idx, text_buf_t *rest)
+{
+   unsigned s = 0;
+   while (s < npkgs && pkgs[s].file_idx != file_idx)
+      s++;
+
+   for (size_t i = 0; i < len; ) {
+      while (s < npkgs && (pkgs[s].file_idx != file_idx || i >= pkgs[s].end))
+         s++;
+
+      const bool in_pkg = s < npkgs && pkgs[s].file_idx == file_idx
+         && i >= pkgs[s].start && i < pkgs[s].end;
+      if (in_pkg) {
+         // Preserve unmatched location directives across package boundaries
+         if (pkgs[s].start_depth != pkgs[s].end_depth && buf[i] == '`'
+             && (match_nvc_dir(buf, len, i, "`__nvc_push", 11)
+                 || match_nvc_dir(buf, len, i, "`__nvc_pop", 10)
+                 || match_nvc_dir(buf, len, i, "`__nvc_protect_push", 19)
+                 || match_nvc_dir(buf, len, i, "`__nvc_protect_pop", 18))) {
+            size_t eol = i;
+            while (eol < len && buf[eol] != '\n')
+               eol++;
+            tb_catn(rest, buf + i, eol - i);
+            i = eol;
+            continue;
+         }
+         tb_append(rest, buf[i] == '\n' ? '\n' : ' ');
+         i++;
+      }
+      else {
+         tb_append(rest, buf[i]);
+         i++;
+      }
+   }
+}
+
+static void analyse_vlog_buffer(const char *buf, size_t len, file_ref_t file_ref,
+                                cmd_state_t *state, lib_t work, bool pp_errors);
+
+static void analyse_vlog_run(char *const *files, unsigned nfiles,
+                             cmd_state_t *state)
+{
+   if (state->vpi == NULL)
+      state->vpi = vpi_context_new();
+
+   lib_t work = lib_work();
+
+   text_buf_t **pp = xcalloc_array(nfiles, sizeof(text_buf_t *));
+   file_ref_t *frefs = xcalloc_array(nfiles, sizeof(file_ref_t));
+
+   vlog_pkg_span_list_t pkgs = AINIT;
+   vlog_pkg_ref_list_t ext_refs = AINIT;
+   hash_t *pkg_map = hash_new(64);
+
+   for (unsigned f = 0; f < nfiles; f++) {
+      input_from_file(files[f]);
+
+      pp[f] = tb_new();
+      vlog_preprocess(pp[f], true);
+      frefs[f] = loc_file_ref(files[f], NULL);
+
+      const char *buf = tb_get(pp[f]);
+      const size_t len = tb_len(pp[f]);
+      if (memmem(buf, len, "package", 7) != NULL
+          || memmem(buf, len, "::", 2) != NULL
+          || memmem(buf, len, "import", 6) != NULL)
+         vlog_scan_packages(f, buf, len, &pkgs, pkg_map, &ext_refs);
+   }
+
+   bool need_split = false;
+   unsigned *in_deg = NULL;
+   vlog_uint_list_t *adj = NULL;
+
+   if (pkgs.count > 0) {
+      in_deg = xcalloc_array(pkgs.count, sizeof(unsigned));
+      adj = xcalloc_array(pkgs.count, sizeof(vlog_uint_list_t));
+
+      for (unsigned p = 0; p < pkgs.count; p++) {
+         for (unsigned k = 0; k < pkgs.items[p].deps.count; k++) {
+            const uintptr_t d1 =
+               (uintptr_t)hash_get(pkg_map, pkgs.items[p].deps.items[k]);
+            if (d1 == 0)
+               continue;
+            const unsigned d = (unsigned)(d1 - 1);
+            if (d == p)
+               continue;
+
+            bool dup = false;
+            for (unsigned e = 0; e < adj[d].count; e++) {
+               if (adj[d].items[e] == p) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (!dup) {
+               APUSH(adj[d], p);
+               in_deg[p]++;
+            }
+            if (d > p)
+               need_split = true;
+         }
+      }
+
+      for (unsigned r = 0; !need_split && r < ext_refs.count; r++) {
+         const uintptr_t p1 =
+            (uintptr_t)hash_get(pkg_map, ext_refs.items[r].pkg_name);
+         if (p1 == 0)
+            continue;
+         const unsigned p = (unsigned)(p1 - 1);
+         if (ext_refs.items[r].file_idx < pkgs.items[p].file_idx
+             || (ext_refs.items[r].file_idx == pkgs.items[p].file_idx
+                 && ext_refs.items[r].offset < pkgs.items[p].start))
+            need_split = true;
+      }
+   }
+
+   if (!need_split) {
+      for (unsigned f = 0; f < nfiles; f++) {
+         set_verilog_file_keywords(files[f]);
+         analyse_vlog_buffer(tb_get(pp[f]), tb_len(pp[f]), frefs[f],
+                             state, work, false);
+         protect_wipe((void *)tb_get(pp[f]), tb_len(pp[f]));
+         tb_free(pp[f]);
+      }
+   }
+   else {
+      bool *emitted = xcalloc_array(pkgs.count, sizeof(bool));
+      unsigned *order = xmalloc_array(pkgs.count, sizeof(unsigned));
+      unsigned norder = 0;
+
+      for (;;) {
+         unsigned pick = UINT_MAX;
+         for (unsigned i = 0; i < pkgs.count; i++) {
+            if (!emitted[i] && in_deg[i] == 0) {
+               pick = i;
                break;
             }
          }
-         APUSH(spans, ((pkg_span_t){ .start = wstart, .end = end }));
-         i = end;
+         if (pick == UINT_MAX)
+            break;
+
+         emitted[pick] = true;
+         order[norder++] = pick;
+         for (unsigned e = 0; e < adj[pick].count; e++)
+            in_deg[adj[pick].items[e]]--;
       }
+      for (unsigned i = 0; i < pkgs.count; i++) {
+         if (!emitted[i])
+            order[norder++] = i;
+      }
+
+      for (unsigned k = 0; k < norder; k++) {
+         const vlog_pkg_span_t *p = &(pkgs.items[order[k]]);
+         const char *buf = tb_get(pp[p->file_idx]);
+
+         LOCAL_TEXT_BUF pbuf = tb_new();
+         if (p->has_ts) {
+            tb_catn(pbuf, buf + p->ts_start, p->ts_end - p->ts_start);
+            tb_append(pbuf, '\n');
+         }
+         for (unsigned d = 0; d < p->ndirs; d++) {
+            tb_catn(pbuf, buf + p->dirs[d].start,
+                    p->dirs[d].end - p->dirs[d].start);
+            tb_append(pbuf, '\n');
+         }
+         size_t pad = p->lineno;
+         if (p->ndirs > 0 && p->dirs[p->ndirs - 1].is_protect)
+            pad = 0;
+         else if (p->ndirs == 0 && p->has_ts && pad > 0)
+            pad--;
+         for (size_t l = 0; l < pad; l++)
+            tb_append(pbuf, '\n');
+
+         tb_catn(pbuf, buf + p->start, p->end - p->start);
+
+         for (int d = (int)p->ndirs - 1; d >= 0; d--) {
+            tb_cat(pbuf, p->dirs[d].is_protect
+                   ? "\n`__nvc_protect_pop\n" : "\n`__nvc_pop\n");
+         }
+
+         set_verilog_file_keywords(files[p->file_idx]);
+         analyse_vlog_buffer(tb_get(pbuf), tb_len(pbuf), frefs[p->file_idx],
+                             state, work, false);
+         protect_wipe((void *)tb_get(pbuf), tb_len(pbuf));
+      }
+
+      free(order);
+      free(emitted);
+
+      bool *file_has_pkg = xcalloc_array(nfiles, sizeof(bool));
+      for (unsigned p = 0; p < pkgs.count; p++)
+         file_has_pkg[pkgs.items[p].file_idx] = true;
+
+      for (unsigned f = 0; f < nfiles; f++) {
+         set_verilog_file_keywords(files[f]);
+         if (file_has_pkg[f]) {
+            LOCAL_TEXT_BUF rest = tb_new();
+            vlog_blank_packages(tb_get(pp[f]), tb_len(pp[f]),
+                                pkgs.items, pkgs.count, f, rest);
+            analyse_vlog_buffer(tb_get(rest), tb_len(rest), frefs[f],
+                                state, work, false);
+            protect_wipe((void *)tb_get(rest), tb_len(rest));
+         }
+         else
+            analyse_vlog_buffer(tb_get(pp[f]), tb_len(pp[f]), frefs[f],
+                                state, work, false);
+
+         protect_wipe((void *)tb_get(pp[f]), tb_len(pp[f]));
+         tb_free(pp[f]);
+      }
+
+      free(file_has_pkg);
    }
 
-   if (!need_split || spans.count == 0) {
-      ACLEAR(spans);
-      return false;
+   for (unsigned p = 0; p < pkgs.count; p++) {
+      free(pkgs.items[p].dirs);
+      ACLEAR(pkgs.items[p].deps);
+      if (adj != NULL)
+         ACLEAR(adj[p]);
    }
-
-   unsigned s = 0;
-   for (size_t i = 0; i < len; i++) {
-      while (s < spans.count && i >= spans.items[s].end)
-         s++;
-      const bool in_pkg = s < spans.count
-         && i >= spans.items[s].start && i < spans.items[s].end;
-      const char ch = buf[i];
-      if (in_pkg) {
-         tb_append(pkgs, ch);
-         tb_append(rest, ch == '\n' ? '\n' : ' ');
-      }
-      else {
-         tb_append(pkgs, ch == '\n' ? '\n' : ' ');
-         tb_append(rest, ch);
-      }
-   }
-
-   ACLEAR(spans);
-   return true;
+   free(adj);
+   free(in_deg);
+   ACLEAR(pkgs);
+   ACLEAR(ext_refs);
+   hash_free(pkg_map);
+   free(pp);
+   free(frefs);
 }
 
 static void analyse_vlog_buffer(const char *buf, size_t len, file_ref_t file_ref,
@@ -814,20 +1314,8 @@ static void analyse_file(const char *file, cmd_state_t *state)
          // to the parser but cannot be checked
          const bool pp_errors = opt_get_int(OPT_LINT) && lint_error_count() > 0;
 
-         LOCAL_TEXT_BUF pkgs = tb_new();
-         LOCAL_TEXT_BUF rest = tb_new();
-         if (!opt_get_int(OPT_LINT)
-             && vlog_split_forward_packages(tb_get(tb), tb_len(tb), pkgs, rest)) {
-            analyse_vlog_buffer(tb_get(pkgs), tb_len(pkgs), file_ref,
-                                state, work, pp_errors);
-            analyse_vlog_buffer(tb_get(rest), tb_len(rest), file_ref,
-                                state, work, pp_errors);
-            protect_wipe((void *)tb_get(pkgs), tb_len(pkgs));
-            protect_wipe((void *)tb_get(rest), tb_len(rest));
-         }
-         else
-            analyse_vlog_buffer(tb_get(tb), tb_len(tb), file_ref,
-                                state, work, pp_errors);
+         analyse_vlog_buffer(tb_get(tb), tb_len(tb), file_ref,
+                             state, work, pp_errors);
 
          protect_wipe((void *)tb_get(tb), tb_len(tb));
       }
@@ -1245,9 +1733,28 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
       }
    }
 
-   for (unsigned i = 0; i < nfiles; i++) {
-      analyse_file(files[i], state);
-      free(files[i]);
+   for (unsigned i = 0; i < nfiles; ) {
+      if (!scan && !opt_get_int(OPT_LINT) && is_verilog_file(files[i])) {
+         unsigned j = i + 1;
+         while (j < nfiles && is_verilog_file(files[j]))
+            j++;
+
+         const unsigned run_len = j - i;
+         if (run_len == 1 || vlog_run_may_need_pkg_reorder(files + i, run_len))
+            analyse_vlog_run(files + i, run_len, state);
+         else {
+            for (unsigned k = i; k < j; k++)
+               analyse_vlog_run(files + k, 1, state);
+         }
+
+         for (unsigned k = i; k < j; k++)
+            free(files[k]);
+         i = j;
+      }
+      else {
+         analyse_file(files[i], state);
+         free(files[i++]);
+      }
    }
    free(files);
 

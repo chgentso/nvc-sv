@@ -4390,3 +4390,4 @@ intbase2        gold,fail
 concat_long1    normal,2008
 bigrec1         shell
 svreadmemhier3  verilog
+vlog_fwd_pkg1   shell
