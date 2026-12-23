@@ -5566,9 +5566,9 @@ static bool vpi_put_t0(rt_model_t *m)
    // A put in inertial or transport mode schedules an event of the object
    // with the delay given (IEEE 1800-2017 38.34); with a zero delay that
    // is an event of the current time step.  One made before the processes
-   // of time zero started (from a cbStartOfSimulation callback, as
-   // testbench libraries start their clocks) takes effect once the
-   // processes started and the delta cycles of time zero settled: the
+   // of time zero started (from cbStartOfSimulation or cbNextSimTime at
+   // time zero, as testbench libraries start their clocks) takes effect
+   // once the processes started and the delta cycles of time zero settled: the
    // initial and always procedures are waiting on their event controls
    // (9.2, 9.4.2), the always_comb procedures and continuous assignments
    // were evaluated (9.2.2.2, 10.3.2), so a procedure waiting on an edge

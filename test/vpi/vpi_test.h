@@ -175,6 +175,7 @@ void vpi_access2_startup(void);
 void vpi_alias1_startup(void);
 void vpi_alias2_startup(void);
 void vpi_t0sched1_startup(void);
+void vpi_t0sched2_startup(void);
 void vlog_sparse_vpi1_startup(void);
 void vlog_sparse_vpi2_startup(void);
 void vpi_packed_net1_startup(void);

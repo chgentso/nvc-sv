@@ -340,6 +340,7 @@ typedef struct _rt_model {
    uint64_t           trigger_epoch;
    bool               can_create_delta;
    bool               in_reset;
+   bool               procs_started;
    rt_quiet_t         quiet;
    bool               force_stop;
    bool               sva_flush;
@@ -7422,6 +7423,8 @@ static void model_cycle_body(rt_model_t *m)
 
    rorder_window_end();
 
+   m->procs_started = true;
+
    run_callbacks(m, END_OF_PROCESSES);
 
    if (m->init_events.count > 0)
@@ -9620,9 +9623,10 @@ bool model_in_reset(rt_model_t *m)
 
 bool model_procs_started(rt_model_t *m)
 {
-   // Whether the first delta cycle of time zero, in which the processes
-   // start, has begun (model_cycle)
-   return m->iteration >= 0 || m->now > 0;
+   // Whether the processes of time zero have started (model_cycle_body):
+   // false during cbStartOfSimulation and before the initial delta-0
+   // procedures reach their event controls (e.g. cbNextSimTime at t=0)
+   return m->procs_started || m->now > 0;
 }
 
 int64_t model_now(rt_model_t *m, unsigned *deltas)

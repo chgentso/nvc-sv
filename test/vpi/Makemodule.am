@@ -67,6 +67,7 @@ lib_vpi_test_so_SOURCES = \
 	test/vpi/vpi_alias1.c \
 	test/vpi/vpi_alias2.c \
 	test/vpi/vpi_t0sched1.c \
+	test/vpi/vpi_t0sched2.c \
 	test/vpi/vpi_probe.c \
 	test/vpi/vlog_sparse_vpi1.c \
 	test/vpi/vlog_sparse_vpi2.c \
