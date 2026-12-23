@@ -3030,14 +3030,33 @@ static vlog_node_t p_data_type(void)
             vlog_add_decl(v, tag);
          }
 
+         vlog_set_loc(v, CURRENT_LOC);
+
          if (peek() == tLSQUARE) {
-            error_at(&state.last_loc, "sorry, a packed array of a structure "
-                     "or union is not supported");
-            while (peek() == tLSQUARE)
-               (void)p_packed_dimension();
+            if (!(vlog_flags(v) & VLOG_F_PACKED)) {
+               error_at(&state.last_loc, "packed array of an unpacked %s "
+                        "is not allowed",
+                        vlog_kind(v) == V_STRUCT_DECL ? "structure" : "union");
+               while (peek() == tLSQUARE)
+                  (void)p_packed_dimension();
+            }
+            else {
+               if (typedef_depth > 0 && !vlog_has_ident(v))
+                  name_anonymous_type(v, false);
+
+               vlog_node_t arr = vlog_new(V_DATA_TYPE);
+               vlog_set_subkind(arr, vlog_is_two_state(v) ? DT_BIT : DT_LOGIC);
+               vlog_set_type(arr, v);
+               vlog_set_loc(arr, vlog_loc(v));
+
+               while (peek() == tLSQUARE)
+                  vlog_add_range(arr, p_packed_dimension());
+
+               vlog_set_loc(arr, CURRENT_LOC);
+               return arr;
+            }
          }
 
-         vlog_set_loc(v, CURRENT_LOC);
          return v;
       }
 

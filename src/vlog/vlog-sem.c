@@ -2556,6 +2556,12 @@ static void vlog_check_type_decl(vlog_node_t v)
 static void vlog_check_data_type(vlog_node_t v)
 {
    vlog_check_ranges(v);
+
+   if (vlog_has_type(v)) {
+      vlog_node_t inner = vlog_type(v);
+      if (vlog_kind(inner) == V_STRUCT_DECL || vlog_kind(inner) == V_UNION_DECL)
+         vlog_check(inner);
+   }
 }
 
 static bool vlog_has_unknown_literal(vlog_node_t v)
