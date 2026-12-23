@@ -259,6 +259,146 @@ static tree_t simp_call_args(tree_t t)
    return new;
 }
 
+static bool is_pos_concat(tree_t t, type_t type)
+{
+   if (tree_kind(t) != T_FCALL || !tree_has_ref(t))
+      return false;
+   if (tree_subkind(tree_ref(t)) != S_CONCAT)
+      return false;
+   if (tree_params(t) != 2)
+      return false;
+   if (tree_subkind(tree_param(t, 0)) != P_POS
+       || tree_subkind(tree_param(t, 1)) != P_POS)
+      return false;
+   return type_eq(tree_type(t), type);
+}
+
+static bool is_string_or_enum_lit(tree_t t, type_t type)
+{
+   switch (tree_kind(t)) {
+   case T_REF:
+      return tree_has_ref(t) && tree_kind(tree_ref(t)) == T_ENUM_LIT
+         && type_eq(type_elem(type), tree_type(t));
+   case T_STRING:
+      return type_eq(type, tree_type(t));
+   default:
+      return false;
+   }
+}
+
+static bool is_string_concat_agg(tree_t t, type_t type)
+{
+   if (tree_kind(t) != T_AGGREGATE)
+      return false;
+
+   const int nassocs = tree_assocs(t);
+   if (nassocs == 0)
+      return false;
+
+   for (int i = 0; i < nassocs; i++) {
+      tree_t a = tree_assoc(t, i);
+      const assoc_kind_t akind = tree_subkind(a);
+      if (akind != A_POS && akind != A_CONCAT)
+         return false;
+      if (!is_string_or_enum_lit(tree_value(a), type))
+         return false;
+   }
+
+   return true;
+}
+
+static void append_string_chars(tree_t dst, tree_t src)
+{
+   if (tree_kind(src) == T_REF)
+      tree_add_char(dst, make_ref(tree_ref(src)));
+   else if (tree_kind(src) == T_AGGREGATE) {
+      const int nassocs = tree_assocs(src);
+      for (int i = 0; i < nassocs; i++)
+         append_string_chars(dst, tree_value(tree_assoc(src, i)));
+   }
+   else {
+      assert(tree_kind(src) == T_STRING);
+      const int nchars = tree_chars(src);
+      for (int i = 0; i < nchars; i++)
+         tree_add_char(dst, tree_char(src, i));
+   }
+}
+
+static tree_t simp_flatten_concat_arg(tree_t arg, type_t type)
+{
+   SCOPED_A(tree_t) stack = AINIT;
+   SCOPED_A(tree_t) leaves = AINIT;
+
+   APUSH(stack, arg);
+   while (stack.count > 0) {
+      tree_t cur = APOP(stack);
+      if (is_pos_concat(cur, type)) {
+         APUSH(stack, tree_value(tree_param(cur, 1)));
+         APUSH(stack, tree_value(tree_param(cur, 0)));
+      }
+      else
+         APUSH(leaves, cur);
+   }
+
+   bool all_string = true;
+   for (unsigned i = 0; i < leaves.count; i++) {
+      if (!is_string_or_enum_lit(leaves.items[i], type)) {
+         all_string = false;
+         break;
+      }
+   }
+
+   if (all_string) {
+      tree_t s = tree_new(T_STRING);
+      tree_set_loc(s, tree_loc(arg));
+
+      for (unsigned i = 0; i < leaves.count; i++)
+         append_string_chars(s, leaves.items[i]);
+
+      tree_set_type(s, subtype_for_string(s, type));
+      return s;
+   }
+   else {
+      tree_t agg = tree_new(T_AGGREGATE);
+      tree_set_type(agg, type);
+      tree_set_loc(agg, tree_loc(arg));
+
+      for (unsigned i = 0; i < leaves.count; i++) {
+         tree_t a = tree_new(T_ASSOC);
+         tree_set_loc(a, tree_loc(leaves.items[i]));
+         tree_set_value(a, leaves.items[i]);
+         tree_set_pos(a, i);
+
+         if (type_eq(tree_type(leaves.items[i]), type))
+            tree_set_subkind(a, A_CONCAT);
+         else
+            tree_set_subkind(a, A_POS);
+
+         tree_add_assoc(agg, a);
+      }
+
+      return agg;
+   }
+}
+
+static void simp_pre_local(tree_t t, void *_ctx)
+{
+   if (tree_kind(t) != T_FCALL || !tree_has_ref(t)
+       || tree_subkind(tree_ref(t)) != S_CONCAT
+       || tree_params(t) != 2)
+      return;
+
+   type_t type = tree_type(t);
+   for (int i = 0; i < 2; i++) {
+      tree_t p = tree_param(t, i);
+      if (tree_subkind(p) == P_POS) {
+         tree_t v = tree_value(p);
+         if (is_pos_concat(v, type))
+            tree_set_value(p, simp_flatten_concat_arg(v, type));
+      }
+   }
+}
+
 static tree_t simp_concat(tree_t t)
 {
    assert(tree_params(t) == 2);
@@ -266,51 +406,19 @@ static tree_t simp_concat(tree_t t)
    tree_t p0 = tree_value(tree_param(t, 0));
    tree_t p1 = tree_value(tree_param(t, 1));
 
-   tree_t p0_enum = NULL, p1_enum = NULL;
-
-   const tree_kind_t p0_kind = tree_kind(p0);
-   const tree_kind_t p1_kind = tree_kind(p1);
-
    type_t type = tree_type(t);
 
-   bool is_string = true;
+   const bool p0_str = is_string_or_enum_lit(p0, type)
+      || is_string_concat_agg(p0, type);
+   const bool p1_str = is_string_or_enum_lit(p1, type)
+      || is_string_concat_agg(p1, type);
 
-   // Only handle concatenations of string literals and enumeration
-   // literals
-
-   if (p0_kind == T_REF) {
-      if (tree_kind((p0_enum = tree_ref(p0))) != T_ENUM_LIT)
-         is_string = false;
-   }
-   else if (p0_kind != T_STRING || !type_eq(type, tree_type(p0)))
-      is_string = false;
-
-   if (p1_kind == T_REF) {
-      if (tree_kind((p1_enum = tree_ref(p1))) != T_ENUM_LIT)
-         is_string = false;
-   }
-   else if (p1_kind != T_STRING || !type_eq(type, tree_type(p0)))
-      is_string = false;
-
-   if (is_string) {
+   if (p0_str && p1_str) {
       tree_t new = tree_new(T_STRING);
       tree_set_loc(new, tree_loc(t));
 
-      if (p0_enum != NULL)
-         tree_add_char(new, make_ref(p0_enum));
-      else {
-         const int p0_chars = tree_chars(p0);
-         for (int i = 0; i < p0_chars; i++)
-            tree_add_char(new, tree_char(p0, i));
-      }
-
-      if (p1_enum != NULL)
-         tree_add_char(new, make_ref(p1_enum));
-      else {
-         const int p1_chars = tree_chars(p1);
-         for (int i = 0; i < p1_chars; i++)
-            tree_add_char(new, tree_char(p1, i));
-      }
+      append_string_chars(new, p0);
+      append_string_chars(new, p1);
 
       tree_set_type(new, subtype_for_string(new, type));
       return new;
@@ -2236,7 +2344,7 @@ void simplify_local(tree_t top, jit_t *jit, unit_registry_t *ur,
       .mir       = mc,
    };
 
-   tree_rewrite(top, NULL, simp_tree_local, NULL, &ctx);
+   tree_rewrite(top, simp_pre_local, simp_tree_local, NULL, &ctx);
 }
 
 static tree_t simp_tree_global(tree_t t, void *_ctx)
