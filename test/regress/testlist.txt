@@ -4425,3 +4425,4 @@ svcov_island1 verilog
 vlog_fork_finish1 verilog
 vlog_parse_delay1 verilog
 vlog_vec_delay1 verilog
+vlog_net_delay1 verilog

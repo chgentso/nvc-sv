@@ -46437,6 +46437,7 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
    bool tcheck_dly_dynamic = false;
    mir_value_t after = MIR_NULL_VALUE;
+   mir_value_t reject = MIR_NULL_VALUE;
    if (vlog_kind(v) == V_ASSIGN) {
       int hops;
       mir_value_t dvar = mir_search_object(g->mu, v, &hops);
@@ -46450,13 +46451,19 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
       assert(vlog_kind(adelay) == V_DELAY_CONTROL);
 
       after = vlog_lower_net_delay(g, adelay, resize, targetsz);
+      reject = after;
 
       vlog_node_t ddelay = vlog_decl_delay(v);
       if (vlog_has_delay(v) && ddelay != NULL) {
+         // Continuous assign delay and net delay are two cascaded inertial
+         // stages: total propagation delay is their sum while the pulse
+         // rejection limit is the larger of the two individual delays.
          mir_type_t t_time = mir_time_type(g->mu);
-         after = mir_build_add(g->mu, t_time, after,
-                               vlog_lower_net_delay(g, ddelay, resize,
-                                                    targetsz));
+         mir_value_t d2 = vlog_lower_net_delay(g, ddelay, resize, targetsz);
+         reject = mir_build_select(
+            g->mu, t_time, mir_build_cmp(g->mu, MIR_CMP_GT, d2, after),
+            d2, after);
+         after = mir_build_add(g->mu, t_time, after, d2);
       }
    }
 
@@ -46510,10 +46517,10 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
       }
       else {
          // The delayed signals of timing checks pass any pulse
-         mir_value_t reject = after;
+         mir_value_t rej = mir_is_null(reject) ? after : reject;
          if (vlog_kind(v) == V_ASSIGN && (vlog_flags(v) & VLOG_F_TCHECK_DELAY))
-            reject = mir_const(g->mu, mir_time_type(g->mu), 0);
-         mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, reject,
+            rej = mir_const(g->mu, mir_time_type(g->mu), 0);
+         mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, rej,
                                   after);
       }
    }
@@ -46871,10 +46878,14 @@ static mir_value_t vlog_lower_net_delay(vlog_gen_t *g, vlog_node_t ctrl,
 
 static vlog_node_t vlog_decl_delay(vlog_node_t v)
 {
+   // IEEE 1800-2017 10.3.3: a delay on a net declaration with an inline
+   // continuous assignment applies only to that assignment, not to other
+   // drivers of the net.
    vlog_node_t target = vlog_target(v);
    if (vlog_kind(target) == V_REF && vlog_has_ref(target)) {
       vlog_node_t decl = vlog_ref(target);
-      if (vlog_kind(decl) == V_NET_DECL && vlog_has_delay(decl))
+      if (vlog_kind(decl) == V_NET_DECL && vlog_has_delay(decl)
+          && !vlog_has_value(decl))
          return vlog_delay(decl);
    }
 
