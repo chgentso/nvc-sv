@@ -2534,11 +2534,17 @@ vlog_node_t vlog_get_type(vlog_node_t v)
       return vlog_get_type(vlog_type(v));
    case V_VAR_DECL:
    case V_NET_DECL:
-   case V_PORT_DECL:
-   case V_TF_PORT_DECL:
    case V_PARAM_DECL:
    case V_LOCALPARAM:
    case V_ENUM_NAME:
+      return vlog_get_type(vlog_type(v));
+   case V_PORT_DECL:
+   case V_TF_PORT_DECL:
+      if (vlog_has_ref(v)) {
+         vlog_node_t pt = vlog_type(v);
+         if (is_implicit_data_type(pt) && vlog_ranges(pt) == 0)
+            return vlog_get_type(vlog_ref(v));
+      }
       return vlog_get_type(vlog_type(v));
    case V_TYPE_DECL:
       return vlog_has_type(v) ? vlog_get_type(vlog_type(v)) : NULL;
