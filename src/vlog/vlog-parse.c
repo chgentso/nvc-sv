@@ -134,7 +134,7 @@ static vlog_node_t nettype_lookup(void);
 static vlog_node_t user_net_driver(vlog_node_t target);
 static void check_user_net_procedural(vlog_node_t lhs);
 static void expand_user_nets(vlog_node_t mod);
-static vlog_node_t p_class_declaration(void);
+static vlog_node_t p_class_declaration(vlog_node_t parent);
 static vlog_node_t p_class_new(vlog_node_t dt);
 static vlog_node_t p_dynamic_array_new(vlog_node_t dt);
 static vlog_node_t p_assignment_pattern_expression(vlog_node_t dt);
@@ -20716,7 +20716,7 @@ static void p_class_item(vlog_node_t parent)
       }
       break;
    case tCLASS:
-      vlog_add_decl(parent, p_class_declaration());
+      p_class_declaration(parent);
       break;
    case tPARAMETER:
       p_parameter_declaration(parent);
@@ -20748,11 +20748,10 @@ static void p_class_item(vlog_node_t parent)
       if (peek_nth(2) == tCLASS) {
          const bool nested_iface = peek() == tINTERFACE
             && (vlog_flags(parent) & VLOG_F_INTERFACE);
-         vlog_node_t cls = p_class_declaration();
+         vlog_node_t cls = p_class_declaration(parent);
          if (nested_iface)
             error_at(vlog_loc(cls), "an interface class cannot be nested "
                      "within another interface class");
-         vlog_add_decl(parent, cls);
          break;
       }
       // Fall-through
@@ -24252,7 +24251,7 @@ static void resolve_forward_specs(vlog_node_t class)
    }
 }
 
-static vlog_node_t p_class_declaration(void)
+static vlog_node_t p_class_declaration(vlog_node_t parent)
 {
    // [ virtual ] class [ lifetime ] class_identifier [ parameter_port_list ]
    //   [ extends class_type [ ( list_of_arguments ) ] ]
@@ -24276,8 +24275,11 @@ static vlog_node_t p_class_declaration(void)
 
    ident_t name = p_identifier();
 
-   if (peek() == tHASH)
-      return p_generic_class(name, flags);
+   if (peek() == tHASH) {
+      vlog_node_t g = p_generic_class(name, flags);
+      vlog_add_decl(parent, g);
+      return g;
+   }
 
    vlog_node_t v = resolve_forward_class(name);
    if (v == NULL)
@@ -24285,6 +24287,11 @@ static vlog_node_t p_class_declaration(void)
 
    vlog_set_ident(v, name);
    vlog_set_flags(v, flags);
+   vlog_set_loc(v, &state.last_loc);
+
+   // Register on the enclosing container before parsing the body so
+   // package-qualified self-references (e.g. pkg::C) resolve inside C
+   vlog_add_decl(parent, v);
 
    p_class_body(v, name, NULL, NULL);
 
@@ -24588,17 +24595,17 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       p_default_declaration(parent);
       break;
    case tCLASS:
-      vlog_add_decl(parent, p_class_declaration());
+      p_class_declaration(parent);
       break;
    case tINTERFACE:
-      vlog_add_decl(parent, p_class_declaration());
+      p_class_declaration(parent);
       break;
    case tCONSTRAINT:
       p_extern_constraint();
       break;
    case tVIRTUAL:
       if (peek_nth(2) == tCLASS)
-         vlog_add_decl(parent, p_class_declaration());
+         p_class_declaration(parent);
       else
          p_data_declaration(parent, V_VAR_DECL);
       break;
