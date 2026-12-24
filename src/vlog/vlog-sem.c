@@ -6810,6 +6810,10 @@ static void vlog_check_cons_item(vlog_node_t v)
          case V_MEMBER_REF:
          case V_BIT_SELECT:
             break;
+         case V_METHOD_CALL:
+            if (vlog_subkind(value) == V_METHOD_SIZE)
+               break;
+            // Fall-through
          default:
             error_at(vlog_loc(value), "the operand of disable soft must be "
                      "a random variable");
