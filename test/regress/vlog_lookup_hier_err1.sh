@@ -22,8 +22,13 @@ package p2;
   localparam int A = 99;
 endpackage
 
-module sub(input int x);
+module sub(input int x, input int dflt = 7, output int out_dflt);
+  assign out_dflt = dflt;
 endmodule
+
+package p_late;
+  int dflt = 99;
+endpackage
 
 module ok_lookup;
   import p1::*;
@@ -32,9 +37,12 @@ module ok_lookup;
   localparam int V2 = A;
   int B = 30;
   int x = 1;
-  sub u(.*);
+  wire int out_dflt;
+  sub u(.out_dflt(out_dflt), .*);
+  import p_late::dflt;
   initial begin
-    if (V1 != 10 || V2 != 10 || B != 30)
+    #1;
+    if (V1 != 10 || V2 != 10 || B != 30 || out_dflt != 7 || dflt != 99)
       $fatal(1, "lookup mismatch");
     $display("PASSED");
   end
