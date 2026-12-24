@@ -1927,6 +1927,10 @@ static void vlog_check_assign(vlog_node_t v)
    vlog_node_t target = vlog_target(v);
    type_mask_t lmask = vlog_check_expr(target);
 
+   if (lmask != TM_ERROR && (lmask & TM(DT_CHANDLE)))
+      error_at(vlog_loc(target), "chandle cannot be driven by a continuous "
+               "assignment");
+
    vlog_check_net_lvalue(target, target);
 
    vlog_node_t value = vlog_value(v);
@@ -2194,6 +2198,10 @@ static void vlog_check_force(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
    type_mask_t lmask = vlog_check_expr(target);
+
+   if (lmask != TM_ERROR && (lmask & TM(DT_CHANDLE)))
+      error_at(vlog_loc(target), "chandle cannot be driven by a continuous "
+               "assignment");
 
    vlog_check_net_lvalue(target, target);
    vlog_check_force_select(target);
@@ -2836,6 +2844,19 @@ static void vlog_check_union_decl(vlog_node_t v)
       }
 
       vlog_check_packed_members(v);
+   }
+   else if (!(vlog_flags(v) & VLOG_F_TAGGED)) {
+      const int ndecls = vlog_decls(v);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (vlog_kind(d) == V_VAR_DECL && vlog_has_type(d)) {
+            vlog_node_t dt = vlog_get_type(vlog_type(d));
+            if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+                && vlog_subkind(dt) == DT_CHANDLE)
+               error_at(vlog_loc(d), "chandle cannot be a member of an "
+                        "untagged union");
+         }
+      }
    }
 }
 
@@ -5592,6 +5613,9 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
 static type_mask_t vlog_check_event(vlog_node_t v)
 {
    const type_mask_t mask = vlog_check_expr(vlog_value(v));
+
+   if (mask != TM_ERROR && (mask & TM(DT_CHANDLE)))
+      error_at(vlog_loc(v), "chandle cannot be used in an event expression");
 
    switch (vlog_subkind(v)) {
    case V_EVENT_POSEDGE:
