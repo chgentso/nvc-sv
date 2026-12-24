@@ -243,6 +243,7 @@ static vlog_scope_t *local_scope = NULL;
 static bool foreach_array = false;
 static vlog_node_t iter_decl = NULL;     // Array locator iterator
 static vlog_node_t iter_index = NULL;    // Its index
+static ident_t     iter_index_name = NULL; // Name of iterator index method
 
 // Lifetime of variables declared in the procedure being parsed, which is
 // static in an initial or always block even in an automatic module, and the
@@ -4366,6 +4367,7 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
    }
 
    vlog_node_t saved_iter = iter_decl, saved_index = iter_index;
+   ident_t saved_index_name = iter_index_name;
    vlog_node_t arraytype = NULL, prefix_type = NULL;
    if (is_array_method_name(id) && (type = vlog_get_type(prefix)) != NULL
        && vlog_kind(type) != V_CLASS_DECL
@@ -4379,12 +4381,27 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
          arraytype = vlog_type(type);   // Element type
    }
 
-   // An optional iterator name replaces the default "item"
+   // An optional iterator name replaces the default "item", and in
+   // IEEE 1800-2023 an optional second identifier renames the "index" method
    ident_t iter_name = ident_new("item");
-   if (arraytype != NULL && peek() == tLPAREN && peek_nth(2) == tID
-       && peek_nth(3) == tRPAREN) {
+   ident_t index_name = ident_new("index");
+   if (arraytype != NULL && peek() == tLPAREN
+       && ((peek_nth(2) == tID
+            && (peek_nth(3) == tRPAREN
+                || (peek_nth(3) == tCOMMA && peek_nth(4) == tID
+                    && peek_nth(5) == tRPAREN)))
+           || (peek_nth(2) == tCOMMA && peek_nth(3) == tID
+               && peek_nth(4) == tRPAREN))) {
       consume(tLPAREN);
-      iter_name = p_identifier();
+      if (peek() == tID)
+         iter_name = p_identifier();
+      if (optional(tCOMMA)) {
+         if (sv_standard() < SV_STD_23)
+            error_at(&state.last_loc,
+                     "overriding the array iterator index method name requires "
+                     "--sv-std=2023");
+         index_name = p_identifier();
+      }
       consume(tRPAREN);
    }
    else if (optional(tLPAREN)) {
@@ -4444,6 +4461,7 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
 
       iter_decl = item;
       iter_index = index;
+      iter_index_name = index_name;
 
       consume(tLPAREN);
       vlog_node_t expr = p_expression();
@@ -4451,6 +4469,7 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
 
       iter_decl = saved_iter;
       iter_index = saved_index;
+      iter_index_name = saved_index_name;
 
       scope_leave();
 
@@ -4926,9 +4945,14 @@ static vlog_node_t p_select(ident_t id)
          vlog_node_t ptype = vlog_get_type(prefix);
          if (iter_decl != NULL && vlog_kind(prefix) == V_REF
              && vlog_has_ref(prefix) && vlog_ref(prefix) == iter_decl
-             && peek() == tID && peek_ident_nth(1) == ident_new("index")) {
+             && peek() == tID && peek_ident_nth(1) == iter_index_name) {
             // The index of the current element of an array locator
             consume(tID);
+            if (optional(tLPAREN)) {
+               if (peek() != tRPAREN)
+                  (void)p_expression();
+               consume(tRPAREN);
+            }
             prefix = vlog_new(V_REF);
             vlog_set_ident(prefix, ident_new("index"));
             vlog_set_ref(prefix, iter_index);
