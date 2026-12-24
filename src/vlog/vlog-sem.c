@@ -8107,6 +8107,12 @@ static void vlog_check_assoc_method(vlog_node_t v)
       return;
    }
 
+   if (output && vlog_assoc_key(aty) == NULL) {
+      error_at(vlog_loc(v), "method %pQ cannot be called on an associative "
+               "array with wildcard index type", vlog_ident(v));
+      return;
+   }
+
    if (nparams == 0 || vlog_kind(vlog_param(v, 0)) == V_EMPTY)
       return;
 
@@ -8115,13 +8121,143 @@ static void vlog_check_assoc_method(vlog_node_t v)
 
    if (output) {
       vlog_check_variable_lvalue(arg, arg);
-      if (vlog_assoc_key(aty) == NULL && !(mask & TM_INTEGRAL))
-         error_at(vlog_loc(arg), "argument must have an integral type");
-      else
-         vlog_check_assoc_key(aty, arg, mask, "argument");
+      vlog_check_assoc_key(aty, arg, mask, "argument");
    }
    else
       vlog_check_assoc_key(aty, arg, mask, "argument");
+}
+
+static void vlog_check_enum_method(vlog_node_t v)
+{
+   int max_args;
+   switch ((vlog_method_t)vlog_subkind(v)) {
+   case V_METHOD_ENUM_FIRST:
+   case V_METHOD_ENUM_LAST:
+   case V_METHOD_ENUM_NUM:
+   case V_METHOD_ENUM_NAME:
+      max_args = 0;
+      break;
+   case V_METHOD_ENUM_NEXT:
+   case V_METHOD_ENUM_PREV:
+      max_args = 1;
+      break;
+   default:
+      return;
+   }
+
+   const int nparams = vlog_params(v);
+   if (nparams > max_args)
+      error_at(vlog_loc(v), "enum method %pQ expects at most %d argument%s "
+               "but has %d", vlog_ident(v), max_args,
+               max_args == 1 ? "" : "s", nparams);
+}
+
+static void vlog_check_array_method(vlog_node_t v)
+{
+   const vlog_method_t m = vlog_subkind(v);
+   switch (m) {
+   case V_METHOD_ARR_REVERSE:
+   case V_METHOD_ARR_SHUFFLE:
+      if (vlog_params(v) != 0)
+         error_at(vlog_loc(v), "array method %pQ expects no arguments "
+                  "but has %d", vlog_ident(v), vlog_params(v));
+      return;
+   case V_METHOD_ARR_SUM:
+   case V_METHOD_ARR_PRODUCT:
+   case V_METHOD_ARR_AND:
+   case V_METHOD_ARR_OR:
+   case V_METHOD_ARR_XOR:
+   case V_METHOD_ARR_SORT:
+   case V_METHOD_ARR_RSORT:
+   case V_METHOD_ARR_MIN:
+   case V_METHOD_ARR_MAX:
+   case V_METHOD_ARR_UNIQUE:
+   case V_METHOD_ARR_UNIQUE_INDEX:
+   case V_METHOD_ARR_FIND:
+   case V_METHOD_ARR_FIND_INDEX:
+   case V_METHOD_ARR_FIND_FIRST:
+   case V_METHOD_ARR_FIND_FIRST_INDEX:
+   case V_METHOD_ARR_FIND_LAST:
+   case V_METHOD_ARR_FIND_LAST_INDEX:
+      break;
+   default:
+      return;
+   }
+
+   vlog_node_t arr_type = vlog_get_type(vlog_value(v));
+   vlog_node_t elem_type = arr_type;
+   if (arr_type != NULL && vlog_kind(arr_type) == V_DATA_TYPE
+       && (vlog_subkind(arr_type) == DT_DYNARRAY
+           || vlog_subkind(arr_type) == DT_QUEUE
+           || vlog_subkind(arr_type) == DT_ASSOC)
+       && vlog_has_type(arr_type))
+      elem_type = vlog_get_type(vlog_type(arr_type));
+
+   vlog_node_t with_expr = vlog_stmts(v) >= 3 ? vlog_stmt(v, 2) : NULL;
+   const bool is_wild_assoc = vlog_is_assoc_type(arr_type)
+      && vlog_assoc_key(arr_type) == NULL;
+
+   switch (m) {
+   case V_METHOD_ARR_FIND:
+   case V_METHOD_ARR_FIND_INDEX:
+   case V_METHOD_ARR_FIND_FIRST:
+   case V_METHOD_ARR_FIND_FIRST_INDEX:
+   case V_METHOD_ARR_FIND_LAST:
+   case V_METHOD_ARR_FIND_LAST_INDEX:
+      if (with_expr == NULL)
+         error_at(vlog_loc(v), "array locator method %pQ requires a 'with' "
+                  "clause", vlog_ident(v));
+      if (is_wild_assoc && m != V_METHOD_ARR_FIND
+          && m != V_METHOD_ARR_FIND_FIRST && m != V_METHOD_ARR_FIND_LAST)
+         error_at(vlog_loc(v), "array method %pQ cannot be called on an "
+                  "associative array with wildcard index type", vlog_ident(v));
+      break;
+   case V_METHOD_ARR_UNIQUE_INDEX:
+      if (is_wild_assoc)
+         error_at(vlog_loc(v), "array method %pQ cannot be called on an "
+                  "associative array with wildcard index type", vlog_ident(v));
+      break;
+   case V_METHOD_ARR_SUM:
+   case V_METHOD_ARR_PRODUCT:
+   case V_METHOD_ARR_AND:
+   case V_METHOD_ARR_OR:
+   case V_METHOD_ARR_XOR:
+      if (with_expr != NULL) {
+         type_mask_t wm = vlog_check_expr(with_expr);
+         if (wm != TM_ERROR && (!(wm & TM_INTEGRAL)
+                                || vlog_unpacked_dims(with_expr) > 0))
+            error_at(vlog_loc(with_expr), "array reduction method %pQ requires "
+                     "an integral expression", vlog_ident(v));
+      }
+      else if (elem_type != NULL && !(get_type_mask(elem_type) & TM_INTEGRAL))
+         error_at(vlog_loc(v), "array reduction method %pQ requires an "
+                  "unpacked array of integral values", vlog_ident(v));
+      break;
+   case V_METHOD_ARR_SORT:
+   case V_METHOD_ARR_RSORT:
+   case V_METHOD_ARR_MIN:
+   case V_METHOD_ARR_MAX:
+      if (with_expr != NULL) {
+         type_mask_t wm = vlog_check_expr(with_expr);
+         vlog_node_t wt = vlog_get_type(with_expr);
+         if (wm != TM_ERROR
+             && (vlog_unpacked_dims(with_expr) > 0
+                 || vlog_is_unpacked_struct_type(wt)
+                 || !(wm & (TM_INTEGRAL | TM_REAL | TM(DT_STRING)))))
+            error_at(vlog_loc(with_expr), "array method %pQ requires a "
+                     "comparable expression", vlog_ident(v));
+      }
+      else if (elem_type != NULL) {
+         type_mask_t em = get_type_mask(elem_type);
+         if (vlog_is_unpacked_struct_type(elem_type)
+             || !(em & (TM_INTEGRAL | TM_REAL | TM(DT_STRING))))
+            error_at(vlog_loc(v), "array method %pQ requires an unpacked array "
+                     "of comparable values", vlog_ident(v));
+      }
+      break;
+   default:
+      break;
+   }
 }
 
 static type_mask_t vlog_check_expr(vlog_node_t v)
@@ -8251,14 +8387,25 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
          vlog_check_process_method(v);
          vlog_check_string_method(v);
          vlog_check_queue_method(v);
+         vlog_check_enum_method(v);
+         vlog_check_array_method(v);
 
          if (is_user_meth)
             vlog_check_call_args(v, vlog_ref(v));
          else {
+            const bool is_builtin = vlog_subkind(v) != V_METHOD_USER
+               && vlog_subkind(v) != V_METHOD_CLASS
+               && vlog_subkind(v) != V_METHOD_NOP;
             const int nparams = vlog_params(v);
             for (int i = 0; i < nparams; i++) {
                vlog_node_t p = vlog_param(v, i);
-               if (vlog_kind(p) != V_EMPTY)
+               if (is_builtin && vlog_kind(p) == V_NAMED_ARG)
+                  error_at(vlog_loc(p), "named argument is not allowed in "
+                           "built-in method %pQ", vlog_ident(v));
+               else if (is_builtin && vlog_kind(p) == V_EMPTY)
+                  error_at(vlog_loc(p), "empty argument is not allowed in "
+                           "built-in method %pQ", vlog_ident(v));
+               else if (vlog_kind(p) != V_EMPTY)
                   (void)vlog_check_expr(p);
             }
          }

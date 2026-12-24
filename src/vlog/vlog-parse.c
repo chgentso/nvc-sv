@@ -245,6 +245,7 @@ static bool foreach_array = false;
 static vlog_node_t iter_decl = NULL;     // Array locator iterator
 static vlog_node_t iter_index = NULL;    // Its index
 static ident_t     iter_index_name = NULL; // Name of iterator index method
+static bool        iter_wildcard_assoc = false;
 
 // Lifetime of variables declared in the procedure being parsed, which is
 // static in an initial or always block even in an automatic module, and the
@@ -4384,6 +4385,7 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
 
    vlog_node_t saved_iter = iter_decl, saved_index = iter_index;
    ident_t saved_index_name = iter_index_name;
+   const bool saved_wild = iter_wildcard_assoc;
    vlog_node_t arraytype = NULL, prefix_type = NULL;
    if (is_array_method_name(id) && (type = vlog_get_type(prefix)) != NULL
        && vlog_kind(type) != V_CLASS_DECL
@@ -4515,6 +4517,9 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
       iter_decl = item;
       iter_index = index;
       iter_index_name = index_name;
+      iter_wildcard_assoc = vlog_kind(prefix_type) == V_DATA_TYPE
+         && vlog_subkind(prefix_type) == DT_ASSOC
+         && vlog_assoc_key(prefix_type) == NULL;
 
       consume(tLPAREN);
       vlog_node_t expr = p_expression();
@@ -4523,6 +4528,7 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
       iter_decl = saved_iter;
       iter_index = saved_index;
       iter_index_name = saved_index_name;
+      iter_wildcard_assoc = saved_wild;
 
       scope_leave();
 
@@ -5006,6 +5012,9 @@ static vlog_node_t p_select(ident_t id)
                   (void)p_expression();
                consume(tRPAREN);
             }
+            if (iter_wildcard_assoc)
+               error_at(CURRENT_LOC, "'index' cannot be called on an "
+                        "associative array with wildcard index type");
             prefix = vlog_new(V_REF);
             vlog_set_ident(prefix, ident_new("index"));
             vlog_set_ref(prefix, iter_index);

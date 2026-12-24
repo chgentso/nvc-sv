@@ -4497,3 +4497,4 @@ vlog_subr_checks_err1 shell
 vlog_stmt_ctx_err1 shell
 vlog_stmt_timing_err1 shell
 vlog_expr_checks_err1 shell
+vlog_builtin_meth_err1 shell
