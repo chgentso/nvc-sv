@@ -9721,6 +9721,10 @@ static bool peek_binary_operator(int *prec)
    case tOVER:
    case tPERCENT:    *prec = 11; return true;
    case tPLUS:
+      if ((peek_nth(2) == tOVER || peek_nth(2) == tPERCENT)
+          && peek_nth(3) == tMINUS)
+         return false;
+      // Fall-through
    case tMINUS:      *prec = 10; return true;
    case tSHIFTLL:
    case tSHIFTRL:
@@ -9752,18 +9756,85 @@ static bool peek_binary_operator(int *prec)
    }
 }
 
+static vlog_node_t make_binary_expr(vlog_binary_t op, vlog_node_t left,
+                                    vlog_node_t right, const loc_t *loc)
+{
+   vlog_node_t b = vlog_new(V_BINARY);
+   vlog_set_subkind(b, op);
+   vlog_set_left(b, left);
+   vlog_set_right(b, right);
+   vlog_set_loc(b, loc);
+   return b;
+}
+
 static vlog_node_t p_value_range(void)
 {
    // [ expression : expression ]
+   //   | [ expression +/- expression ]
+   //   | [ expression +%- expression ]
 
    BEGIN("value range");
 
    consume(tLSQUARE);
 
    vlog_node_t v = vlog_new(V_INSIDE_RANGE);
-   vlog_set_left(v, p_expression());
-   consume(tCOLON);
-   vlog_set_right(v, p_expression());
+   vlog_node_t base = p_expression();
+   if (peek() == tPLUS
+       && (peek_nth(2) == tOVER || peek_nth(2) == tPERCENT)
+       && peek_nth(3) == tMINUS) {
+      const bool rel = peek_nth(2) == tPERCENT;
+      consume(tPLUS);
+      consume(rel ? tPERCENT : tOVER);
+      consume(tMINUS);
+
+      const loc_t oploc = state.last_loc;
+      if (sv_standard() < SV_STD_23)
+         error_at(&oploc,
+                  "tolerance range operator '%s' requires --sv-std=2023",
+                  rel ? "+%-" : "+/-");
+
+      vlog_node_t tol = p_expression();
+      vlog_node_t delta = tol;
+      if (rel) {
+         vlog_node_t zero = vlog_new(V_REAL);
+         vlog_set_dval(zero, 0.0);
+         vlog_set_loc(zero, &oploc);
+
+         vlog_node_t hundred = vlog_new(V_REAL);
+         vlog_set_dval(hundred, 100.0);
+         vlog_set_loc(hundred, &oploc);
+
+         vlog_node_t is_neg = make_binary_expr(
+            V_BINARY_LT, clone_disable_expr(base), zero, &oploc);
+
+         vlog_node_t neg_base = vlog_new(V_UNARY);
+         vlog_set_subkind(neg_base, V_UNARY_NEG);
+         vlog_set_value(neg_base, clone_disable_expr(base));
+         vlog_set_loc(neg_base, &oploc);
+
+         vlog_node_t abs_base = vlog_new(V_COND_EXPR);
+         vlog_set_value(abs_base, is_neg);
+         vlog_set_left(abs_base, neg_base);
+         vlog_set_right(abs_base, clone_disable_expr(base));
+         vlog_set_loc(abs_base, &oploc);
+
+         vlog_node_t pct = make_binary_expr(V_BINARY_DIVIDE, tol, hundred,
+                                            &oploc);
+         delta = make_binary_expr(V_BINARY_TIMES, abs_base, pct, &oploc);
+      }
+
+      vlog_node_t lo = make_binary_expr(V_BINARY_MINUS, base, delta, &oploc);
+      vlog_node_t hi = make_binary_expr(
+         V_BINARY_PLUS, clone_disable_expr(base), clone_disable_expr(delta),
+         &oploc);
+      vlog_set_left(v, lo);
+      vlog_set_right(v, hi);
+   }
+   else {
+      consume(tCOLON);
+      vlog_set_left(v, base);
+      vlog_set_right(v, p_expression());
+   }
    consume(tRSQUARE);
 
    vlog_set_loc(v, CURRENT_LOC);

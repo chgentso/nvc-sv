@@ -43648,13 +43648,19 @@ static mir_value_t vlog_lower_inside_scalar(vlog_gen_t *g, vlog_node_t v,
             fatal_at(vlog_loc(item), "sorry, a range in an inside expression "
                      "of a string is not supported");
 
-         mir_value_t lo = vlog_lower_cast(
-            g, t_real, vlog_lower_rvalue(g, vlog_left(item)));
-         mir_value_t hi = vlog_lower_cast(
-            g, t_real, vlog_lower_rvalue(g, vlog_right(item)));
-         test = mir_build_and(g->mu,
-                              mir_build_cmp(g->mu, MIR_CMP_GEQ, value, lo),
-                              mir_build_cmp(g->mu, MIR_CMP_LEQ, value, hi));
+         mir_value_t ge = mir_const(g->mu, mir_bool_type(g->mu), 1);
+         mir_value_t le = ge;
+         if (vlog_kind(vlog_left(item)) != V_DOLLAR) {
+            mir_value_t lo = vlog_lower_cast(
+               g, t_real, vlog_lower_rvalue(g, vlog_left(item)));
+            ge = mir_build_cmp(g->mu, MIR_CMP_GEQ, value, lo);
+         }
+         if (vlog_kind(vlog_right(item)) != V_DOLLAR) {
+            mir_value_t hi = vlog_lower_cast(
+               g, t_real, vlog_lower_rvalue(g, vlog_right(item)));
+            le = mir_build_cmp(g->mu, MIR_CMP_LEQ, value, hi);
+         }
+         test = mir_build_and(g->mu, ge, le);
       }
       else if (is_real)
          test = mir_build_cmp(g->mu, MIR_CMP_EQ, value, vlog_lower_cast(
@@ -43786,7 +43792,22 @@ static mir_value_t vlog_lower_inside(vlog_gen_t *g, vlog_node_t v)
    for (int i = 0; i < vlog_params(v) && !str_set; i++)
       str_set = vlog_inside_str_array(vlog_param(v, i));
 
-   const bool is_real = vlog_is_real(arg);
+   bool is_real = vlog_is_real(arg);
+   if (!is_real && !vlog_is_string(arg) && !str_set) {
+      for (int i = 0; i < vlog_params(v); i++) {
+         vlog_node_t item = vlog_param(v, i);
+         if (vlog_kind(item) == V_INSIDE_RANGE
+             && (vlog_is_real(vlog_left(item))
+                 || vlog_is_real(vlog_right(item)))) {
+            is_real = true;
+            break;
+         }
+         else if (vlog_kind(item) != V_INSIDE_RANGE && vlog_is_real(item)) {
+            is_real = true;
+            break;
+         }
+      }
+   }
    if (is_real || vlog_is_string(arg) || str_set)
       return vlog_lower_inside_scalar(g, v, is_real);
 

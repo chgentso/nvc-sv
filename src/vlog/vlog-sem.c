@@ -6704,8 +6704,12 @@ static type_mask_t vlog_check_inside(vlog_node_t v)
             vlog_check_expr(vlog_right(p));
          }
          else {
-            vlog_check_integral(vlog_left(p), "range bound");
-            vlog_check_integral(vlog_right(p), "range bound");
+            const type_mask_t lm = vlog_check_expr(vlog_left(p));
+            const type_mask_t rm = vlog_check_expr(vlog_right(p));
+            if (lm != TM_ERROR && !(lm & (TM_INTEGRAL | TM_REAL)))
+               vlog_check_integral(vlog_left(p), "range bound");
+            if (rm != TM_ERROR && !(rm & (TM_INTEGRAL | TM_REAL)))
+               vlog_check_integral(vlog_right(p), "range bound");
          }
          continue;
       }
