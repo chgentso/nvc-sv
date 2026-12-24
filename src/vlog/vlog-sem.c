@@ -5130,7 +5130,7 @@ static void vlog_check_format_call(vlog_node_t v)
             i = next;
          }
          else
-            i = start + 1;
+            return;
          while (i < nparams) {
             vlog_node_t p = vlog_param(v, i);
             if (vlog_kind(p) == V_EMPTY) {
