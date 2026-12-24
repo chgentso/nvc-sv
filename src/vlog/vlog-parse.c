@@ -4451,11 +4451,19 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
             }
             else if (peek() == tID && peek_nth(2) == tDOT) {
                vlog_node_t expr = p_expression();
-               vlog_node_t root = expr;
-               while (vlog_kind(root) == V_MEMBER_REF)
+               vlog_node_t root = expr, prev = NULL;
+               while (vlog_kind(root) == V_MEMBER_REF) {
+                  prev = root;
                   root = vlog_value(root);
-               if (vlog_kind(root) != V_REF
-                   || vlog_class_member(class, vlog_ident(root)) == NULL)
+               }
+               const bool is_self_prefix =
+                  prev != NULL && vlog_kind(prefix) == V_REF
+                  && vlog_has_ref(prefix) && vlog_kind(root) == V_REF
+                  && vlog_has_ref(root) && vlog_ref(root) == vlog_ref(prefix)
+                  && vlog_class_member(class, vlog_ident(prev)) != NULL;
+               if (!is_self_prefix
+                   && (vlog_kind(root) != V_REF
+                       || vlog_class_member(class, vlog_ident(root)) == NULL))
                   error_at(vlog_loc(expr), "argument to randomize() must be a "
                            "property of class %pQ", vlog_ident(class));
                vlog_add_param(v, expr);

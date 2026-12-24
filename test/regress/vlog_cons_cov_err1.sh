@@ -10,9 +10,15 @@ set -x
 
 cat > ok_cons_cov.sv <<'EOF'
 `define DIST_C(v) v dist { 8'd1 := 10, [2:4] :/ 20 }
+class Sub;
+  int x;
+  int y;
+endclass
+
 class Ok;
   rand bit [7:0] a, b;
   rand int arr[2];
+  Sub sub;
   constraint c1 { `DIST_C(a); }
   constraint c2 { unique { a, b }; }
   constraint c3 { solve a before b; }
@@ -22,6 +28,7 @@ class Ok;
     cr: cross cp_a, cp_b;
   endgroup
   function new();
+    sub = new();
     cg = new();
   endfunction
 endclass
@@ -33,6 +40,8 @@ module ok_cons_cov;
       $fatal(1, "randomize failed");
     if (o.a === o.b)
       $fatal(1, "unique failed");
+    if (!o.randomize(sub.x, o.sub.y))
+      $fatal(1, "nested randomize failed");
     o.cg.sample();
     $display("PASSED");
   end
