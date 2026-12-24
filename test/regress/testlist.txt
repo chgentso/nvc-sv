@@ -4477,3 +4477,4 @@ vlog_class_proto_unnamed1 verilog
 vlog_disable_soft_size1 verilog
 vlog_udp_endlabel1 verilog
 vlog_gen_label_assert1 verilog
+vlog_timeskew_mtm1 verilog

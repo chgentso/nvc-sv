@@ -29213,7 +29213,7 @@ static vlog_node_t p_skew_or_nochange_timing_check(void)
 
       for (int i = 0; i < nflags && optional(tCOMMA); i++) {
          if (not_at_token(tCOMMA, tRPAREN))
-            (void)p_constant_expression();
+            (void)p_mintypmax_expression();
       }
    }
 
