@@ -251,7 +251,8 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
             ctx->later++;
             return FOLD_LATER;
          case V_ENUM_NAME:
-            return FOLD_CONST;
+            return vlog_has_value(d) ? get_fold_state(vlog_value(d), ctx)
+                                     : FOLD_CONST;
          default:
             ctx->nonconst = d;
             return FOLD_NON_CONST;

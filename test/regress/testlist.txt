@@ -4449,3 +4449,4 @@ vlog_type_void_err1 shell
 vlog_vectored_typedef1 shell
 vlog_clocking_sig_err1 shell
 vlog_inst_array_packed1 verilog
+vlog_enum_param_dim1 verilog
