@@ -5188,6 +5188,18 @@ static void vlog_check_sys_tcall(vlog_node_t v)
 
    (void)vlog_check_systf_params(v);
    vlog_check_format_call(v);
+
+   if (vlog_flags(v) & VLOG_F_CONST) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(v, i);
+         bool has_var = false;
+         vlog_visit_only(p, vlog_variable_ref_cb, &has_var, V_REF);
+         if (has_var)
+            error_at(vlog_loc(p), "argument to elaboration system task %pQ "
+                     "must be a constant expression", id);
+      }
+   }
 }
 
 static void vlog_check_timing(vlog_node_t v)

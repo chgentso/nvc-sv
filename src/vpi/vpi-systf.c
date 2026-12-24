@@ -1894,10 +1894,9 @@ static PLI_INT32 fatal_tf(PLI_BYTE8 *userdata)
 
    if (get_model_or_null() == NULL) {
       // A constant function called while elaborating, such as the value
-      // of a parameter, has no simulation to end: the message is shown
-      // and evaluation carries on
-      diag_t *d = diag_new(DIAG_WARN, NULL);
-      diag_printf(d, "ignored $fatal during elaboration: ");
+      // of a parameter, has no simulation to end: report an elaboration error
+      diag_t *d = diag_new(DIAG_ERROR, NULL);
+      diag_printf(d, "$fatal encountered during elaboration: ");
       diag_write(d, tb_get(tb), tb_len(tb));
       diag_show_source(d, false);
       diag_emit(d);

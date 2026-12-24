@@ -17291,6 +17291,9 @@ static void p_list_of_net_decl_assignments(vlog_node_t mod,
       vlog_node_t v = p_net_decl_assignment(kind, datatype, strength, &init);
       if (init == NULL && delay != NULL)
          vlog_set_delay(v, delay);
+      if (vlog_kind(mod) == V_PACKAGE && (init != NULL || vlog_has_value(v)))
+         error_at(vlog_loc(v), "net declarations in packages cannot have "
+                  "assignments");
       vlog_add_decl(mod, v);
 
       if (init != NULL) {
@@ -31660,10 +31663,15 @@ static void p_module_or_generate_item_1(vlog_node_t mod)
       return;
 
    if (peek() == tSYSTASK && !is_unit_scope()) {
-      // Elaboration system task: reported when the simulation starts
+      // Elaboration system task: validated at elaboration time (20.11)
       vlog_node_t v = vlog_new(V_INITIAL);
       vlog_set_ident(v, default_label("initial"));
-      vlog_add_stmt(v, p_statement_or_null());
+      vlog_node_t s = p_statement_or_null();
+      if (s != NULL) {
+         if (vlog_kind(s) == V_SYS_TCALL)
+            vlog_set_flags(s, vlog_flags(s) | VLOG_F_CONST);
+         vlog_add_stmt(v, s);
+      }
       vlog_set_loc(v, CURRENT_LOC);
       vlog_add_stmt(mod, v);
       return;

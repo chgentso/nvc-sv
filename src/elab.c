@@ -10481,6 +10481,16 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
 
       switch (vlog_kind(s)) {
       case V_INITIAL:
+         if (vlog_stmts(s) == 1) {
+            vlog_node_t c = vlog_stmt(s, 0);
+            if (vlog_kind(c) == V_SYS_TCALL && (vlog_flags(c) & VLOG_F_CONST)) {
+               ident_t id = vlog_ident(c);
+               if (id == ident_new("$error") || id == ident_new("$fatal"))
+                  error_at(vlog_loc(c), "elaboration %s task encountered",
+                           istr(id));
+            }
+         }
+         // Fall-through
       case V_ALWAYS:
       case V_FINAL:
       case V_ASSIGN:
