@@ -64,6 +64,11 @@ static void vlog_check_ref_ports(vlog_node_t v);
 static type_mask_t vlog_check_cast_call(vlog_node_t v);
 static bool in_constructor = false;
 static bool in_interface = false;
+static bool in_checker = false;
+static bool in_checker_initial = false;
+static bool in_always_comb = false;
+static bool in_always_ff = false;
+static unsigned loop_depth = 0;
 static unsigned in_generate = 0;
 static unsigned in_constraint = 0;
 static unsigned check_depth = 0;
@@ -2050,6 +2055,12 @@ static void vlog_check_bassign(vlog_node_t v)
    vlog_node_t target = vlog_target(v);
    type_mask_t lmask = vlog_check_expr(target);
 
+   if (vlog_has_delay(v) && (in_function || in_always_ff || in_always_comb))
+      error_at(vlog_loc(v), "blocking intra-assignment timing control is not "
+               "allowed in %s",
+               in_always_ff ? "always_ff"
+               : (in_always_comb ? "always_comb" : "a function"));
+
    vlog_check_variable_lvalue(target, target);
 
    vlog_node_t value = vlog_value(v);
@@ -2701,6 +2712,11 @@ static void vlog_check_var_decl(vlog_node_t v)
        && vlog_type_has_virtual(vlog_type(v), 0))
       error_at(vlog_loc(v), "virtual interface cannot be used as the type for "
                "interface item %pQ", vlog_ident(v));
+
+   if (in_checker && vlog_kind(v) == V_VAR_DECL
+       && (vlog_flags(v) & VLOG_F_USERNET))
+      error_at(vlog_loc(v), "nettype declaration %pQ is not allowed in a "
+               "checker", vlog_ident(v));
 
    if (vlog_has_value(v)) {
       vlog_node_t val = vlog_value(v);
@@ -3451,9 +3467,11 @@ static void vlog_check_func_decl(vlog_node_t v)
    const bool was_in_function = in_function;
    const bool was_in_static = in_static_method;
    const bool was_in_interface = in_interface;
+   const unsigned was_loop_depth = loop_depth;
    in_static_method = vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_CLASS_DECL
       && (vlog_flags(v) & VLOG_F_STATIC);
    in_interface = false;
+   loop_depth = 0;
 
    vlog_check_decls(v);
 
@@ -3462,6 +3480,7 @@ static void vlog_check_func_decl(vlog_node_t v)
    in_function = was_in_function;
    in_static_method = was_in_static;
    in_interface = was_in_interface;
+   loop_depth = was_loop_depth;
 
    const_func_ctx_t cfctx = {
       .func        = v,
@@ -3501,14 +3520,17 @@ static void vlog_check_task_decl(vlog_node_t v)
 
    const bool was_in_static = in_static_method;
    const bool was_in_interface = in_interface;
+   const unsigned was_loop_depth = loop_depth;
    in_static_method = vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_CLASS_DECL
       && (vlog_flags(v) & VLOG_F_STATIC);
    in_interface = false;
+   loop_depth = 0;
 
    vlog_check_decls(v);
    vlog_check_stmts(v);
    in_static_method = was_in_static;
    in_interface = was_in_interface;
+   loop_depth = was_loop_depth;
 }
 
 static void vlog_check_primitive(vlog_node_t udp)
@@ -3689,14 +3711,18 @@ static void vlog_check_repeat(vlog_node_t v)
 {
    vlog_check_expr(vlog_value(v));
 
+   loop_depth++;
    vlog_check_stmts(v);
+   loop_depth--;
 }
 
 static void vlog_check_while(vlog_node_t v)
 {
    vlog_check_expr(vlog_value(v));
 
+   loop_depth++;
    vlog_check_stmts(v);
+   loop_depth--;
 }
 
 static vlog_node_t vlog_simple_integral_type(vlog_node_t decl)
@@ -4259,6 +4285,41 @@ static void vlog_check_discarded(vlog_node_t v, vlog_node_t func)
    diag_emit(d);
 }
 
+typedef struct {
+   bool blocked;
+   int  depth;
+} task_block_ctx_t;
+
+static void vlog_task_blocks_cb(vlog_node_t v, void *ctx)
+{
+   task_block_ctx_t *tb = ctx;
+   if (tb->blocked)
+      return;
+
+   switch (vlog_kind(v)) {
+   case V_TIMING:
+   case V_DELAY_CONTROL:
+   case V_EVENT_CONTROL:
+   case V_WAIT:
+      tb->blocked = true;
+      break;
+   case V_BASSIGN:
+      if (vlog_has_delay(v))
+         tb->blocked = true;
+      break;
+   case V_USER_TCALL:
+      if (tb->depth < 8 && vlog_has_ref(v)
+          && vlog_kind(vlog_ref(v)) == V_TASK_DECL) {
+         tb->depth++;
+         vlog_visit(vlog_ref(v), vlog_task_blocks_cb, tb);
+         tb->depth--;
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 static void vlog_check_user_tcall(vlog_node_t v)
 {
    vlog_node_t func = vlog_ref(v);
@@ -4284,6 +4345,15 @@ static void vlog_check_user_tcall(vlog_node_t v)
       diag_printf(d, "task '%s' cannot be called from a final procedure as it "
                   "must not block", istr(vlog_ident(func)));
       diag_emit(d);
+   }
+   else if ((in_always_comb || in_always_ff)
+            && vlog_kind(func) == V_TASK_DECL) {
+      task_block_ctx_t tb = { .blocked = false, .depth = 0 };
+      vlog_visit(func, vlog_task_blocks_cb, &tb);
+      if (tb.blocked)
+         error_at(vlog_loc(v), "task %pQ called from %s procedure cannot "
+                  "contain blocking timing controls", vlog_ident(func),
+                  in_always_ff ? "always_ff" : "always_comb");
    }
    else if (in_function && vlog_kind(func) == V_TASK_DECL)
       error_at(vlog_loc(v), "task '%s' cannot be called from a function as "
@@ -4453,6 +4523,15 @@ static void vlog_check_timing(vlog_node_t v)
                "procedures must not block",
                vlog_kind(vlog_value(v)) == V_DELAY_CONTROL
                ? "a delay control" : "an event control");
+   else if (in_function)
+      error_at(vlog_loc(v), "statements that pass time are not allowed in a "
+               "function");
+   else if (in_always_ff || in_always_comb)
+      error_at(vlog_loc(v), "%s procedures cannot have blocking timing "
+               "controls", in_always_ff ? "always_ff" : "always_comb");
+   else if (in_checker_initial)
+      error_at(vlog_loc(v), "timing control is not allowed in an initial "
+               "procedure inside a checker");
 
    vlog_check(vlog_value(v));
    vlog_check_stmts(v);
@@ -8647,10 +8726,12 @@ void vlog_check(vlog_node_t v)
       {
          const bool was_sv = in_sv_unit;
          const bool was_iface = in_interface;
+         const bool was_checker = in_checker;
          in_sv_unit = !!(vlog_flags(v) & (VLOG_F_SYSTEMVERILOG
                                           | VLOG_F_INTERFACE
                                           | VLOG_F_CHECKER));
          in_interface = !!(vlog_flags(v) & VLOG_F_INTERFACE);
+         in_checker = !!(vlog_flags(v) & VLOG_F_CHECKER);
          if (vlog_flags(v) & VLOG_F_INTERFACE) {
             const int ndecls = vlog_decls(v);
             for (int i = 0; i < ndecls; i++) {
@@ -8662,6 +8743,7 @@ void vlog_check(vlog_node_t v)
          vlog_check_module(v);
          in_sv_unit = was_sv;
          in_interface = was_iface;
+         in_checker = was_checker;
       }
       break;
    case V_PACKAGE:
@@ -8725,16 +8807,49 @@ void vlog_check(vlog_node_t v)
          // The process made for a procedural continuous assignment repeats
          // a statement that is also checked where it was written
          const bool saved = in_pca_process;
+         const bool was_comb = in_always_comb;
+         const bool was_ff = in_always_ff;
          in_pca_process = vlog_has_ident(v)
             && strncmp(istr(vlog_ident(v)), "$pca_always", 11) == 0;
+         const bool is_dassert = vlog_has_ident(v)
+            && strncmp(istr(vlog_ident(v)), "$dassert", 8) == 0;
          vlog_check_always_blocks(v);
-         vlog_check_stmts(v);
+         if (vlog_subkind(v) == V_ALWAYS_FF && !in_pca_process
+             && vlog_stmts(v) == 1
+             && vlog_kind(vlog_stmt(v, 0)) == V_TIMING) {
+            vlog_node_t top_t = vlog_stmt(v, 0);
+            vlog_check(vlog_value(top_t));
+            in_always_ff = true;
+            vlog_check_stmts(top_t);
+            in_always_ff = was_ff;
+         }
+         else {
+            if (!in_pca_process && !is_dassert
+                && (vlog_subkind(v) == V_ALWAYS_COMB
+                    || vlog_subkind(v) == V_ALWAYS_LATCH))
+               in_always_comb = true;
+            vlog_check_stmts(v);
+            in_always_comb = was_comb;
+         }
          in_pca_process = saved;
       }
       break;
    case V_INITIAL:
+      {
+         const bool was_ci = in_checker_initial;
+         if (in_checker)
+            in_checker_initial = true;
+         vlog_check_stmts(v);
+         in_checker_initial = was_ci;
+      }
+      break;
    case V_FOREVER:
+      if (in_checker_initial)
+         error_at(vlog_loc(v), "forever statement is not allowed in an "
+                  "initial procedure inside a checker");
+      loop_depth++;
       vlog_check_stmts(v);
+      loop_depth--;
       break;
    case V_FINAL:
       {
@@ -8813,7 +8928,9 @@ void vlog_check(vlog_node_t v)
       vlog_check_case(v);
       break;
    case V_FOR_LOOP:
+      loop_depth++;
       vlog_check_for_loop(v);
+      loop_depth--;
       break;
    case V_FOR_GENERATE:
       in_generate++;
@@ -8822,7 +8939,9 @@ void vlog_check(vlog_node_t v)
       break;
    case V_FOREACH:
       vlog_check_expr(vlog_value(v));
+      loop_depth++;
       vlog_check_stmts(v);
+      loop_depth--;
       break;
    case V_REPEAT:
       vlog_check_repeat(v);
@@ -8903,7 +9022,11 @@ void vlog_check(vlog_node_t v)
    case V_IMPORT_DECL:
    case V_DPI_EXPORT:
    case V_DISABLE:
+      break;
    case V_LOOP_JUMP:
+      if (loop_depth == 0)
+         error_at(vlog_loc(v), "'%s' statement can only be used inside a loop",
+                  vlog_subkind(v) == V_JUMP_BREAK ? "break" : "continue");
       break;
    case V_ASSERT:
    case V_ASSUME:
@@ -8950,9 +9073,12 @@ void vlog_check(vlog_node_t v)
 
          // The statements of a fork run in their own processes
          const bool was_in_function = in_function;
+         const unsigned was_loop_depth = loop_depth;
          in_function = false;
+         loop_depth = 0;
          vlog_check_stmts(v);
          in_function = was_in_function;
+         loop_depth = was_loop_depth;
       }
       break;
    case V_METHOD_CALL:

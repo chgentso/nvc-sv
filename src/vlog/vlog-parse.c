@@ -12670,6 +12670,8 @@ static vlog_node_t p_seq_block(ident_t id)
    return v;
 }
 
+static unsigned fork_depth = 0;
+
 static vlog_node_t p_par_block(ident_t id)
 {
    // fork [ : block_identifier ] { block_item_declaration }
@@ -12696,6 +12698,8 @@ static vlog_node_t p_par_block(ident_t id)
 
    skip_over_attributes();
 
+   fork_depth++;
+
    if (vlog_has_ident(v)) {
       vlog_symtab_put(symtab, v);
       note_block_name(vlog_ident(v));
@@ -12712,6 +12716,7 @@ static vlog_node_t p_par_block(ident_t id)
          vlog_add_stmt(v, s);
    }
 
+   fork_depth--;
    scope_leave();
 
    switch (one_of(tJOIN, tJOINNONE, tJOINANY)) {
@@ -15118,6 +15123,10 @@ static vlog_node_t p_procedural_concurrent_assertion(void)
       return empty;
    }
 
+   if (in_subroutine)
+      error_at(vlog_loc(v), "concurrent assertion statements may only appear "
+               "in always and initial blocks");
+
    vlog_node_t stub = vlog_new(vlog_kind(v));
    vlog_set_subkind(stub, V_ASSERT_PROCEDURAL);
    vlog_set_value(stub, vlog_value(v));
@@ -15294,6 +15303,56 @@ static vlog_node_t p_deferred_immediate_assertion_statement(void)
    vlog_set_loc(v, CURRENT_LOC);
 
    if (vlog_subkind(v) != V_ASSERT_SIMPLE) {
+      // IEEE 1800-2017 16.4: deferred immediate assertion action block must
+      // be a single subroutine call (with no output/inout/non-const-ref args)
+      for (int i = 0; i < vlog_conds(v); i++) {
+         vlog_node_t c = vlog_cond(v, i);
+         const int ns = vlog_stmts(c);
+         if (ns == 0)
+            continue;
+         if (ns > 1) {
+            error_at(vlog_loc(vlog_stmt(c, 0)), "deferred assertion action "
+                     "must be a single subroutine call");
+            continue;
+         }
+         vlog_node_t st = vlog_stmt(c, 0);
+         switch (vlog_kind(st)) {
+         case V_SYS_TCALL:
+         case V_METHOD_CALL:
+            break;
+         case V_VOID_CALL:
+            {
+               vlog_node_t call = vlog_value(st);
+               if (vlog_kind(call) == V_USER_FCALL && vlog_has_ref(call)) {
+                  vlog_node_t fn = vlog_ref(call);
+                  for (int p = 0; p < vlog_ports(fn); p++) {
+                     vlog_node_t port = vlog_port(fn, p);
+                     if (vlog_subkind(port) == V_PORT_OUTPUT
+                         || vlog_subkind(port) == V_PORT_INOUT)
+                        error_at(vlog_loc(call), "deferred assertion action "
+                                 "call cannot have output or inout arguments");
+                  }
+               }
+            }
+            break;
+         case V_USER_TCALL:
+            if (vlog_has_ref(st)) {
+               vlog_node_t fn = vlog_ref(st);
+               for (int p = 0; p < vlog_ports(fn); p++) {
+                  vlog_node_t port = vlog_port(fn, p);
+                  if (vlog_subkind(port) == V_PORT_OUTPUT
+                      || vlog_subkind(port) == V_PORT_INOUT)
+                     error_at(vlog_loc(st), "deferred assertion action call "
+                              "cannot have output or inout arguments");
+               }
+            }
+            break;
+         default:
+            error_at(vlog_loc(st), "deferred assertion action must be a "
+                     "subroutine call");
+            break;
+         }
+      }
       return rewrite_deferred_assertion(v);
    }
 
@@ -23652,6 +23711,11 @@ static vlog_node_t p_checker_call(void)
 
    BEGIN("checker instantiation");
 
+   if (in_subroutine || fork_depth > 0)
+      error_at(&state.tokenq[state.tokenq_tail].loc,
+               "procedural checker instantiations may only appear in always "
+               "and initial blocks");
+
    checker_def_t *def = find_checker(peek_ident_nth(1));
    const tokenq_t cname = cov_take_raw();
    const tokenq_t iname = cov_take_raw();
@@ -27125,6 +27189,11 @@ static vlog_node_t p_assertion_item(void)
       vlog_node_t v = p_concurrent_assertion_statement(label);
       return v != NULL ? p_assertion_process(v) : NULL;
    }
+
+   if (peek_nth(2) != tHASH && peek_nth(2) != tFINAL)
+      error_at(&state.tokenq[state.tokenq_tail].loc,
+               "immediate assertion statements may only appear in procedural "
+               "contexts");
 
    if (label != NULL)
       note_block_name(label);
