@@ -1138,7 +1138,13 @@ static bool vlog_nba_target_is_automatic(vlog_node_t target)
 
 static bool vlog_nba_target_is_dynamic_elem(vlog_node_t target)
 {
-   for (; vlog_kind(target) == V_BIT_SELECT; target = vlog_value(target)) {
+   int total_idx = 0;
+   for (; vlog_kind(target) == V_BIT_SELECT
+           || vlog_kind(target) == V_PART_SELECT;
+        target = vlog_value(target)) {
+      total_idx += (vlog_kind(target) == V_BIT_SELECT)
+         ? vlog_params(target) : 1;
+
       vlog_node_t base = vlog_value(target);
       vlog_node_t btype = vlog_get_type(base);
       if (btype != NULL) {
@@ -1156,7 +1162,7 @@ static bool vlog_nba_target_is_dynamic_elem(vlog_node_t target)
          vlog_node_t d = vlog_ref(base);
          if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
             const int nranges = vlog_ranges(d);
-            for (int i = 0; i < nranges; i++) {
+            for (int i = 0; i < nranges && i < total_idx; i++) {
                vlog_node_t r = vlog_range(d, i);
                const vlog_dimension_kind_t dk = vlog_subkind(r);
                if (dk == V_DIM_UNSIZED || dk == V_DIM_ASSOC)
@@ -2014,15 +2020,22 @@ static void vlog_check_nbassign(vlog_node_t v)
    if (vlog_kind(target) == V_CONCAT) {
       const int nparams = vlog_params(target);
       for (int i = 0; i < nparams; i++) {
-         if (vlog_nba_target_is_automatic(vlog_param(target, i)))
-            error_at(vlog_loc(vlog_param(target, i)), "a non-blocking "
+         vlog_node_t p = vlog_param(target, i);
+         if (vlog_nba_target_is_automatic(p))
+            error_at(vlog_loc(p), "a non-blocking "
                      "assignment cannot write to an automatic variable or a "
                      "ref argument");
+         else if (vlog_nba_target_is_dynamic_elem(p))
+            error_at(vlog_loc(p), "non-blocking assignment to an element of a "
+                     "dynamically sized array is not allowed");
       }
    }
    else if (vlog_nba_target_is_automatic(target))
       error_at(vlog_loc(target), "a non-blocking assignment cannot write to "
                "an automatic variable or a ref argument");
+   else if (vlog_nba_target_is_dynamic_elem(target))
+      error_at(vlog_loc(target), "non-blocking assignment to an element of a "
+               "dynamically sized array is not allowed");
 
    vlog_node_t value = vlog_value(v);
    const bool prev_real_concat = allow_real_concat;
@@ -3348,7 +3361,12 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
    case V_THIS:
    case V_SUPER_CALL:
    case V_HIER_REF:
+   case V_RANDCASE:
       vlog_clear_flags(ctx->func, VLOG_F_CONST);
+      break;
+   case V_SEQ_BLOCK:
+      if (vlog_has_ident(v) && strncmp(istr(vlog_ident(v)), "$rs", 3) == 0)
+         vlog_clear_flags(ctx->func, VLOG_F_CONST);
       break;
    default:
       break;
@@ -5148,16 +5166,39 @@ static void vlog_check_cond(vlog_node_t v)
    vlog_check_stmts(v);
 }
 
+static void vlog_event_assign_cb(vlog_node_t v, void *context)
+{
+   switch (vlog_kind(v)) {
+   case V_OP_ASSIGN:
+   case V_PREFIX:
+   case V_POSTFIX:
+      error_at(vlog_loc(v), "assignment expression is not allowed in an "
+               "event control");
+      break;
+   default:
+      break;
+   }
+}
+
 static void vlog_check_event_control(vlog_node_t v)
 {
    const int nparams = vlog_params(v);
-   for (int i = 0; i < nparams; i++)
-      vlog_check_expr(vlog_param(v, i));
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      vlog_check_expr(p);
+      vlog_visit(p, vlog_event_assign_cb, NULL);
+   }
 }
 
 static void vlog_check_delay_control(vlog_node_t v)
 {
-   vlog_check_expr(vlog_value(v));
+   vlog_node_t expr = vlog_value(v);
+   type_mask_t mask = vlog_check_expr(expr);
+   if (mask & TM_ERROR)
+      return;
+
+   if (vlog_unpacked_dims(expr) > 0 || !(mask & (TM_INTEGRAL | TM_REAL)))
+      error_at(vlog_loc(expr), "delay expression must have a numeric type");
 }
 
 static void vlog_record_driver(hash_t *map, vlog_node_t target, bool cont)
@@ -5549,14 +5590,25 @@ static void vlog_check_wait(vlog_node_t v)
    // (15.5.3)
    if (vlog_has_value(v)) {
       vlog_node_t cond = vlog_value(v);
+      type_mask_t mask = vlog_check_expr(cond);
       vlog_node_t type = vlog_get_type(cond);
       if (type != NULL && vlog_kind(type) == V_DATA_TYPE
           && vlog_subkind(type) == DT_EVENT)
          error_at(vlog_loc(cond), "the condition of a wait statement cannot "
                   "be a named event");
+      else if (!(mask & TM_ERROR)) {
+         const bool bad_dt = type != NULL && vlog_kind(type) == V_DATA_TYPE
+            && (vlog_subkind(type) == DT_DYNARRAY
+                || vlog_subkind(type) == DT_QUEUE
+                || vlog_subkind(type) == DT_ASSOC);
+         if (vlog_unpacked_dims(cond) > 0 || bad_dt
+             || vlog_is_unpacked_struct_type(type) || mask == TM_VOID)
+            error_at(vlog_loc(cond), "wait statement condition is not "
+                     "convertible to a boolean predicate");
+      }
    }
 
-   // TODO
+   vlog_check_stmts(v);
 }
 
 static type_mask_t vlog_check_mod_ref(vlog_node_t v)

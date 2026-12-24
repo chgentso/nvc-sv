@@ -4495,3 +4495,4 @@ vlog_class_method_err1 shell
 vlog_cons_cov_err1 shell
 vlog_subr_checks_err1 shell
 vlog_stmt_ctx_err1 shell
+vlog_stmt_timing_err1 shell
