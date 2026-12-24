@@ -1,7 +1,7 @@
 set -x
 
 # IEEE 1800-2017 25.3 & 25.9:
-# - virtual interfaces cannot be interface items or untagged union members
+# - virtual interfaces cannot be untagged union members
 # - interface with interface ports cannot be used in a virtual interface
 # - modules and primitives cannot be instantiated inside an interface
 # - two interface instances cannot be compared directly
@@ -10,15 +10,18 @@ set -x
 cat > ok_vif.sv <<'EOF'
 interface bus_if #(parameter int W = 8);
   logic [W-1:0] data;
+  virtual bus_if #(W) peer;
 endinterface
 
 module ok_vif;
-  bus_if #(8) b1();
+  bus_if #(8) b1(), b2();
   virtual bus_if #(8) v1, v2;
   initial begin
     v1 = b1;
     v2 = v1;
-    if (v1 != b1 || v1 != v2)
+    b1.peer = b2;
+    b2.data = 8'h5a;
+    if (v1 != b1 || v1 != v2 || b1.peer.data !== 8'h5a)
       $fatal(1, "mismatch");
     $display("PASSED");
   end
@@ -28,16 +31,22 @@ nvc -a ok_vif.sv
 nvc -e ok_vif
 nvc -r ok_vif
 
-cat > bad_vif_item.sv <<'EOF'
+cat > bad_vif_union.sv <<'EOF'
 interface I;
-  virtual I self_vif;
+  logic a;
 endinterface
+module bad_vif_union;
+  union {
+    struct { virtual I vi; } s;
+    int x;
+  } u;
+endmodule
 EOF
-if nvc -a bad_vif_item.sv > err1.out 2>&1; then
-  echo "FAIL: virtual interface item inside interface accepted"
+if nvc -a bad_vif_union.sv > err1.out 2>&1; then
+  echo "FAIL: virtual interface in untagged union accepted"
   exit 1
 fi
-grep -q "interface item" err1.out
+grep -q "untagged union" err1.out
 
 cat > bad_vif_port.sv <<'EOF'
 interface I;

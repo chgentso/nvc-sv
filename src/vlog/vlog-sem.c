@@ -2852,11 +2852,6 @@ static void vlog_check_var_decl(vlog_node_t v)
    vlog_check_type(v);
    vlog_check_ranges(v);
 
-   if (in_interface && vlog_kind(v) == V_VAR_DECL && vlog_has_type(v)
-       && vlog_type_has_virtual(vlog_type(v), 0))
-      error_at(vlog_loc(v), "virtual interface cannot be used as the type for "
-               "interface item %pQ", vlog_ident(v));
-
    if (in_checker && vlog_kind(v) == V_VAR_DECL
        && (vlog_flags(v) & VLOG_F_USERNET))
       error_at(vlog_loc(v), "nettype declaration %pQ is not allowed in a "
