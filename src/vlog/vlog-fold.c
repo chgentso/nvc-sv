@@ -2320,6 +2320,99 @@ static bool is_implicit_event(vlog_node_t e)
    return false;
 }
 
+static vlog_node_t fold_partsel_dim(vlog_node_t v, int skip)
+{
+   switch (vlog_kind(v)) {
+   case V_BIT_SELECT:
+      return fold_partsel_dim(vlog_value(v), skip + vlog_params(v));
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      {
+         if (!vlog_has_ref(v))
+            return NULL;
+
+         vlog_node_t decl = vlog_kind(v) == V_MEMBER_REF
+            ? vlog_member_decl(v) : vlog_ref(v);
+         if (decl == NULL || !vlog_has_type(decl))
+            return NULL;
+
+         switch (vlog_kind(decl)) {
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_PORT_DECL:
+         case V_LOCAL_DECL:
+         case V_TF_PORT_DECL:
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            {
+               const int nu = vlog_ranges(decl);
+               if (skip < nu)
+                  return vlog_range(decl, skip);
+               skip -= nu;
+               break;
+            }
+         default:
+            return NULL;
+         }
+
+         vlog_node_t dt = vlog_get_type(decl);
+         while (dt != NULL) {
+            if (vlog_kind(dt) == V_ENUM_DECL) {
+               const int nr = vlog_ranges(dt);
+               if (skip < nr)
+                  return vlog_range(dt, skip);
+               skip -= nr;
+               vlog_node_t next = vlog_has_type(dt)
+                  ? vlog_get_type(vlog_type(dt)) : NULL;
+               if (next == dt)
+                  return NULL;
+               dt = next;
+               continue;
+            }
+
+            if (vlog_kind(dt) != V_DATA_TYPE)
+               return NULL;
+
+            switch (vlog_subkind(dt)) {
+            case DT_DYNARRAY:
+            case DT_QUEUE:
+            case DT_ASSOC:
+            case DT_STRING:
+               {
+                  // Unsized dynamic/queue/assoc/string dimensions do not have
+                  // a fixed declared range (e.g. a queue slice Q[a:b] with
+                  // a > b yields an empty queue per IEEE 1800-2017 7.10.1),
+                  // and must not fall through to the element type's range.
+                  const int nr = vlog_ranges(dt);
+                  if (skip == 0)
+                     return nr > 0 ? vlog_range(dt, 0) : NULL;
+                  skip--;
+                  break;
+               }
+            default:
+               {
+                  const int nr = vlog_ranges(dt);
+                  if (skip < nr)
+                     return vlog_range(dt, skip);
+                  skip -= nr;
+                  break;
+               }
+            }
+
+            vlog_node_t next = vlog_has_type(dt)
+               ? vlog_get_type(vlog_type(dt)) : NULL;
+            if (next == dt)
+               return NULL;
+            dt = next;
+         }
+         return NULL;
+      }
+   default:
+      return NULL;
+   }
+}
+
 static void partsel_check_pre_cb(vlog_node_t v, void *context)
 {
    partsel_check_ctx_t *ctx = context;
@@ -2355,22 +2448,16 @@ static void partsel_check_pre_cb(vlog_node_t v, void *context)
              && vlog_get_const(vlog_left(v), &lval)
              && vlog_get_const(vlog_right(v), &rval)
              && lval != rval) {
-            vlog_node_t base = vlog_value(v);
-            while (vlog_kind(base) == V_BIT_SELECT)
-               base = vlog_value(base);
-            if ((vlog_kind(base) == V_REF || vlog_kind(base) == V_MEMBER_REF
-                 || vlog_kind(base) == V_HIER_REF) && vlog_has_ref(base)) {
-               vlog_node_t dim = vlog_get_dim(vlog_value(v), 0);
-               int64_t dl, dr;
-               if (dim != NULL && vlog_subkind(dim) != V_DIM_UNSIZED
-                   && vlog_subkind(dim) != V_DIM_ASSOC
-                   && vlog_bounds(dim, &dl, &dr) && dl != dr
-                   && (lval > rval) != (dl > dr))
-                  error_at(vlog_loc(v), "part-select direction "
-                           "[%"PRIi64":%"PRIi64"] does not match declared "
-                           "range [%"PRIi64":%"PRIi64"]",
-                           lval, rval, dl, dr);
-            }
+            vlog_node_t dim = fold_partsel_dim(vlog_value(v), 0);
+            int64_t dl, dr;
+            if (dim != NULL && vlog_subkind(dim) != V_DIM_UNSIZED
+                && vlog_subkind(dim) != V_DIM_ASSOC
+                && vlog_bounds(dim, &dl, &dr) && dl != dr
+                && (lval > rval) != (dl > dr))
+               error_at(vlog_loc(v), "part-select direction "
+                        "[%"PRIi64":%"PRIi64"] does not match declared "
+                        "range [%"PRIi64":%"PRIi64"]",
+                        lval, rval, dl, dr);
          }
       }
       break;
