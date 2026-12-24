@@ -1707,7 +1707,7 @@ ident_t vlog_symtab_display_scope(vlog_symtab_t *st)
    ident_t name = NULL;
    for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
       vlog_node_t c = s->container;
-      if (c == NULL || !vlog_has_ident(c))
+      if (c == NULL || !vlog_kind_has_ident(vlog_kind(c)) || !vlog_has_ident(c))
          continue;
 
       ident_t id;

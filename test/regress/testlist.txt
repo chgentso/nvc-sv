@@ -4450,3 +4450,4 @@ vlog_vectored_typedef1 shell
 vlog_clocking_sig_err1 shell
 vlog_inst_array_packed1 verilog
 vlog_enum_param_dim1 verilog
+vlog_inline_enum_scope1 verilog

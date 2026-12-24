@@ -1103,6 +1103,11 @@ bool vlog_kind_has_type(vlog_kind_t kind)
    return !!(has_map[kind] & I_TYPE);
 }
 
+bool vlog_kind_has_ident(vlog_kind_t kind)
+{
+   return !!(has_map[kind] & I_IDENT);
+}
+
 bool vlog_kind_has_ident2(vlog_kind_t kind)
 {
    return !!(has_map[kind] & I_IDENT2);
