@@ -700,6 +700,8 @@ typedef enum {
                                        // unpacked structure type
    VLOG_F_SIZE_DIM = VLOG_F_FILL,    // On an unpacked dimension written as
                                      // a size [N], the same as [0:N-1]
+   VLOG_F_LOCAL = VLOG_F_IN_SUBR,       // On a class member declared local
+   VLOG_F_PROTECTED = VLOG_F_DISABLE,   // On a class member declared protected
    VLOG_F_PORT_VAR = (1U << 31),     // Var backing a module/interface port
    // On V_MODULE and V_INST_BODY: 3-bit stamped SystemVerilog standard
    // (0 = default/2023, 1 = 2005, 2 = 2009, 3 = 2012, 4 = 2017)

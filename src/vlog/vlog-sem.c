@@ -68,6 +68,87 @@ static unsigned in_generate = 0;
 static unsigned in_constraint = 0;
 static unsigned check_depth = 0;
 static A(vlog_node_t) const_funcs = AINIT;
+static A(vlog_node_t) class_stack = AINIT;
+
+static vlog_node_t vlog_find_class_ctor(vlog_node_t cls, vlog_node_t *owner)
+{
+   for (vlog_node_t c = cls; c != NULL && vlog_kind(c) == V_CLASS_DECL; ) {
+      const int ndecls = vlog_decls(c);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(c, i);
+         if (vlog_kind(d) == V_CONSTRUCTOR) {
+            if (owner != NULL)
+               *owner = c;
+            return d;
+         }
+      }
+      c = vlog_has_ref(c) ? vlog_ref(c) : NULL;
+   }
+   return NULL;
+}
+
+static vlog_node_t vlog_class_member_owner(vlog_node_t cls, vlog_node_t decl)
+{
+   for (vlog_node_t c = cls; c != NULL && vlog_kind(c) == V_CLASS_DECL; ) {
+      const int ndecls = vlog_decls(c);
+      for (int i = 0; i < ndecls; i++) {
+         if (vlog_decl(c, i) == decl)
+            return c;
+      }
+      c = vlog_has_ref(c) ? vlog_ref(c) : NULL;
+   }
+   return NULL;
+}
+
+static bool vlog_same_generic_class(vlog_node_t a, vlog_node_t b)
+{
+   if (a == b || vlog_ident(a) == vlog_ident(b))
+      return true;
+   if (!((vlog_flags(a) | vlog_flags(b)) & (VLOG_F_GENERIC | VLOG_F_SPEC)))
+      return false;
+
+   const char *sa = istr(vlog_ident(a)), *sb = istr(vlog_ident(b));
+   const char *ea = strchr(sa, '@');
+   const char *eb = strchr(sb, '@');
+   const size_t la = ea ? (size_t)(ea - sa) : strlen(sa);
+   const size_t lb = eb ? (size_t)(eb - sb) : strlen(sb);
+   return la == lb && strncmp(sa, sb, la) == 0;
+}
+
+static bool vlog_can_access_member(vlog_node_t owner, vlog_node_t decl)
+{
+   if (owner == NULL || decl == NULL)
+      return true;
+   const vlog_flags_t vis = vlog_flags(decl) & (VLOG_F_LOCAL | VLOG_F_PROTECTED);
+   if (vis == 0)
+      return true;
+
+   for (unsigned i = 0; i < class_stack.count; i++) {
+      vlog_node_t cur = class_stack.items[i];
+      if (vlog_same_generic_class(cur, owner))
+         return true;
+      if ((vis & VLOG_F_PROTECTED) && vlog_class_derives(cur, owner))
+         return true;
+   }
+   return false;
+}
+
+static bool vlog_decl_visible_in_stack(vlog_node_t decl)
+{
+   const vlog_flags_t vis = vlog_flags(decl) & (VLOG_F_LOCAL | VLOG_F_PROTECTED);
+   if (vis == 0)
+      return true;
+
+   for (unsigned i = 0; i < class_stack.count; i++) {
+      vlog_node_t cur = class_stack.items[i];
+      vlog_node_t owner = vlog_class_member_owner(cur, decl);
+      if (owner == cur)
+         return true;
+      if (owner != NULL && (vis & VLOG_F_PROTECTED))
+         return true;
+   }
+   return false;
+}
 
 static void name_for_diag(diag_t *d, vlog_node_t v, const char *alt)
 {
@@ -5381,7 +5462,23 @@ static type_mask_t vlog_check_member_ref(vlog_node_t v)
       return ~TM_CONST;
    }
 
-   return get_type_mask(vlog_member_decl(v));
+   vlog_node_t mdecl = vlog_member_decl(v);
+   if (mdecl != NULL
+       && (vlog_kind(mdecl) == V_VAR_DECL || vlog_kind(mdecl) == V_FUNC_DECL
+           || vlog_kind(mdecl) == V_TASK_DECL || vlog_kind(mdecl) == V_TYPE_DECL)
+       && (vlog_flags(mdecl) & (VLOG_F_LOCAL | VLOG_F_PROTECTED))) {
+      vlog_node_t obj_type = vlog_get_type(vlog_value(v));
+      if (obj_type != NULL && vlog_kind(obj_type) == V_CLASS_DECL) {
+         vlog_node_t owner = vlog_class_member_owner(obj_type, mdecl);
+         if (owner != NULL && !vlog_can_access_member(owner, mdecl))
+            error_at(vlog_loc(v), "%pQ is a %s member of class %pQ",
+                     vlog_ident(mdecl),
+                     (vlog_flags(mdecl) & VLOG_F_LOCAL) ? "local" : "protected",
+                     vlog_ident(owner));
+      }
+   }
+
+   return get_type_mask(mdecl);
 }
 
 static bool vlog_is_interconnect(vlog_node_t d)
@@ -5422,7 +5519,26 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
       return TM_ERROR;
    }
 
-   return get_type_mask(vlog_ref(v));
+   vlog_node_t decl = vlog_ref(v);
+   if (vlog_kind(decl) == V_VAR_DECL
+       && (vlog_flags(decl) & (VLOG_F_LOCAL | VLOG_F_PROTECTED))) {
+      if ((vlog_flags(decl) & VLOG_F_STATIC) && vlog_has_ref(decl)
+          && vlog_kind(vlog_ref(decl)) == V_CLASS_DECL) {
+         if (!vlog_can_access_member(vlog_ref(decl), decl))
+            error_at(vlog_loc(v), "%pQ is a %s member of class %pQ",
+                     vlog_ident(decl),
+                     (vlog_flags(decl) & VLOG_F_LOCAL) ? "local" : "protected",
+                     vlog_ident(vlog_ref(decl)));
+      }
+      else if (in_constraint > 0 && (vlog_flags(decl) & VLOG_F_PROPERTY)
+               && !vlog_decl_visible_in_stack(decl)) {
+         error_at(vlog_loc(v), "%pQ is a %s member and cannot be accessed here",
+                  vlog_ident(decl),
+                  (vlog_flags(decl) & VLOG_F_LOCAL) ? "local" : "protected");
+      }
+   }
+
+   return get_type_mask(decl);
 }
 
 static bool vlog_is_unpacked(vlog_node_t v)
@@ -6672,8 +6788,15 @@ static type_mask_t vlog_check_class_new(vlog_node_t v)
                   (vlog_flags(class) & VLOG_F_INTERFACE) ? "interface"
                   : "virtual", vlog_ident(class));
       else if (class != NULL && vlog_kind(class) == V_CLASS_DECL
-               && !vlog_has_value(v))
+               && !vlog_has_value(v)) {
          vlog_check_ctor_args(v, class);
+         vlog_node_t ctor_owner = NULL;
+         vlog_node_t ctor = vlog_find_class_ctor(class, &ctor_owner);
+         if (ctor != NULL && !vlog_can_access_member(ctor_owner, ctor))
+            error_at(vlog_loc(v), "cannot create instance of class %pQ because "
+                     "its constructor is declared '%s'", vlog_ident(class),
+                     (vlog_flags(ctor) & VLOG_F_LOCAL) ? "local" : "protected");
+      }
    }
 
    return TM_CLASS;
@@ -8004,6 +8127,64 @@ static void vlog_check_class_protos(vlog_node_t v)
       diag_emit(dg);
    }
 
+   if (vlog_has_ref(v) && !(vlog_flags(v) & VLOG_F_INTERFACE)) {
+      vlog_node_t base = vlog_ref(v);
+      vlog_node_t bowner = NULL;
+      vlog_node_t bctor = vlog_find_class_ctor(base, &bowner);
+      if (bctor != NULL) {
+         if ((vlog_flags(bctor) & VLOG_F_LOCAL)
+             && !vlog_can_access_member(bowner, bctor)) {
+            diag_t *dg = diag_new(DIAG_ERROR, vlog_loc(v));
+            diag_printf(dg, "class %pQ cannot extend class %pQ because its "
+                        "constructor is declared 'local'",
+                        vlog_ident(v), vlog_ident(base));
+            diag_hint(dg, vlog_loc(bctor), "constructor declared here");
+            diag_emit(dg);
+         }
+
+         int req_args = 0;
+         const int nbparams = vlog_params(bctor);
+         for (int j = 0; j < nbparams; j++) {
+            if (!vlog_has_value(vlog_param(bctor, j)))
+               req_args++;
+         }
+
+         vlog_node_t my_ctor = NULL, super_call = NULL;
+         const int nd = vlog_decls(v);
+         for (int j = 0; j < nd; j++) {
+            if (vlog_kind(vlog_decl(v, j)) == V_CONSTRUCTOR) {
+               my_ctor = vlog_decl(v, j);
+               break;
+            }
+         }
+         if (my_ctor != NULL) {
+            const int nstmts = vlog_stmts(my_ctor);
+            for (int j = 0; j < nstmts; j++) {
+               if (vlog_kind(vlog_stmt(my_ctor, j)) == V_SUPER_CALL) {
+                  super_call = vlog_stmt(my_ctor, j);
+                  break;
+               }
+            }
+         }
+
+         const int ext_args = vlog_params(v);
+         if (ext_args > 0 && super_call != NULL)
+            error_at(vlog_loc(super_call), "class %pQ cannot specify both "
+                     "'extends' constructor arguments and 'super.new'",
+                     vlog_ident(v));
+         else if (req_args > 0 && ext_args == 0 && super_call == NULL)
+            error_at(vlog_loc(v), "class %pQ must provide arguments for base "
+                     "class %pQ constructor via 'super.new' or the 'extends' "
+                     "clause", vlog_ident(v), vlog_ident(base));
+         else if (ext_args > 0 && ext_args < req_args)
+            error_at(vlog_loc(v), "too few arguments in 'extends' clause for "
+                     "base class %pQ constructor", vlog_ident(base));
+         else if (super_call != NULL && vlog_params(super_call) < req_args)
+            error_at(vlog_loc(super_call), "too few arguments in 'super.new' "
+                     "for base class %pQ constructor", vlog_ident(base));
+      }
+   }
+
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(v, i);
@@ -8093,6 +8274,7 @@ static void vlog_check_class(vlog_node_t v)
 {
    const bool was_in_interface = in_interface;
    in_interface = false;
+   APUSH(class_stack, v);
    vlog_check_arg_order(v);
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
@@ -8108,6 +8290,7 @@ static void vlog_check_class(vlog_node_t v)
    }
    vlog_check_class_protos(v);
    vlog_check_iface_conflicts(v);
+   APOP(class_stack);
    in_interface = was_in_interface;
 
    // An abstract class need not implement everything

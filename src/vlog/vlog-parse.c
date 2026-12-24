@@ -21752,9 +21752,11 @@ static vlog_flags_t p_class_item_qualifiers(void)
          break;
       case tVPROTECTED:
          consume(tVPROTECTED);
+         flags |= VLOG_F_PROTECTED;
          break;
       case tVLOCAL:
          consume(tVLOCAL);
+         flags |= VLOG_F_LOCAL;
          break;
       case tVIRTUAL:
          if (peek_nth(2) == tCLASS || peek_nth(2) == tINTERFACE
@@ -21919,6 +21921,8 @@ static void p_class_item(vlog_node_t parent)
                         "declared virtual");
             vlog_node_t c =
                p_class_constructor_declaration(!!(flags & VLOG_F_EXTERN));
+            vlog_set_flags(c, vlog_flags(c)
+                           | (flags & (VLOG_F_LOCAL | VLOG_F_PROTECTED)));
             vlog_set_ref(c, parent);
             vlog_add_decl(parent, c);
             break;
@@ -22009,6 +22013,9 @@ static void p_class_item(vlog_node_t parent)
                if (flags & VLOG_F_STATIC)
                   vlog_set_ref(d, parent);
             }
+            else if (vlog_kind(d) == V_TYPE_DECL)
+               vlog_set_flags(d, vlog_flags(d)
+                              | (flags & (VLOG_F_LOCAL | VLOG_F_PROTECTED)));
          }
       }
       break;
