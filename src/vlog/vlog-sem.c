@@ -1856,6 +1856,18 @@ static bool vlog_is_unpacked_concat_target(vlog_node_t target)
    }
 }
 
+static void vlog_nba_event_auto_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      if ((vlog_kind(d) == V_LOCAL_DECL || vlog_kind(d) == V_TF_PORT_DECL)
+          && !(vlog_flags(d) & (VLOG_F_STATIC | VLOG_F_IMPLICIT_STATIC)))
+         error_at(vlog_loc(v), "automatic variable '%s' cannot be referenced "
+                  "in a non-blocking intra-assignment event control",
+                  istr(vlog_ident(d)));
+   }
+}
+
 static void vlog_check_nbassign(vlog_node_t v)
 {
    if (in_final)
@@ -1889,6 +1901,16 @@ static void vlog_check_nbassign(vlog_node_t v)
       && vlog_is_unpacked_concat_target(target);
    type_mask_t rmask = vlog_check_expr(value);
    allow_real_concat = prev_real_concat;
+
+   if (vlog_has_delay(v)) {
+      vlog_node_t delay = vlog_delay(v);
+      vlog_check(delay);
+      if (vlog_kind(delay) == V_EVENT_CONTROL) {
+         const int nparams = vlog_params(delay);
+         for (int i = 0; i < nparams; i++)
+            vlog_visit(vlog_param(delay, i), vlog_nba_event_auto_cb, NULL);
+      }
+   }
 
    vlog_check_same_type(target, lmask, value, rmask);
    vlog_check_enum_value(target, value);

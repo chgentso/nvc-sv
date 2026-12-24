@@ -4456,3 +4456,4 @@ vlog_static_this_err1 shell
 vlog_inst_array_max1 shell
 vlog_pfmt_large_arr1 verilog
 vlog_chandle_err1 shell
+vlog_nba_auto_event_err1 shell
