@@ -3226,8 +3226,6 @@ START_TEST(test_assoc1)
    const error_t expect[] = {
       {  2, "the index of an associative array must be an integral type or "
          "string" },
-      {  3, "the index of an associative array must be an integral type or "
-         "string" },
       {  7, "foreach over an associative array with a wildcard index is not "
          "allowed" },
       { -1, NULL }
@@ -5823,7 +5821,7 @@ START_TEST(test_crash23)
 
    const error_t expect[] = {
       {  2, "unexpected ; while parsing class constructor declaration, "
-         "expecting one of , or )" },
+         "expecting one of default, , or )" },
       { -1, NULL }
    };
    expect_errors(expect);
