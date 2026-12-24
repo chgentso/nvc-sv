@@ -4459,3 +4459,4 @@ vlog_chandle_err1 shell
 vlog_nba_auto_event_err1 shell
 vlog_systf_str_err1 shell
 vlog_conv_sysfn_err1 shell
+vlog_assertctl_err1 shell

@@ -3956,12 +3956,55 @@ static type_mask_t vlog_check_systf_params(vlog_node_t v)
    return mask;
 }
 
+static bool vlog_check_assert_control(vlog_node_t v)
+{
+   ident_t id = vlog_ident(v);
+   int min_args = 0, int_args = 0;
+   if (id == ident_new("$assertcontrol")) {
+      min_args = 1;
+      int_args = 4;
+   }
+   else if (id == ident_new("$asserton") || id == ident_new("$assertoff")
+            || id == ident_new("$assertkill")
+            || id == ident_new("$assertpasson")
+            || id == ident_new("$assertpassoff")
+            || id == ident_new("$assertfailon")
+            || id == ident_new("$assertfailoff")
+            || id == ident_new("$assertnonvacuouson")
+            || id == ident_new("$assertvacuousoff")) {
+      min_args = 0;
+      int_args = 1;
+   }
+   else
+      return false;
+
+   const int nparams = vlog_params(v);
+   if (nparams < min_args)
+      error_at(vlog_loc(v), "%pQ requires at least %d argument%s",
+               id, min_args, min_args == 1 ? "" : "s");
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) == V_EMPTY)
+         continue;
+      const type_mask_t amask = vlog_check_expr(p);
+      if (i < int_args && amask != TM_ERROR
+          && (vlog_unpacked_dims(p) > 0 || !(amask & TM_INTEGRAL)))
+         error_at(vlog_loc(p), "argument %d of %pQ must be an integral "
+                  "expression", i + 1, id);
+   }
+
+   return true;
+}
+
 static void vlog_check_sys_tcall(vlog_node_t v)
 {
    if (vlog_ident(v) == ident_new("$cast")) {
       (void)vlog_check_cast_call(v);
       return;
    }
+   else if (vlog_check_assert_control(v))
+      return;
 
    (void)vlog_check_systf_params(v);
 }
