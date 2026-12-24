@@ -363,6 +363,8 @@ static rtlil_sig_t sva_mc_edge_sig(sva_builder_t *b, int clk)
       rtlil_sig_t en = synth_vlog_expr(m, c_en, b->ctx);
       if (en.width != 1)
          en = rtlil_sig_bool(m, en);
+      // Sample the iff condition before the clock edge, matching clk2fflogic.
+      en = mc_ff(m, en, false);
       edge = rtlil_binop(m, "$logic_and", edge, en, 1, false, false);
    }
 

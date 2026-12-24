@@ -14861,11 +14861,11 @@ static bool stmt_uses_idents(vlog_node_t stmt, hset_t *idents)
             return true;
       return false;
    case V_FOR_LOOP:
-      if (stmt_uses_idents(vlog_left(stmt), idents))
+      if (vlog_has_left(stmt) && stmt_uses_idents(vlog_left(stmt), idents))
          return true;
       if (vlog_has_value(stmt) && expr_uses_idents(vlog_value(stmt), idents))
          return true;
-      if (stmt_uses_idents(vlog_right(stmt), idents))
+      if (vlog_has_right(stmt) && stmt_uses_idents(vlog_right(stmt), idents))
          return true;
       for (int i = 0; i < vlog_stmts(stmt); i++)
          if (stmt_uses_idents(vlog_stmt(stmt, i), idents))
@@ -14914,6 +14914,8 @@ static bool proc_has_timing_control(vlog_node_t stmt)
    case V_DELAY_CONTROL:
    case V_WAIT:
       return true;
+   case V_BASSIGN:
+      return vlog_has_delay(stmt);
    case V_SEQ_BLOCK:
    case V_GEN_BLOCK:
    case V_FORK:
@@ -15093,6 +15095,17 @@ static vlog_node_t case_match_expr(vlog_node_t case_node, vlog_node_t item)
       vlog_node_t p = vlog_param(item, j);
       if (vlog_kind(p) == V_INSIDE_RANGE)
          return NULL;
+
+      if (vlog_subkind(case_node) == V_CASE_Z && vlog_kind(p) == V_NUMBER) {
+         // casez only treats z/? as wildcards, whereas ==? also treats x as
+         // a wildcard (IEEE 1800-2017 12.5.1 vs 11.4.6).
+         number_t n = vlog_number(p);
+         const unsigned nw = number_width(n);
+         for (unsigned b = 0; b < nw; b++) {
+            if (number_bit(n, b) == LOGIC_X)
+               return NULL;
+         }
+      }
 
       vlog_node_t cmp = vlog_new(V_BINARY);
       vlog_set_subkind(cmp, vlog_subkind(case_node) == V_CASE_NORMAL
@@ -15322,8 +15335,6 @@ static void hoist_procedural_assertions(vlog_node_t always, int first)
       }
       else if (inferred != NULL)
          clk = inferred;
-      else if (default_target)
-         clk = vlog_target(spec);
 
       bool module_scope = true;
       vlog_visit_only(v, check_module_scope_cb, &module_scope, V_REF);

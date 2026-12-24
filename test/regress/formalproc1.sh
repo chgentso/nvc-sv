@@ -72,6 +72,50 @@ if nvc -a --no-save diffclk.sv --emit-formal-rtlil=diffclk.il diffclk 2>diffclk.
 fi
 grep -qi 'sorry.*procedural concurrent assertion' diffclk.err
 
+cat > defclk_comb.sv <<'SVEOF'
+module defclk_comb(input bit clk, input bit a, input bit b);
+  default clocking cb @(posedge clk); endclocking
+  always @(a or b) begin
+    if (a) a1: assert property (b);
+  end
+endmodule
+SVEOF
+if nvc -a --no-save defclk_comb.sv --emit-formal-rtlil=defclk_comb.il defclk_comb 2>defclk_comb.err; then
+  echo "expected level-sensitive always under default clocking to fail with sorry"
+  exit 1
+fi
+grep -qi 'sorry.*procedural concurrent assertion' defclk_comb.err
+
+cat > casez_x.sv <<'SVEOF'
+module casez_x(input bit clk, input bit [1:0] sel, input bit a);
+  always @(posedge clk) begin
+    casez (sel)
+      2'b0x: a1: assert property (a);
+    endcase
+  end
+endmodule
+SVEOF
+if nvc -a --no-save casez_x.sv --emit-formal-rtlil=casez_x.il casez_x 2>casez_x.err; then
+  echo "expected casez item with x literal to fail with sorry"
+  exit 1
+fi
+grep -qi 'sorry.*procedural concurrent assertion' casez_x.err
+
+cat > bassign_delay.sv <<'SVEOF'
+module bassign_delay(input bit clk, input bit a, input bit b);
+  bit q;
+  always @(posedge clk) begin
+    q = #1 a;
+    if (q) a1: assert property (b);
+  end
+endmodule
+SVEOF
+if nvc -a --no-save bassign_delay.sv --emit-formal-rtlil=bassign_delay.il bassign_delay 2>bassign_delay.err; then
+  echo "expected blocking intra-assignment delay to fail with sorry"
+  exit 1
+fi
+grep -qi 'sorry.*procedural concurrent assertion' bassign_delay.err
+
 # Simulation follows the same extracted path guards
 cat > simproc.sv <<'SVEOF'
 module top;

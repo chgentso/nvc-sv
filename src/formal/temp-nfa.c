@@ -281,6 +281,9 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
             rtlil_sig_t en = synth_temp_expr(m, ctx,
                                              nfa->clocks[c].enable,
                                              nfa->loc);
+            // Sample the iff condition before the clock edge, matching
+            // clk2fflogic and leaf_sigs.
+            en = reg_global_ff(m, en);
             edge_sig[c] = and_sig(m, edge_sig[c], en);
          }
          any_edge = or_sig(m, any_edge, edge_sig[c]);
