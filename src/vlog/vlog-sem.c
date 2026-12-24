@@ -2571,12 +2571,28 @@ static void vlog_specparam_cb(vlog_node_t v, void *context)
                "parameter", vlog_ident(decl));
 }
 
+static void vlog_check_param_unbounded(vlog_node_t v)
+{
+   // IEEE 1800-2017 6.20.2.1: unbounded literal '$' can only be assigned to
+   // integral or untyped parameters
+   if (!vlog_has_value(v) || vlog_kind(vlog_value(v)) != V_DOLLAR
+       || !vlog_has_type(v))
+      return;
+
+   vlog_node_t dt = vlog_get_type(vlog_type(v));
+   if (dt != NULL && !(get_type_mask(dt) & TM_INTEGRAL))
+      error_at(vlog_loc(vlog_value(v)), "unbounded literal '$' cannot be "
+               "assigned to parameter %pQ of non-integral type",
+               vlog_ident(v));
+}
+
 static void vlog_check_param_decl(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
       vlog_check_empty_pattern(v, vlog_value(v));
       vlog_check_param_pattern(v);
+      vlog_check_param_unbounded(v);
       vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
    }
 }
@@ -2837,12 +2853,109 @@ static void vlog_check_packed_members(vlog_node_t v)
    }
 }
 
+static void vlog_check_struct_default_expr(vlog_node_t e, vlog_node_t member)
+{
+   if (e == NULL)
+      return;
+
+   switch (vlog_kind(e)) {
+   case V_REF:
+      if (vlog_has_ref(e)) {
+         vlog_node_t d = vlog_ref(e);
+         switch (vlog_kind(d)) {
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_PORT_DECL:
+         case V_LOCAL_DECL:
+            error_at(vlog_loc(e), "reference to non-constant %pQ is not "
+                     "allowed in default value for member %pQ",
+                     vlog_ident(d), vlog_ident(member));
+            break;
+         default:
+            break;
+         }
+      }
+      break;
+   case V_HIER_REF:
+      error_at(vlog_loc(e), "hierarchical reference is not allowed in default "
+               "value for member %pQ", vlog_ident(member));
+      break;
+   case V_SYS_FCALL:
+      {
+         const char *name = istr(vlog_ident(e));
+         if (strcmp(name, "$bits") == 0 || strcmp(name, "$typename") == 0
+             || strcmp(name, "$left") == 0 || strcmp(name, "$right") == 0
+             || strcmp(name, "$low") == 0 || strcmp(name, "$high") == 0
+             || strcmp(name, "$size") == 0 || strcmp(name, "$increment") == 0
+             || strcmp(name, "$dimensions") == 0
+             || strcmp(name, "$unpacked_dimensions") == 0)
+            return;
+         for (int i = 0; i < vlog_params(e); i++)
+            vlog_check_struct_default_expr(vlog_param(e, i), member);
+      }
+      break;
+   case V_CAST:
+      if (vlog_subkind(e) != V_CAST_TYPEREF && vlog_has_value(e))
+         vlog_check_struct_default_expr(vlog_value(e), member);
+      break;
+   case V_BINARY:
+      vlog_check_struct_default_expr(vlog_left(e), member);
+      vlog_check_struct_default_expr(vlog_right(e), member);
+      break;
+   case V_UNARY:
+      vlog_check_struct_default_expr(vlog_value(e), member);
+      break;
+   case V_COND_EXPR:
+      vlog_check_struct_default_expr(vlog_value(e), member);
+      vlog_check_struct_default_expr(vlog_left(e), member);
+      vlog_check_struct_default_expr(vlog_right(e), member);
+      break;
+   case V_CONCAT:
+   case V_USER_FCALL:
+      if (vlog_kind(e) == V_CONCAT && vlog_has_value(e))
+         vlog_check_struct_default_expr(vlog_value(e), member);
+      for (int i = 0; i < vlog_params(e); i++)
+         vlog_check_struct_default_expr(vlog_param(e, i), member);
+      break;
+   case V_PATTERN_EXPR:
+      for (int i = 0; i < vlog_params(e); i++)
+         vlog_check_struct_default_expr(vlog_param(e, i), member);
+      break;
+   case V_PATTERN_ITEM:
+      if (vlog_has_right(e))
+         vlog_check_struct_default_expr(vlog_right(e), member);
+      break;
+   case V_BIT_SELECT:
+      vlog_check_struct_default_expr(vlog_value(e), member);
+      for (int i = 0; i < vlog_params(e); i++)
+         vlog_check_struct_default_expr(vlog_param(e, i), member);
+      break;
+   case V_PART_SELECT:
+      vlog_check_struct_default_expr(vlog_value(e), member);
+      vlog_check_struct_default_expr(vlog_left(e), member);
+      vlog_check_struct_default_expr(vlog_right(e), member);
+      break;
+   case V_MEMBER_REF:
+      vlog_check_struct_default_expr(vlog_value(e), member);
+      break;
+   default:
+      break;
+   }
+}
+
 static void vlog_check_struct_decl(vlog_node_t v)
 {
    vlog_check_decls(v);
 
-   if (!(vlog_flags(v) & VLOG_F_PACKED))
+   if (!(vlog_flags(v) & VLOG_F_PACKED)) {
+      const int ndecls = vlog_decls(v);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (vlog_kind(d) == V_VAR_DECL && vlog_has_value(d))
+            vlog_check_struct_default_expr(vlog_value(d), d);
+      }
       return;
+   }
 
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
@@ -2870,6 +2983,33 @@ static void vlog_check_union_decl(vlog_node_t v)
       }
 
       vlog_check_packed_members(v);
+
+      // IEEE 1800-2017 7.3.1: all members of a packed union (other than
+      // tagged or 1800-2023 soft packed unions) must have the same bit width
+      if (!(vlog_flags(v) & (VLOG_F_TAGGED | VLOG_F_SOFT))) {
+         uint64_t expected_bits = 0;
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            if (vlog_kind(d) != V_VAR_DECL || !vlog_has_type(d)
+                || vlog_ranges(d) > 0 || vlog_unpacked_member_kind(d) != NULL)
+               continue;
+
+            vlog_node_t dt = vlog_type(d);
+            if (vlog_uses_typeparam(dt) || !vlog_known_before_elab(dt))
+               continue;
+
+            const uint64_t bits = vlog_size64(dt);
+            if (bits == 0)
+               continue;
+
+            if (expected_bits == 0)
+               expected_bits = bits;
+            else if (bits != expected_bits)
+               error_at(vlog_loc(d), "all members of a packed union must have "
+                        "the same width; member %pQ has width %"PRIu64", "
+                        "expected %"PRIu64, vlog_ident(d), bits, expected_bits);
+         }
+      }
    }
    else if (!(vlog_flags(v) & VLOG_F_TAGGED)) {
       const int ndecls = vlog_decls(v);
@@ -3157,6 +3297,7 @@ static void vlog_check_localparam(vlog_node_t v)
       vlog_check_expr(vlog_value(v));
       vlog_check_empty_pattern(v, vlog_value(v));
       vlog_check_param_pattern(v);
+      vlog_check_param_unbounded(v);
       if (!(vlog_flags(v) & VLOG_F_SPECPARAM))
          vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
    }

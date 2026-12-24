@@ -890,6 +890,7 @@ static hset_t            *bare_forward_refs = NULL;
 typedef struct {
    ident_t id;
    loc_t   loc;
+   token_t fwd_kind;
 } forward_type_t;
 
 static A(forward_type_t)  forward_types = AINIT;
@@ -2424,7 +2425,7 @@ static vlog_node_t p_struct_union(void)
             if (sv_standard() < SV_STD_23)
                error_at(&state.last_loc,
                         "soft packed unions require --sv-std=2023");
-            vlog_set_flags(v, VLOG_F_PACKED);
+            vlog_set_flags(v, VLOG_F_PACKED | VLOG_F_SOFT);
          }
          return v;
       }
@@ -18313,6 +18314,7 @@ static vlog_node_t p_type_declaration(void)
    if ((peek() == tSTRUCT || peek() == tUNION || peek() == tENUM)
        && peek_nth(2) == tID && peek_nth(3) == tSEMI) {
       // Forward declaration of a type which is declared in full later
+      const token_t fkind = peek();
       drop_token(&state);
       ident_t id = p_identifier();
       const loc_t loc = state.last_loc;
@@ -18324,7 +18326,7 @@ static vlog_node_t p_type_declaration(void)
          vlog_set_flags(fwd_td, VLOG_F_FORWARD);
          vlog_set_loc(fwd_td, &loc);
          vlog_symtab_put(symtab, fwd_td);
-         forward_type_t fwd = { .id = id, .loc = loc };
+         forward_type_t fwd = { .id = id, .loc = loc, .fwd_kind = fkind };
          APUSH(forward_types, fwd);
       }
 
@@ -18355,8 +18357,14 @@ static vlog_node_t p_type_declaration(void)
    }
    typedef_scope_name(v);
 
+   token_t expected_fwd = 0;
+   loc_t fwd_loc = LOC_INVALID;
    for (int i = 0; i < forward_types.count; i++) {
       if (forward_types.items[i].id == vlog_ident(v)) {
+         if (forward_types.items[i].fwd_kind != 0) {
+            expected_fwd = forward_types.items[i].fwd_kind;
+            fwd_loc = forward_types.items[i].loc;
+         }
          forward_types.items[i] = forward_types.items[--forward_types.count];
          i--;
       }
@@ -18380,7 +18388,32 @@ static vlog_node_t p_type_declaration(void)
          }
       }
    }
-   vlog_set_type(v, p_variable_dimensions(dt, NULL));
+   vlog_node_t full_dt = p_variable_dimensions(dt, NULL);
+   if (expected_fwd != 0 && full_dt != NULL && !vlog_uses_typeparam(full_dt)) {
+      vlog_node_t base = vlog_get_type(full_dt);
+      bool ok = true;
+      const char *kstr = "";
+      if (expected_fwd == tSTRUCT) {
+         kstr = "struct";
+         ok = base != NULL && vlog_kind(base) == V_STRUCT_DECL;
+      }
+      else if (expected_fwd == tUNION) {
+         kstr = "union";
+         ok = base != NULL && vlog_kind(base) == V_UNION_DECL;
+      }
+      else if (expected_fwd == tENUM) {
+         kstr = "enum";
+         ok = base != NULL && vlog_kind(base) == V_ENUM_DECL;
+      }
+      if (!ok) {
+         diag_t *d = diag_new(DIAG_ERROR, CURRENT_LOC);
+         diag_printf(d, "forward typedef %pQ declared as '%s' does not match "
+                     "definition", id, kstr);
+         diag_hint(d, &fwd_loc, "forward declaration was here");
+         diag_emit(d);
+      }
+   }
+   vlog_set_type(v, full_dt);
    ACLEAR(typedef_dims);
 
    consume(tSEMI);
@@ -23017,6 +23050,10 @@ static vlog_node_t resolve_forward_class(ident_t name)
 
    for (int i = 0; i < forward_types.count; i++) {
       if (forward_types.items[i].id == name) {
+         if (forward_types.items[i].fwd_kind != 0)
+            error_at(&forward_types.items[i].loc,
+                     "forward typedef %pQ does not match class declaration",
+                     name);
          forward_types.items[i] = forward_types.items[--forward_types.count];
          i--;
       }
