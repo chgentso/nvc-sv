@@ -127,7 +127,7 @@ static vlog_node_t foreach_number(int64_t value, const loc_t *loc);
 static vlog_node_t rewrite_monitor(vlog_node_t call);
 static vlog_node_t expand_let(vlog_node_t decl, vlog_node_t call);
 static vlog_node_t lookup_interface(ident_t name);
-static vlog_node_t p_modport_name(vlog_node_t iface);
+static vlog_node_t p_modport_name(vlog_node_t iface, ident_t *mp_name);
 static void set_decl_scopes(vlog_node_t container, ident_t prefix);
 static void register_user_net(vlog_node_t decl, vlog_node_t nettype);
 static vlog_node_t nettype_lookup(void);
@@ -3240,9 +3240,19 @@ static vlog_node_t p_data_type(void)
          }
 
          if (optional(tDOT)) {
-            vlog_node_t mp = p_modport_name(iface);
+            ident_t mp_name = NULL;
+            vlog_node_t mp = p_modport_name(iface, &mp_name);
             if (mp != NULL && vlog_has_ref(v))
                vlog_set_type(v, mp);
+            else if (mp != NULL || (iface == NULL && mp_name != NULL)) {
+               // Preserve the modport name for $typename and specialization
+               // keys even when the interface is in another unit or declared
+               // later
+               vlog_node_t stub = vlog_new(V_MODPORT);
+               vlog_set_ident(stub, mp != NULL ? vlog_ident(mp) : mp_name);
+               vlog_set_loc(stub, &state.last_loc);
+               vlog_set_type(v, stub);
+            }
          }
 
          return v;
@@ -5699,6 +5709,7 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
 
       if (id == ident_new("$typename")
           && ((is_simple_type_token(peek()) && peek_nth(2) != tTICK)
+              || peek() == tVIRTUAL
               || (peek() == tID && peek_nth(2) != tTICK
                   && peek_nth(2) != tSCOPE && !is_specialised_scope()
                   && vlog_symtab_query(symtab, peek_ident_nth(1)) != NULL
@@ -23047,6 +23058,10 @@ static void spec_key_for(text_buf_t *tb, vlog_node_t type)
          tb_istr(tb, vlog_ident(t));
          if (vlog_has_ref(t) && vlog_kind(vlog_ref(t)) == V_MODULE)
             spec_key_effective(tb, t);
+         if (vlog_has_type(t) && vlog_kind(vlog_type(t)) == V_MODPORT) {
+            tb_append(tb, '$');
+            tb_istr(tb, vlog_ident(vlog_type(t)));
+         }
          break;
       case DT_STRING:
       case DT_EVENT:
@@ -30830,11 +30845,13 @@ static void p_module_item(vlog_node_t mod)
    parse_item_attributes(mod, p_module_item_1);
 }
 
-static vlog_node_t p_modport_name(vlog_node_t iface)
+static vlog_node_t p_modport_name(vlog_node_t iface, ident_t *mp_name)
 {
    // The dot has been consumed
 
    ident_t name = p_identifier();
+   if (mp_name != NULL)
+      *mp_name = name;
 
    if (iface == NULL)
       return NULL;   // Declared later so cannot check this
@@ -30915,7 +30932,7 @@ static void p_nonansi_interface_port_declaration(vlog_node_t mod)
    vlog_node_t decl = lookup_interface(name), mp = NULL;
 
    if (optional(tDOT))
-      mp = p_modport_name(decl);
+      mp = p_modport_name(decl, NULL);
 
    do {
       ident_t id = p_identifier();
@@ -30980,7 +30997,7 @@ static void p_interface_port_declaration(vlog_node_t mod, ident_t iface)
       }
 
       if (optional(tDOT))
-         mp = p_modport_name(decl);
+         mp = p_modport_name(decl, NULL);
    }
 
    vlog_node_t v = vlog_new(V_IFACE_PORT);

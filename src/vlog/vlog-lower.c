@@ -10785,9 +10785,17 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
          args[actual++] = mir_build_uarray_len(g->mu, arg, 0);
          break;
       case MIR_TYPE_CONTEXT:
-         args[actual++] = mir_const(g->mu, t_offset, -5);
-         args[actual++] = vlog_lower_handle_id(g, arg);
-         args[actual++] = mir_const(g->mu, t_offset, 0); // Padding
+         {
+            // Class handles carry a $oid serial number; virtual interface
+            // handles point to an interface context without $oid and are
+            // formatted directly by handle pointer (0 for null), like chandles
+            vlog_node_t st = vlog_get_type(sp);
+            const bool is_vif = st != NULL && vlog_kind(st) == V_DATA_TYPE
+               && vlog_subkind(st) == DT_VIRTUAL;
+            args[actual++] = mir_const(g->mu, t_offset, -5);
+            args[actual++] = is_vif ? arg : vlog_lower_handle_id(g, arg);
+            args[actual++] = mir_const(g->mu, t_offset, 0); // Padding
+         }
          break;
       case MIR_TYPE_ACCESS:
          // A chandle is shown as a handle with the value of the pointer,
@@ -11426,6 +11434,152 @@ static void vlog_typename_struct(vlog_node_t where, text_buf_t *tb,
    tb_append(tb, '}');
 }
 
+static void vlog_typename_virtual_value(vlog_node_t where, text_buf_t *tb,
+                                        vlog_node_t val)
+{
+   int64_t ival;
+   if (val != NULL && vlog_get_const(val, &ival))
+      tb_printf(tb, "%"PRIi64, ival);
+   else if (val != NULL && vlog_kind(val) == V_NUMBER)
+      number_print(vlog_number(val), tb);
+   else if (val != NULL && vlog_kind(val) == V_REAL)
+      tb_printf(tb, "%g", vlog_dval(val));
+   else if (val != NULL && vlog_kind(val) == V_STRING) {
+      tb_append(tb, '"');
+      number_t n = vlog_number(val);
+      const int nbytes = number_width(n) / 8;
+      for (int j = nbytes - 1; j >= 0; j--) {
+         uint8_t ch = 0;
+         for (int b = 0; b < 8; b++)
+            ch |= (number_bit(n, j * 8 + b) & 1) << b;
+         if (ch == '"' || ch == '\\')
+            tb_append(tb, '\\');
+         tb_append(tb, (char)ch);
+      }
+      tb_append(tb, '"');
+   }
+   else
+      fatal_at(vlog_loc(where), "sorry, cannot determine the type name");
+}
+
+static void vlog_typename_virtual(vlog_node_t where, text_buf_t *tb,
+                                  vlog_node_t type)
+{
+   // IEEE 1800-2017 20.6.1 / 25.9: virtual interface [name][#(params)][.mp]
+
+   tb_cat(tb, "virtual interface ");
+   tb_istr(tb, vlog_ident(type));
+
+   vlog_node_t mod = vlog_virtual_iface(type);
+   vlog_node_t spec = vlog_virtual_spec(type);
+
+   if (mod != NULL && vlog_kind(mod) == V_MODULE) {
+      bool first = true;
+      const int ndecls = vlog_decls(mod);
+      const int nparams = vlog_params(type);
+      int pidx = 0;
+
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(mod, i);
+         const bool is_type = vlog_kind(d) == V_TYPE_DECL
+            && (vlog_flags(d) & VLOG_F_TYPEPARAM);
+         if (!is_type && vlog_kind(d) != V_PARAM_DECL)
+            continue;
+
+         tb_cat(tb, first ? "#(" : ",");
+         first = false;
+
+         vlog_node_t val = NULL;
+         if (spec != NULL) {
+            const int nbody = vlog_decls(spec);
+            for (int j = 0; j < nbody; j++) {
+               vlog_node_t b = vlog_decl(spec, j);
+               if (vlog_ident(b) != vlog_ident(d))
+                  continue;
+               if (is_type && vlog_kind(b) == V_TYPE_DECL && vlog_has_type(b)) {
+                  val = vlog_type(b);
+                  break;
+               }
+               else if (!is_type && vlog_kind(b) == V_LOCALPARAM
+                        && vlog_has_value(b)) {
+                  val = vlog_value(b);
+                  break;
+               }
+            }
+         }
+
+         if (val == NULL) {
+            // Fall back to explicit parameter overrides on the virtual
+            // interface type or the interface parameter defaults (for example
+            // during runtime JIT lowering when elaboration folding is inactive)
+            if (pidx < nparams && !vlog_has_ident(vlog_param(type, pidx))
+                && vlog_has_value(vlog_param(type, pidx)))
+               val = vlog_value(vlog_param(type, pidx));
+            else {
+               for (int j = 0; j < nparams; j++) {
+                  vlog_node_t p = vlog_param(type, j);
+                  if (vlog_has_ident(p) && vlog_ident(p) == vlog_ident(d)
+                      && vlog_has_value(p))
+                     val = vlog_value(p);
+               }
+            }
+
+            if (val == NULL) {
+               if (is_type && vlog_has_type(d))
+                  val = vlog_type(d);
+               else if (!is_type && vlog_has_value(d))
+                  val = vlog_value(d);
+            }
+         }
+
+         if (is_type) {
+            if (val != NULL && vlog_kind(val) == V_REF && vlog_has_ref(val))
+               val = vlog_ref(val);
+            if (val != NULL)
+               vlog_typename_node(where, tb, val);
+            else
+               fatal_at(vlog_loc(where), "sorry, cannot determine the "
+                        "type name");
+         }
+         else
+            vlog_typename_virtual_value(where, tb, val);
+
+         pidx++;
+      }
+
+      if (!first)
+         tb_append(tb, ')');
+   }
+   else if (vlog_params(type) > 0) {
+      tb_cat(tb, "#(");
+      for (int i = 0; i < vlog_params(type); i++) {
+         if (i > 0)
+            tb_append(tb, ',');
+         vlog_node_t p = vlog_param(type, i);
+         vlog_node_t val = vlog_has_value(p) ? vlog_value(p) : NULL;
+         if (val != NULL && vlog_kind(val) == V_REF && vlog_has_ref(val)
+             && (vlog_kind(vlog_ref(val)) == V_TYPE_DECL
+                 || vlog_kind(vlog_ref(val)) == V_CLASS_DECL))
+            vlog_typename_node(where, tb, vlog_ref(val));
+         else if (val != NULL && (vlog_kind(val) == V_DATA_TYPE
+                                  || vlog_kind(val) == V_TYPE_DECL
+                                  || vlog_kind(val) == V_CLASS_DECL
+                                  || vlog_kind(val) == V_STRUCT_DECL
+                                  || vlog_kind(val) == V_UNION_DECL
+                                  || vlog_kind(val) == V_ENUM_DECL))
+            vlog_typename_node(where, tb, val);
+         else
+            vlog_typename_virtual_value(where, tb, val);
+      }
+      tb_append(tb, ')');
+   }
+
+   if (vlog_has_type(type) && vlog_kind(vlog_type(type)) == V_MODPORT) {
+      tb_append(tb, '.');
+      tb_istr(tb, vlog_ident(vlog_type(type)));
+   }
+}
+
 static void vlog_typename_node(vlog_node_t where, text_buf_t *tb,
                                vlog_node_t type)
 {
@@ -11533,6 +11687,9 @@ static void vlog_typename_node(vlog_node_t where, text_buf_t *tb,
          tb_append(tb, '*');
       tb_append(tb, ']');
       return;
+   case DT_VIRTUAL:
+      vlog_typename_virtual(where, tb, type);
+      return;
    default:
       fatal_at(vlog_loc(where), "sorry, $typename is not supported for this "
                "type");
@@ -11557,7 +11714,7 @@ static void vlog_typename_node(vlog_node_t where, text_buf_t *tb,
 }
 
 typedef struct {
-   char text[128];
+   char text[512];
    bool real;
    bool str;
    bool four;
