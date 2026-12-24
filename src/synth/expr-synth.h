@@ -63,6 +63,12 @@ rtlil_sig_t synth_vhdl_expr(rtlil_mod_t *m, tree_t expr, synth_ctx_t *ctx);
 
 // Width and signedness helpers for VHDL synthesis types.
 int synth_vhdl_type_width(type_t type);
+
+// Parameter-aware SystemVerilog width and dimension bounds (handles
+// unelaborated parameter arithmetic such as [N-1:0] without modifying
+// global vlog_get_const).
+bool synth_vlog_bounds(vlog_node_t dim, int64_t *left, int64_t *right);
+unsigned synth_vlog_width(vlog_node_t v);
 bool synth_vhdl_type_signed(type_t type);
 
 #endif  // _SYNTH_EXPR_SYNTH_H

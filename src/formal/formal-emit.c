@@ -128,7 +128,7 @@ static void emit_vlog_module(rtlil_mod_t *m, vlog_node_t mod)
       if (vlog_kind(p) == V_REF && vlog_has_ref(p))
          p = vlog_ref(p);
 
-      int width = (int)vlog_width(p);
+      int width = (int)synth_vlog_width(p);
       if (width <= 0)
          fatal_at(vlog_loc(p), "sorry, port '%s' has undefined width and is "
                   "not synthesizable for formal", istr(vlog_ident(p)));
@@ -159,7 +159,7 @@ static void emit_vlog_module(rtlil_mod_t *m, vlog_node_t mod)
 
             const char *name = simple_name(istr(vlog_ident(target)));
             rtlil_wire_t *w = rtlil_find_wire(m, name);
-            int width = (int)vlog_width(target);
+            int width = (int)synth_vlog_width(target);
             if (w == NULL)
                w = rtlil_add_wire(m, name, width, RTLIL_PORT_NONE);
             if (rtlil_wire_width(w) != width)
@@ -300,7 +300,7 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
                p = vlog_ref(p);
             if (vlog_subkind(p) == V_PORT_INPUT
                 || vlog_subkind(p) == V_PORT_INOUT) {
-               int width = (int)vlog_width(p);
+               int width = (int)synth_vlog_width(p);
                if (width > 0)
                   rtlil_add_wire(fm, simple_name(istr(vlog_ident(p))),
                                  width, RTLIL_PORT_INPUT);
@@ -434,7 +434,7 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
             p = vlog_ref(p);
          if (vlog_subkind(p) == V_PORT_INPUT
              || vlog_subkind(p) == V_PORT_INOUT) {
-            int width = (int)vlog_width(p);
+            int width = (int)synth_vlog_width(p);
             if (width > 0)
                rtlil_add_wire(fm, simple_name(istr(vlog_ident(p))),
                               width, RTLIL_PORT_INPUT);
@@ -498,12 +498,8 @@ int formal_emit_sv(const char *out_path, const char *top_name)
    if (mon == NULL)
       fatal("formal synthesis: monitor module was not emitted");
 
-   sv_wrap_port_t ports[256];
-   int nports = 0;
-   const loc_t *top_loc = NULL;
-
    if (vmod != NULL) {
-      top_loc = vlog_loc(vmod);
+      const loc_t *top_loc = vlog_loc(vmod);
       FILE *out = stdout;
       bool close = false;
       if (out_path != NULL && strcmp(out_path, "-") != 0) {
@@ -549,54 +545,35 @@ int formal_emit_sv(const char *out_path, const char *top_name)
       return 0;
    }
 
-   if (vmod != NULL) {
-      top_loc = vlog_loc(vmod);
-      for (int i = 0; i < vlog_ports(vmod) && nports < 256; i++) {
-         vlog_node_t p = vlog_port(vmod, i);
-         if (vlog_kind(p) == V_REF && vlog_has_ref(p))
-            p = vlog_ref(p);
-         rtlil_port_dir_t dir = RTLIL_PORT_INPUT;
-         switch (vlog_subkind(p)) {
-         case V_PORT_INPUT: dir = RTLIL_PORT_INPUT; break;
-         case V_PORT_OUTPUT: dir = RTLIL_PORT_OUTPUT; break;
-         case V_PORT_INOUT: dir = RTLIL_PORT_INOUT; break;
-         default: break;
-         }
-         int width = (int)vlog_width(p);
-         if (width <= 0)
-            width = 1;
-         ports[nports++] = (sv_wrap_port_t){
-            .name = simple_name(istr(vlog_ident(p))),
-            .width = width, .dir = dir,
-         };
+   const loc_t *top_loc = tree_loc(arch);
+   tree_t ent = find_port_entity(arch);
+   int ent_nports = (int)tree_ports(ent);
+   int nmon = rtlil_wire_count(mon);
+   sv_wrap_port_t *ports = xmalloc_array(ent_nports + nmon + 1,
+                                         sizeof(sv_wrap_port_t));
+   int nports = 0;
+
+   for (int i = 0; i < ent_nports; i++) {
+      tree_t p = tree_port(ent, i);
+      rtlil_port_dir_t dir = RTLIL_PORT_INPUT;
+      switch (tree_subkind(p)) {
+      case PORT_IN: dir = RTLIL_PORT_INPUT; break;
+      case PORT_OUT:
+      case PORT_BUFFER: dir = RTLIL_PORT_OUTPUT; break;
+      case PORT_INOUT: dir = RTLIL_PORT_INOUT; break;
+      default: break;
       }
-   }
-   else {
-      top_loc = tree_loc(arch);
-      tree_t ent = find_port_entity(arch);
-      for (int i = 0; i < (int)tree_ports(ent) && nports < 256; i++) {
-         tree_t p = tree_port(ent, i);
-         rtlil_port_dir_t dir = RTLIL_PORT_INPUT;
-         switch (tree_subkind(p)) {
-         case PORT_IN: dir = RTLIL_PORT_INPUT; break;
-         case PORT_OUT:
-         case PORT_BUFFER: dir = RTLIL_PORT_OUTPUT; break;
-         case PORT_INOUT: dir = RTLIL_PORT_INOUT; break;
-         default: break;
-         }
-         int width = synth_vhdl_type_width(tree_type(p));
-         if (width <= 0)
-            width = 1;
-         ports[nports++] = (sv_wrap_port_t){
-            .name = simple_name(istr(tree_ident(p))),
-            .width = width, .dir = dir,
-         };
-      }
+      int width = synth_vhdl_type_width(tree_type(p));
+      if (width <= 0)
+         width = 1;
+      ports[nports++] = (sv_wrap_port_t){
+         .name = simple_name(istr(tree_ident(p))),
+         .width = width, .dir = dir,
+      };
    }
 
    // Monitor output ports are exposed on the wrapper as well.
-   int nmon = rtlil_wire_count(mon);
-   for (int i = 0; i < nmon && nports < 256; i++) {
+   for (int i = 0; i < nmon; i++) {
       rtlil_wire_t *w = rtlil_wire_at(mon, i);
       if (rtlil_wire_dir(w) == RTLIL_PORT_OUTPUT)
          ports[nports++] = (sv_wrap_port_t){
@@ -634,29 +611,12 @@ int formal_emit_sv(const char *out_path, const char *top_name)
 
    // Instantiate the DUT.
    fprintf(out, "  %s u_dut (\n", top_name);
-   int dut_nports = 0;
-   if (vmod != NULL) {
-      for (int i = 0; i < vlog_ports(vmod); i++) {
-         vlog_node_t p = vlog_port(vmod, i);
-         if (vlog_kind(p) == V_REF && vlog_has_ref(p))
-            p = vlog_ref(p);
-         const char *name = simple_name(istr(vlog_ident(p)));
-         fprintf(out, "    .%s(%s)%s\n", name, name,
-                 i + 1 < vlog_ports(vmod) ? "," : "");
-         dut_nports++;
-      }
+   for (int i = 0; i < ent_nports; i++) {
+      tree_t p = tree_port(ent, i);
+      const char *name = simple_name(istr(tree_ident(p)));
+      fprintf(out, "    .%s(%s)%s\n", name, name,
+              i + 1 < ent_nports ? "," : "");
    }
-   else {
-      tree_t ent = find_port_entity(arch);
-      for (int i = 0; i < (int)tree_ports(ent); i++) {
-         tree_t p = tree_port(ent, i);
-         const char *name = simple_name(istr(tree_ident(p)));
-         fprintf(out, "    .%s(%s)%s\n", name, name,
-                 i + 1 < (int)tree_ports(ent) ? "," : "");
-         dut_nports++;
-      }
-   }
-   (void)dut_nports;
    fprintf(out, "  );\n");
 
    // Instantiate the monitor; internal signals are tapped hierarchically.
@@ -699,6 +659,7 @@ int formal_emit_sv(const char *out_path, const char *top_name)
    if (close)
       fclose(out);
 
+   free(ports);
    rtlil_design_free(d);
    return 0;
 }

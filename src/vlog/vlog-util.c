@@ -242,23 +242,6 @@ bool vlog_get_const(vlog_node_t v, int64_t *value)
       }
       else
          return false;
-   case V_BINARY:
-      {
-         int64_t l, r;
-         if (!vlog_get_const(vlog_left(v), &l)
-             || !vlog_get_const(vlog_right(v), &r))
-            return false;
-         switch (vlog_subkind(v)) {
-         case V_BINARY_PLUS: *value = l + r; return true;
-         case V_BINARY_MINUS: *value = l - r; return true;
-         case V_BINARY_TIMES: *value = l * r; return true;
-         case V_BINARY_DIVIDE:
-            if (r != 0) { *value = l / r; return true; }
-            return false;
-         default:
-            return false;
-         }
-      }
    default:
       return false;
    }

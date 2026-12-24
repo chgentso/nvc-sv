@@ -24,6 +24,7 @@
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -321,8 +322,14 @@ static rtlil_sig_t sva_mc_edge_sig(sva_builder_t *b, int clk)
 
    vlog_node_t ce = NULL;
    bool cr = true;
-   if (!parse_event_control(b->clks[clk], &ce, &cr))
-      fatal_sva(b->clks[clk], "unsupported SVA clocking event");
+   if (b->clks[clk] != NULL) {
+      if (!parse_event_control(b->clks[clk], &ce, &cr))
+         fatal_sva(b->clks[clk], "unsupported SVA clocking event");
+   }
+   else {
+      ce = b->clock_expr;
+      cr = b->clk_rising;
+   }
 
    rtlil_mod_t *m = b->mod;
    rtlil_sig_t raw = synth_vlog_expr(m, ce, b->ctx);
@@ -490,7 +497,7 @@ static rtlil_sig_t sva_vlog_cb(synth_ctx_t *ctx, vlog_node_t v, int rw,
          static const char prefix[] = "$sampled.";
          if (strncmp(name, prefix, sizeof(prefix) - 1) == 0) {
             const char *base = name + sizeof(prefix) - 1;
-            int width = (int)vlog_width(decl);
+            int width = (int)synth_vlog_width(decl);
             if (width <= 0) {
                // Resolve the original declaration
                vlog_node_t mod = b->vmod;
@@ -500,7 +507,7 @@ static rtlil_sig_t sva_vlog_cb(synth_ctx_t *ctx, vlog_node_t v, int rw,
                      p = vlog_ref(p);
                   if (vlog_has_ident(p)
                       && strcmp(istr(vlog_ident(p)), base) == 0) {
-                     width = (int)vlog_width(p);
+                     width = (int)synth_vlog_width(p);
                      break;
                   }
                }
@@ -508,7 +515,7 @@ static rtlil_sig_t sva_vlog_cb(synth_ctx_t *ctx, vlog_node_t v, int rw,
                   vlog_node_t d = vlog_decl(mod, i);
                   if (vlog_has_ident(d)
                       && strcmp(istr(vlog_ident(d)), base) == 0) {
-                     width = (int)vlog_width(d);
+                     width = (int)synth_vlog_width(d);
                      break;
                   }
                }
@@ -3156,7 +3163,7 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v, bool align)
    switch (op) {
    case V_SVA_NOT:
       {
-         pa_t *a = compile_prop(b, vlog_param(v, 0), false);
+         pa_t *a = compile_prop(b, vlog_param(v, 0), true);
          pa_t *r = pa_not(b, a);
          pa_free(a);
          FINISH_PROP(r);
@@ -3230,7 +3237,7 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v, bool align)
             fatal_sva(v, "unbounded SVA nexttime range");
          if (hi > MAX_PA_STATES)
             fatal_sva(v, "SVA nexttime bound too large");
-         pa_t *p = compile_prop(b, vlog_param(v, 0), false);
+         pa_t *p = compile_prop(b, vlog_param(v, 0), true);
          if (b->multiclock)
             p = pa_align_start(b, p, clk);
          pa_t *acc = NULL;
@@ -3262,7 +3269,7 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v, bool align)
             fatal_sva(v, "negative SVA always bound");
          if (lo > MAX_PA_STATES || (hi >= 0 && hi > MAX_PA_STATES))
             fatal_sva(v, "SVA always bound too large");
-         pa_t *p = compile_prop(b, vlog_param(v, 0), false);
+         pa_t *p = compile_prop(b, vlog_param(v, 0), true);
          if (b->multiclock)
             p = pa_align_start(b, p, clk);
          pa_t *r;
@@ -3340,7 +3347,7 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v, bool align)
    case V_SVA_SYNC_REJECT_ON:
       {
          int cond_leaf = get_leaf(b, vlog_value(v));
-         pa_t *p = compile_prop(b, vlog_param(v, 0), false);
+         pa_t *p = compile_prop(b, vlog_param(v, 0), true);
          bool accept = op == V_SVA_ACCEPT_ON || op == V_SVA_SYNC_ACCEPT_ON;
          bool sync = op == V_SVA_SYNC_ACCEPT_ON
             || op == V_SVA_SYNC_REJECT_ON;
@@ -3424,6 +3431,7 @@ typedef struct {
    vlog_node_t node;
    vlog_node_t expr;
    vlog_node_t clk_expr;
+   vlog_node_t clk_evc;
    bool        has_clk;
    bool        rising;
    vlog_kind_t kind;
@@ -3436,7 +3444,8 @@ typedef struct {
 
 static void imm_list_add(sva_imm_list_t *list, vlog_node_t node,
                          vlog_node_t expr, vlog_node_t clk_expr,
-                         bool has_clk, bool rising, vlog_kind_t kind)
+                         vlog_node_t clk_evc, bool has_clk, bool rising,
+                         vlog_kind_t kind)
 {
    if (list->n == list->cap) {
       int cap = list->cap ? list->cap * 2 : 8;
@@ -3444,7 +3453,7 @@ static void imm_list_add(sva_imm_list_t *list, vlog_node_t node,
       list->cap = cap;
    }
    list->items[list->n++] = (sva_imm_t){
-      .node = node, .expr = expr, .clk_expr = clk_expr,
+      .node = node, .expr = expr, .clk_expr = clk_expr, .clk_evc = clk_evc,
       .has_clk = has_clk, .rising = rising, .kind = kind,
    };
 }
@@ -3459,7 +3468,7 @@ static bool is_deferred_helper_always(vlog_node_t v)
 }
 
 static bool parse_timing_event(vlog_node_t timing, vlog_node_t *clk_expr,
-                               bool *rising)
+                               vlog_node_t *clk_evc, bool *rising)
 {
    if (timing == NULL || vlog_kind(timing) != V_TIMING
        || !vlog_has_value(timing))
@@ -3476,6 +3485,8 @@ static bool parse_timing_event(vlog_node_t timing, vlog_node_t *clk_expr,
    default: return false;
    }
    *clk_expr = vlog_value(ev);
+   if (clk_evc != NULL)
+      *clk_evc = ctrl;
    return true;
 }
 
@@ -3483,6 +3494,7 @@ typedef struct {
    const char *name;
    vlog_node_t expr;
    vlog_node_t clk_expr;
+   vlog_node_t clk_evc;
    bool        has_clk;
    bool        rising;
    vlog_kind_t kind;
@@ -3495,6 +3507,7 @@ typedef struct {
    bool            collect;
    bool            conditional;
    vlog_node_t     clk_expr;
+   vlog_node_t     clk_evc;
    bool            has_clk;
    bool            rising;
 } imm_walk_t;
@@ -3542,18 +3555,21 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v);
 static void imm_walk_timing_body(imm_walk_t *w, vlog_node_t timing)
 {
    vlog_node_t saved_clk = w->clk_expr;
+   vlog_node_t saved_evc = w->clk_evc;
    bool saved_has = w->has_clk;
    bool saved_rising = w->rising;
-   vlog_node_t clk = NULL;
+   vlog_node_t clk = NULL, evc = NULL;
    bool rising = true;
-   if (parse_timing_event(timing, &clk, &rising)) {
+   if (parse_timing_event(timing, &clk, &evc, &rising)) {
       w->clk_expr = clk;
+      w->clk_evc = evc;
       w->has_clk = true;
       w->rising = rising;
    }
    for (int i = 0; i < vlog_stmts(timing); i++)
       imm_walk_stmt(w, vlog_stmt(timing, i));
    w->clk_expr = saved_clk;
+   w->clk_evc = saved_evc;
    w->has_clk = saved_has;
    w->rising = saved_rising;
 }
@@ -3615,6 +3631,7 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
             dexpr_entry_t *e = dexpr_get(w, name);
             e->expr = vlog_value(v);
             e->clk_expr = w->clk_expr;
+            e->clk_evc = w->clk_evc;
             e->has_clk = w->has_clk;
             e->rising = w->rising;
          }
@@ -3640,8 +3657,8 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
             fatal_at(vlog_loc(v), "sorry, immediate assertions inside "
                      "conditional or looping blocks are not synthesizable "
                      "for formal yet");
-         imm_list_add(w->out, v, val, w->clk_expr, w->has_clk, w->rising,
-                      vlog_kind(v));
+         imm_list_add(w->out, v, val, w->clk_expr, w->clk_evc, w->has_clk,
+                      w->rising, vlog_kind(v));
       }
       return;
    default:
@@ -3685,8 +3702,8 @@ static void collect_imm_dirs(vlog_node_t mod, sva_imm_list_t *out)
       dexpr_entry_t *e = &w.entries[i];
       if (e->expr == NULL || e->kind == 0)
          continue;
-      imm_list_add(out, NULL, e->expr, e->clk_expr, e->has_clk, e->rising,
-                   e->kind);
+      imm_list_add(out, NULL, e->expr, e->clk_expr, e->clk_evc, e->has_clk,
+                   e->rising, e->kind);
       // Use the helper's assertion node for the location/label if available:
       // locate it once more below is unnecessary; location is not critical.
    }
@@ -3806,10 +3823,12 @@ static bool eval_gen_const(vlog_node_t v, const sva_genenv_t *env,
    case V_UNARY:
       {
          int64_t a;
-         if (!eval_gen_const(vlog_left(v), env, &a))
+         if (!eval_gen_const(vlog_value(v), env, &a))
             return false;
          switch (vlog_subkind(v)) {
-         case V_UNARY_NEG: *out = -a; return true;
+         case V_UNARY_NEG:
+            if (a == INT64_MIN) return false;
+            *out = -a; return true;
          case V_UNARY_NOT: *out = !a; return true;
          case V_UNARY_IDENTITY: *out = a; return true;
          case V_UNARY_BITNEG: *out = ~a; return true;
@@ -3818,24 +3837,36 @@ static bool eval_gen_const(vlog_node_t v, const sva_genenv_t *env,
       }
    case V_BINARY:
       {
-         int64_t a, b;
+         int64_t a, b, res;
          if (!eval_gen_const(vlog_left(v), env, &a)
              || !eval_gen_const(vlog_right(v), env, &b))
             return false;
          switch (vlog_subkind(v)) {
-         case V_BINARY_PLUS: *out = a + b; return true;
-         case V_BINARY_MINUS: *out = a - b; return true;
-         case V_BINARY_TIMES: *out = a * b; return true;
+         case V_BINARY_PLUS:
+            if (__builtin_add_overflow(a, b, &res)) return false;
+            *out = res; return true;
+         case V_BINARY_MINUS:
+            if (__builtin_sub_overflow(a, b, &res)) return false;
+            *out = res; return true;
+         case V_BINARY_TIMES:
+            if (__builtin_mul_overflow(a, b, &res)) return false;
+            *out = res; return true;
          case V_BINARY_DIVIDE:
-            if (b == 0) return false;
+            if (b == 0 || (a == INT64_MIN && b == -1)) return false;
             *out = a / b; return true;
          case V_BINARY_MOD:
-            if (b == 0) return false;
+            if (b == 0 || (a == INT64_MIN && b == -1)) return false;
             *out = a % b; return true;
-         case V_BINARY_SHIFT_LL: *out = a << b; return true;
-         case V_BINARY_SHIFT_RL: *out = (int64_t)((uint64_t)a >> b); return true;
-         case V_BINARY_SHIFT_LA: *out = a >> b; return true;
-         case V_BINARY_SHIFT_RA: *out = a >> b; return true;
+         case V_BINARY_SHIFT_LL:
+         case V_BINARY_SHIFT_LA:
+            if (b < 0 || b >= 64) return false;
+            *out = (int64_t)((uint64_t)a << b); return true;
+         case V_BINARY_SHIFT_RL:
+            if (b < 0 || b >= 64) return false;
+            *out = (int64_t)((uint64_t)a >> b); return true;
+         case V_BINARY_SHIFT_RA:
+            if (b < 0 || b >= 64) return false;
+            *out = a >> b; return true;
          case V_BINARY_AND: *out = a & b; return true;
          case V_BINARY_OR: *out = a | b; return true;
          case V_BINARY_XOR: *out = a ^ b; return true;
@@ -3900,18 +3931,39 @@ static bool apply_gen_step(vlog_node_t step, sva_genenv_t *env)
             if (!eval_gen_const(vlog_value(st), env, &v))
                return false;
             switch (vlog_subkind(st)) {
-            case V_ASSIGN_PLUS: cur += v; break;
-            case V_ASSIGN_MINUS: cur -= v; break;
-            case V_ASSIGN_TIMES: cur *= v; break;
-            case V_ASSIGN_DIVIDE: if (v == 0) return false; cur /= v; break;
-            case V_ASSIGN_MOD: if (v == 0) return false; cur %= v; break;
+            case V_ASSIGN_PLUS:
+               if (__builtin_add_overflow(cur, v, &cur)) return false;
+               break;
+            case V_ASSIGN_MINUS:
+               if (__builtin_sub_overflow(cur, v, &cur)) return false;
+               break;
+            case V_ASSIGN_TIMES:
+               if (__builtin_mul_overflow(cur, v, &cur)) return false;
+               break;
+            case V_ASSIGN_DIVIDE:
+               if (v == 0 || (cur == INT64_MIN && v == -1)) return false;
+               cur /= v;
+               break;
+            case V_ASSIGN_MOD:
+               if (v == 0 || (cur == INT64_MIN && v == -1)) return false;
+               cur %= v;
+               break;
             case V_ASSIGN_AND: cur &= v; break;
             case V_ASSIGN_OR: cur |= v; break;
             case V_ASSIGN_XOR: cur ^= v; break;
-            case V_ASSIGN_SHIFT_LL: cur <<= v; break;
-            case V_ASSIGN_SHIFT_RL: cur = (int64_t)((uint64_t)cur >> v); break;
-            case V_ASSIGN_SHIFT_LA: cur >>= v; break;
-            case V_ASSIGN_SHIFT_RA: cur >>= v; break;
+            case V_ASSIGN_SHIFT_LL:
+            case V_ASSIGN_SHIFT_LA:
+               if (v < 0 || v >= 64) return false;
+               cur = (int64_t)((uint64_t)cur << v);
+               break;
+            case V_ASSIGN_SHIFT_RL:
+               if (v < 0 || v >= 64) return false;
+               cur = (int64_t)((uint64_t)cur >> v);
+               break;
+            case V_ASSIGN_SHIFT_RA:
+               if (v < 0 || v >= 64) return false;
+               cur >>= v;
+               break;
             default: return false;
             }
             genenv_set(env, decl, cur);
@@ -4124,6 +4176,46 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
       return 0;
    }
 
+   // If the module uses more than one distinct clock across its assertions
+   // (either inside a multi-clock property or across separate assertions),
+   // promote all clocked assertions to global-$ff edge-pulse mode so SBY
+   // `multiclock on` handles single- and multi-clock monitors uniformly.
+   bool mod_multiclock = false;
+   {
+      vlog_node_t mod_clks[2];
+      int nmod_clks = 0;
+      for (int i = 0; i < list.n && !mod_multiclock; i++) {
+         vlog_node_t tmp[MAX_CLOCKS + 1];
+         int nc = vlog_sva_collect_clocks(vlog_value(list.items[i]), tmp,
+                                          MAX_CLOCKS + 1);
+         if (nc > 1) {
+            mod_multiclock = true;
+            break;
+         }
+         for (int c = 0; c < nc; c++) {
+            if (vlog_sva_find_clock(tmp[c], mod_clks, nmod_clks) < 0) {
+               if (nmod_clks >= 1) {
+                  mod_multiclock = true;
+                  break;
+               }
+               mod_clks[nmod_clks++] = tmp[c];
+            }
+         }
+      }
+      for (int i = 0; i < imm.n && !mod_multiclock; i++) {
+         if (!imm.items[i].has_clk || imm.items[i].clk_evc == NULL)
+            continue;
+         if (vlog_sva_find_clock(imm.items[i].clk_evc, mod_clks,
+                                 nmod_clks) < 0) {
+            if (nmod_clks >= 1) {
+               mod_multiclock = true;
+               break;
+            }
+            mod_clks[nmod_clks++] = imm.items[i].clk_evc;
+         }
+      }
+   }
+
    sva_builder_t b = {
       .mod = m,
       .vmod = mod,
@@ -4144,10 +4236,17 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          for (int g = 0; g < list.nenvs[i]; g++)
             synth_ctx_add_genvar(ctx, genv[g].decl, genv[g].value);
 
+         vlog_node_t tmp_clks[MAX_CLOCKS + 1];
+         int nclks = vlog_sva_collect_clocks(spec, tmp_clks, MAX_CLOCKS + 1);
+         if (nclks > MAX_CLOCKS)
+            fatal_sva(v, "more than 8 distinct clocks in one SVA property");
+
          vlog_node_t clk_expr = NULL;
          bool rising = true;
-         if (!parse_clock_event(spec, &clk_expr, &rising))
-            fatal_sva(v, "unsupported or missing SVA clocking event");
+         if (!parse_clock_event(spec, &clk_expr, &rising)) {
+            if (nclks == 0 || !parse_event_control(tmp_clks[0], &clk_expr, &rising))
+               fatal_sva(v, "unsupported or missing SVA clocking event");
+         }
 
          b.clock_expr = clk_expr;
          b.clk_ready = false;
@@ -4172,9 +4271,11 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          vlog_node_t body = vlog_value(spec);
          vlog_node_t disable = vlog_has_left(spec)
             ? strip_disable_helper(vlog_left(spec)) : NULL;
-         b.nclks = vlog_sva_collect_clocks(spec, b.clks, MAX_CLOCKS);
+         b.nclks = nclks;
+         for (int c = 0; c < nclks; c++)
+            b.clks[c] = tmp_clks[c];
          b.root_clk = 0;
-         b.multiclock = b.nclks > 1;
+         b.multiclock = b.nclks > 1 || mod_multiclock;
          if (b.multiclock) {
             for (int c = 0; c < b.nclks; c++)
                get_edge_leaf(&b, c);
@@ -4202,7 +4303,7 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
             b.cover_seq = false;
          }
          else
-            pa = compile_prop(&b, body, false);
+            pa = compile_prop(&b, body, true);
 
          const char *label = vlog_has_ident(v) ? istr(vlog_ident(v)) : NULL;
          temp_nfa_t *nfa = temp_nfa_new(dir, label, vlog_loc(v));
@@ -4335,6 +4436,12 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          ib.npast = 0;
          ib.past = NULL;
          ib.cap_past = 0;
+         ib.multiclock = mod_multiclock;
+         ib.nclks = mod_multiclock ? 1 : 0;
+         ib.root_clk = 0;
+         ib.clks[0] = im->clk_evc;
+         ib.mc_clk_ready[0] = false;
+         ib.mc_any_edge_ready = false;
          synth_ctx_set_vlog_callback(ctx, sva_vlog_cb, &ib);
          temp_nfa_t *nfa = temp_nfa_new(dir, label, loc);
          nfa->nleaves = 1;
@@ -4345,6 +4452,14 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          nfa->clock.kind = TEMP_EXPR_VLOG;
          nfa->clock.u.vlog = im->clk_expr;
          nfa->clock_rising = im->rising;
+         if (mod_multiclock) {
+            nfa->nclocks = 1;
+            nfa->root_clk = 0;
+            nfa->clocks = xcalloc_array(1, sizeof(temp_clock_t));
+            nfa->clocks[0].expr.kind = TEMP_EXPR_VLOG;
+            nfa->clocks[0].expr.u.vlog = im->clk_expr;
+            nfa->clocks[0].rising = im->rising;
+         }
          nfa->nstates = 1;
          nfa->states = xcalloc_array(1, sizeof(temp_nfa_state_t));
          nfa->states[0].id = 0;

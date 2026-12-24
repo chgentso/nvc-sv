@@ -28,6 +28,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -245,6 +246,224 @@ static rtlil_sig_t sv_number(rtlil_mod_t *m, vlog_node_t v, int rw,
    return sig_extend(m, s, rw, sign);
 }
 
+static bool synth_const_bound(vlog_node_t v, int64_t *value)
+{
+   if (v == NULL)
+      return false;
+   if (vlog_get_const(v, value))
+      return true;
+   switch (vlog_kind(v)) {
+   case V_UNARY:
+      {
+         int64_t a;
+         if (!synth_const_bound(vlog_value(v), &a))
+            return false;
+         switch (vlog_subkind(v)) {
+         case V_UNARY_NEG:
+            if (a == INT64_MIN)
+               return false;
+            *value = -a;
+            return true;
+         case V_UNARY_IDENTITY:
+            *value = a;
+            return true;
+         default:
+            return false;
+         }
+      }
+   case V_BINARY:
+      {
+         int64_t l, r, res;
+         if (!synth_const_bound(vlog_left(v), &l)
+             || !synth_const_bound(vlog_right(v), &r))
+            return false;
+         switch (vlog_subkind(v)) {
+         case V_BINARY_PLUS:
+            if (__builtin_add_overflow(l, r, &res))
+               return false;
+            *value = res;
+            return true;
+         case V_BINARY_MINUS:
+            if (__builtin_sub_overflow(l, r, &res))
+               return false;
+            *value = res;
+            return true;
+         case V_BINARY_TIMES:
+            if (__builtin_mul_overflow(l, r, &res))
+               return false;
+            *value = res;
+            return true;
+         case V_BINARY_DIVIDE:
+            if (r == 0 || (l == INT64_MIN && r == -1))
+               return false;
+            *value = l / r;
+            return true;
+         case V_BINARY_MOD:
+            if (r == 0 || (l == INT64_MIN && r == -1))
+               return false;
+            *value = l % r;
+            return true;
+         default:
+            return false;
+         }
+      }
+   default:
+      return false;
+   }
+}
+
+bool synth_vlog_bounds(vlog_node_t dim, int64_t *left, int64_t *right)
+{
+   if (dim == NULL)
+      return false;
+   if (vlog_bounds(dim, left, right))
+      return true;
+   if (vlog_kind(dim) == V_DIMENSION && vlog_subkind(dim) == V_DIM_UNSIZED)
+      return false;
+   return synth_const_bound(vlog_left(dim), left)
+      && synth_const_bound(vlog_right(dim), right);
+}
+
+static uint64_t synth_dim_size(vlog_node_t dim)
+{
+   int64_t left, right;
+   if (!synth_vlog_bounds(dim, &left, &right))
+      return 0;
+   const uint64_t span = left < right
+      ? (uint64_t)right - (uint64_t)left
+      : (uint64_t)left - (uint64_t)right;
+   return span == UINT64_MAX ? UINT64_MAX : span + 1;
+}
+
+unsigned synth_vlog_width(vlog_node_t v)
+{
+   if (v == NULL)
+      return 0;
+   unsigned w = vlog_kind(v) == V_DATA_TYPE ? vlog_size(v) : vlog_width(v);
+   if (w > 0)
+      return w;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_HIER_REF:
+      return vlog_has_ref(v) ? synth_vlog_width(vlog_ref(v)) : 0;
+   case V_PORT_DECL:
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_TF_PORT_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_LOCAL_DECL:
+      return vlog_has_type(v) ? synth_vlog_width(vlog_type(v)) : 0;
+   case V_DATA_TYPE:
+      {
+         uint64_t size = 1;
+         const int nr = vlog_ranges(v);
+         for (int i = 0; i < nr; i++) {
+            uint64_t ds = synth_dim_size(vlog_range(v, i));
+            if (ds == 0)
+               return 0;
+            if (size > UINT32_MAX / ds)
+               return UINT32_MAX;
+            size *= ds;
+         }
+         if (vlog_has_type(v) && !vlog_is_dynamic_type(v)) {
+            uint64_t ts = synth_vlog_width(vlog_type(v));
+            if (ts == 0)
+               return 0;
+            if (size > UINT32_MAX / ts)
+               return UINT32_MAX;
+            size *= ts;
+         }
+         return (unsigned)size;
+      }
+   case V_BIT_SELECT:
+      {
+         vlog_node_t base = vlog_value(v);
+         unsigned bw = synth_vlog_width(base);
+         const int np = vlog_params(v);
+         for (int i = 0; i < np && bw > 0; i++) {
+            vlog_node_t dim = vlog_get_dim(base, i);
+            if (dim == NULL)
+               bw = 1;
+            else if (vlog_subkind(dim) == V_DIM_PACKED) {
+               uint64_t ds = synth_dim_size(dim);
+               if (ds == 0)
+                  return 0;
+               bw = (unsigned)(bw / ds);
+            }
+         }
+         return bw;
+      }
+   case V_CONCAT:
+      {
+         uint64_t total = 0;
+         const int np = vlog_params(v);
+         for (int i = 0; i < np; i++) {
+            unsigned pw = synth_vlog_width(vlog_param(v, i));
+            if (pw == 0)
+               return 0;
+            total += pw;
+         }
+         if (vlog_has_value(v)) {
+            int64_t rep;
+            if (!synth_const_bound(vlog_value(v), &rep) || rep <= 0)
+               return 0;
+            if (total > UINT32_MAX / (uint64_t)rep)
+               return UINT32_MAX;
+            total *= (uint64_t)rep;
+         }
+         return total > UINT32_MAX ? UINT32_MAX : (unsigned)total;
+      }
+   case V_BINARY:
+      switch (vlog_subkind(v)) {
+      case V_BINARY_LT:
+      case V_BINARY_LEQ:
+      case V_BINARY_GT:
+      case V_BINARY_GEQ:
+      case V_BINARY_LOG_EQ:
+      case V_BINARY_LOG_NEQ:
+      case V_BINARY_CASE_EQ:
+      case V_BINARY_CASE_NEQ:
+      case V_BINARY_LOG_AND:
+      case V_BINARY_LOG_OR:
+         return 1;
+      case V_BINARY_SHIFT_LL:
+      case V_BINARY_SHIFT_RL:
+      case V_BINARY_SHIFT_LA:
+      case V_BINARY_SHIFT_RA:
+         return synth_vlog_width(vlog_left(v));
+      default:
+         {
+            unsigned lw = synth_vlog_width(vlog_left(v));
+            unsigned rw = synth_vlog_width(vlog_right(v));
+            return lw > rw ? lw : rw;
+         }
+      }
+   case V_UNARY:
+      switch (vlog_subkind(v)) {
+      case V_UNARY_NOT:
+      case V_UNARY_AND:
+      case V_UNARY_NAND:
+      case V_UNARY_OR:
+      case V_UNARY_NOR:
+      case V_UNARY_XOR:
+      case V_UNARY_XNOR:
+         return 1;
+      default:
+         return synth_vlog_width(vlog_value(v));
+      }
+   case V_COND_EXPR:
+      {
+         unsigned lw = synth_vlog_width(vlog_left(v));
+         unsigned rw = synth_vlog_width(vlog_right(v));
+         return lw > rw ? lw : rw;
+      }
+   default:
+      return 0;
+   }
+}
+
 static rtlil_sig_t sv_ref(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
                           int rw, int ctx_signed)
 {
@@ -266,7 +485,7 @@ static rtlil_sig_t sv_ref(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
       if (ctx == NULL || !synth_ctx_lookup_genvar(ctx, decl, &gval))
          fatal_at(vlog_loc(v), "sorry, unbound genvar '%s' is not "
                   "synthesizable for formal", istr(vlog_ident(decl)));
-      unsigned natural = vlog_width(v);
+      unsigned natural = synth_vlog_width(v);
       if (natural == 0 || natural > 64)
          fatal_at(vlog_loc(v), "sorry, genvar '%s' has unsupported width",
                   istr(vlog_ident(decl)));
@@ -281,7 +500,7 @@ static rtlil_sig_t sv_ref(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
    case V_ENUM_NAME:
       if (vlog_has_value(decl)) {
          rtlil_sig_t s = sv_synth(m, vlog_value(decl), ctx, 0, -1);
-         unsigned natural = vlog_width(v);
+         unsigned natural = synth_vlog_width(v);
          if (natural > 0)
             s = sig_extend(m, s, natural, vlog_is_signed(decl));
          bool sign = ctx_signed >= 0 ? ctx_signed : vlog_is_signed(v);
@@ -292,7 +511,7 @@ static rtlil_sig_t sv_ref(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
       break;
    }
 
-   int width = (int)vlog_width(v);
+   int width = (int)synth_vlog_width(v);
    if (width <= 0)
       fatal_at(vlog_loc(v), "sorry, reference '%s' has undefined width and "
                "is not synthesizable for formal", istr(vlog_ident(decl)));
@@ -369,11 +588,11 @@ static rtlil_sig_t sv_bit_select(rtlil_mod_t *m, vlog_node_t v,
                                  synth_ctx_t *ctx, int rw, int ctx_signed)
 {
    vlog_node_t base = vlog_value(v);
-   unsigned natural = vlog_width(v);
+   unsigned natural = synth_vlog_width(v);
    int nparams = vlog_params(v);
 
    rtlil_sig_t cur = sv_synth(m, base, ctx, 0, -1);
-   unsigned cur_width = vlog_width(base);
+   unsigned cur_width = synth_vlog_width(base);
    if ((unsigned)cur.width != cur_width)
       cur = sig_extend(m, cur, cur_width, vlog_is_signed(base));
 
@@ -382,7 +601,7 @@ static rtlil_sig_t sv_bit_select(rtlil_mod_t *m, vlog_node_t v,
       vlog_node_t idx = vlog_param(v, p);
       vlog_node_t dim = vlog_get_dim(base, p);
       int64_t left, right;
-      if (dim == NULL || !vlog_bounds(dim, &left, &right)) {
+      if (dim == NULL || !synth_vlog_bounds(dim, &left, &right)) {
          left = (int64_t)cur_width - 1;
          right = 0;
       }
@@ -431,15 +650,15 @@ static rtlil_sig_t sv_part_select(rtlil_mod_t *m, vlog_node_t v,
    vlog_node_t base = vlog_value(v);
    vlog_node_t dim = vlog_get_dim(base, 0);
    int64_t left_b, right_b;
-   if (dim == NULL || !vlog_bounds(dim, &left_b, &right_b)) {
-      left_b = (int64_t)vlog_width(base) - 1;
+   if (dim == NULL || !synth_vlog_bounds(dim, &left_b, &right_b)) {
+      left_b = (int64_t)synth_vlog_width(base) - 1;
       right_b = 0;
    }
 
    int elem_width = 1;
    if (vlog_kind(v) == V_PART_SELECT) {
       // Width of each selected element for packed arrays
-      unsigned base_w = vlog_width(base);
+      unsigned base_w = synth_vlog_width(base);
       int64_t dimsize = left_b >= right_b ? left_b - right_b + 1
          : right_b - left_b + 1;
       if (dimsize > 0)
@@ -447,7 +666,7 @@ static rtlil_sig_t sv_part_select(rtlil_mod_t *m, vlog_node_t v,
    }
 
    rtlil_sig_t cur = sv_synth(m, base, ctx, 0, -1);
-   unsigned base_w = vlog_width(base);
+   unsigned base_w = synth_vlog_width(base);
    if ((unsigned)cur.width != base_w)
       cur = sig_extend(m, cur, base_w, vlog_is_signed(base));
 
@@ -609,7 +828,7 @@ static rtlil_sig_t sv_binary(rtlil_mod_t *m, vlog_node_t v,
    case V_BINARY_CASE_EQ:
    case V_BINARY_CASE_NEQ:
       {
-         unsigned lw = vlog_width(l), rw_n = vlog_width(r);
+         unsigned lw = synth_vlog_width(l), rw_n = synth_vlog_width(r);
          int cw = lw > rw_n ? (int)lw : (int)rw_n;
          bool sign = vlog_is_signed(l) && vlog_is_signed(r);
          rtlil_sig_t a = sv_synth(m, l, ctx, cw, sign ? 1 : 0);
@@ -864,7 +1083,7 @@ static rtlil_sig_t sv_sys_fcall(rtlil_mod_t *m, vlog_node_t v,
       }
    }
    else if (strcmp(name, "$bits") == 0) {
-      rtlil_sig_t s = sig_from_value(m, 32, vlog_width(vlog_param(v, 0)));
+      rtlil_sig_t s = sig_from_value(m, 32, synth_vlog_width(vlog_param(v, 0)));
       bool sign = ctx_signed >= 0 ? ctx_signed : vlog_is_signed(v);
       return sig_extend(m, s, rw, sign);
    }
@@ -884,7 +1103,7 @@ static rtlil_sig_t sv_sys_fcall(rtlil_mod_t *m, vlog_node_t v,
 static rtlil_sig_t sv_synth(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
                             int ctxw, int ctx_signed)
 {
-   unsigned natural = vlog_width(v);
+   unsigned natural = synth_vlog_width(v);
    if (natural == 0)
       fatal_at(vlog_loc(v), "sorry, expression kind %s has undefined width "
                "and is not synthesizable for formal",
@@ -956,7 +1175,7 @@ rtlil_sig_t synth_vlog_expr_sized(rtlil_mod_t *m, vlog_node_t expr,
       ctx = owned = synth_ctx_new(m, NULL);
    assert(synth_ctx_module(ctx) == m);
 
-   unsigned natural = vlog_width(expr);
+   unsigned natural = synth_vlog_width(expr);
    int ctxw = width > (int)natural ? width : (int)natural;
    rtlil_sig_t s = sv_synth(m, expr, ctx, ctxw, -1);
    synth_ctx_free(owned);
