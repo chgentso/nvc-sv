@@ -6951,6 +6951,9 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
    case V_NULL:
       return TM_CLASS | TM_CONST;
    case V_THIS:
+      if (in_static_method)
+         error_at(vlog_loc(v), "'this' cannot be referenced in a static "
+                  "method or static property initializer");
       return TM_CLASS;
    case V_DOLLAR:
       return TM(DT_INT);
@@ -7562,7 +7565,18 @@ static void vlog_check_class_protos(vlog_node_t v)
 static void vlog_check_class(vlog_node_t v)
 {
    vlog_check_arg_order(v);
-   vlog_check_decls(v);
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_kind(d) == V_VAR_DECL && (vlog_flags(d) & VLOG_F_STATIC)) {
+         const bool was_in_static = in_static_method;
+         in_static_method = true;
+         vlog_check(d);
+         in_static_method = was_in_static;
+      }
+      else
+         vlog_check(d);
+   }
    vlog_check_class_protos(v);
    vlog_check_iface_conflicts(v);
 
