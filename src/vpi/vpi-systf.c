@@ -1206,6 +1206,14 @@ static PLI_INT32 fopen_tf(PLI_BYTE8 *userdata)
 
    s_vpi_value file = { .format = vpiStringVal };
    vpi_get_value(file_arg, &file);
+   if (file.value.str == NULL) {
+      jit_msg(NULL, DIAG_ERROR, "$fopen: filename argument is not a string");
+      put_int_result(0);
+      vpi_release_handle(file_arg);
+      vpi_release_handle(argv);
+      vpi_release_handle(call);
+      return 0;
+   }
    char *file_name LOCAL = xstrdup(file.value.str);
 
    const char *mode_str = "w";
@@ -1215,6 +1223,15 @@ static PLI_INT32 fopen_tf(PLI_BYTE8 *userdata)
    if (mode_arg != NULL) {
       s_vpi_value mode = { .format = vpiStringVal };
       vpi_get_value(mode_arg, &mode);
+      if (mode.value.str == NULL) {
+         jit_msg(NULL, DIAG_ERROR, "$fopen: mode argument is not a string");
+         put_int_result(0);
+         vpi_release_handle(mode_arg);
+         vpi_release_handle(file_arg);
+         vpi_release_handle(argv);
+         vpi_release_handle(call);
+         return 0;
+      }
       mode_copy = xstrdup(mode.value.str);
       mode_str = mode_copy;
       vpi_release_handle(mode_arg);
@@ -1321,15 +1338,19 @@ static PLI_INT32 system_tf(PLI_BYTE8 *userdata)
    if (cmd_arg != NULL) {
       s_vpi_value cmd = { .format = vpiStringVal };
       vpi_get_value(cmd_arg, &cmd);
-      char *command LOCAL = xstrdup(cmd.value.str);
+      if (cmd.value.str != NULL) {
+         char *command LOCAL = xstrdup(cmd.value.str);
 
-      fflush(stdout);
-      result = system(command);
+         fflush(stdout);
+         result = system(command);
 #ifdef __MINGW32__
-      // The exit status is not in bits 15:8 as for the POSIX wait status
-      if (result != -1)
-         result = (result & 0xff) << 8;
+         // The exit status is not in bits 15:8 as for the POSIX wait status
+         if (result != -1)
+            result = (result & 0xff) << 8;
 #endif
+      }
+      else
+         result = -1;
 
       vpi_release_handle(cmd_arg);
       vpi_release_handle(argv);
@@ -1642,8 +1663,10 @@ static PLI_INT32 fscanf_tf(PLI_BYTE8 *userdata)
          s_vpi_value fmt = { .format = vpiStringVal };
          vpi_get_value(fmt_arg, &fmt);
 
-         scan_src_t src = { .file = f };
-         result = scan_format(&src, fmt.value.str, argv);
+         if (fmt.value.str != NULL) {
+            scan_src_t src = { .file = f };
+            result = scan_format(&src, fmt.value.str, argv);
+         }
       }
    }
 
@@ -1670,11 +1693,14 @@ static PLI_INT32 sscanf_tf(PLI_BYTE8 *userdata)
       s_vpi_value str = { .format = vpiStringVal };
       s_vpi_value fmt = { .format = vpiStringVal };
       vpi_get_value(str_arg, &str);
-      char *copy LOCAL = xstrdup(str.value.str);
-      vpi_get_value(fmt_arg, &fmt);
-
-      scan_src_t src = { .str = copy };
-      result = scan_format(&src, fmt.value.str, argv);
+      if (str.value.str != NULL) {
+         char *copy LOCAL = xstrdup(str.value.str);
+         vpi_get_value(fmt_arg, &fmt);
+         if (fmt.value.str != NULL) {
+            scan_src_t src = { .str = copy };
+            result = scan_format(&src, fmt.value.str, argv);
+         }
+      }
    }
 
    put_int_result(result);
@@ -2377,6 +2403,15 @@ static PLI_INT32 readmem_tf(PLI_BYTE8 *userdata)
 
    s_vpi_value file = { .format = vpiStringVal };
    vpi_get_value(file_arg, &file);
+   if (file.value.str == NULL) {
+      jit_msg(NULL, DIAG_ERROR, "%s: filename argument is not a string",
+              *(char *)userdata == 'b' ? "$readmemb" : "$readmemh");
+      vpi_release_handle(file_arg);
+      if (mem_arg != NULL) vpi_release_handle(mem_arg);
+      vpi_release_handle(argv);
+      vpi_release_handle(callh);
+      return 0;
+   }
    char *file_name LOCAL = xstrdup(file.value.str);
    vpi_release_handle(file_arg);
 
@@ -2537,6 +2572,15 @@ static PLI_INT32 writemem_tf(PLI_BYTE8 *userdata)
 
    s_vpi_value file = { .format = vpiStringVal };
    vpi_get_value(file_arg, &file);
+   if (file.value.str == NULL) {
+      jit_msg(NULL, DIAG_ERROR, "%s: filename argument is not a string",
+              *(char *)userdata == 'b' ? "$writememb" : "$writememh");
+      vpi_release_handle(file_arg);
+      if (mem_arg != NULL) vpi_release_handle(mem_arg);
+      vpi_release_handle(argv);
+      vpi_release_handle(callh);
+      return 0;
+   }
    char *file_name LOCAL = xstrdup(file.value.str);
    vpi_release_handle(file_arg);
 
@@ -3545,12 +3589,14 @@ static PLI_INT32 test_plusargs_tf(PLI_BYTE8 *userdata)
    s_vpi_value value = { .format = vpiStringVal };
    vpi_get_value(arg, &value);
 
-   const size_t len = strlen(value.value.str);
-
    PLI_INT32 found = 0;
-   for (int i = 0; i < nplusargs && !found; i++)
-      found = plusargs[i][0] == '+'
-         && strncmp(plusargs[i] + 1, value.value.str, len) == 0;
+   if (value.value.str != NULL) {
+      const size_t len = strlen(value.value.str);
+
+      for (int i = 0; i < nplusargs && !found; i++)
+         found = plusargs[i][0] == '+'
+            && strncmp(plusargs[i] + 1, value.value.str, len) == 0;
+   }
 
    put_int_result(found);
 
@@ -3575,7 +3621,7 @@ static PLI_INT32 value_plusargs_tf(PLI_BYTE8 *userdata)
    vpi_get_value(fmt_arg, &fmt);
 
    // The format is a prefix followed by a conversion
-   const char *pct = strchr(fmt.value.str, '%');
+   const char *pct = fmt.value.str != NULL ? strchr(fmt.value.str, '%') : NULL;
    PLI_INT32 found = 0;
    if (pct != NULL) {
       const size_t len = pct - fmt.value.str;

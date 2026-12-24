@@ -3917,6 +3917,45 @@ static void vlog_check_return(vlog_node_t v)
                "an expression");
 }
 
+static unsigned vlog_systf_string_mask(ident_t id)
+{
+   if (id == ident_new("$fopen") || id == ident_new("$sscanf"))
+      return (1u << 0) | (1u << 1);
+   else if (id == ident_new("$fscanf"))
+      return (1u << 1);
+   else if (id == ident_new("$test$plusargs")
+            || id == ident_new("$value$plusargs")
+            || id == ident_new("$readmemb") || id == ident_new("$readmemh")
+            || id == ident_new("$writememb") || id == ident_new("$writememh")
+            || id == ident_new("$dumpfile") || id == ident_new("$system"))
+      return (1u << 0);
+   else
+      return 0;
+}
+
+static type_mask_t vlog_check_systf_params(vlog_node_t v)
+{
+   const unsigned str_mask = vlog_systf_string_mask(vlog_ident(v));
+   type_mask_t mask = TM_CONST;
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) == V_EVENT_CONTROL)
+         vlog_check(p);
+      else {
+         const type_mask_t amask = vlog_check_expr(p);
+         mask &= amask;
+         if (i < 32 && (str_mask & (1u << i)) && amask != TM_ERROR
+             && vlog_kind(p) != V_EMPTY
+             && (vlog_unpacked_dims(p) > 0
+                 || !(amask & (TM(DT_STRING) | TM_INTEGRAL))))
+            error_at(vlog_loc(p), "argument %d of %pQ must be a string or "
+                     "integral expression", i + 1, vlog_ident(v));
+      }
+   }
+   return mask;
+}
+
 static void vlog_check_sys_tcall(vlog_node_t v)
 {
    if (vlog_ident(v) == ident_new("$cast")) {
@@ -3924,7 +3963,7 @@ static void vlog_check_sys_tcall(vlog_node_t v)
       return;
    }
 
-   vlog_check_params(v);
+   (void)vlog_check_systf_params(v);
 }
 
 static void vlog_check_timing(vlog_node_t v)
@@ -6113,7 +6152,7 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
       }
    }
 
-   type_mask_t mask = vlog_check_params(v);
+   type_mask_t mask = vlog_check_systf_params(v);
 
    // These return a string which can also be assigned to an integral
    if (vlog_is_sformatf(vlog_ident(v))
