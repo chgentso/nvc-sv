@@ -34064,6 +34064,13 @@ static vlog_node_t p_udp_declaration(void)
 
    consume(tENDPRIMITIVE);
 
+   if (optional(tCOLON)) {
+      ident_t end_name = p_identifier();
+      if (vlog_ident2(udp) != end_name)
+         error_at(&state.last_loc, "'%s' does not match primitive name '%s'",
+                  istr(end_name), istr(vlog_ident2(udp)));
+   }
+
    return udp;
 }
 
