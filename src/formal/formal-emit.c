@@ -16,6 +16,7 @@
 //
 
 #include "formal/formal-emit.h"
+#include "formal/psl-rtlil.h"
 
 #include "common.h"
 #include "ident.h"
@@ -280,13 +281,13 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
    object_t *obj = find_top_object(work, top_name, &top_id);
 
    rtlil_design_t *d = rtlil_design_new();
-   rtlil_mod_t *m = rtlil_add_module(d, top_name);
 
    vlog_node_t vmod = vlog_from_object(obj);
    if (vmod != NULL) {
       if (vlog_kind(vmod) != V_MODULE)
          fatal("formal synthesis: '%s' is not a SystemVerilog module",
                top_name);
+      rtlil_mod_t *m = rtlil_add_module(d, top_name);
       emit_vlog_module(m, vmod);
    }
    else {
@@ -303,7 +304,31 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
          fatal("formal synthesis: design unit '%s' is a %s, not an entity "
                "or module", top_name, tree_kind_str(tree_kind(unit)));
 
-      emit_vhdl_arch(m, arch);
+      if (formal_psl_present(arch)) {
+         // A PSL monitor is a standalone module tapping the DUT signals
+         char modname[512];
+         snprintf(modname, sizeof(modname), "%s_formal", top_name);
+         rtlil_mod_t *fm = rtlil_add_module(d, modname);
+         // Create every DUT input port so the monitor has the same interface
+         // as the design unit even when a port is not referenced.
+         tree_t ent = find_port_entity(arch);
+         for (int i = 0; i < (int)tree_ports(ent); i++) {
+            tree_t p = tree_port(ent, i);
+            if (tree_subkind(p) == PORT_IN || tree_subkind(p) == PORT_INOUT) {
+               int width = synth_vhdl_type_width(tree_type(p));
+               if (width > 0)
+                  rtlil_add_wire(fm, simple_name(istr(tree_ident(p))),
+                                 width, RTLIL_PORT_INPUT);
+            }
+         }
+         synth_ctx_t *fctx = synth_ctx_new(fm, NULL);
+         formal_psl_emit(fm, fctx, arch);
+         synth_ctx_free(fctx);
+      }
+      else {
+         rtlil_mod_t *m = rtlil_add_module(d, top_name);
+         emit_vhdl_arch(m, arch);
+      }
    }
 
    FILE *out = stdout;

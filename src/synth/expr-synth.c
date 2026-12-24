@@ -35,6 +35,8 @@
 struct _synth_ctx {
    rtlil_mod_t *mod;
    char        *scope;
+   synth_psl_fcall_fn_t psl_fcall;
+   void                 *psl_user;
 };
 
 synth_ctx_t *synth_ctx_new(rtlil_mod_t *m, const char *scope)
@@ -56,6 +58,18 @@ void synth_ctx_free(synth_ctx_t *ctx)
 rtlil_mod_t *synth_ctx_module(synth_ctx_t *ctx)
 {
    return ctx->mod;
+}
+
+void synth_ctx_set_psl_callback(synth_ctx_t *ctx, synth_psl_fcall_fn_t fn,
+                                void *user)
+{
+   ctx->psl_fcall = fn;
+   ctx->psl_user = user;
+}
+
+void *synth_ctx_user(synth_ctx_t *ctx)
+{
+   return ctx->psl_user;
 }
 
 void synth_ctx_set_scope(synth_ctx_t *ctx, const char *scope)
@@ -1603,6 +1617,11 @@ static rtlil_sig_t vhdl_synth(rtlil_mod_t *m, tree_t t, synth_ctx_t *ctx)
       if (tree_has_value(t))
          return vhdl_synth(m, tree_value(t), ctx);
       break;
+   case T_PSL_FCALL:
+      if (ctx->psl_fcall != NULL)
+         return ctx->psl_fcall(ctx, tree_psl(t), tree_type(t));
+      fatal_at(tree_loc(t), "sorry, PSL built-in function is not "
+               "synthesizable without a PSL context");
    case T_COND_VALUE:
       {
          int n = (int)tree_conds(t);

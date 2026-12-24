@@ -144,4 +144,6 @@ lib_libnvc_a_SOURCES += \
 	src/synth/expr-synth.h \
 	src/synth/expr-synth.c \
 	src/formal/formal-emit.h \
-	src/formal/formal-emit.c
+	src/formal/formal-emit.c \
+	src/formal/psl-rtlil.h \
+	src/formal/psl-rtlil.c

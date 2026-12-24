@@ -23,6 +23,13 @@
 
 typedef struct _synth_ctx synth_ctx_t;
 
+// Callback for PSL sampled-value built-ins (T_PSL_FCALL) inside expressions.
+typedef rtlil_sig_t (*synth_psl_fcall_fn_t)(synth_ctx_t *ctx, psl_node_t p,
+                                            type_t type);
+void synth_ctx_set_psl_callback(synth_ctx_t *ctx, synth_psl_fcall_fn_t fn,
+                                void *user);
+void *synth_ctx_user(synth_ctx_t *ctx);
+
 synth_ctx_t *synth_ctx_new(rtlil_mod_t *m, const char *scope);
 void synth_ctx_free(synth_ctx_t *ctx);
 rtlil_mod_t *synth_ctx_module(synth_ctx_t *ctx);
