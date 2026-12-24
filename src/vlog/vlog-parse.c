@@ -3119,6 +3119,13 @@ static vlog_node_t p_data_type(void)
          consume(tTYPE);
          consume(tLPAREN);
 
+         if (optional(tVOID)) {
+            consume(tRPAREN);
+            parse_error(&state.last_loc,
+                        "cannot create a type reference to the 'void' type");
+            return implicit_type();
+         }
+
          if ((scan(tLOGIC, tBIT, tREG, tINTEGER, tSVINT, tSHORTINT,
                    tLONGINT, tBYTE, tTIME, tSVREAL, tREALTIME, tSHORTREAL,
                    tSTRINGK, tSTRUCT, tUNION, tENUM, tEVENT, tCHANDLE, tTYPE)
@@ -3133,6 +3140,21 @@ static vlog_node_t p_data_type(void)
          vlog_node_t e = p_expression();
 
          consume(tRPAREN);
+
+         const vlog_kind_t ek = vlog_kind(e);
+         if ((ek == V_REF || ek == V_USER_FCALL || ek == V_METHOD_CALL
+              || ek == V_MEMBER_REF) && vlog_has_ref(e)) {
+            vlog_node_t ref = vlog_ref(e);
+            const vlog_kind_t rk = vlog_kind(ref);
+            if (((ek == V_REF || ek == V_USER_FCALL || ek == V_METHOD_CALL)
+                 && rk == V_FUNC_DECL && !vlog_has_type(ref))
+                || ((ek == V_REF || ek == V_MEMBER_REF)
+                    && rk == V_VAR_DECL && (vlog_flags(ref) & VLOG_F_VOID))) {
+               parse_error(&state.last_loc,
+                           "cannot create a type reference to the 'void' type");
+               return implicit_type();
+            }
+         }
 
          vlog_node_t type = vlog_get_type(e);
          if (type != NULL && vlog_kind(e) == V_REF && vlog_has_ref(e)) {

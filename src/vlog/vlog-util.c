@@ -728,6 +728,9 @@ static inline uint64_t sat_add_u64(uint64_t a, uint64_t b)
 
 uint64_t vlog_size64(vlog_node_t v)
 {
+   if (v == NULL)
+      return 0;
+
    switch (vlog_kind(v)) {
    case V_DATA_TYPE:
    case V_VAR_DECL:
@@ -1402,6 +1405,7 @@ unsigned vlog_width(vlog_node_t v)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
    case V_FUNC_DECL:
+      return vlog_has_type(v) ? vlog_size(vlog_type(v)) : 0;
    case V_GENVAR_DECL:
    case V_ENUM_NAME:
    case V_ENUM_DECL:
@@ -1604,8 +1608,10 @@ unsigned vlog_width(vlog_node_t v)
    case V_CAST:
       if (vlog_subkind(v) == V_CAST_TYPEREF)
          return 32;
-      else if (vlog_subkind(v) == V_CAST_TYPE)
-         return vlog_size(vlog_get_type(vlog_type(v)));
+      else if (vlog_subkind(v) == V_CAST_TYPE) {
+         vlog_node_t ct = vlog_get_type(vlog_type(v));
+         return ct != NULL ? vlog_size(ct) : 0;
+      }
       {
          assert(vlog_subkind(v) == V_CAST_WIDTH);
 
