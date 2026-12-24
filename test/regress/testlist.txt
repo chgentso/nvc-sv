@@ -4488,3 +4488,4 @@ vlog_typeparam_nodef_err1 shell
 vlog_type_checks_err1 shell
 vlog_param_enum_err1 shell
 vlog_vif_iface_err1 shell
+vlog_modport_checks_err1 shell

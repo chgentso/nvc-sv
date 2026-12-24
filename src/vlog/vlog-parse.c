@@ -32533,6 +32533,101 @@ static bool is_modport_lvalue(vlog_node_t v)
    }
 }
 
+static bool iface_contains_decl(vlog_node_t mod, vlog_node_t target)
+{
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++) {
+      if (vlog_decl(mod, i) == target)
+         return true;
+   }
+   return false;
+}
+
+typedef struct {
+   vlog_node_t mod;
+   ident_t     mp_name;
+} modport_expr_ctx_t;
+
+static void check_modport_expr_ref_cb(vlog_node_t v, void *ctx)
+{
+   const modport_expr_ctx_t *mctx = ctx;
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+      if (!iface_contains_decl(mctx->mod, d))
+         error_at(vlog_loc(v), "%pQ cannot be used in modport %pQ because it "
+                  "is not a member of interface %pQ",
+                  vlog_ident(v), mctx->mp_name, vlog_ident(mctx->mod));
+      break;
+   default:
+      break;
+   }
+}
+
+static vlog_node_t iface_find_decl(vlog_node_t mod, ident_t id)
+{
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(mod, i);
+      if (vlog_has_ident(d) && vlog_ident(d) == id)
+         return d;
+   }
+   return NULL;
+}
+
+typedef struct {
+   ident_t name;
+   loc_t   loc;
+   bool    is_func;
+   int     nargs;   // -1 for simple import name without prototype
+} mp_import_proto_t;
+
+static A(mp_import_proto_t) mp_import_protos = AINIT;
+
+static void check_mp_import_protos(vlog_node_t mod, int first)
+{
+   const int ndecls = vlog_decls(mod);
+   for (int i = first; i < mp_import_protos.count; i++) {
+      const mp_import_proto_t *p = &mp_import_protos.items[i];
+      vlog_node_t subr = NULL;
+      for (int k = 0; k < ndecls; k++) {
+         vlog_node_t d = vlog_decl(mod, k);
+         if ((vlog_kind(d) == V_FUNC_DECL || vlog_kind(d) == V_TASK_DECL)
+             && vlog_ident(d) == p->name) {
+            subr = d;
+            break;
+         }
+      }
+
+      if (subr == NULL) {
+         if (p->nargs < 0)
+            error_at(&p->loc, "modport import subroutine %pQ is not declared "
+                     "in interface %pQ", p->name, vlog_ident(mod));
+         continue;
+      }
+
+      if (p->nargs >= 0) {
+         const bool def_is_func = vlog_kind(subr) == V_FUNC_DECL;
+         if (p->is_func != def_is_func)
+            error_at(&p->loc, "modport import prototype for %pQ declared as %s "
+                     "but defined as %s", p->name,
+                     p->is_func ? "function" : "task",
+                     def_is_func ? "function" : "task");
+         else if (vlog_ports(subr) != p->nargs)
+            error_at(&p->loc, "modport import prototype for %pQ has %d "
+                     "argument%s but definition has %d", p->name,
+                     p->nargs, p->nargs == 1 ? "" : "s", vlog_ports(subr));
+      }
+   }
+   mp_import_protos.count = first;
+}
+
 static void p_modport_declaration(vlog_node_t mod)
 {
    // modport modport_item { , modport_item } ;
@@ -32564,9 +32659,13 @@ static void p_modport_declaration(vlog_node_t mod)
          if (peek() == tCLOCKING) {
             // The items of the clocking block are members of the modport
             consume(tCLOCKING);
-            const char *prefix = istr(p_identifier());
+            ident_t cb_id = p_identifier();
+            const loc_t cb_loc = state.last_loc;
+            const char *prefix = istr(cb_id);
             const size_t plen = strlen(prefix);
             const int ndecls = vlog_decls(mod);
+            bool found_cb = iface_declares(
+               mod, ident_sprintf("%s$ev", prefix));
             for (int i = 0; i < ndecls; i++) {
                vlog_node_t d = vlog_decl(mod, i);
                if (!vlog_has_ident(d) || vlog_kind(d) != V_VAR_DECL
@@ -32574,12 +32673,17 @@ static void p_modport_declaration(vlog_node_t mod)
                    || istr(vlog_ident(d))[plen] != '$')
                   continue;
 
+               found_cb = true;
                vlog_node_t mp = vlog_new(V_MODPORT_PORT);
                vlog_set_subkind(mp, V_MODPORT_INOUT);
                vlog_set_ident(mp, vlog_ident(d));
                vlog_set_loc(mp, CURRENT_LOC);
                vlog_add_decl(v, mp);
             }
+
+            if (!found_cb)
+               error_at(&cb_loc, "%pQ is not a clocking block in interface %pQ",
+                        cb_id, vlog_ident(mod));
 
             continue;
          }
@@ -32600,23 +32704,43 @@ static void p_modport_declaration(vlog_node_t mod)
          if (tf && scan(tFUNCTION, tTASK)) {
             // The name of the prototype is the last identifier before
             // the argument list
+            const bool is_func = peek() == tFUNCTION;
             consume(peek());
             ident_t name = NULL;
+            bool saw_lparen = false, has_args = false;
+            int comma_count = 0;
             for (int depth = 0; peek() != tEOF; ) {
                const token_t tok = peek();
                if (depth == 0 && (tok == tCOMMA || tok == tRPAREN))
                   break;
                else if (depth == 0 && tok == tID && peek_nth(2) != tSCOPE)
                   name = peek_ident_nth(1);
+               else if (depth == 1 && tok == tCOMMA)
+                  comma_count++;
+               else if (depth == 1 && tok != tRPAREN)
+                  has_args = true;
 
                consume(tok);
-               if (tok == tLPAREN)
+               if (tok == tLPAREN) {
+                  if (depth == 0)
+                     saw_lparen = true;
                   depth++;
+               }
                else if (tok == tRPAREN)
                   depth--;
             }
 
             vlog_set_ident(mp, name ?: error_marker());
+            if (dir == V_MODPORT_IMPORT && name != NULL) {
+               const int nargs = saw_lparen && has_args ? comma_count + 1 : 0;
+               mp_import_proto_t item = {
+                  .name    = name,
+                  .loc     = *CURRENT_LOC,
+                  .is_func = is_func,
+                  .nargs   = nargs,
+               };
+               APUSH(mp_import_protos, item);
+            }
          }
          else if (!tf && optional(tDOT)) {
             vlog_set_ident(mp, p_identifier());
@@ -32625,6 +32749,9 @@ static void p_modport_declaration(vlog_node_t mod)
                vlog_node_t expr = p_expression();
                vlog_set_value(mp, expr);
 
+               modport_expr_ctx_t mctx = { mod, vlog_ident(v) };
+               vlog_visit_only(expr, check_modport_expr_ref_cb, &mctx, V_REF);
+
                if ((dir == V_MODPORT_OUTPUT || dir == V_MODPORT_INOUT)
                    && !is_modport_lvalue(expr))
                   error_at(vlog_loc(expr), "output modport expression for %pQ "
@@ -32632,8 +32759,38 @@ static void p_modport_declaration(vlog_node_t mod)
             }
             consume(tRPAREN);
          }
-         else
-            vlog_set_ident(mp, p_identifier());
+         else {
+            ident_t pid = p_identifier();
+            const loc_t pid_loc = state.last_loc;
+            vlog_set_ident(mp, pid);
+
+            vlog_node_t decl = iface_find_decl(mod, pid);
+            if (!tf) {
+               if (decl != NULL && (vlog_kind(decl) == V_FUNC_DECL
+                                    || vlog_kind(decl) == V_TASK_DECL))
+                  error_at(&pid_loc, "expected 'import' or 'export' for "
+                           "subroutine %pQ in modport %pQ",
+                           pid, vlog_ident(v));
+               else if (decl == NULL)
+                  error_at(&pid_loc, "identifier %pQ is not declared in "
+                           "interface %pQ before modport %pQ",
+                           pid, vlog_ident(mod), vlog_ident(v));
+            }
+            else if (decl != NULL && vlog_kind(decl) != V_FUNC_DECL
+                     && vlog_kind(decl) != V_TASK_DECL) {
+               error_at(&pid_loc, "modport %s item %pQ must be a task or "
+                        "function",
+                        dir == V_MODPORT_IMPORT ? "import" : "export", pid);
+            }
+            else if (dir == V_MODPORT_IMPORT && decl == NULL) {
+               mp_import_proto_t item = {
+                  .name  = pid,
+                  .loc   = pid_loc,
+                  .nargs = -1,
+               };
+               APUSH(mp_import_protos, item);
+            }
+         }
 
          vlog_set_loc(mp, CURRENT_LOC);
          vlog_add_decl(v, mp);
@@ -33990,6 +34147,7 @@ static vlog_node_t p_module_declaration(void)
          interfaces = hash_new(16);
       hash_put(interfaces, id, mod);
 
+      const int first_mp_proto = mp_import_protos.count;
       while (not_at_token(tENDINTERFACE)) {
          if (peek() == tMODPORT)
             p_modport_declaration(mod);
@@ -33997,6 +34155,7 @@ static vlog_node_t p_module_declaration(void)
             p_module_item(mod);
       }
 
+      check_mp_import_protos(mod, first_mp_proto);
       consume(tENDINTERFACE);
    }
    else {
