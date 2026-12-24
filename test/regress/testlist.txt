@@ -4468,3 +4468,4 @@ vlog_pat_cast_type1 verilog
 vlog_iter_index_rename1 verilog
 vlog_ref_static1 verilog
 vlog_inside_tol1 verilog
+vlog_assoc_handle_key1 verilog

@@ -5203,6 +5203,14 @@ static void vlog_check_assoc_key(vlog_node_t aty, vlog_node_t expr,
          error_at(vlog_loc(expr), "%s of an associative array with a class "
                   "index must be a class handle", what);
    }
+   else if (key != NULL && vlog_kind(key) == V_DATA_TYPE
+            && (vlog_subkind(key) == DT_CHANDLE
+                || vlog_subkind(key) == DT_EVENT
+                || vlog_subkind(key) == DT_VIRTUAL)) {
+      if (vlog_kind(expr) != V_NULL && !(mask & TM(vlog_subkind(key))))
+         error_at(vlog_loc(expr), "%s of an associative array does not match "
+                  "index type", what);
+   }
    else if (key != NULL && vlog_kind(key) == V_STRUCT_DECL
             && !(vlog_flags(key) & VLOG_F_PACKED)) {
       if (vlog_get_type(expr) != key)

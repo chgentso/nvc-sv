@@ -2611,12 +2611,14 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
       j_mov(g, g->map[n.id], irgen_get_value(g, arg));
    }
    else if (result_kind == MIR_TYPE_OFFSET
-            && mir_is(g->mu, arg, MIR_TYPE_CONTEXT))
-      j_mov(g, g->map[n.id], irgen_get_value(g, arg));
+            && (mir_is(g->mu, arg, MIR_TYPE_CONTEXT)
+                || mir_is(g->mu, arg, MIR_TYPE_ACCESS)))
+      irgen_lea(g, g->map[n.id], irgen_get_value(g, arg));
    else if (result_kind == MIR_TYPE_ACCESS) {
-      // Casting away opaqueness
-      assert(mir_is(g->mu, arg, MIR_TYPE_ACCESS));
-      j_mov(g, g->map[n.id], irgen_get_value(g, arg));
+      // Casting away opaqueness or restoring a handle associative array key
+      assert(mir_is(g->mu, arg, MIR_TYPE_ACCESS)
+             || mir_is(g->mu, arg, MIR_TYPE_OFFSET));
+      irgen_lea(g, g->map[n.id], irgen_get_value(g, arg));
    }
    else if (result_kind == MIR_TYPE_POINTER
             && mir_is(g->mu, arg, MIR_TYPE_POINTER)) {

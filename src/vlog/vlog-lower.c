@@ -1260,6 +1260,25 @@ static ident_t vlog_prop_name(vlog_node_t class, vlog_node_t decl)
 }
 
 
+static bool vlog_assoc_key_is_handle(vlog_node_t kt)
+{
+   if (kt == NULL)
+      return false;
+   if (vlog_kind(kt) == V_CLASS_DECL)
+      return true;
+   if (vlog_kind(kt) == V_DATA_TYPE) {
+      switch (vlog_subkind(kt)) {
+      case DT_CHANDLE:
+      case DT_EVENT:
+      case DT_VIRTUAL:
+         return true;
+      default:
+         return false;
+      }
+   }
+   return false;
+}
+
 static mir_type_t vlog_assoc_key_type(vlog_gen_t *g, vlog_node_t aty,
                                       bool *is_string)
 {
@@ -1273,8 +1292,8 @@ static mir_type_t vlog_assoc_key_type(vlog_gen_t *g, vlog_node_t aty,
          *is_string = true;
          return mir_uarray_type(g->mu, 1, mir_char_type(g->mu));
       }
-      else if (vlog_kind(kt) == V_CLASS_DECL)
-         return mir_offset_type(g->mu);   // Address of the object
+      else if (vlog_assoc_key_is_handle(kt))
+         return mir_offset_type(g->mu);   // Address of the object/handle
       else if (vlog_assoc_key_is_aggregate(kt))
          return vlog_type_info(g, kt)->type;
       else if (vlog_assoc_key_is_wide(kt))
@@ -25262,7 +25281,7 @@ static mir_value_t vlog_assoc_key_cast(vlog_gen_t *g, vlog_node_t aty,
    vlog_node_t kt = vlog_assoc_key(aty);
    if (vlog_assoc_key_is_aggregate(kt))
       return value;
-   else if (kt != NULL && vlog_kind(kt) == V_CLASS_DECL)
+   else if (vlog_assoc_key_is_handle(kt))
       return mir_build_cast(g->mu, t_offset,
                             vlog_lower_cast(g, vlog_type_info(g, kt)->type,
                                             value));
@@ -25334,7 +25353,13 @@ static mir_value_t vlog_assoc_key_value(vlog_gen_t *g, vlog_node_t aty,
       return vlog_copy_value(g, val, kt);
    }
 
-   if (kt != NULL && vlog_kind(kt) != V_CLASS_DECL) {
+   if (vlog_assoc_key_is_handle(kt)) {
+      if (vlog_kind(expr) == V_NULL)
+         return mir_const(g->mu, mir_offset_type(g->mu), 0);
+      return vlog_assoc_key_cast(g, aty, vlog_lower_rvalue(g, expr));
+   }
+
+   if (kt != NULL) {
       mir_type_t ktype = vlog_type_info(g, kt)->type;
       mir_value_t val = vlog_lower_with_context(
          g, expr, vlog_assign_context(g, ktype, expr));

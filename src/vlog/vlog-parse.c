@@ -16888,10 +16888,8 @@ static vlog_node_t p_associative_dimension(void)
             case DT_REAL:
             case DT_SHORTREAL:
             case DT_REALTIME:
-            case DT_EVENT:
             case DT_MAILBOX:
             case DT_SEMAPHORE:
-            case DT_VIRTUAL:
             case DT_ASSOC:
                break;
             case DT_DYNARRAY:
