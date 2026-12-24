@@ -6582,7 +6582,7 @@ static type_mask_t vlog_check_cast(vlog_node_t v)
    }
 
    vlog_node_t width = vlog_left(v);
-   vlog_check_expr(width);
+   const type_mask_t wmask = vlog_check_expr(width);
 
    // The width of a size cast must be positive (6.24.1)
    int64_t size;
@@ -6590,7 +6590,11 @@ static type_mask_t vlog_check_cast(vlog_node_t v)
       error_at(vlog_loc(width), "the width of a size cast must be positive "
                "but is %"PRIi64, size);
 
-   return vlog_check_expr(vlog_value(v));
+   const type_mask_t vmask = vlog_check_expr(vlog_value(v));
+   if (vmask == TM_ERROR)
+      return TM_ERROR;
+
+   return TM_INTEGRAL | (wmask & vmask & TM_CONST);
 }
 
 static void vlog_check_cons_items(vlog_node_t v);
