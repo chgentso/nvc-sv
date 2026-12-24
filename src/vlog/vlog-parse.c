@@ -5531,6 +5531,16 @@ static void p_list_of_arguments(vlog_node_t call)
          const bool valid = simple && tb_len(path) > 0 && !expect_id;
          ident_t last = ident_new(valid ? tb_get(path) : " ");
 
+         if (valid && strchr(tb_get(path), '.') == NULL) {
+            vlog_node_t sym = vlog_symtab_query(symtab, last);
+            if (sym != NULL
+                && (vlog_kind(sym) == V_SVA_DECL
+                    || (vlog_kind(sym) == V_FUNC_DECL
+                        && (vlog_flags(sym) & VLOG_F_LET))))
+               error_at(&loc, "assertion control target %pQ cannot be a "
+                        "sequence, property, or let declaration", last);
+         }
+
          vlog_node_t str = vlog_new(V_STRING);
          vlog_set_number(str, number_from_string(istr(last),
                                                  strlen(istr(last))));
@@ -5541,7 +5551,15 @@ static void p_list_of_arguments(vlog_node_t call)
          vlog_add_param(call, p_timescale_query_argument(false));
       else if (coverage_scope_arg(call) >= 0
                && vlog_params(call) == coverage_scope_arg(call)
-               && peek() != tSTRING)
+               && peek() != tSTRING
+               && !(peek() == tID
+                    && (peek_nth(2) == tCOMMA || peek_nth(2) == tRPAREN)
+                    && vlog_symtab_query(symtab, peek_ident_nth(1)) != NULL
+                    && (vlog_kind(vlog_symtab_query(symtab, peek_ident_nth(1))) == V_VAR_DECL
+                        || vlog_kind(vlog_symtab_query(symtab, peek_ident_nth(1))) == V_LOCAL_DECL
+                        || vlog_kind(vlog_symtab_query(symtab, peek_ident_nth(1))) == V_NET_DECL
+                        || vlog_kind(vlog_symtab_query(symtab, peek_ident_nth(1))) == V_PARAM_DECL
+                        || vlog_kind(vlog_symtab_query(symtab, peek_ident_nth(1))) == V_LOCALPARAM)))
          vlog_add_param(call, p_timescale_query_argument(true));
       else if (peek() == tID && (peek_nth(2) == tCOMMA || peek_nth(2) == tRPAREN)
                && vlog_params(call) > 0 && at_scope_argument(call)) {
@@ -35077,6 +35095,8 @@ static vlog_node_t p_package_declaration(void)
 
    ident_t id, ext;
    p_external_identifier(&id, &ext);
+   if (id == ident_new("std"))
+      error_at(&state.last_loc, "cannot redeclare built-in package 'std'");
    vlog_set_ident2(v, id);
 
    if (parse_recovery()) {

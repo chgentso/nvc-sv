@@ -563,6 +563,7 @@ static bool in_final = false;
 static bool in_static_method = false;
 static bool in_sv_unit = false;
 static bool in_sva_expr = false;
+static bool in_non_proc = false;
 
 static bool vlog_is_assoc_type(vlog_node_t type)
 {
@@ -2213,9 +2214,12 @@ static void vlog_check_assign(vlog_node_t v)
 
    vlog_node_t value = vlog_value(v);
    const bool prev_real_concat = allow_real_concat;
+   const bool prev_non_proc = in_non_proc;
    allow_real_concat = vlog_kind(value) == V_CONCAT
       && vlog_is_unpacked_concat_target(target);
+   in_non_proc = true;
    type_mask_t rmask = vlog_check_expr(value);
+   in_non_proc = prev_non_proc;
    allow_real_concat = prev_real_concat;
 
    vlog_check_same_type(target, lmask, value, rmask);
@@ -3469,6 +3473,23 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
       // functions in the unit have been checked, so forward calls and mutually
       // recursive constant functions work regardless of declaration order.
       break;
+   case V_SYS_FCALL:
+      {
+         ident_t id = vlog_ident(v);
+         if (id == ident_new("$urandom") || id == ident_new("$urandom_range")
+             || id == ident_new("$random") || id == ident_new("$time")
+             || id == ident_new("$stime") || id == ident_new("$realtime")
+             || id == ident_new("$fopen") || id == ident_new("$fgetc")
+             || id == ident_new("$fgets") || id == ident_new("$fread")
+             || id == ident_new("$ferror") || id == ident_new("$feof")
+             || id == ident_new("$ftell") || id == ident_new("$fscanf")
+             || id == ident_new("$countdrivers")
+             || id == ident_new("$test$plusargs")
+             || id == ident_new("$value$plusargs")
+             || strncmp(istr(id), "$dist_", 6) == 0)
+            vlog_clear_flags(ctx->func, VLOG_F_CONST);
+      }
+      break;
    case V_FORK:
    case V_FORK_CTRL:
    case V_CLASS_NEW:
@@ -4655,26 +4676,135 @@ static bool vlog_check_assert_control(vlog_node_t v)
 
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
-      if (vlog_kind(p) == V_EMPTY)
+      if (vlog_kind(p) == V_EMPTY) {
+         if (id != ident_new("$assertcontrol") || i == 0 || i >= int_args)
+            error_at(vlog_loc(p), "empty argument not allowed in %pQ", id);
          continue;
+      }
       const type_mask_t amask = vlog_check_expr(p);
       if (i < int_args && amask != TM_ERROR
           && (vlog_unpacked_dims(p) > 0 || !(amask & TM_INTEGRAL)))
          error_at(vlog_loc(p), "argument %d of %pQ must be an integral "
                   "expression", i + 1, id);
+      else if (i >= int_args && vlog_kind(p) == V_REF && vlog_has_ref(p)) {
+         vlog_node_t target = vlog_ref(p);
+         if (vlog_kind(target) == V_SVA_DECL
+             || (vlog_kind(target) == V_FUNC_DECL
+                 && (vlog_flags(target) & VLOG_F_LET)))
+            error_at(vlog_loc(p), "assertion control target %pQ cannot be a "
+                     "sequence, property, or let declaration", vlog_ident(p));
+      }
    }
 
    return true;
 }
 
+static bool vlog_is_pla_task(ident_t id)
+{
+   const char *s = istr(id);
+   if (strncmp(s, "$async$", 7) != 0 && strncmp(s, "$sync$", 6) != 0)
+      return false;
+   return strstr(s, "$array") != NULL || strstr(s, "$plane") != NULL;
+}
+
 static void vlog_check_sys_tcall(vlog_node_t v)
 {
-   if (vlog_ident(v) == ident_new("$cast")) {
+   ident_t id = vlog_ident(v);
+   if (id == ident_new("$cast")) {
       (void)vlog_check_cast_call(v);
       return;
    }
    else if (vlog_check_assert_control(v))
       return;
+
+   const int nparams = vlog_params(v);
+   if (id == ident_new("$deposit")) {
+      if (nparams != 2)
+         error_at(vlog_loc(v), "$deposit requires 2 arguments but have %d",
+                  nparams);
+      else {
+         type_mask_t m0 = vlog_check_expr(vlog_param(v, 0));
+         type_mask_t m1 = vlog_check_expr(vlog_param(v, 1));
+         vlog_node_t t0 = vlog_get_type(vlog_param(v, 0));
+         vlog_node_t t1 = vlog_get_type(vlog_param(v, 1));
+         const bool s0 = t0 != NULL && vlog_kind(t0) == V_DATA_TYPE
+            && vlog_subkind(t0) == DT_STRING;
+         const bool s1 = t1 != NULL && vlog_kind(t1) == V_DATA_TYPE
+            && vlog_subkind(t1) == DT_STRING;
+         if (m0 != TM_ERROR && m1 != TM_ERROR && s0 != s1)
+            error_at(vlog_loc(vlog_param(v, 1)), "incompatible value type for "
+                     "$deposit");
+         return;
+      }
+   }
+   else if (vlog_is_pla_task(id)) {
+      if (nparams != 3)
+         error_at(vlog_loc(v), "%pQ requires 3 arguments but have %d",
+                  id, nparams);
+      else {
+         vlog_node_t mem = vlog_param(v, 0);
+         vlog_node_t in = vlog_param(v, 1);
+         vlog_node_t out = vlog_param(v, 2);
+         type_mask_t mm = vlog_check_expr(mem);
+         type_mask_t im = vlog_check_expr(in);
+         type_mask_t om = vlog_check_expr(out);
+         if (mm != TM_ERROR
+             && (vlog_unpacked_dims(mem) != 1 || !(mm & TM_INTEGRAL)))
+            error_at(vlog_loc(mem), "first argument of %pQ must be a 1-D "
+                     "integral memory array", id);
+         if (im != TM_ERROR
+             && (vlog_unpacked_dims(in) > 0 || !(im & TM_INTEGRAL)))
+            error_at(vlog_loc(in), "second argument of %pQ must be an integral "
+                     "expression", id);
+         if (om != TM_ERROR
+             && (vlog_unpacked_dims(out) > 0 || !(om & TM_INTEGRAL)))
+            error_at(vlog_loc(out), "third argument of %pQ must be an integral "
+                     "variable", id);
+         vlog_check_variable_lvalue(out, out);
+         return;
+      }
+   }
+   else if (id == ident_new("$sreadmemb") || id == ident_new("$sreadmemh")) {
+      if (nparams >= 1) {
+         vlog_node_t mem = vlog_param(v, 0);
+         type_mask_t mm = vlog_check_expr(mem);
+         if (mm != TM_ERROR && vlog_unpacked_dims(mem) == 0)
+            error_at(vlog_loc(mem), "first argument of %pQ must be an unpacked "
+                     "memory array", id);
+      }
+   }
+   else if (id == ident_new("$sdf_annotate")) {
+      if (nparams < 1 || vlog_kind(vlog_param(v, 0)) == V_EMPTY)
+         error_at(vlog_loc(v), "$sdf_annotate requires a non-empty file name "
+                  "argument");
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(v, i);
+         if (vlog_kind(p) == V_EMPTY)
+            continue;
+         type_mask_t pm = vlog_check_expr(p);
+         if (i == 1) {
+            bool is_inst = false;
+            if (vlog_kind(p) == V_MOD_REF)
+               is_inst = true;
+            else if (vlog_kind(p) == V_HIER_REF)
+               is_inst = true;
+            else if (vlog_kind(p) == V_REF && vlog_has_ref(p)) {
+               vlog_kind_t dk = vlog_kind(vlog_ref(p));
+               is_inst = (dk == V_MODULE || dk == V_MOD_INST
+                          || dk == V_IFACE_PORT || dk == V_GEN_BLOCK);
+            }
+            if (!is_inst)
+               error_at(vlog_loc(p), "second argument of $sdf_annotate must be "
+                        "a module instance");
+         }
+         else if (pm != TM_ERROR
+                  && (vlog_unpacked_dims(p) > 0
+                      || !(pm & (TM(DT_STRING) | TM_INTEGRAL))))
+            error_at(vlog_loc(p), "argument %d of $sdf_annotate must be a "
+                     "string", i + 1);
+      }
+      return;
+   }
 
    (void)vlog_check_systf_params(v);
 }
@@ -5327,12 +5457,15 @@ static void vlog_event_assign_cb(vlog_node_t v, void *context)
 
 static void vlog_check_event_control(vlog_node_t v)
 {
+   const bool prev_non_proc = in_non_proc;
+   in_non_proc = true;
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
       vlog_check_expr(p);
       vlog_visit(p, vlog_event_assign_cb, NULL);
    }
+   in_non_proc = prev_non_proc;
 }
 
 static void vlog_check_delay_control(vlog_node_t v)
@@ -6979,12 +7112,144 @@ static bool vlog_is_scope_name(vlog_node_t d)
    }
 }
 
+static bool vlog_has_unpacked_union(vlog_node_t type, int depth)
+{
+   if (type == NULL || depth > 16)
+      return false;
+
+   switch (vlog_kind(type)) {
+   case V_TYPE_DECL:
+      return vlog_has_type(type)
+         && vlog_has_unpacked_union(vlog_type(type), depth + 1);
+   case V_UNION_DECL:
+      return !(vlog_flags(type) & VLOG_F_PACKED);
+   case V_STRUCT_DECL:
+      {
+         const int ndecls = vlog_decls(type);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(type, i);
+            if (vlog_has_type(d)
+                && vlog_has_unpacked_union(vlog_type(d), depth + 1))
+               return true;
+         }
+         return false;
+      }
+   case V_DATA_TYPE:
+      switch (vlog_subkind(type)) {
+      case DT_QUEUE:
+      case DT_DYNARRAY:
+      case DT_ASSOC:
+         return vlog_has_type(type)
+            && vlog_has_unpacked_union(vlog_type(type), depth + 1);
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+static bool vlog_check_countdrivers_target(vlog_node_t arg)
+{
+   if (vlog_kind(arg) == V_PART_SELECT || vlog_kind(arg) == V_MEMBER_REF)
+      return false;
+
+   int idx_count = 0;
+   vlog_node_t base = arg;
+   while (vlog_kind(base) == V_BIT_SELECT) {
+      idx_count += vlog_params(base);
+      base = vlog_value(base);
+   }
+
+   if (vlog_kind(base) != V_REF || !vlog_has_ref(base))
+      return false;
+
+   vlog_node_t d = vlog_ref(base);
+   if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      d = vlog_ref(d);
+   if (vlog_kind(d) != V_NET_DECL)
+      return false;
+
+   const int udims = vlog_unpacked_dims(base);
+   if (idx_count < udims)
+      return false;
+
+   int pdims = 0;
+   if (vlog_has_type(d)) {
+      vlog_node_t dt = vlog_get_type(vlog_type(d));
+      if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE)
+         pdims = vlog_ranges(dt);
+      else if (dt != NULL && (vlog_kind(dt) == V_STRUCT_DECL
+                              || vlog_kind(dt) == V_UNION_DECL))
+         pdims = 1;
+   }
+   return (idx_count - udims) == pdims;
+}
+
 static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
 {
    ident_t id = vlog_ident(v);
+   const int nparams = vlog_params(v);
    if (id == ident_new("$cast"))
       return vlog_check_cast_call(v);
-   else if (id == ident_new("$sampled") && vlog_params(v) == 1)
+   else if (id == ident_new("$isunbounded")) {
+      if (nparams != 1)
+         error_at(vlog_loc(v), "$isunbounded requires 1 argument but have %d",
+                  nparams);
+   }
+   else if (id == ident_new("$countdrivers")) {
+      if (nparams >= 1) {
+         vlog_node_t arg0 = vlog_param(v, 0);
+         if (!vlog_check_countdrivers_target(arg0))
+            error_at(vlog_loc(arg0), "first argument of $countdrivers must be "
+                     "a scalar net or bit-select of a net");
+      }
+      if (nparams >= 2 && (in_non_proc || in_sva_expr))
+         error_at(vlog_loc(v), "cannot call $countdrivers with output "
+                  "arguments outside a procedural context");
+   }
+   else if (id == ident_new("$random") || strncmp(istr(id), "$dist_", 6) == 0) {
+      if (nparams >= 1) {
+         vlog_node_t seed = vlog_param(v, 0);
+         vlog_check_variable_lvalue(seed, seed);
+         if (in_non_proc || in_sva_expr)
+            error_at(vlog_loc(v), "cannot call %pQ with seed argument outside "
+                     "a procedural context", id);
+      }
+   }
+   else if ((in_non_proc || in_sva_expr)
+            && (((id == ident_new("$ferror") || id == ident_new("$fgets")
+                  || id == ident_new("$fread") || id == ident_new("$ungetc")
+                  || id == ident_new("$value$plusargs")) && nparams >= 2)
+                || ((id == ident_new("$sscanf") || id == ident_new("$fscanf"))
+                    && nparams >= 3))) {
+      error_at(vlog_loc(v), "cannot call %pQ with output arguments outside a "
+               "procedural context", id);
+   }
+   else if (id == ident_new("$fread") && nparams >= 1) {
+      vlog_node_t dst = vlog_param(v, 0);
+      vlog_node_t dt = vlog_get_type(dst);
+      if (dt != NULL
+          && (vlog_kind(dt) == V_STRUCT_DECL || vlog_kind(dt) == V_UNION_DECL)
+          && !(vlog_flags(dt) & VLOG_F_PACKED))
+         error_at(vlog_loc(dst), "$fread target cannot be an unpacked struct "
+                  "or union");
+   }
+   else if (id == ident_new("$coverage_control") && nparams >= 4) {
+      vlog_node_t arg3 = vlog_param(v, 3);
+      if (vlog_kind(arg3) != V_STRING && vlog_kind(arg3) != V_MOD_REF
+          && vlog_kind(arg3) != V_HIER_REF) {
+         vlog_node_t dt = vlog_get_type(arg3);
+         const bool is_str = dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+            && vlog_subkind(dt) == DT_STRING;
+         const bool is_scope = vlog_kind(arg3) == V_REF && vlog_has_ref(arg3)
+            && vlog_is_scope_name(vlog_ref(arg3));
+         if (!is_str && !is_scope)
+            error_at(vlog_loc(arg3), "fourth argument of $coverage_control "
+                     "must be a string or hierarchy scope");
+      }
+   }
+   else if (id == ident_new("$sampled") && nparams == 1)
       return vlog_check_expr(vlog_param(v, 0)) & ~TM_CONST;
    else if (id == ident_new("$process_self"))
       return TM(DT_PROCESS) | TM_CLASS;
@@ -7047,6 +7312,29 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
                   "data type but %pQ is the name of a scope", id,
                   vlog_ident(arg));
          return TM_ERROR;
+      }
+      else if (vlog_kind(arg) == V_HIER_REF
+               && vlog_ident(arg) == ident_new("$self")) {
+         vlog_node_t mr = vlog_value(arg);
+         if (mr != NULL && vlog_kind(mr) == V_MOD_REF && vlog_has_ref(mr)) {
+            vlog_node_t d = vlog_ref(mr);
+            if ((vlog_kind(d) == V_MOD_INST || vlog_kind(d) == V_IFACE_PORT)
+                && (vlog_ranges(d) == 0 || vlog_has_value(mr))) {
+               error_at(vlog_loc(arg), "argument of %pQ cannot be a scalar or "
+                        "hierarchical instance", id);
+               return TM_ERROR;
+            }
+         }
+      }
+
+      if (vlog_subkind(v) == V_SYSTF_BITS) {
+         vlog_node_t bt = vlog_get_type(arg);
+         if (bt != NULL && (vlog_has_unpacked_union(bt, 0)
+                            || vlog_aggregate_has_real(bt, 0))) {
+            error_at(vlog_loc(arg), "argument to $bits must be a bit-stream "
+                     "type");
+            return TM_ERROR;
+         }
       }
    }
 
@@ -8104,6 +8392,12 @@ static void vlog_check_assoc_method(vlog_node_t v)
       error_at(vlog_loc(v), "method %pQ of an associative array expects %d "
                "argument%s but has %d", vlog_ident(v), want_max,
                want_max == 1 ? "" : "s", nparams);
+      return;
+   }
+
+   if (output && (in_non_proc || in_sva_expr)) {
+      error_at(vlog_loc(v), "cannot call method %pQ with output argument "
+               "outside a procedural context", vlog_ident(v));
       return;
    }
 
