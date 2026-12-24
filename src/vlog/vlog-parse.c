@@ -4420,6 +4420,43 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
       }
       consume(tRPAREN);
    }
+   else if (is_randomize && class != NULL && optional(tLPAREN)) {
+      if (peek() != tRPAREN) {
+         do {
+            if (peek() == tNULL) {
+               consume(tNULL);
+               vlog_node_t nl = vlog_new(V_NULL);
+               vlog_set_loc(nl, &state.last_loc);
+               vlog_add_param(v, nl);
+            }
+            else if (peek() == tID
+                     && (peek_nth(2) == tCOMMA || peek_nth(2) == tRPAREN)) {
+               ident_t arg_id = p_identifier();
+               const loc_t arg_loc = state.last_loc;
+               vlog_node_t member = vlog_class_member(class, arg_id);
+               if (member == NULL || vlog_kind(member) != V_VAR_DECL) {
+                  error_at(&arg_loc, "%pQ is not a property of class %pQ",
+                           arg_id, vlog_ident(class));
+               }
+               else {
+                  vlog_node_t r = vlog_new(V_REF);
+                  vlog_set_ident(r, arg_id);
+                  vlog_set_ref(r, member);
+                  vlog_set_loc(r, &arg_loc);
+                  vlog_add_param(v, r);
+               }
+            }
+            else {
+               vlog_node_t bad = p_expression();
+               error_at(vlog_loc(bad), "argument to randomize() must be a "
+                        "simple property name of class %pQ",
+                        vlog_ident(class));
+               vlog_add_param(v, bad);
+            }
+         } while (optional(tCOMMA));
+      }
+      consume(tRPAREN);
+   }
    else if (optional(tLPAREN)) {
       p_list_of_arguments(v);
       consume(tRPAREN);
@@ -10182,7 +10219,14 @@ static vlog_node_t p_dist_item(void)
    vlog_set_subkind(v, V_DIST_PER_VALUE);
 
    if (optional(tCOLON)) {
-      if (one_of(tEQ, tOVER) == tOVER)
+      const loc_t colon_loc = state.last_loc;
+      const token_t wop = one_of(tEQ, tOVER);
+      const loc_t op_loc = state.last_loc;
+      if (colon_loc.first_line != op_loc.first_line
+          || colon_loc.first_column + 1 != op_loc.first_column)
+         error_at(&op_loc, "dist weight operator '%s' cannot be split by "
+                  "whitespace", wop == tOVER ? ":/" : ":=");
+      if (wop == tOVER)
          vlog_set_subkind(v, V_DIST_PER_RANGE);
 
       vlog_set_delay(v, p_expression());
@@ -21077,6 +21121,14 @@ static bool p_cov_cross(cov_parse_t *cp, ident_t label)
       }
       else if (cov_pool == NULL)
          free(t);
+
+      for (int i = 0; i < x.ncps; i++) {
+         if (x.cps[i] == name) {
+            error_at(&loc, "duplicate coverpoint %pQ in cross %pQ",
+                     name, x.label);
+            break;
+         }
+      }
 
       COV_APUSH(x.cps, x.ncps, name);
    } while (optional(tCOMMA));

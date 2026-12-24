@@ -1045,7 +1045,7 @@ const char *cov_generate(cov_group_t *g, cov_text_t *out)
       tb_printf(tb, ");\nif (!__on) return;\n__owner.__cv_eval_%s(this", name);
       put_names(s, g->sample_names, g->nsample, true);
       tb_cat(tb, ");\nendfunction\nendclass\n");
-      tb_printf(tb, "__cvp_%s %s;\n", name, name);
+      tb_printf(tb, "const __cvp_%s %s;\n", name, name);
    }
    else {
       s->tb = tb;

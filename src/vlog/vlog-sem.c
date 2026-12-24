@@ -395,7 +395,11 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
             && !vlog_has_value(v);
          const bool on_this = vlog_kind(where) != V_MEMBER_REF
             || vlog_kind(vlog_value(where)) == V_THIS;
-         if (!(in_constructor && inst_const && on_this))
+         const bool same_owner = class_stack.count == 0
+            || vlog_class_member_owner(class_stack.items[class_stack.count - 1],
+                                       v)
+               == class_stack.items[class_stack.count - 1];
+         if (!(in_constructor && inst_const && on_this && same_owner))
             error_at(vlog_loc(where), "cannot assign to const variable '%s'",
                      istr(vlog_ident(v)));
       }
@@ -7238,6 +7242,220 @@ static type_mask_t vlog_check_dist(vlog_node_t v)
    return TM(DT_BIT);
 }
 
+static vlog_node_t active_randomize_call = NULL;
+
+static bool vlog_is_randomize_arg(vlog_node_t decl)
+{
+   if (active_randomize_call == NULL)
+      return false;
+   const int nparams = vlog_params(active_randomize_call);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(active_randomize_call, i);
+      if (vlog_kind(p) == V_REF && vlog_has_ref(p) && vlog_ref(p) == decl)
+         return true;
+   }
+   return false;
+}
+
+static void vlog_check_rand_target(vlog_node_t e, const char *what,
+                                   bool allow_randc)
+{
+   if (e == NULL)
+      return;
+
+   switch (vlog_kind(e)) {
+   case V_CONCAT:
+      for (int i = 0; i < vlog_params(e); i++)
+         vlog_check_rand_target(vlog_param(e, i), what, allow_randc);
+      return;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+      vlog_check_rand_target(vlog_value(e), what, allow_randc);
+      return;
+   case V_METHOD_CALL:
+      if (vlog_subkind(e) == V_METHOD_SIZE) {
+         vlog_check_rand_target(vlog_value(e), what, allow_randc);
+         return;
+      }
+      break;
+   case V_REF:
+      if (vlog_has_ref(e)) {
+         vlog_node_t d = vlog_ref(e);
+         if (vlog_kind(d) == V_VAR_DECL) {
+            const vlog_flags_t rmask = allow_randc
+               ? (VLOG_F_RAND | VLOG_F_RANDC) : VLOG_F_RAND;
+            vlog_node_t dt = vlog_get_type(d);
+            if (!(vlog_flags(d) & rmask) && !vlog_is_randomize_arg(d))
+               error_at(vlog_loc(e), "target %pQ of '%s' constraint must be "
+                        "a random variable", vlog_ident(d), what);
+            else if (dt != NULL && vlog_kind(dt) == V_CLASS_DECL)
+               error_at(vlog_loc(e), "target %pQ of '%s' constraint cannot be "
+                        "a class handle", vlog_ident(d), what);
+            return;
+         }
+      }
+      return;
+   case V_MEMBER_REF:
+      {
+         if (vlog_kind(vlog_value(e)) == V_THIS
+             && (vlog_flags(vlog_value(e)) & VLOG_F_CALLER)) {
+            error_at(vlog_loc(e), "target of '%s' constraint must be a "
+                     "random variable", what);
+            return;
+         }
+         vlog_node_t mdecl = vlog_member_decl(e);
+         vlog_node_t ptype = vlog_get_type(vlog_value(e));
+         if (mdecl != NULL && vlog_kind(mdecl) == V_VAR_DECL && ptype != NULL) {
+            const bool unpacked_struct = (vlog_kind(ptype) == V_STRUCT_DECL
+                                          || vlog_kind(ptype) == V_UNION_DECL)
+               && !(vlog_flags(ptype) & VLOG_F_PACKED);
+            if (unpacked_struct || vlog_kind(ptype) == V_CLASS_DECL) {
+               const vlog_flags_t rmask = allow_randc
+                  ? (VLOG_F_RAND | VLOG_F_RANDC) : VLOG_F_RAND;
+               if (!(vlog_flags(mdecl) & rmask) && !vlog_is_randomize_arg(mdecl))
+                  error_at(vlog_loc(e), "target %pQ of '%s' constraint must "
+                           "be a random variable", vlog_ident(mdecl), what);
+               return;
+            }
+         }
+         vlog_check_rand_target(vlog_value(e), what, allow_randc);
+         return;
+      }
+   default:
+      break;
+   }
+}
+
+static void vlog_check_cons_no_string(vlog_node_t e)
+{
+   if (e == NULL)
+      return;
+
+   switch (vlog_kind(e)) {
+   case V_REF:
+   case V_MEMBER_REF:
+      {
+         vlog_node_t dt = vlog_get_type(e);
+         if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+             && vlog_subkind(dt) == DT_STRING)
+            error_at(vlog_loc(e), "'string' type is not allowed in a "
+                     "constraint expression");
+      }
+      break;
+   case V_BINARY:
+      vlog_check_cons_no_string(vlog_left(e));
+      vlog_check_cons_no_string(vlog_right(e));
+      break;
+   case V_UNARY:
+      vlog_check_cons_no_string(vlog_value(e));
+      break;
+   case V_COND_EXPR:
+      vlog_check_cons_no_string(vlog_value(e));
+      vlog_check_cons_no_string(vlog_left(e));
+      vlog_check_cons_no_string(vlog_right(e));
+      break;
+   case V_BIT_SELECT:
+      {
+         vlog_node_t base = vlog_value(e);
+         vlog_check_cons_no_string(base);
+         vlog_node_t bt = vlog_get_type(base);
+         const bool is_assoc = bt != NULL && vlog_kind(bt) == V_DATA_TYPE
+            && vlog_subkind(bt) == DT_ASSOC;
+         if (!is_assoc) {
+            for (int i = 0; i < vlog_params(e); i++)
+               vlog_check_cons_no_string(vlog_param(e, i));
+         }
+      }
+      break;
+   case V_INSIDE:
+      vlog_check_cons_no_string(vlog_value(e));
+      for (int i = 0; i < vlog_params(e); i++)
+         vlog_check_cons_no_string(vlog_param(e, i));
+      break;
+   case V_INSIDE_RANGE:
+      vlog_check_cons_no_string(vlog_left(e));
+      vlog_check_cons_no_string(vlog_right(e));
+      break;
+   default:
+      break;
+   }
+}
+
+static void vlog_check_cons_unique(vlog_node_t v)
+{
+   const int nparams = vlog_params(v);
+   bool have_shape = false;
+   unsigned first_bits = 0;
+   bool first_signed = false, first_4state = false;
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      (void)vlog_check_expr(p);
+
+      if (vlog_kind(p) == V_NUMBER || vlog_kind(p) == V_REAL
+          || vlog_kind(p) == V_STRING) {
+         error_at(vlog_loc(p), "unique constraint item must be a variable");
+         continue;
+      }
+      if (vlog_kind(p) == V_REF && vlog_has_ref(p)) {
+         vlog_kind_t rk = vlog_kind(vlog_ref(p));
+         if (rk == V_PARAM_DECL || rk == V_LOCALPARAM || rk == V_ENUM_NAME) {
+            error_at(vlog_loc(p), "unique constraint cannot contain constant "
+                     "%pQ", vlog_ident(vlog_ref(p)));
+            continue;
+         }
+      }
+
+      unsigned bits = 0;
+      bool is_signed = false, is_4state = false;
+      if (vlog_kind(p) == V_PART_SELECT) {
+         bits = vlog_width(p);
+         is_signed = false;
+         is_4state = vlog_is_four_state(p);
+      }
+      else {
+         vlog_node_t et = vlog_get_type(p);
+         while (et != NULL && vlog_kind(et) == V_DATA_TYPE
+                && (vlog_subkind(et) == DT_DYNARRAY
+                    || vlog_subkind(et) == DT_QUEUE
+                    || vlog_subkind(et) == DT_ASSOC)
+                && vlog_has_type(et))
+            et = vlog_get_type(vlog_type(et));
+
+         if (et != NULL && !vlog_uses_typeparam(et)
+             && vlog_known_before_elab(et)) {
+            const type_mask_t tm = get_type_mask(et);
+            if (tm & TM_INTEGRAL) {
+               if (vlog_kind(p) == V_BIT_SELECT) {
+                  bits = vlog_width(p);
+                  is_signed = vlog_is_signed(p);
+                  is_4state = vlog_is_four_state(p);
+               }
+               else {
+                  bits = vlog_size(et);
+                  is_signed = vlog_is_signed(et);
+                  is_4state = vlog_is_four_state(et);
+               }
+            }
+         }
+      }
+
+      if (bits > 0) {
+         if (!have_shape) {
+            have_shape = true;
+            first_bits = bits;
+            first_signed = is_signed;
+            first_4state = is_4state;
+         }
+         else if (bits != first_bits || is_signed != first_signed
+                  || is_4state != first_4state) {
+            error_at(vlog_loc(p), "items in a unique constraint must have "
+                     "equivalent types");
+         }
+      }
+   }
+}
+
 static void vlog_check_cons_item(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
@@ -7250,10 +7468,13 @@ static void vlog_check_cons_item(vlog_node_t v)
          case V_REF:
          case V_MEMBER_REF:
          case V_BIT_SELECT:
+            vlog_check_rand_target(value, "disable soft", true);
             break;
          case V_METHOD_CALL:
-            if (vlog_subkind(value) == V_METHOD_SIZE)
+            if (vlog_subkind(value) == V_METHOD_SIZE) {
+               vlog_check_rand_target(value, "disable soft", true);
                break;
+            }
             // Fall-through
          default:
             error_at(vlog_loc(value), "the operand of disable soft must be "
@@ -7264,6 +7485,7 @@ static void vlog_check_cons_item(vlog_node_t v)
       }
 
       vlog_check_cons_integral(vlog_value(v), "constraint expression");
+      vlog_check_cons_no_string(vlog_value(v));
       if ((vlog_flags(v) & VLOG_F_SOFT) && vlog_kind(vlog_value(v)) == V_DIST)
          error_at(vlog_loc(v), "soft constraint cannot be used with dist");
       else if (vlog_flags(v) & VLOG_F_SOFT)
@@ -7271,10 +7493,12 @@ static void vlog_check_cons_item(vlog_node_t v)
       break;
    case V_CONS_IMPLY:
       vlog_check_cons_integral(vlog_value(v), "implication condition");
+      vlog_check_cons_no_string(vlog_value(v));
       vlog_check_cons_items(v);
       break;
    case V_CONS_IF:
       vlog_check_cons_integral(vlog_value(v), "condition");
+      vlog_check_cons_no_string(vlog_value(v));
       vlog_check_cons_item(vlog_left(v));
       if (vlog_has_right(v))
          vlog_check_cons_item(vlog_right(v));
@@ -7306,17 +7530,15 @@ static void vlog_check_cons_item(vlog_node_t v)
       vlog_check_cons_items(v);
       break;
    case V_CONS_UNIQUE:
-      {
-         const int nparams = vlog_params(v);
-         for (int i = 0; i < nparams; i++)
-            (void)vlog_check_expr(vlog_param(v, i));
-      }
+      vlog_check_cons_unique(v);
       break;
    case V_CONS_SOLVE:
       (void)vlog_check_expr(vlog_left(v));
       (void)vlog_check_expr(vlog_right(v));
       vlog_check_no_randc(vlog_left(v), "in a solve before constraint");
       vlog_check_no_randc(vlog_right(v), "in a solve before constraint");
+      vlog_check_rand_target(vlog_left(v), "solve before", false);
+      vlog_check_rand_target(vlog_right(v), "solve before", false);
       break;
    default:
       CANNOT_HANDLE(v);
@@ -7348,7 +7570,10 @@ static void vlog_check_randomize_args(vlog_node_t v)
 static type_mask_t vlog_check_std_randomize(vlog_node_t v)
 {
    vlog_check_randomize_args(v);
+   vlog_node_t prev = active_randomize_call;
+   active_randomize_call = v;
    vlog_check_cons_items(v);
+   active_randomize_call = prev;
    return TM(DT_INT);
 }
 
@@ -7596,7 +7821,12 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
          switch (vlog_subkind(v)) {
          case V_METHOD_RANDOMIZE:
             vlog_check_randomize_args(v);
-            vlog_check_cons_items(v);
+            {
+               vlog_node_t prev = active_randomize_call;
+               active_randomize_call = v;
+               vlog_check_cons_items(v);
+               active_randomize_call = prev;
+            }
             return TM(DT_INT);
          case V_METHOD_RAND_MODE:
          case V_METHOD_CONSTRAINT_MODE:
