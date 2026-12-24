@@ -5582,13 +5582,21 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
             ok = check_stmt(&cc, vlog_stmt(s, i));
       }
 
+      // Under --sv-std<=2017, always_comb may omit unpacked-array/memory
+      // sensitivity on non-constant selects; keep in the kernel if any read
+      // signal is outside its synthesized sensitivity list.
+      vlog_node_t comb_ctrl = island_comb_ctrl(s);
+      if (ok && comb_ctrl != NULL && vlog_sv_std(ctx->body) < SV_STD_23
+          && !sensitivity_covers_reads(ctx, comb_ctrl, pm)) {
+         fail_proc(&cc, IPROC_EJ_NON_RTL_SENSITIVITY);
+         ok = false;
+      }
+
       // A block which reports unique or priority violations must run
       // again only after an event on its sensitivity list, which a run
       // guard cannot tell for more than one element of an unpacked array
       // (island_layout_arm)
-      vlog_node_t comb_ctrl;
-      if (ok && vlog_stmt_unique_kind(s) != 0
-          && (comb_ctrl = island_comb_ctrl(s)) != NULL) {
+      if (ok && vlog_stmt_unique_kind(s) != 0 && comb_ctrl != NULL) {
          for (unsigned i = 0; i < vlog_params(comb_ctrl) && ok; i++) {
             if (!island_event_in_elem(ctx, vlog_param(comb_ctrl, i))) {
                fail_proc(&cc, IPROC_EJ_NON_RTL_SENSITIVITY);

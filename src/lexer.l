@@ -84,6 +84,7 @@ extern void protect_capture_str(const char *s);
 
 #define KEYWORD_2001(t) verilog_keyword(t, VLOG_1364_2001);
 #define KEYWORD_2005(t) verilog_keyword(t, VLOG_1800_2005);
+#define KEYWORD_2009(t) verilog_keyword(t, VLOG_1800_2009);
 #define KEYWORD_2012(t) verilog_keyword(t, VLOG_1800_2012);
 
 static int parse_id(char *str);
@@ -1007,11 +1008,11 @@ PROTECT           ?i:protect
 <VLOG>"extends"          { return KEYWORD_2005(tEXTENDS); }
 <VLOG>"this"             { return KEYWORD_2005(tTHIS); }
 <VLOG>"new"              { return KEYWORD_2005(tNEW); }
-<VLOG>"nettype"          { return KEYWORD_2005(tNETTYPE); }
+<VLOG>"nettype"          { return KEYWORD_2012(tNETTYPE); }
 <VLOG>"null"             { return KEYWORD_2005(tNULL); }
 <VLOG>"ref"              { return KEYWORD_2005(tREF); }
 <VLOG>"super"            { return KEYWORD_2005(tSUPER); }
-<VLOG>"restrict"         { return KEYWORD_2005(tRESTRICT); }
+<VLOG>"restrict"         { return KEYWORD_2009(tRESTRICT); }
 <VLOG>"string"           { return KEYWORD_2005(tSTRINGK); }
 <VLOG>"static"           { return KEYWORD_2005(tSTATIC); }
 <VLOG>"with"             { return KEYWORD_2005(tWITH); }
@@ -1031,7 +1032,7 @@ PROTECT           ?i:protect
 <VLOG>"foreach"          { return KEYWORD_2005(tFOREACH); }
 <VLOG>"randcase"         { return KEYWORD_2005(tRANDCASE); }
 <VLOG>"unique"           { return KEYWORD_2005(tUNIQUE); }
-<VLOG>"unique0"          { return KEYWORD_2005(tUNIQUE0); }
+<VLOG>"unique0"          { return KEYWORD_2009(tUNIQUE0); }
 <VLOG>"priority"         { return KEYWORD_2005(tPRIORITY); }
 <VLOG>"soft"             { return KEYWORD_2012(tSOFT); }
 <VLOG>"extern"           { return KEYWORD_2005(tEXTERN); }
@@ -1702,7 +1703,7 @@ static int verilog_keyword(int token, vlog_version_t vers)
       return token;
 
    static bool warned = false;
-   if (!explicit && !warned) {
+   if (!explicit && !warned && !(cur >= VLOG_1800_2005 && sv_standard_explicit())) {
       const char *cur_str = verilog_version_string(cur);
       const char *ver_str = verilog_version_string(vers);
 

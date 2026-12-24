@@ -109,6 +109,7 @@ void scan_sdf_dot_in_id(bool enable);
 
 const char *verilog_version_string(vlog_version_t vers);
 bool parse_verilog_version(const char *str, vlog_version_t *vers);
+vlog_version_t sv_standard_keywords(sv_standard_t std);
 
 void set_default_keywords(vlog_version_t vers);
 void push_keywords(vlog_version_t vers);

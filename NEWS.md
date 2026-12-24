@@ -4,6 +4,9 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
+## Unreleased
+- SystemVerilog: add `--sv-std={2005,2009,2012,2017,2023}` (also accepting `1800-YYYY`, default `2023`) as a global or `-a` analysis option, syncing default `.sv`/`.svh` keywords when `--keywords` is omitted, gating revision-specific syntax (IEEE 1800-2023 `union soft`, class `:final`, method `:initial`/`:extends`/`:final`, type parameter restrictions, array `map()`, plus 1800-2012/2009 constructs), and stamping each analysed unit so mixed-standard units coexist in a single library with per-unit `always_comb` unpacked-array/memory sensitivity (`svstd1`).
+
 ## nvc-sv 0.30.2 - 2026-12-24
 - VHDL: predefined arithmetic, relational, `minimum`/`maximum`, type conversion, and `'pos` expressions on user-defined integer types with narrow or unsigned storage representations now evaluate in a wide signed base type (32-bit, or 64-bit for VHDL-2019 / wider bounds) per IEEE 1076 5.2.3.1, fixing overflow/wraparound in intermediate expressions such as VESTS `tc523`/`tc524` while preserving compact storage and subtype range checks (`intbase1`, `intbase2`).
 - VHDL: long concatenation chains (`&`) are now flattened iteratively in linear time and memory during local simplification, fixing quadratic memory exhaustion on 16k-element string concatenations (GHDL `issue3002`; `concat_long1`).

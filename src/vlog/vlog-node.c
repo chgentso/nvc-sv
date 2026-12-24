@@ -992,6 +992,69 @@ void vlog_clear_flags(vlog_node_t v, vlog_flags_t mask)
    lookup_item(&vlog_object, v, I_FLAGS)->ival &= ~mask;
 }
 
+static unsigned sv_std_encode(sv_standard_t std)
+{
+   switch (std) {
+   case SV_STD_05: return 1;
+   case SV_STD_09: return 2;
+   case SV_STD_12: return 3;
+   case SV_STD_17: return 4;
+   case SV_STD_23:
+   default:        return 0;
+   }
+}
+
+static sv_standard_t sv_std_decode(unsigned code)
+{
+   switch (code) {
+   case 1:  return SV_STD_05;
+   case 2:  return SV_STD_09;
+   case 3:  return SV_STD_12;
+   case 4:  return SV_STD_17;
+   default: return SV_STD_23;
+   }
+}
+
+sv_standard_t vlog_sv_std(vlog_node_t v)
+{
+   if (v == NULL)
+      return SV_STD_23;
+
+   switch (vlog_kind(v)) {
+   case V_MODULE:
+   case V_INST_BODY:
+      return sv_std_decode((unsigned)(vlog_flags(v) & VLOG_F_SV_STD_MASK));
+   case V_PACKAGE:
+   case V_PROGRAM:
+      return sv_std_decode(
+         (unsigned)(((uint64_t)vlog_ival(v) >> VLOG_IVAL_SV_STD_SHIFT) & 7));
+   default:
+      return SV_STD_23;
+   }
+}
+
+void vlog_set_sv_std(vlog_node_t v, sv_standard_t std)
+{
+   const unsigned code = sv_std_encode(std);
+
+   switch (vlog_kind(v)) {
+   case V_MODULE:
+   case V_INST_BODY:
+      vlog_clear_flags(v, VLOG_F_SV_STD_MASK);
+      vlog_set_flags(v, (vlog_flags_t)code);
+      break;
+   case V_PACKAGE:
+   case V_PROGRAM:
+      {
+         const int64_t ival = vlog_ival(v) & ~VLOG_IVAL_SV_STD_MASK;
+         vlog_set_ival(v, ival | ((int64_t)code << VLOG_IVAL_SV_STD_SHIFT));
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 void vlog_visit(vlog_node_t v, vlog_visit_fn_t fn, void *context)
 {
    vlog_visit_only(v, fn, context, V_LAST_NODE_KIND);

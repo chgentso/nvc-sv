@@ -3327,7 +3327,8 @@ int64_t vlog_time_resolve(int64_t ival)
    if (VLOG_TIME_LOG10(ival) != VLOG_TIME_UNSCALED)
       return ival;
 
-   const int64_t high = ival & ~((INT64_C(1) << 59) - 1);
+   const int64_t high = ival & (~((INT64_C(1) << 59) - 1)
+                                | VLOG_IVAL_SV_STD_MASK);
    return high | VLOG_TIME_ENCODE(vlog_time_quantum(VLOG_DEFAULT_LOG10),
                                   VLOG_DEFAULT_LOG10);
 }

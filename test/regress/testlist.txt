@@ -4444,3 +4444,4 @@ vlog_restrict_prop1 verilog
 vlog_soft_packed_union1 verilog
 vlog_static_func_port1 verilog
 vlog_typename_vif1 verilog
+svstd1 shell

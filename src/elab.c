@@ -10054,6 +10054,8 @@ static void elab_verilog_gen_block(vlog_node_t tmpl, vlog_node_t genvar,
 
       vlog_set_instance_scope(NULL);
       body = vlog_new_instance(v, NULL, id2);
+      if (ctx->dp_home != NULL)
+         vlog_set_sv_std(body, vlog_sv_std((vlog_node_t)ctx->dp_home));
       if (shared)
          vlog_set_flags(body, VLOG_F_GEN_SHARED);
       vlog_fold(body, ctx->mir, ctx->jit);

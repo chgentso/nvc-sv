@@ -102,4 +102,12 @@ typedef struct ident_rd_ctx *ident_rd_ctx_t;
 
 typedef union _number number_t;
 
+typedef enum {
+   SV_STD_05,
+   SV_STD_09,
+   SV_STD_12,
+   SV_STD_17,
+   SV_STD_23
+} sv_standard_t;
+
 #endif  // _PRIM_H

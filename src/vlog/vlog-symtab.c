@@ -1025,6 +1025,9 @@ static bool lookup_array_method(vlog_node_t v, vlog_node_t prefix,
       break;
    case V_METHOD_ARR_MAP:
       {
+         if (sv_standard() < SV_STD_23)
+            error_at(loc, "array 'map' method requires --sv-std=2023");
+
          vlog_node_t rtype = NULL;
          if (has_with) {
             vlog_node_t w = vlog_stmt(v, 2);

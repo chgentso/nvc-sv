@@ -1272,6 +1272,7 @@ vlog_node_t vlog_new_instance_shared(vlog_node_t mod, vlog_node_t inst,
                         | VLOG_F_BLACKBOX));
       // Fall-through
    case V_PROGRAM:
+      vlog_set_sv_std(v, vlog_sv_std(mod));
       vlog_set_ident2(v, vlog_ident2(mod));
       vlog_set_ival(v, vlog_ival(mod));   // Time unit and precision
       break;

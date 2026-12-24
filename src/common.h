@@ -144,6 +144,16 @@ void set_default_standard(vhdl_standard_t s);
 const char *standard_text(vhdl_standard_t s);
 
 //
+// SystemVerilog standard revisions (IEEE 1800)
+//
+
+sv_standard_t sv_standard(void);
+void set_sv_standard(sv_standard_t s);
+void restore_sv_standard(sv_standard_t s, bool is_explicit);
+bool sv_standard_explicit(void);
+const char *sv_standard_text(sv_standard_t s);
+
+//
 // Standard types
 //
 

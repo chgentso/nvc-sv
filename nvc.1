@@ -618,6 +618,38 @@ commonly referred to by the year they were published.  For example IEEE
 1993 or just the last two digits such as 93.  The accepted revisions are
 1993, 2000, 2002, 2008, and 2019.  The default standard revision is
 VHDL-2008.  VHDL-1987 is not supported.
+.\" --sv-std
+.It Fl \-sv\-std Ns = Ns Ar rev
+Select the SystemVerilog (IEEE 1800) standard revision to use for
+analysis.  Accepted revisions are
+.Ql 2005 ,
+.Ql 2009 ,
+.Ql 2012 ,
+.Ql 2017 ,
+and
+.Ql 2023
+(or with an
+.Ql 1800-
+prefix such as
+.Ql 1800-2017 ).
+The default standard revision is
+.Ql 2023 .
+This option may be placed globally before a command or after
+.Fl a .
+When
+.Fl \-keywords
+is not explicitly specified and no
+.Ql `begin_keywords
+directive is active,
+.Ql .sv
+and
+.Ql .svh
+files default to the matching keyword set while
+.Ql .v
+files continue to default to
+.Ql 1364-2001 .
+Each analysed design unit records its own standard revision so units
+analysed under different revisions can coexist in the same library.
 .\" --stderr
 .It Fl \-stderr Ns = Ns Ar level
 Print error messages with the given severity or higher to
@@ -759,8 +791,10 @@ directive, the default is
 .Ql "1364-2001"
 for files with a
 .Ql .v
-extension, and
-.Ql "1800-2023"
+extension, and the keyword set matching
+.Fl \-sv\-std
+(default
+.Ql "1800-2023" )
 for files with a
 .Ql .sv
 extension.

@@ -40,8 +40,10 @@
 #include <stdlib.h>
 #include <inttypes.h>
 
-static vhdl_standard_t  current_std  = STD_08;
-static bool             have_set_std = false;
+static vhdl_standard_t  current_std     = STD_08;
+static bool             have_set_std    = false;
+static sv_standard_t    current_sv_std  = SV_STD_23;
+static bool             have_set_sv_std = false;
 static ident_t          id_cache[NUM_WELL_KNOWN];
 static text_buf_t      *syntax_buf = NULL;
 
@@ -488,6 +490,40 @@ const char *standard_text(vhdl_standard_t s)
 {
    static const char *text[] = {
       "1987", "1993", "2000", "2002", "2008", "2019"
+   };
+
+   if ((unsigned)s < ARRAY_LEN(text))
+      return text[s];
+   else
+      return "????";
+}
+
+sv_standard_t sv_standard(void)
+{
+   return current_sv_std;
+}
+
+void set_sv_standard(sv_standard_t s)
+{
+   current_sv_std = s;
+   have_set_sv_std = true;
+}
+
+void restore_sv_standard(sv_standard_t s, bool is_explicit)
+{
+   current_sv_std = s;
+   have_set_sv_std = is_explicit;
+}
+
+bool sv_standard_explicit(void)
+{
+   return have_set_sv_std;
+}
+
+const char *sv_standard_text(sv_standard_t s)
+{
+   static const char *text[] = {
+      "2005", "2009", "2012", "2017", "2023"
    };
 
    if ((unsigned)s < ARRAY_LEN(text))

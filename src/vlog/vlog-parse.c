@@ -2414,8 +2414,12 @@ static vlog_node_t p_struct_union(void)
          vlog_node_t v = vlog_new(V_UNION_DECL);
          if (optional(tTAGGED))
             vlog_set_flags(v, VLOG_F_TAGGED);
-         else if (optional(tSOFT))
+         else if (optional(tSOFT)) {
+            if (sv_standard() < SV_STD_23)
+               error_at(&state.last_loc,
+                        "soft packed unions require --sv-std=2023");
             vlog_set_flags(v, VLOG_F_PACKED);
+         }
          return v;
       }
    case tSTRUCT:
@@ -3586,6 +3590,9 @@ static void p_net_port_type(vlog_net_kind_t *kind, vlog_node_t *dt,
    }
 
    if (optional(tINTERCONNECT)) {
+      if (sv_standard() < SV_STD_12)
+         error_at(&state.last_loc,
+                  "'interconnect' nets require --sv-std=2012 or later");
       *kind = V_NET_WIRE;
       *dt = p_implicit_data_type();
       vlog_set_flags(*dt, vlog_flags(*dt) | VLOG_F_USERNET);
@@ -6652,6 +6659,9 @@ static void p_let_declaration(vlog_node_t parent)
    BEGIN("let declaration");
 
    consume(tID);
+   if (sv_standard() < SV_STD_09)
+      error_at(&state.last_loc,
+               "'let' declarations require --sv-std=2009 or later");
 
    vlog_node_t v = vlog_new(V_FUNC_DECL);
    vlog_set_ident(v, p_identifier());
@@ -10243,6 +10253,9 @@ static vlog_node_t p_constraint_expression(void)
    case tSOFT:
       {
          consume(tSOFT);
+         if (sv_standard() < SV_STD_12)
+            error_at(&state.last_loc,
+                     "soft constraints require --sv-std=2012 or later");
 
          vlog_node_t v = vlog_new(V_CONS_EXPR);
          vlog_set_flags(v, VLOG_F_SOFT);
@@ -10329,6 +10342,9 @@ static vlog_node_t p_constraint_expression(void)
       {
          consume(tDISABLE);
          consume(tSOFT);
+         if (sv_standard() < SV_STD_12)
+            error_at(&state.last_loc,
+                     "soft constraints require --sv-std=2012 or later");
 
          vlog_node_t v = vlog_new(V_CONS_EXPR);
          vlog_set_flags(v, VLOG_F_SOFT | VLOG_F_DISABLE);
@@ -16507,6 +16523,9 @@ static void p_net_declaration(vlog_node_t mod)
    case tINTERCONNECT:
       {
          consume(tINTERCONNECT);
+         if (sv_standard() < SV_STD_12)
+            error_at(&state.last_loc,
+                     "'interconnect' nets require --sv-std=2012 or later");
 
          dt = p_implicit_data_type();
          vlog_set_flags(dt, vlog_flags(dt) | VLOG_F_USERNET);
@@ -17306,6 +17325,9 @@ static vlog_node_t p_net_type_declaration(void)
    BEGIN("net type declaration");
 
    consume(tNETTYPE);
+   if (sv_standard() < SV_STD_12)
+      error_at(&state.last_loc,
+               "'nettype' declarations require --sv-std=2012 or later");
 
    ACLEAR(typedef_dims);
 
@@ -17462,7 +17484,9 @@ static vlog_node_t p_type_declaration(void)
 
    if (peek() == tCLASS || (peek() == tINTERFACE && peek_nth(2) == tCLASS)) {
       // The class must be declared later in this scope
-      (void)optional(tINTERFACE);
+      if (optional(tINTERFACE) && sv_standard() < SV_STD_12)
+         error_at(&state.last_loc,
+                  "interface classes require --sv-std=2012 or later");
       consume(tCLASS);
 
       ident_t id = p_identifier();
@@ -18552,6 +18576,10 @@ static vlog_flags_t p_dynamic_override_specifiers(void)
       flags |= VLOG_F_OVERRIDE_FINAL;
    }
 
+   if (flags != 0 && sv_standard() < SV_STD_23)
+      error_at(&state.last_loc,
+               "method override specifiers require --sv-std=2023");
+
    return flags;
 }
 
@@ -18923,6 +18951,10 @@ static void p_type_assignments(vlog_node_t parent, bool is_param)
       consume(tCLASS);
       restrict_flags = VLOG_F_RESTRICT_IFACE;
    }
+
+   if (restrict_flags != 0 && sv_standard() < SV_STD_23)
+      error_at(&state.last_loc,
+               "type parameter restrictions require --sv-std=2023");
 
    do {
       vlog_node_t v = vlog_new(V_TYPE_DECL);
@@ -21752,6 +21784,9 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
 
    if (peek() == tIMPLEMENTS) {
       consume(tIMPLEMENTS);
+      if (sv_standard() < SV_STD_12)
+         error_at(&state.last_loc,
+                  "'implements' clause requires --sv-std=2012 or later");
 
       if (is_iface)
          error_at(&state.last_loc, "an interface class cannot implement "
@@ -24506,13 +24541,20 @@ static vlog_node_t p_class_declaration(vlog_node_t parent)
    vlog_flags_t flags = 0;
    if (optional(tVIRTUAL))
       flags = VLOG_F_VIRTUAL;
-   else if (optional(tINTERFACE))
+   else if (optional(tINTERFACE)) {
+      if (sv_standard() < SV_STD_12)
+         error_at(&state.last_loc,
+                  "interface classes require --sv-std=2012 or later");
       flags = VLOG_F_VIRTUAL | VLOG_F_INTERFACE;
+   }
 
    consume(tCLASS);
 
    if (optional(tCOLON)) {
       consume(tFINAL);
+      if (sv_standard() < SV_STD_23)
+         error_at(&state.last_loc,
+                  "class ':final' specifier requires --sv-std=2023");
       flags |= VLOG_F_FINAL_CLASS;
    }
 
@@ -32786,6 +32828,9 @@ static vlog_node_t p_module_declaration(void)
    }
    else if (is_checker) {
       consume(tID);   // A checker is instantiated like a module
+      if (sv_standard() < SV_STD_09)
+         error_at(&state.last_loc,
+                  "'checker' declarations require --sv-std=2009 or later");
       vlog_set_flags(mod, VLOG_F_CHECKER);
    }
    else
@@ -32893,6 +32938,7 @@ static vlog_node_t p_module_declaration(void)
    add_pending_statics(mod);
 
    vlog_set_ival(mod, time_ival());
+   vlog_set_sv_std(mod, sv_standard());
 
    time_scale = saved_time_scale;
    time_precision_log10 = saved_time_precision;
@@ -33605,6 +33651,7 @@ static vlog_node_t p_package_declaration(void)
    consume(tENDPACKAGE);
 
    vlog_set_ival(v, time_ival());
+   vlog_set_sv_std(v, sv_standard());
 
    time_scale = saved_time_scale;
    time_precision_log10 = saved_time_precision;
@@ -33981,6 +34028,7 @@ static vlog_node_t p_program_declaration(void)
    subr_automatic = saved_subr;
 
    vlog_set_ival(v, time_ival());
+   vlog_set_sv_std(v, sv_standard());
 
    time_scale = saved_time_scale;
    time_precision_log10 = saved_time_precision;

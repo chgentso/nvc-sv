@@ -18,6 +18,7 @@
 
 #include "util.h"
 #include "array.h"
+#include "common.h"
 #include "diag.h"
 #include "ident.h"
 #include "option.h"
@@ -155,7 +156,7 @@ static bool is_verilog_ext(const char *file, vlog_version_t *keywords)
             || (len > 3 && strcmp(file + len - 3, ".sv") == 0)
             || (len > 4 && strcmp(file + len - 4, ".svp") == 0)
             || (len > 4 && strcmp(file + len - 4, ".svh") == 0)) {
-      *keywords = VLOG_1800_2023;
+      *keywords = sv_standard_keywords(sv_standard());
       return true;
    }
    else
@@ -1317,6 +1318,18 @@ bool parse_verilog_version(const char *str, vlog_version_t *vers)
    }
 
    return false;
+}
+
+vlog_version_t sv_standard_keywords(sv_standard_t std)
+{
+   switch (std) {
+   case SV_STD_05: return VLOG_1800_2005;
+   case SV_STD_09: return VLOG_1800_2009;
+   case SV_STD_12: return VLOG_1800_2012;
+   case SV_STD_17: return VLOG_1800_2017;
+   case SV_STD_23:
+   default:        return VLOG_1800_2023;
+   }
 }
 
 void set_default_keywords(vlog_version_t vers)

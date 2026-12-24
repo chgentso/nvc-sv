@@ -467,6 +467,7 @@ enum {
    OPT_CLI_NO_SDF,
    OPT_CLI_SPARSE_THRESHOLD,
    OPT_CLI_PROTECT_KEY,
+   OPT_CLI_SV_STD,
 };
 
 static void parse_sparse_threshold_option(const char *arg)
@@ -1523,6 +1524,27 @@ static const char *default_surfer_plugin(void)
 #endif
 }
 
+static sv_standard_t parse_sv_standard(const char *str)
+{
+   if (strncmp(str, "1800-", 5) == 0)
+      str += 5;
+
+   char *eptr = NULL;
+   const long year = strtol(str, &eptr, 10);
+   if (eptr != NULL && *eptr == '\0') {
+      switch (year) {
+      case 2005: return SV_STD_05;
+      case 2009: return SV_STD_09;
+      case 2012: return SV_STD_12;
+      case 2017: return SV_STD_17;
+      case 2023: return SV_STD_23;
+      }
+   }
+
+   fatal("invalid SystemVerilog standard revision: %s "
+         "(allowed 2005, 2009, 2012, 2017, 2023)", str);
+}
+
 static int analyse_files(int argc, char **argv, cmd_state_t *state,
                          bool scan)
 {
@@ -1540,6 +1562,7 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
       { "single-unit",     no_argument,       0, 'u' },
       { "preserve-case",   no_argument,       0, 'p' },
       { "keywords",        required_argument, 0, 'k' },
+      { "sv-std",          required_argument, 0, OPT_CLI_SV_STD },
       { "relative",        required_argument, 0, 'r' },
       { "timescale",       required_argument, 0, 'T' },
       { "warn",            required_argument, 0, 'W' },
@@ -1557,6 +1580,9 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
    const char *spec = ":D:f:I:W:";
    bool symbols = false, fsm = false, scan_recover = false;
    bool no_save = false, werror = false;
+   const sv_standard_t saved_sv_std = sv_standard();
+   const bool saved_sv_std_exp = sv_standard_explicit();
+   bool local_sv_std = false;
 
    while ((c = getopt_long(next_cmd, argv, spec, long_options, &index)) != -1) {
       switch (c) {
@@ -1619,6 +1645,10 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
             else
                fatal("'%s' is not a valid Verilog version", optarg);
          }
+         break;
+      case OPT_CLI_SV_STD:
+         set_sv_standard(parse_sv_standard(optarg));
+         local_sv_std = true;
          break;
       case 'r':
          opt_set_str(OPT_RELATIVE_PATH, optarg);
@@ -1762,6 +1792,9 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
       parse_set_recovery(false);
       diag_set_soft_limit(false);
    }
+
+   if (local_sv_std)
+      restore_sv_standard(saved_sv_std, saved_sv_std_exp);
 
    if (scan) {
       if (scan_recover) {
@@ -4296,7 +4329,7 @@ static void usage(void)
       struct {
          const char *args;
          const char *usage;
-      } options[24];
+      } options[26];
    } groups[] = {
       { "Commands",
         {
@@ -4357,6 +4390,8 @@ static void usage(void)
              "gives one object per line" },
            { "--seed=N", "Seed for random number generation" },
            { "--std={1993,..,2019}", "VHDL standard revision to use" },
+           { "--sv-std={2005,..,2023}",
+             "SystemVerilog standard revision to use (default 2023)" },
            { "--stderr={note,warning,error,failure,none}",
              "Print messages of this severity level or higher to stderr" },
            { "--threads=<N|auto>",
@@ -4389,6 +4424,8 @@ static void usage(void)
            { "--relaxed", "Disable certain pedantic rule checks" },
            { "--single-unit",
              "Treat all Verilog files as a single compilation unit" },
+           { "--sv-std={2005,..,2023}",
+             "SystemVerilog standard revision to use (default 2023)" },
            { "--timescale=UNIT/PREC",
              "Default Verilog timescale for files without a directive" },
            { "-Werror", "Treat all analysis warnings as errors" },
@@ -4813,6 +4850,7 @@ int main(int argc, char **argv)
       { "version",       no_argument,       0, 'v' },
       { "work",          required_argument, 0, 'w' },
       { "std",           required_argument, 0, 's' },
+      { "sv-std",        required_argument, 0, OPT_CLI_SV_STD },
       { "messages",      required_argument, 0, 'I' },
       { "map",           required_argument, 0, 'p' },
       { "ieee-warnings", required_argument, 0, 'W' },
@@ -4874,6 +4912,9 @@ int main(int argc, char **argv)
       case 's':
          set_standard(parse_standard(optarg));
          state.user_set_std = true;
+         break;
+      case OPT_CLI_SV_STD:
+         set_sv_standard(parse_sv_standard(optarg));
          break;
       case 'I':
          set_message_style(parse_message_style(optarg));

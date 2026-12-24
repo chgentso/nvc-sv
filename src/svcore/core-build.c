@@ -10171,7 +10171,8 @@ static void add_comb_sens_slice(comb_sens_slice_list_t *list,
 
 static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
                               const vlog_node_list_t *stmts,
-                              bool is_always_star, vlog_node_t ctrl)
+                              bool is_always_star, vlog_node_t ctrl,
+                              bool force_explicit)
 {
    ssa_state_t ssa = {
       .is_seq          = false,
@@ -10201,7 +10202,7 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
 
    A(int32_t) sens = AINIT;
    const bool explicit_sens = is_always_star && ctrl != NULL
-      && vlog_params(ctrl) > 0;
+      && (vlog_params(ctrl) > 0 || force_explicit);
    comb_sens_slice_list_t sens_slices = AINIT;
    if (explicit_sens) {
       const unsigned np = vlog_params(ctrl);
@@ -10837,6 +10838,7 @@ static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
 
    if (ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
        || ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE) {
+      vlog_node_t comb_ctrl = NULL;
       if (vlog_stmts(s) > 0) {
          vlog_node_t top = vlog_stmt(s, 0);
          if (vlog_kind(top) == V_SEQ_BLOCK) {
@@ -10854,8 +10856,11 @@ static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
             const unsigned ns = vlog_stmts(top);
             for (unsigned i = 0; i < ns; i++) {
                vlog_node_t st = vlog_stmt(top, i);
-               if (i == ns - 1 && vlog_kind(st) == V_TIMING && vlog_stmts(st) == 0)
+               if (i == ns - 1 && vlog_kind(st) == V_TIMING && vlog_stmts(st) == 0) {
+                  if (vlog_kind(vlog_value(st)) == V_EVENT_CONTROL)
+                     comb_ctrl = vlog_value(st);
                   break;
+               }
                APUSH(body_stmts, st);
             }
          }
@@ -10864,7 +10869,10 @@ static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
                APUSH(body_stmts, vlog_stmt(s, i));
          }
       }
-      lower_always_comb(fc, env, &body_stmts, false, NULL);
+      const bool check_ctrl = comb_ctrl != NULL && env->bn->body != NULL
+         && vlog_sv_std(env->bn->body) < SV_STD_23;
+      lower_always_comb(fc, env, &body_stmts, check_ctrl,
+                        check_ctrl ? comb_ctrl : NULL, check_ctrl);
       ACLEAR(body_stmts);
       return;
    }
@@ -10925,7 +10933,7 @@ static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
    }
 
    if (all_level) {
-      lower_always_comb(fc, env, &body_stmts, true, ctrl);
+      lower_always_comb(fc, env, &body_stmts, true, ctrl, false);
       ACLEAR(body_stmts);
       return;
    }

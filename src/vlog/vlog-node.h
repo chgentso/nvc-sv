@@ -700,6 +700,9 @@ typedef enum {
    VLOG_F_SIZE_DIM = VLOG_F_FILL,    // On an unpacked dimension written as
                                      // a size [N], the same as [0:N-1]
    VLOG_F_PORT_VAR = (1U << 31),     // Var backing a module/interface port
+   // On V_MODULE and V_INST_BODY: 3-bit stamped SystemVerilog standard
+   // (0 = default/2023, 1 = 2005, 2 = 2009, 3 = 2012, 4 = 2017)
+   VLOG_F_SV_STD_MASK = 7,
 } vlog_flags_t;
 
 typedef enum {
@@ -829,6 +832,9 @@ vlog_flags_t vlog_flags(vlog_node_t t);
 void vlog_set_flags(vlog_node_t v, vlog_flags_t mask);
 void vlog_clear_flags(vlog_node_t v, vlog_flags_t mask);
 
+sv_standard_t vlog_sv_std(vlog_node_t v);
+void vlog_set_sv_std(vlog_node_t v, sv_standard_t std);
+
 // System tasks hold the time unit of the module in femtoseconds, stored
 // as one plus its base ten logarithm in bits 0 to 5 or zero if not known,
 // with the base ten logarithm of the time precision in bits 54 to 58 and
@@ -864,6 +870,10 @@ static inline int64_t vlog_time_unit_value(int64_t code)
    ((int64_t)((uint64_t)(ival) & ((UINT64_C(1) << 59) - 1)) \
     | (int64_t)((uint64_t)((g) + 1) << 59))
 #define VLOG_TIME_DESIGN(ival) ((int)(((uint64_t)(ival) >> 59) & 31) - 1)
+// Bits 6..8 of I_IVAL hold the stamped SV standard on V_PACKAGE and V_PROGRAM
+// (0 = default/2023, 1 = 2005, 2 = 2009, 3 = 2012, 4 = 2017)
+#define VLOG_IVAL_SV_STD_SHIFT 6
+#define VLOG_IVAL_SV_STD_MASK  (INT64_C(7) << VLOG_IVAL_SV_STD_SHIFT)
 
 typedef void (*vlog_visit_fn_t)(vlog_node_t v, void *context);
 
