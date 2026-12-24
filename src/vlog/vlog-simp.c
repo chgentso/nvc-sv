@@ -1301,27 +1301,32 @@ static void pfmt_field(pfmt_t *c, vlog_node_t e, vlog_node_t fdecl)
        && vlog_subkind(vlog_range(dims, 0)) == V_DIM_UNPACKED
        && vlog_range_bound(vlog_left(vlog_range(dims, 0)), &left)
        && vlog_range_bound(vlog_right(vlog_range(dims, 0)), &right)) {
-      const int64_t n = (left > right ? left - right : right - left) + 1;
-      const int64_t low = MIN(left, right);
+      const uint64_t n = (left > right ? (uint64_t)left - right
+                                       : (uint64_t)right - left) + 1;
+      if (n <= 32) {
+         const int64_t low = MIN(left, right);
 
-      tb_cat(c->tb, "'{");
-      c->depth++;
-      for (int64_t i = 0; i < n; i++) {
-         vlog_node_t sel = vlog_new(V_BIT_SELECT);
-         vlog_set_value(sel, m);
-         vlog_set_loc(sel, vlog_loc(e));
+         tb_cat(c->tb, "'{");
+         c->depth++;
+         for (uint64_t i = 0; i < n; i++) {
+            vlog_node_t sel = vlog_new(V_BIT_SELECT);
+            vlog_set_value(sel, m);
+            vlog_set_loc(sel, vlog_loc(e));
 
-         vlog_node_t index = vlog_new(V_NUMBER);
-         vlog_set_number(index, number_from_int(low + i));
-         vlog_set_loc(index, vlog_loc(e));
-         vlog_add_param(sel, index);
+            vlog_node_t index = vlog_new(V_NUMBER);
+            vlog_set_number(index, number_from_int(low + (int64_t)i));
+            vlog_set_loc(index, vlog_loc(e));
+            vlog_add_param(sel, index);
 
-         if (i > 0)
-            tb_cat(c->tb, c->plain ? "," : ", ");
-         pfmt_leaf(c, sel, type);
+            if (i > 0)
+               tb_cat(c->tb, c->plain ? "," : ", ");
+            pfmt_leaf(c, sel, type);
+         }
+         c->depth--;
+         tb_append(c->tb, '}');
       }
-      c->depth--;
-      tb_append(c->tb, '}');
+      else
+         pfmt_leaf(c, m, NULL);
    }
    else
       pfmt_leaf(c, m, type);
@@ -1824,7 +1829,7 @@ static vlog_node_t pfmt_array_string(vlog_node_t v, vlog_node_t arg,
    while (vlog_kind(base) == V_BIT_SELECT)
       base = vlog_value(base);
 
-   if (!dynamic && key == NULL && !late && vlog_has_ref(base)
+   if (!dynamic && key == NULL && !late && count <= 256 && vlog_has_ref(base)
        && (vlog_kind(vlog_ref(base)) == V_PARAM_DECL
            || vlog_kind(vlog_ref(base)) == V_LOCALPARAM)) {
       // The elements of a constant array are joined at compile time so
