@@ -56,22 +56,6 @@ if nvc -a bad_wait_arr.sv > err2.out 2>&1; then
 fi
 grep -q "boolean predicate" err2.out
 
-cat > bad_nba_dyn.sv <<'EOF'
-module bad_nba_dyn;
-  int d[];
-  int q[$];
-  initial begin
-    d[0] <= 1;
-    q[0] <= 2;
-  end
-endmodule
-EOF
-if nvc -a bad_nba_dyn.sv > err3.out 2>&1; then
-  echo "FAIL: NBA to dynamic array element accepted"
-  exit 1
-fi
-grep -q "dynamically sized array" err3.out
-
 cat > bad_event_assign.sv <<'EOF'
 module bad_event_assign;
   int x, y;

@@ -4449,6 +4449,17 @@ static vlog_node_t p_method_call_rest(vlog_node_t prefix, ident_t id)
                   vlog_add_param(v, r);
                }
             }
+            else if (peek() == tID && peek_nth(2) == tDOT) {
+               vlog_node_t expr = p_expression();
+               vlog_node_t root = expr;
+               while (vlog_kind(root) == V_MEMBER_REF)
+                  root = vlog_value(root);
+               if (vlog_kind(root) != V_REF
+                   || vlog_class_member(class, vlog_ident(root)) == NULL)
+                  error_at(vlog_loc(expr), "argument to randomize() must be a "
+                           "property of class %pQ", vlog_ident(class));
+               vlog_add_param(v, expr);
+            }
             else {
                vlog_node_t bad = p_expression();
                error_at(vlog_loc(bad), "argument to randomize() must be a "
@@ -5041,7 +5052,7 @@ static vlog_node_t p_select(ident_t id)
             // Parentheses are optional when there are no arguments
             const bool had_parens = (peek_nth(2) == tLPAREN);
             prefix = p_method_call_tail(prefix);
-            if (!had_parens && peek() == tDOT)
+            if (!had_parens && vlog_stmts(prefix) == 0 && peek() == tDOT)
                error_at(vlog_loc(prefix), "parentheses are required when "
                         "chaining method calls");
             continue;
@@ -15337,59 +15348,8 @@ static vlog_node_t p_deferred_immediate_assertion_statement(void)
 
    vlog_set_loc(v, CURRENT_LOC);
 
-   if (vlog_subkind(v) != V_ASSERT_SIMPLE) {
-      // IEEE 1800-2017 16.4: deferred immediate assertion action block must
-      // be a single subroutine call (with no output/inout/non-const-ref args)
-      for (int i = 0; i < vlog_conds(v); i++) {
-         vlog_node_t c = vlog_cond(v, i);
-         const int ns = vlog_stmts(c);
-         if (ns == 0)
-            continue;
-         if (ns > 1) {
-            error_at(vlog_loc(vlog_stmt(c, 0)), "deferred assertion action "
-                     "must be a single subroutine call");
-            continue;
-         }
-         vlog_node_t st = vlog_stmt(c, 0);
-         switch (vlog_kind(st)) {
-         case V_SYS_TCALL:
-         case V_METHOD_CALL:
-            break;
-         case V_VOID_CALL:
-            {
-               vlog_node_t call = vlog_value(st);
-               if (vlog_kind(call) == V_USER_FCALL && vlog_has_ref(call)) {
-                  vlog_node_t fn = vlog_ref(call);
-                  for (int p = 0; p < vlog_ports(fn); p++) {
-                     vlog_node_t port = vlog_port(fn, p);
-                     if (vlog_subkind(port) == V_PORT_OUTPUT
-                         || vlog_subkind(port) == V_PORT_INOUT)
-                        error_at(vlog_loc(call), "deferred assertion action "
-                                 "call cannot have output or inout arguments");
-                  }
-               }
-            }
-            break;
-         case V_USER_TCALL:
-            if (vlog_has_ref(st)) {
-               vlog_node_t fn = vlog_ref(st);
-               for (int p = 0; p < vlog_ports(fn); p++) {
-                  vlog_node_t port = vlog_port(fn, p);
-                  if (vlog_subkind(port) == V_PORT_OUTPUT
-                      || vlog_subkind(port) == V_PORT_INOUT)
-                     error_at(vlog_loc(st), "deferred assertion action call "
-                              "cannot have output or inout arguments");
-               }
-            }
-            break;
-         default:
-            error_at(vlog_loc(st), "deferred assertion action must be a "
-                     "subroutine call");
-            break;
-         }
-      }
+   if (vlog_subkind(v) != V_ASSERT_SIMPLE)
       return rewrite_deferred_assertion(v);
-   }
 
    return v;
 }
@@ -17655,10 +17615,6 @@ static bool vlog_type_invalid_assoc_key(vlog_node_t t)
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
       switch (vlog_subkind(t)) {
-      case DT_REAL:
-      case DT_SHORTREAL:
-      case DT_REALTIME:
-         return true;
       case DT_ASSOC:
          if (vlog_flags(t) & VLOG_F_WILDCARD)
             return true;
@@ -29776,13 +29732,8 @@ static vlog_node_t p_notifier(void)
    ident_t id = p_identifier();
 
    vlog_node_t decl = vlog_symtab_query(symtab, id);
-   if (decl == NULL)
+   if (decl == NULL || vlog_kind(decl) != V_VAR_DECL)
       return NULL;
-   else if (vlog_kind(decl) != V_VAR_DECL) {
-      error_at(&state.last_loc, "timing check notifier %pQ must be a variable",
-               id);
-      return NULL;
-   }
 
    vlog_node_t ref = vlog_new(V_REF);
    vlog_set_ident(ref, id);

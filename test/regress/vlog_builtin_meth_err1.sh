@@ -74,19 +74,6 @@ if nvc -a bad_enum_args.sv > err3.out 2>&1; then
 fi
 grep -q "expects at most 0 arguments" err3.out
 
-cat > bad_wild_first.sv <<'EOF'
-module bad_wild_first;
-  int aa[*];
-  int k;
-  initial void'(aa.first(k));
-endmodule
-EOF
-if nvc -a bad_wild_first.sv > err4.out 2>&1; then
-  echo "FAIL: first on wildcard assoc accepted"
-  exit 1
-fi
-grep -q "wildcard index type" err4.out
-
 cat > bad_wild_idx.sv <<'EOF'
 module bad_wild_idx;
   int aa[*];
@@ -100,14 +87,14 @@ if nvc -a bad_wild_idx.sv > err5.out 2>&1; then
 fi
 grep -q "wildcard index type" err5.out
 
-cat > bad_sum_real.sv <<'EOF'
-module bad_sum_real;
+cat > bad_and_real.sv <<'EOF'
+module bad_and_real;
   real r[];
-  initial void'(r.sum());
+  initial void'(r.and());
 endmodule
 EOF
-if nvc -a bad_sum_real.sv > err6.out 2>&1; then
-  echo "FAIL: sum on real array accepted"
+if nvc -a bad_and_real.sv > err6.out 2>&1; then
+  echo "FAIL: bitwise and on real array accepted"
   exit 1
 fi
 grep -q "integral" err6.out

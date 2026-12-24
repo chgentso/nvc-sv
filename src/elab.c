@@ -4459,7 +4459,8 @@ static void elab_find_ref_decl_cb(vlog_node_t v, void *ctx)
       *target = NULL;
 }
 
-static vlog_node_t elab_wildcard_imported(vlog_node_t parent, ident_t port_name)
+static vlog_node_t elab_wildcard_imported(vlog_node_t parent, ident_t port_name,
+                                          bool allow_param)
 {
    const int ndecls = vlog_decls(parent);
    for (int j = 0; j < ndecls; j++) {
@@ -4475,8 +4476,11 @@ static vlog_node_t elab_wildcard_imported(vlog_node_t parent, ident_t port_name)
          continue;
 
       vlog_node_t d = vlog_scope_member(pkg, port_name);
-      if (d == NULL || (vlog_kind(d) != V_NET_DECL
-                        && vlog_kind(d) != V_VAR_DECL))
+      if (d == NULL)
+         continue;
+      const vlog_kind_t dk = vlog_kind(d);
+      if (dk != V_NET_DECL && dk != V_VAR_DECL
+          && !(allow_param && (dk == V_PARAM_DECL || dk == V_LOCALPARAM)))
          continue;
 
       if (vlog_has_ident(imp))
@@ -4639,9 +4643,15 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
          vlog_node_t parent = vlog_ref(wildcard);
          const loc_t *wloc = vlog_loc(wildcard);
          const int ndecls = vlog_decls(parent);
+         const bool allow_param = vlog_subkind(port) == V_PORT_INPUT;
          for (int j = 0; j < ndecls; j++) {
             vlog_node_t d = vlog_decl(parent, j);
             switch (vlog_kind(d)) {
+            case V_PARAM_DECL:
+            case V_LOCALPARAM:
+               if (!allow_param)
+                  break;
+               // Fall-through
             case V_NET_DECL:
             case V_VAR_DECL:
             case V_PORT_DECL:
@@ -4694,7 +4704,9 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                const int nns = vlog_decls(ns);
                for (int k = 0; k < nns; k++) {
                   vlog_node_t d = vlog_decl(ns, k);
-                  if ((vlog_kind(d) == V_NET_DECL || vlog_kind(d) == V_VAR_DECL)
+                  if ((vlog_kind(d) == V_NET_DECL || vlog_kind(d) == V_VAR_DECL
+                       || (allow_param && (vlog_kind(d) == V_PARAM_DECL
+                                           || vlog_kind(d) == V_LOCALPARAM)))
                       && vlog_ident(d) == port_name) {
                      const loc_t *dloc = vlog_loc(d);
                      if (dloc->file_ref == wloc->file_ref
@@ -4714,7 +4726,8 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
          }
 
          if (value == NULL) {
-            vlog_node_t d = elab_wildcard_imported(parent, port_name);
+            vlog_node_t d = elab_wildcard_imported(parent, port_name,
+                                                   allow_param);
             if (d != NULL) {
                value = vlog_new(V_REF);
                vlog_set_ident(value, port_name);
@@ -4826,9 +4839,19 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
          if (vlog_kind(pt) == V_DATA_TYPE && vlog_subkind(pt) == DT_IMPLICIT
              && (vlog_flags(pt) & VLOG_F_USERNET)
              && !vlog_is_net(value)) {
-            error_at(where, "cannot connect non-net expression to interconnect "
-                     "port %pQ", port_name);
-            continue;
+            vlog_node_t root = value;
+            while (vlog_kind(root) == V_BIT_SELECT
+                   || vlog_kind(root) == V_PART_SELECT)
+               root = vlog_value(root);
+            const bool is_unet = vlog_kind(root) == V_REF && vlog_has_ref(root)
+               && vlog_kind(vlog_ref(root)) == V_VAR_DECL
+               && (vlog_flags(vlog_ref(root))
+                   & (VLOG_F_USERNET | VLOG_F_STRUCT_NET));
+            if (!is_unet) {
+               error_at(where, "cannot connect non-net expression to "
+                        "interconnect port %pQ", port_name);
+               continue;
+            }
          }
       }
 

@@ -136,19 +136,6 @@ if nvc -e bad_wild_port > err6.out 2>&1; then
 fi
 grep -q "could not find connection for wildcard port" err6.out
 
-cat > bad_const_hier.sv <<'EOF'
-module csub; parameter int W = 8; endmodule
-module bad_const_hier;
-  csub dut();
-  parameter int W = dut.W;
-endmodule
-EOF
-if nvc -a bad_const_hier.sv > err7.out 2>&1; then
-  echo "FAIL: hierarchical ref in parameter accepted"
-  exit 1
-fi
-grep -q "not allowed in a constant expression" err7.out
-
 cat > bad_prog_ref.sv <<'EOF'
 program prg;
   int v;

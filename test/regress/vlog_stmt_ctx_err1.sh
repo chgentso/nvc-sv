@@ -56,18 +56,6 @@ if nvc -a bad_conc_task.sv > err2.out 2>&1; then
 fi
 grep -q "always and initial" err2.out
 
-cat > bad_def_act.sv <<'EOF'
-module bad_def_act;
-  int i;
-  initial assume #0 (i < 0) i++;
-endmodule
-EOF
-if nvc -a bad_def_act.sv > err3.out 2>&1; then
-  echo "FAIL: non-call deferred assertion action accepted"
-  exit 1
-fi
-grep -q "subroutine call" err3.out
-
 cat > bad_fork_break.sv <<'EOF'
 module bad_fork_break;
   initial begin

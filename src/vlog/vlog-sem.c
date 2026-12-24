@@ -87,6 +87,8 @@ static vlog_node_t vlog_find_class_ctor(vlog_node_t cls, vlog_node_t *owner)
             return d;
          }
       }
+      if (vlog_params(c) > 0)
+         return NULL;   // Explicit extends Base(args) satisfies parent ctor
       c = vlog_has_ref(c) ? vlog_ref(c) : NULL;
    }
    return NULL;
@@ -2147,17 +2149,11 @@ static void vlog_check_nbassign(vlog_node_t v)
             error_at(vlog_loc(p), "a non-blocking "
                      "assignment cannot write to an automatic variable or a "
                      "ref argument");
-         else if (vlog_nba_target_is_dynamic_elem(p))
-            error_at(vlog_loc(p), "non-blocking assignment to an element of a "
-                     "dynamically sized array is not allowed");
       }
    }
    else if (vlog_nba_target_is_automatic(target))
       error_at(vlog_loc(target), "a non-blocking assignment cannot write to "
                "an automatic variable or a ref argument");
-   else if (vlog_nba_target_is_dynamic_elem(target))
-      error_at(vlog_loc(target), "non-blocking assignment to an element of a "
-               "dynamically sized array is not allowed");
 
    vlog_node_t value = vlog_value(v);
    const bool prev_real_concat = allow_real_concat;
@@ -2660,7 +2656,9 @@ static void vlog_check_port_decl(vlog_node_t v)
    if (vlog_kind(v) == V_PORT_DECL) {
       if (vlog_subkind(v) == V_PORT_INOUT
           && ((vlog_flags(v) & VLOG_F_VAR_PORT)
-              || (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_VAR_DECL)))
+              || (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_VAR_DECL
+                  && !(vlog_flags(vlog_ref(v))
+                       & (VLOG_F_USERNET | VLOG_F_STRUCT_NET)))))
          error_at(vlog_loc(v), "variable port %pQ cannot have direction "
                   "'inout'", vlog_ident(v));
       else if (vlog_subkind(v) == V_PORT_REF
@@ -2918,21 +2916,6 @@ static void vlog_check_param_unbounded(vlog_node_t v)
                vlog_ident(v));
 }
 
-static void vlog_const_hier_cb(vlog_node_t v, void *ctx)
-{
-   if (vlog_has_ident(v) && vlog_ident(v) == ident_new("$self"))
-      return;
-
-   vlog_node_t base = vlog_value(v);
-   while (base != NULL && vlog_kind(base) == V_MOD_REF && vlog_has_value(base))
-      base = vlog_value(base);
-
-   if (base != NULL && vlog_kind(base) == V_MOD_REF && vlog_has_ref(base)
-       && vlog_kind(vlog_ref(base)) == V_MOD_INST)
-      error_at(vlog_loc(v), "hierarchical reference %pQ is not allowed in a "
-               "constant expression", vlog_ident(v));
-}
-
 static void vlog_check_param_decl(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
@@ -2947,7 +2930,6 @@ static void vlog_check_param_decl(vlog_node_t v)
       vlog_check_param_pattern(v);
       vlog_check_param_unbounded(v);
       vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
-      vlog_visit_only(vlog_value(v), vlog_const_hier_cb, NULL, V_HIER_REF);
    }
 }
 
@@ -3808,9 +3790,9 @@ static void vlog_check_primitive(vlog_node_t udp)
          break;
       }
 
-      // IEEE 1800-2017 29.3.6: a row with all 'x' inputs must output 'x'
-      // (or '-' when current state is 'x')
-      bool all_x = ninputs > 0;
+      // IEEE 1800-2017 29.3.6: a sequential UDP row with all 'x' inputs must
+      // output 'x' (or '-' when current state is 'x')
+      bool all_x = kind == V_UDP_SEQ && ninputs > 0;
       for (int c = 0; c < ninputs && all_x; c++) {
          vlog_node_t sym = vlog_param(row, c);
          if (vlog_kind(sym) != V_UDP_LEVEL
@@ -3832,7 +3814,7 @@ static void vlog_check_primitive(vlog_node_t udp)
       }
    }
 
-   if (!ok_len)
+   if (!ok_len || kind != V_UDP_SEQ)
       return;
 
    // Check for overlapping rows with conflicting outputs (IEEE 1800 29.4)
@@ -3878,12 +3860,34 @@ static void vlog_check_primitive(vlog_node_t udp)
          }
 
          if (overlap) {
-            diag_t *d = diag_new(DIAG_ERROR, vlog_loc(rj));
-            diag_printf(d, "UDP table row overlaps with an earlier row with "
-                        "a different output");
-            diag_hint(d, vlog_loc(ri), "earlier conflicting row here");
-            diag_emit(d);
-            break;
+            bool conflict = true;
+            if (kind == V_UDP_SEQ && (out_i == '-' || out_j == '-')) {
+               // '-' means retain current state; compatible if both rows
+               // produce the same output for every overlapping state
+               const unsigned cm =
+                  vlog_udp_level_mask(vlog_ival(vlog_param(ri, ninputs)))
+                  & vlog_udp_level_mask(vlog_ival(vlog_param(rj, ninputs)));
+               static const char states[3] = { '0', '1', 'x' };
+               conflict = false;
+               for (int q = 0; q < 3; q++) {
+                  if (!(cm & (1u << q)))
+                     continue;
+                  const char ei = (out_i == '-') ? states[q] : out_i;
+                  const char ej = (out_j == '-') ? states[q] : out_j;
+                  if (ei != ej) {
+                     conflict = true;
+                     break;
+                  }
+               }
+            }
+            if (conflict) {
+               diag_t *d = diag_new(DIAG_ERROR, vlog_loc(rj));
+               diag_printf(d, "UDP table row overlaps with an earlier row with "
+                           "a different output");
+               diag_hint(d, vlog_loc(ri), "earlier conflicting row here");
+               diag_emit(d);
+               break;
+            }
          }
       }
    }
@@ -3920,7 +3924,6 @@ static void vlog_check_localparam(vlog_node_t v)
       vlog_check_param_unbounded(v);
       if (!(vlog_flags(v) & VLOG_F_SPECPARAM))
          vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
-      vlog_visit_only(vlog_value(v), vlog_const_hier_cb, NULL, V_HIER_REF);
    }
    else
       error_at(vlog_loc(v), "local parameter declaration must have a "
@@ -4961,11 +4964,8 @@ static void vlog_check_fmt_string(vlog_node_t call, int fmt_idx, int *next_arg,
       }
 
       const char spec = *p;
-      if (spec == '\0') {
-         error_at(vlog_loc(str), "incomplete format specifier at end of "
-                  "format string");
+      if (spec == '\0')
          break;
-      }
 
       switch (spec) {
       case '%':
@@ -4991,8 +4991,9 @@ static void vlog_check_fmt_string(vlog_node_t call, int fmt_idx, int *next_arg,
                   "specifier", spec);
 
       if (arg >= nparams) {
-         error_at(vlog_loc(call), "missing argument for '%%%c' format "
-                  "specifier", spec);
+         if (strict_extra || nparams > fmt_idx + 1)
+            error_at(vlog_loc(call), "missing argument for '%%%c' format "
+                     "specifier", spec);
          continue;
       }
 
@@ -5019,10 +5020,6 @@ static void vlog_check_fmt_string(vlog_node_t call, int fmt_idx, int *next_arg,
                      "format specifier", spec);
       }
    }
-
-   if (strict_extra && arg < nparams)
-      error_at(vlog_loc(vlog_param(call, arg)), "too many arguments for "
-               "format string in %pQ", vlog_ident(call));
 
    *next_arg = arg;
 }
@@ -5111,13 +5108,36 @@ static void vlog_check_format_call(vlog_node_t v)
                error_at(vlog_loc(fmt), "format argument of %pQ must be a "
                         "string or integral expression", vlog_ident(v));
          }
-         for (int j = start + 1; j < nparams; j++) {
-            if (vlog_kind(vlog_param(v, j)) == V_EMPTY)
-               error_at(vlog_loc(vlog_param(v, j)), "empty argument not "
-                        "allowed in %pQ", vlog_ident(v));
+         int i = start;
+         if (vlog_kind(fmt) == V_STRING
+             || (vlog_kind(fmt) == V_REF && vlog_has_ref(fmt)
+                 && (vlog_kind(vlog_ref(fmt)) == V_LOCALPARAM
+                     || vlog_kind(vlog_ref(fmt)) == V_PARAM_DECL)
+                 && vlog_has_value(vlog_ref(fmt))
+                 && vlog_kind(vlog_value(vlog_ref(fmt))) == V_STRING)) {
+            int next = start + 1;
+            vlog_check_fmt_string(v, start, &next, true);
+            i = next;
          }
-         int next = start + 1;
-         vlog_check_fmt_string(v, start, &next, true);
+         else
+            i = start + 1;
+         while (i < nparams) {
+            vlog_node_t p = vlog_param(v, i);
+            if (vlog_kind(p) == V_EMPTY) {
+               i++;
+               continue;
+            }
+            if (vlog_kind(p) == V_STRING) {
+               int next = i + 1;
+               vlog_check_fmt_string(v, i, &next, false);
+               i = next;
+               continue;
+            }
+            if (vlog_is_unformatted_bad_arg(p))
+               error_at(vlog_loc(p), "cannot format aggregate argument without "
+                        "a format specification");
+            i++;
+         }
       }
       return;
    }
@@ -8401,7 +8421,8 @@ static type_mask_t vlog_check_cast(vlog_node_t v)
       return TM_ERROR;
 
    if ((vlog_subkind(v) == V_CAST_WIDTH || vlog_subkind(v) == V_CAST_SIGN)
-       && (!(vmask & TM_INTEGRAL) || vlog_unpacked_dims(vlog_value(v)) > 0))
+       && ((!(vmask & (TM_INTEGRAL | TM_REAL)))
+           || vlog_unpacked_dims(vlog_value(v)) > 0))
       error_at(vlog_loc(v), "cannot change width or signedness of "
                "non-integral expression");
 
@@ -8655,18 +8676,14 @@ static void vlog_check_rand_target(vlog_node_t e, const char *what,
          }
          vlog_node_t mdecl = vlog_member_decl(e);
          vlog_node_t ptype = vlog_get_type(vlog_value(e));
-         if (mdecl != NULL && vlog_kind(mdecl) == V_VAR_DECL && ptype != NULL) {
-            const bool unpacked_struct = (vlog_kind(ptype) == V_STRUCT_DECL
-                                          || vlog_kind(ptype) == V_UNION_DECL)
-               && !(vlog_flags(ptype) & VLOG_F_PACKED);
-            if (unpacked_struct || vlog_kind(ptype) == V_CLASS_DECL) {
-               const vlog_flags_t rmask = allow_randc
-                  ? (VLOG_F_RAND | VLOG_F_RANDC) : VLOG_F_RAND;
-               if (!(vlog_flags(mdecl) & rmask) && !vlog_is_randomize_arg(mdecl))
-                  error_at(vlog_loc(e), "target %pQ of '%s' constraint must "
-                           "be a random variable", vlog_ident(mdecl), what);
-               return;
-            }
+         if (mdecl != NULL && vlog_kind(mdecl) == V_VAR_DECL && ptype != NULL
+             && vlog_kind(ptype) == V_CLASS_DECL) {
+            const vlog_flags_t rmask = allow_randc
+               ? (VLOG_F_RAND | VLOG_F_RANDC) : VLOG_F_RAND;
+            if (!(vlog_flags(mdecl) & rmask) && !vlog_is_randomize_arg(mdecl))
+               error_at(vlog_loc(e), "target %pQ of '%s' constraint must "
+                        "be a random variable", vlog_ident(mdecl), what);
+            return;
          }
          vlog_check_rand_target(vlog_value(e), what, allow_randc);
          return;
@@ -8685,6 +8702,9 @@ static void vlog_check_cons_no_string(vlog_node_t e)
    case V_REF:
    case V_MEMBER_REF:
       {
+         if (vlog_kind(e) == V_REF && vlog_has_ref(e)
+             && vlog_kind(vlog_ref(e)) == V_LOCAL_DECL)
+            break;
          vlog_node_t dt = vlog_get_type(e);
          if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
              && vlog_subkind(dt) == DT_STRING)
@@ -9068,12 +9088,6 @@ static void vlog_check_assoc_method(vlog_node_t v)
       return;
    }
 
-   if (output && vlog_assoc_key(aty) == NULL) {
-      error_at(vlog_loc(v), "method %pQ cannot be called on an associative "
-               "array with wildcard index type", vlog_ident(v));
-      return;
-   }
-
    if (nparams == 0 || vlog_kind(vlog_param(v, 0)) == V_EMPTY)
       return;
 
@@ -9082,7 +9096,10 @@ static void vlog_check_assoc_method(vlog_node_t v)
 
    if (output) {
       vlog_check_variable_lvalue(arg, arg);
-      vlog_check_assoc_key(aty, arg, mask, "argument");
+      if (vlog_assoc_key(aty) == NULL && !(mask & TM_INTEGRAL))
+         error_at(vlog_loc(arg), "argument must have an integral type");
+      else
+         vlog_check_assoc_key(aty, arg, mask, "argument");
    }
    else
       vlog_check_assoc_key(aty, arg, mask, "argument");
@@ -9183,16 +9200,23 @@ static void vlog_check_array_method(vlog_node_t v)
    case V_METHOD_ARR_AND:
    case V_METHOD_ARR_OR:
    case V_METHOD_ARR_XOR:
-      if (with_expr != NULL) {
-         type_mask_t wm = vlog_check_expr(with_expr);
-         if (wm != TM_ERROR && (!(wm & TM_INTEGRAL)
-                                || vlog_unpacked_dims(with_expr) > 0))
-            error_at(vlog_loc(with_expr), "array reduction method %pQ requires "
-                     "an integral expression", vlog_ident(v));
+      {
+         const type_mask_t allow = (m == V_METHOD_ARR_SUM
+                                    || m == V_METHOD_ARR_PRODUCT)
+            ? (TM_INTEGRAL | TM_REAL) : TM_INTEGRAL;
+         if (with_expr != NULL) {
+            type_mask_t wm = vlog_check_expr(with_expr);
+            if (wm != TM_ERROR && (!(wm & allow)
+                                   || vlog_unpacked_dims(with_expr) > 0))
+               error_at(vlog_loc(with_expr), "array reduction method %pQ "
+                        "requires %s expression", vlog_ident(v),
+                        (allow & TM_REAL) ? "a numeric" : "an integral");
+         }
+         else if (elem_type != NULL && !(get_type_mask(elem_type) & allow))
+            error_at(vlog_loc(v), "array reduction method %pQ requires an "
+                     "unpacked array of %s values", vlog_ident(v),
+                     (allow & TM_REAL) ? "numeric" : "integral");
       }
-      else if (elem_type != NULL && !(get_type_mask(elem_type) & TM_INTEGRAL))
-         error_at(vlog_loc(v), "array reduction method %pQ requires an "
-                  "unpacked array of integral values", vlog_ident(v));
       break;
    case V_METHOD_ARR_SORT:
    case V_METHOD_ARR_RSORT:

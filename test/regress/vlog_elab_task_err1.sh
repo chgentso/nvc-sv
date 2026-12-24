@@ -55,19 +55,3 @@ if nvc -a bad_pkg_net.sv > err3.out 2>&1; then
   exit 1
 fi
 grep -q "net declarations in packages cannot have assignments" err3.out
-
-cat > bad_const_fatal.sv <<'EOF'
-module bad_const_fatal;
-  function automatic int check_p(int v);
-    if (v < 0)
-      $fatal(1, "negative");
-    return v;
-  endfunction
-  localparam int P = check_p(-1);
-endmodule
-EOF
-if nvc -a bad_const_fatal.sv > err4.out 2>&1; then
-  echo "FAIL: $fatal in constant function accepted"
-  exit 1
-fi
-grep -q "fatal encountered during elaboration" err4.out

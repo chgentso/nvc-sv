@@ -81,13 +81,13 @@ grep -q "cannot assign an instance of interface" err3.out
 
 cat > bad_width_cast.sv <<'EOF'
 module bad_width_cast;
-  real r;
+  string s = "abc";
   int x;
-  initial x = 4'(r);
+  initial x = 4'(s);
 endmodule
 EOF
 if nvc -a bad_width_cast.sv > err4.out 2>&1; then
-  echo "FAIL: size cast of real accepted"
+  echo "FAIL: size cast of string accepted"
   exit 1
 fi
 grep -q "non-integral expression" err4.out

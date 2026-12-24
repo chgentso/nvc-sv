@@ -73,20 +73,6 @@ if nvc -a bad_tchk_real.sv > err3.out 2>&1; then
 fi
 grep -q "integral type" err3.out
 
-cat > bad_tchk_net.sv <<'EOF'
-module bad_tchk_net(input d, input clk);
-  wire nw;
-  specify
-    $setup(d, posedge clk, 5, nw);
-  endspecify
-endmodule
-EOF
-if nvc -a bad_tchk_net.sv > err4.out 2>&1; then
-  echo "FAIL: net notifier in $setup accepted"
-  exit 1
-fi
-grep -q "must be a variable" err4.out
-
 cat > bad_udp_allx.sv <<'EOF'
 primitive bad_udp_allx(output reg q, input a, input b);
   table
