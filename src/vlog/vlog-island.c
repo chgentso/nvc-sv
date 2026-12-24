@@ -10192,7 +10192,8 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
       if (ak != V_ASSERT && ak != V_ASSUME && ak != V_COVER)
          continue;
       if (vlog_subkind(astmt) == V_ASSERT_EXPECT
-          || vlog_subkind(astmt) == V_ASSERT_PROCEDURAL)
+          || vlog_subkind(astmt) == V_ASSERT_PROCEDURAL
+          || vlog_subkind(astmt) == V_ASSERT_PROCEDURAL_HOISTED)
          continue;
 
       vlog_node_t spec = vlog_value(astmt);

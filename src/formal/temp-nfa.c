@@ -256,6 +256,7 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
    if (multiclock) {
       edge_sig = xcalloc_array(nfa->nclocks, sizeof(rtlil_sig_t));
       for (unsigned c = 0; c < nfa->nclocks; c++) {
+         synth_ctx_set_vlog_clock(ctx, 0);
          rtlil_sig_t cs = synth_temp_expr(m, ctx, nfa->clocks[c].expr,
                                           nfa->loc);
          rtlil_wire_t *pw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
@@ -275,6 +276,13 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
             edge_sig[c] = and_sig(m, cs, not_sig(m, prev));
          else
             edge_sig[c] = and_sig(m, not_sig(m, cs), prev);
+         if (nfa->clocks[c].has_enable) {
+            synth_ctx_set_vlog_clock(ctx, 0);
+            rtlil_sig_t en = synth_temp_expr(m, ctx,
+                                             nfa->clocks[c].enable,
+                                             nfa->loc);
+            edge_sig[c] = and_sig(m, edge_sig[c], en);
+         }
          any_edge = or_sig(m, any_edge, edge_sig[c]);
       }
       root_edge = edge_sig[nfa->root_clk];
@@ -282,15 +290,23 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
    else
       clk = synth_clock_expr(nfa, m, ctx);
 
+   rtlil_sig_t clk_enable = const_sig(m, true);
+   if (!multiclock && nfa->has_clock_enable) {
+      synth_ctx_set_vlog_clock(ctx, 0);
+      clk_enable = synth_bool_expr(nfa, m, ctx, nfa->clock_enable);
+   }
+
    rtlil_sig_t enable = const_sig(m, true);
+   rtlil_sig_t disable_sig = const_sig(m, false);
    if (nfa->has_disable) {
       synth_ctx_set_vlog_clock(ctx, nfa->root_clk);
-      rtlil_sig_t dis = synth_bool_expr(nfa, m, ctx, nfa->disable);
+      disable_sig = synth_bool_expr(nfa, m, ctx, nfa->disable);
       synth_ctx_set_vlog_clock(ctx, 0);
       if (multiclock)
-         dis = reg_global_ff(m, dis);
-      enable = not_sig(m, dis);
+         disable_sig = reg_global_ff(m, disable_sig);
+      enable = not_sig(m, disable_sig);
    }
+   enable = and_sig(m, enable, clk_enable);
 
    rtlil_sig_t *leaf_sigs = xcalloc_array(nfa->nleaves > 0 ? nfa->nleaves : 1,
                                           sizeof(rtlil_sig_t));
@@ -411,6 +427,8 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
          rtlil_cell_t *c = rtlil_add_cell(m, "$ff", name);
          rtlil_cell_param_int(c, "WIDTH", 1);
          rtlil_sig_t d = rtlil_mux(m, any_edge, next[i], q[i]);
+         if (nfa->has_disable)
+            d = rtlil_mux(m, disable_sig, const_sig(m, false), d);
          rtlil_cell_connect(c, "D", d);
          rtlil_cell_connect(c, "Q", q[i]);
       }
@@ -421,7 +439,12 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
          rtlil_cell_param_bits(c, "CLK_POLARITY", 1,
                                nfa->clock_rising ? 1 : 0);
          rtlil_cell_connect(c, "CLK", clk);
-         rtlil_cell_connect(c, "D", next[i]);
+         rtlil_sig_t d = next[i];
+         if (nfa->has_clock_enable)
+            d = rtlil_mux(m, clk_enable, d, q[i]);
+         if (nfa->has_disable)
+            d = rtlil_mux(m, disable_sig, const_sig(m, false), d);
+         rtlil_cell_connect(c, "D", d);
          rtlil_cell_connect(c, "Q", q[i]);
       }
    }

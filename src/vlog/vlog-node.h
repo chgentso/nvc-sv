@@ -75,6 +75,7 @@ typedef enum {
    V_ASSERT_PROCEDURAL,
    V_ASSERT_EXPECT,
    V_ASSERT_RESTRICT,
+   V_ASSERT_PROCEDURAL_HOISTED,
 } vlog_assert_t;
 
 typedef enum {

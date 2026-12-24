@@ -4447,4 +4447,5 @@ formalmc1        shell
 formallvar1      shell
 formallive1      shell
 formalpsllive1   shell
+formalproc1      shell
 svamulticlk4     verilog

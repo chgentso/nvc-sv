@@ -57,6 +57,7 @@ typedef struct {
    int nnode_clks;
 
    vlog_node_t  clock_expr;
+   vlog_node_t  clock_enable;
 
    vlog_node_t *sampled_decl;
    vlog_node_t *sampled_expr;
@@ -86,7 +87,7 @@ typedef struct {
 } sva_builder_t;
 
 static bool parse_event_control(vlog_node_t evc, vlog_node_t *clk_expr,
-                                bool *rising);
+                                bool *rising, vlog_node_t *clk_enable);
 
 static void __attribute__((noreturn)) fatal_sva(vlog_node_t v, const char *msg)
 {
@@ -302,6 +303,16 @@ static rtlil_sig_t sva_clock_sig(sva_builder_t *b)
    return b->clk_sig;
 }
 
+static rtlil_sig_t sva_clock_enable_sig(sva_builder_t *b)
+{
+   if (b->clock_enable == NULL)
+      return rtlil_sig_one(b->mod, 1);
+   rtlil_sig_t e = synth_vlog_expr(b->mod, b->clock_enable, b->ctx);
+   if (e.width != 1)
+      e = rtlil_sig_bool(b->mod, e);
+   return e;
+}
+
 static rtlil_sig_t mc_ff(rtlil_mod_t *m, rtlil_sig_t d, bool init_one)
 {
    rtlil_wire_t *w = rtlil_add_wire(m, NULL, d.width, RTLIL_PORT_NONE);
@@ -322,15 +333,16 @@ static rtlil_sig_t sva_mc_edge_sig(sva_builder_t *b, int clk)
    if (b->mc_clk_ready[clk])
       return b->mc_edge_sig[clk];
 
-   vlog_node_t ce = NULL;
+   vlog_node_t ce = NULL, c_en = NULL;
    bool cr = true;
    if (b->clks[clk] != NULL) {
-      if (!parse_event_control(b->clks[clk], &ce, &cr))
+      if (!parse_event_control(b->clks[clk], &ce, &cr, &c_en))
          fatal_sva(b->clks[clk], "unsupported SVA clocking event");
    }
    else {
       ce = b->clock_expr;
       cr = b->clk_rising;
+      c_en = b->clock_enable;
    }
 
    rtlil_mod_t *m = b->mod;
@@ -346,6 +358,13 @@ static rtlil_sig_t sva_mc_edge_sig(sva_builder_t *b, int clk)
    else
       edge = rtlil_binop(m, "$logic_and", rtlil_not(m, raw), prev,
                          1, false, false);
+
+   if (c_en != NULL) {
+      rtlil_sig_t en = synth_vlog_expr(m, c_en, b->ctx);
+      if (en.width != 1)
+         en = rtlil_sig_bool(m, en);
+      edge = rtlil_binop(m, "$logic_and", edge, en, 1, false, false);
+   }
 
    b->mc_edge_sig[clk] = edge;
    b->mc_clk_ready[clk] = true;
@@ -445,6 +464,8 @@ static rtlil_sig_t sva_past_sig(sva_builder_t *b, vlog_node_t expr,
    }
 
    rtlil_sig_t clk = sva_clock_sig(b);
+   rtlil_sig_t clk_en = sva_clock_enable_sig(b);
+   const bool has_en = b->clock_enable != NULL;
    rtlil_sig_t sig = cur;
    for (int i = 0; i < ticks; i++) {
       if (gate != NULL) {
@@ -453,6 +474,23 @@ static rtlil_sig_t sva_past_sig(sva_builder_t *b, vlog_node_t expr,
          rtlil_wire_set_init(w, rtlil_sig_zero(m, sig.width));
          rtlil_sig_t q = rtlil_sig_from_wire(m, w);
          rtlil_sig_t d = rtlil_mux(m, gate_sig, sig, q);
+         if (has_en)
+            d = rtlil_mux(m, clk_en, d, q);
+         rtlil_cell_t *c = rtlil_add_cell(m, "$dff", NULL);
+         rtlil_cell_param_int(c, "WIDTH", d.width);
+         rtlil_cell_param_bits(c, "CLK_POLARITY", 1,
+                               b->clk_rising ? 1 : 0);
+         rtlil_cell_connect(c, "CLK", clk);
+         rtlil_cell_connect(c, "D", d);
+         rtlil_cell_connect(c, "Q", q);
+         sig = q;
+      }
+      else if (has_en) {
+         rtlil_wire_t *w = rtlil_add_wire(m, NULL, sig.width,
+                                          RTLIL_PORT_NONE);
+         rtlil_wire_set_init(w, rtlil_sig_zero(m, sig.width));
+         rtlil_sig_t q = rtlil_sig_from_wire(m, w);
+         rtlil_sig_t d = rtlil_mux(m, clk_en, sig, q);
          rtlil_cell_t *c = rtlil_add_cell(m, "$dff", NULL);
          rtlil_cell_param_int(c, "WIDTH", d.width);
          rtlil_cell_param_bits(c, "CLK_POLARITY", 1,
@@ -3608,17 +3646,26 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
       }
       return;
    case V_CASE:
-   case V_WHILE:
-   case V_REPEAT:
-   case V_FOREVER:
+   case V_CASE_ITEM:
       {
          bool saved_cond = w->conditional;
          w->conditional = true;
-         for (int i = 0; i < vlog_conds(v); i++) {
-            vlog_node_t c = vlog_cond(v, i);
-            for (int j = 0; j < vlog_stmts(c); j++)
-               imm_walk_stmt(w, vlog_stmt(c, j));
-         }
+         for (int i = 0; i < vlog_stmts(v); i++)
+            imm_walk_stmt(w, vlog_stmt(v, i));
+         w->conditional = saved_cond;
+      }
+      return;
+   case V_WHILE:
+   case V_REPEAT:
+   case V_FOREVER:
+   case V_DO_WHILE:
+   case V_FOR_LOOP:
+   case V_FOREACH:
+   case V_FORK:
+   case V_WAIT:
+      {
+         bool saved_cond = w->conditional;
+         w->conditional = true;
          for (int i = 0; i < vlog_stmts(v); i++)
             imm_walk_stmt(w, vlog_stmt(v, i));
          w->conditional = saved_cond;
@@ -3991,6 +4038,11 @@ static void collect_asserts_env_cb(vlog_node_t v, void *ctx)
    if (vlog_kind(v) != V_ASSERT && vlog_kind(v) != V_ASSUME
        && vlog_kind(v) != V_COVER)
       return;
+   if (vlog_subkind(v) == V_ASSERT_PROCEDURAL_HOISTED)
+      return;
+   if (vlog_subkind(v) == V_ASSERT_PROCEDURAL)
+      fatal_at(vlog_loc(v), "sorry, procedural concurrent assertion in an "
+               "unsupported context is not synthesizable for formal yet");
    if (!vlog_has_value(v) || vlog_kind(vlog_value(v)) != V_PROP_SPEC)
       return;
    assert_list_add(c->list, v, c->env);
@@ -4105,7 +4157,7 @@ static void collect_formal_asserts(vlog_node_t mod, assert_list_t *list)
 }
 
 static bool parse_event_control(vlog_node_t evc, vlog_node_t *clk_expr,
-                                bool *rising)
+                                bool *rising, vlog_node_t *clk_enable)
 {
    if (evc == NULL || vlog_kind(evc) != V_EVENT_CONTROL
        || vlog_params(evc) != 1)
@@ -4119,15 +4171,30 @@ static bool parse_event_control(vlog_node_t evc, vlog_node_t *clk_expr,
    default: return false;
    }
    *clk_expr = vlog_value(ev);
+   if (clk_enable != NULL)
+      *clk_enable = vlog_has_left(ev) ? vlog_left(ev) : NULL;
    return true;
 }
 
 static bool parse_clock_event(vlog_node_t spec, vlog_node_t *clk_expr,
-                              bool *rising)
+                              bool *rising, vlog_node_t *clk_enable)
 {
    if (!vlog_has_target(spec))
       return false;
-   return parse_event_control(vlog_target(spec), clk_expr, rising);
+   return parse_event_control(vlog_target(spec), clk_expr, rising,
+                              clk_enable);
+}
+
+static bool clock_event_has_iff(vlog_node_t evc)
+{
+   if (evc == NULL || vlog_kind(evc) != V_EVENT_CONTROL)
+      return false;
+   for (int i = 0; i < vlog_params(evc); i++) {
+      vlog_node_t ev = vlog_param(evc, i);
+      if (vlog_kind(ev) == V_EVENT && vlog_has_left(ev))
+         return true;
+   }
+   return false;
 }
 
 static bool is_disable_helper_ref(vlog_node_t v)
@@ -4263,14 +4330,17 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          if (nclks > MAX_CLOCKS)
             fatal_sva(v, "more than 8 distinct clocks in one SVA property");
 
-         vlog_node_t clk_expr = NULL;
+         vlog_node_t clk_expr = NULL, clk_enable = NULL;
          bool rising = true;
-         if (!parse_clock_event(spec, &clk_expr, &rising)) {
-            if (nclks == 0 || !parse_event_control(tmp_clks[0], &clk_expr, &rising))
+         if (!parse_clock_event(spec, &clk_expr, &rising, &clk_enable)) {
+            if (nclks == 0
+                || !parse_event_control(tmp_clks[0], &clk_expr, &rising,
+                                        &clk_enable))
                fatal_sva(v, "unsupported or missing SVA clocking event");
          }
 
          b.clock_expr = clk_expr;
+         b.clock_enable = clk_enable;
          b.clk_ready = false;
          b.clk_rising = rising;
          b.clk_sig = (rtlil_sig_t){ 0, NULL };
@@ -4307,6 +4377,10 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          if (sva_lvar_needed(body)) {
             if (nclks > 1)
                fatal_sva(v, "multi-clock SVA with local variables");
+            if (clk_enable != NULL)
+               fatal_at(vlog_loc(v), "sorry, a clocking event with iff is "
+                        "not supported with SVA local variables for formal "
+                        "synthesis yet");
             b.nclks = nclks;
             for (int c = 0; c < nclks; c++)
                b.clks[c] = tmp_clks[c];
@@ -4331,6 +4405,13 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          collect_leaves(&b, body);
          const bool use_buchi = dir != TEMP_COVER_SEQ
             && sva_has_liveness(body);
+         bool any_clock_iff = clk_enable != NULL;
+         for (int c = 0; c < nclks && !any_clock_iff; c++)
+            any_clock_iff = clock_event_has_iff(tmp_clks[c]);
+         if (use_buchi && any_clock_iff)
+            fatal_at(vlog_loc(v), "sorry, a clocking event with iff is not "
+                     "supported with liveness properties for formal "
+                     "synthesis yet");
          if (use_buchi && disable != NULL)
             (void)get_leaf(&b, disable);
          if (b.multiclock)
@@ -4388,18 +4469,28 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          nfa->clock.kind = TEMP_EXPR_VLOG;
          nfa->clock.u.vlog = clk_expr;
          nfa->clock_rising = rising;
+         if (clk_enable != NULL) {
+            nfa->has_clock_enable = true;
+            nfa->clock_enable.kind = TEMP_EXPR_VLOG;
+            nfa->clock_enable.u.vlog = clk_enable;
+         }
          if (b.multiclock) {
             nfa->nclocks = b.nclks;
             nfa->root_clk = b.root_clk;
             nfa->clocks = xcalloc_array(b.nclks, sizeof(temp_clock_t));
             for (int c = 0; c < b.nclks; c++) {
-               vlog_node_t ce = NULL;
+               vlog_node_t ce = NULL, c_en = NULL;
                bool cr = true;
-               if (!parse_event_control(b.clks[c], &ce, &cr))
+               if (!parse_event_control(b.clks[c], &ce, &cr, &c_en))
                   fatal_sva(v, "unsupported SVA clocking event");
                nfa->clocks[c].expr.kind = TEMP_EXPR_VLOG;
                nfa->clocks[c].expr.u.vlog = ce;
                nfa->clocks[c].rising = cr;
+               if (c_en != NULL) {
+                  nfa->clocks[c].has_enable = true;
+                  nfa->clocks[c].enable.kind = TEMP_EXPR_VLOG;
+                  nfa->clocks[c].enable.u.vlog = c_en;
+               }
             }
          }
          if (disable != NULL) {
@@ -4490,6 +4581,7 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
 
       if (im->has_clk) {
          ib.clock_expr = im->clk_expr;
+         ib.clock_enable = NULL;
          ib.clk_ready = false;
          ib.clk_rising = im->rising;
          ib.clk_sig = (rtlil_sig_t){ 0, NULL };

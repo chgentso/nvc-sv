@@ -42,7 +42,9 @@ typedef struct {
 
 typedef struct {
    temp_expr_t expr;
+   temp_expr_t enable;
    bool        rising;
+   bool        has_enable;
 } temp_clock_t;
 
 typedef enum {
@@ -112,6 +114,8 @@ typedef struct _temp_nfa {
 
    temp_expr_t       clock;
    bool              clock_rising;
+   temp_expr_t       clock_enable;
+   bool              has_clock_enable;
    temp_expr_t       disable;
    bool              has_disable;
 

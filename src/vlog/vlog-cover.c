@@ -308,6 +308,7 @@ static void vlog_cover_assert_item(vlog_cover_t *g, vlog_node_t v,
                                    lazy_cscope_t *lcs)
 {
    if (vlog_subkind(v) == V_ASSERT_PROCEDURAL
+       || vlog_subkind(v) == V_ASSERT_PROCEDURAL_HOISTED
        || vlog_subkind(v) == V_ASSERT_RESTRICT)
       return;
 

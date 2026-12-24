@@ -469,6 +469,8 @@ unsigned synth_vlog_width(vlog_node_t v)
       case V_BINARY_LOG_NEQ:
       case V_BINARY_CASE_EQ:
       case V_BINARY_CASE_NEQ:
+      case V_BINARY_WILD_EQ:
+      case V_BINARY_WILD_NEQ:
       case V_BINARY_LOG_AND:
       case V_BINARY_LOG_OR:
          return 1;
@@ -947,8 +949,59 @@ static rtlil_sig_t sv_binary(rtlil_mod_t *m, vlog_node_t v,
 
    case V_BINARY_WILD_EQ:
    case V_BINARY_WILD_NEQ:
-      fatal_at(vlog_loc(v), "sorry, wildcard equality is not synthesizable "
-               "for formal");
+      {
+         if (vlog_kind(r) != V_NUMBER)
+            fatal_at(vlog_loc(v), "sorry, wildcard equality is not "
+                     "synthesizable for formal unless the right operand is "
+                     "a literal");
+         unsigned lw = synth_vlog_width(l), rw_n = synth_vlog_width(r);
+         int cw = lw > rw_n ? (int)lw : (int)rw_n;
+         if (cw <= 0 || cw > 4096)
+            fatal_at(vlog_loc(v), "sorry, wildcard equality operand width "
+                     "is not synthesizable for formal");
+         bool sign = vlog_is_signed(l) && vlog_is_signed(r);
+         rtlil_sig_t a = sv_synth(m, l, ctx, cw, sign ? 1 : 0);
+         number_t n = vlog_number(r);
+         unsigned nw = number_width(n);
+         char *mask_msb = xmalloc_array(cw + 1, sizeof(char));
+         char *val_msb = xmalloc_array(cw + 1, sizeof(char));
+         mask_msb[cw] = val_msb[cw] = '\0';
+         for (int i = 0; i < cw; i++) {
+            vlog_logic_t bit;
+            if ((unsigned)i < nw)
+               bit = number_bit(n, i);
+            else if (sign && number_signed(n) && nw > 0)
+               bit = number_bit(n, nw - 1);
+            else
+               bit = LOGIC_0;
+            int pos = cw - 1 - i;
+            switch (bit) {
+            case LOGIC_1:
+               mask_msb[pos] = '1';
+               val_msb[pos] = '1';
+               break;
+            case LOGIC_0:
+               mask_msb[pos] = '1';
+               val_msb[pos] = '0';
+               break;
+            default:
+               mask_msb[pos] = '0';
+               val_msb[pos] = '0';
+               break;
+            }
+         }
+         rtlil_sig_t mask = rtlil_sig_const_bits(m, cw, mask_msb);
+         rtlil_sig_t val = rtlil_sig_const_bits(m, cw, val_msb);
+         free(mask_msb);
+         free(val_msb);
+         rtlil_sig_t am = rtlil_binop(m, "$and", a, mask, cw, false, false);
+         rtlil_sig_t vm = rtlil_binop(m, "$and", val, mask, cw, false, false);
+         rtlil_sig_t res = rtlil_binop(m, "$eq", am, vm, 1, false, false);
+         if (kind == V_BINARY_WILD_NEQ)
+            res = rtlil_not(m, res);
+         bool esign = ctx_signed >= 0 ? ctx_signed : false;
+         return sig_extend(m, res, rw, esign);
+      }
    default:
       fatal_at(vlog_loc(v), "sorry, binary operator %s is not synthesizable "
                "for formal", vlog_kind_str(vlog_kind(v)));
