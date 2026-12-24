@@ -251,6 +251,10 @@ static ident_t     iter_index_name = NULL; // Name of iterator index method
 static bool        proc_automatic = false;
 static bool        subr_automatic = false;
 static vlog_node_t current_func = NULL;
+static vlog_node_t current_ctor = NULL;
+static hash_t     *ctor_defaults = NULL;
+static void add_ctor_default_super_args(vlog_node_t call, vlog_node_t ctor,
+                                        const loc_t *loc);
 static vlog_node_t current_module = NULL;
 static int gen_dead = 0;   // Inside a generate branch which is not taken
 static vlog_node_t param_target;   // Module whose parameters are assigned
@@ -15964,7 +15968,14 @@ static vlog_node_t p_statement_item(ident_t id)
 
          vlog_node_t v = vlog_new(V_SUPER_CALL);
          if (optional(tLPAREN)) {
-            p_list_of_arguments(v);
+            if (optional(tDEFAULT)) {
+               if (sv_standard() < SV_STD_23)
+                  error_at(&state.last_loc,
+                           "'super.new(default)' requires --sv-std=2023");
+               add_ctor_default_super_args(v, current_ctor, &state.last_loc);
+            }
+            else
+               p_list_of_arguments(v);
             consume(tRPAREN);
          }
          consume(tSEMI);
@@ -19186,12 +19197,94 @@ static void p_class_property(vlog_node_t parent)
    }
 }
 
+static vlog_node_t find_base_ctor(vlog_node_t cls)
+{
+   if (cls == NULL || !vlog_has_ref(cls))
+      return NULL;
+
+   for (vlog_node_t c = vlog_ref(cls); c != NULL && vlog_kind(c) == V_CLASS_DECL;
+        c = vlog_has_ref(c) ? vlog_ref(c) : NULL) {
+      const int ndecls = vlog_decls(c);
+      for (int i = 0; i < ndecls; i++) {
+         if (vlog_kind(vlog_decl(c, i)) == V_CONSTRUCTOR)
+            return vlog_decl(c, i);
+      }
+   }
+   return NULL;
+}
+
+static void add_ctor_default_super_args(vlog_node_t call, vlog_node_t ctor,
+                                        const loc_t *loc)
+{
+   if (ctor == NULL || ctor_defaults == NULL)
+      return;
+
+   const uintptr_t packed = (uintptr_t)hash_get(ctor_defaults, ctor);
+   if (packed == 0)
+      return;
+
+   const int start = (int)((packed >> 16) & 0xffff);
+   const int count = (int)(packed & 0xffff);
+   for (int i = 0; i < count; i++) {
+      vlog_node_t p = vlog_param(ctor, start + i);
+      vlog_node_t r = vlog_new(V_REF);
+      vlog_set_ident(r, vlog_has_ident(p) ? vlog_ident(p) : ident_uniq("arg"));
+      vlog_set_ref(r, p);
+      vlog_set_loc(r, loc);
+      vlog_add_param(call, r);
+   }
+}
+
 static void p_class_constructor_arg(vlog_node_t parent, v_port_kind_t *kind,
                                     vlog_node_t *dt)
 {
    // tf_port_item | default
 
    BEGIN("class constructor argument");
+
+   if (optional(tDEFAULT)) {
+      const loc_t dloc = state.last_loc;
+      if (sv_standard() < SV_STD_23)
+         error_at(&dloc, "'default' constructor argument requires --sv-std=2023");
+
+      if (ctor_defaults != NULL && hash_get(ctor_defaults, parent) != NULL) {
+         error_at(&dloc, "'default' cannot be used more than once in "
+                  "constructor argument list");
+         return;
+      }
+
+      vlog_node_t cls = vlog_symtab_class(symtab);
+      vlog_node_t bctor = find_base_ctor(cls);
+      const int start = vlog_params(parent);
+      const int count = bctor != NULL ? vlog_params(bctor) : 0;
+
+      for (int i = 0; i < count; i++) {
+         vlog_node_t bp = vlog_param(bctor, i);
+         vlog_node_t p = vlog_new(V_TF_PORT_DECL);
+         vlog_set_subkind(p, vlog_subkind(bp));
+         vlog_set_flags(p, vlog_flags(bp));
+         if (vlog_has_ident(bp))
+            vlog_set_ident(p, vlog_ident(bp));
+         if (vlog_has_type(bp))
+            vlog_set_type(p, vlog_type(bp));
+         if (vlog_has_value(bp))
+            vlog_set_value(p, vlog_value(bp));
+         for (int r = 0; r < vlog_ranges(bp); r++)
+            vlog_add_range(p, vlog_range(bp, r));
+         vlog_set_loc(p, &dloc);
+         vlog_add_param(parent, p);
+      }
+
+      if (ctor_defaults == NULL)
+         ctor_defaults = hash_new(16);
+      const uintptr_t packed = ((uintptr_t)1 << 32)
+         | ((uintptr_t)start << 16) | (uintptr_t)count;
+      hash_put(ctor_defaults, parent, (void *)packed);
+
+      *kind = V_PORT_INPUT;
+      *dt = NULL;
+      return;
+   }
 
    vlog_node_t v = p_tf_port_item(kind, dt);
    if (vlog_has_ident(v))   // Unnamed in a prototype or after an error
@@ -21890,6 +21983,7 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
       vlog_symtab_put(symtab, v);
    }
 
+   bool extends_default = false;
    if (optional(tEXTENDS)) {
       if (is_iface) {
          // An interface class can extend any number of interface classes
@@ -21922,7 +22016,14 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
          // Arguments of the call to the constructor of the base class if
          // the constructor does not call it explicitly
          if (optional(tLPAREN)) {
-            p_list_of_arguments(v);
+            if (optional(tDEFAULT)) {
+               if (sv_standard() < SV_STD_23)
+                  error_at(&state.last_loc,
+                           "'extends ...(default)' requires --sv-std=2023");
+               extends_default = true;
+            }
+            else
+               p_list_of_arguments(v);
             consume(tRPAREN);
          }
       }
@@ -22149,6 +22250,56 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
    in_subroutine = saved_in_subroutine;
 
    class_depth--;
+
+   if (extends_default) {
+      bool has_ctor = false;
+      for (int i = 0; i < vlog_decls(v); i++) {
+         if (vlog_kind(vlog_decl(v, i)) == V_CONSTRUCTOR) {
+            has_ctor = true;
+            break;
+         }
+      }
+      if (!has_ctor) {
+         vlog_node_t bctor = find_base_ctor(v);
+         if (bctor != NULL) {
+            vlog_node_t ctor = vlog_new(V_CONSTRUCTOR);
+            vlog_set_ident(ctor, ident_new("new"));
+            vlog_set_ref(ctor, v);
+            vlog_set_loc(ctor, vlog_loc(v));
+
+            vlog_node_t call = vlog_new(V_SUPER_CALL);
+            vlog_set_loc(call, vlog_loc(v));
+
+            const int nbp = vlog_params(bctor);
+            for (int i = 0; i < nbp; i++) {
+               vlog_node_t bp = vlog_param(bctor, i);
+               vlog_node_t p = vlog_new(V_TF_PORT_DECL);
+               vlog_set_subkind(p, vlog_subkind(bp));
+               vlog_set_flags(p, vlog_flags(bp));
+               if (vlog_has_ident(bp))
+                  vlog_set_ident(p, vlog_ident(bp));
+               if (vlog_has_type(bp))
+                  vlog_set_type(p, vlog_type(bp));
+               if (vlog_has_value(bp))
+                  vlog_set_value(p, vlog_value(bp));
+               for (int r = 0; r < vlog_ranges(bp); r++)
+                  vlog_add_range(p, vlog_range(bp, r));
+               vlog_set_loc(p, vlog_loc(v));
+               vlog_add_param(ctor, p);
+
+               vlog_node_t ref = vlog_new(V_REF);
+               vlog_set_ident(ref, vlog_has_ident(p)
+                              ? vlog_ident(p) : ident_uniq("arg"));
+               vlog_set_ref(ref, p);
+               vlog_set_loc(ref, vlog_loc(v));
+               vlog_add_param(call, ref);
+            }
+
+            vlog_add_stmt(ctor, call);
+            vlog_add_decl(v, ctor);
+         }
+      }
+   }
 
    add_pfmt_methods(v);
    add_rand_state(v);
@@ -24011,6 +24162,10 @@ static void p_deferred_body(const deferred_body_t *d)
       skip_over_attributes();
    }
 
+   vlog_node_t saved_ctor = current_ctor;
+   if (kind == V_CONSTRUCTOR)
+      current_ctor = subr;
+
    if (kind == V_CONSTRUCTOR && optional(tSUPER)) {
       consume(tDOT);
       consume(tNEW);
@@ -24019,10 +24174,24 @@ static void p_deferred_body(const deferred_body_t *d)
       vlog_set_loc(call, &state.last_loc);
 
       if (optional(tLPAREN)) {
-         p_list_of_arguments(call);
+         if (optional(tDEFAULT)) {
+            if (sv_standard() < SV_STD_23)
+               error_at(&state.last_loc,
+                        "'super.new(default)' requires --sv-std=2023");
+            add_ctor_default_super_args(call, subr, &state.last_loc);
+         }
+         else
+            p_list_of_arguments(call);
          consume(tRPAREN);
       }
 
+      vlog_add_stmt(subr, call);
+   }
+   else if (kind == V_CONSTRUCTOR && ctor_defaults != NULL
+            && hash_get(ctor_defaults, subr) != NULL) {
+      vlog_node_t call = vlog_new(V_SUPER_CALL);
+      vlog_set_loc(call, vlog_loc(subr));
+      add_ctor_default_super_args(call, subr, vlog_loc(subr));
       vlog_add_stmt(subr, call);
    }
 
@@ -24031,6 +24200,7 @@ static void p_deferred_body(const deferred_body_t *d)
       if (s != NULL)
          vlog_add_stmt(subr, s);
    }
+   current_ctor = saved_ctor;
 
    consume(d->end_token);
 
@@ -35434,6 +35604,11 @@ void reset_verilog_parser(void)
       if (generic_classes != NULL) {
          hash_free(generic_classes);
          generic_classes = NULL;
+      }
+
+      if (ctor_defaults != NULL) {
+         hash_free(ctor_defaults);
+         ctor_defaults = NULL;
       }
 
       if (generic_homes != NULL) {
