@@ -3865,7 +3865,13 @@ static void p_net_port_header(v_port_kind_t *dir, vlog_net_kind_t *net_kind,
    else if (optional(tREF))
       *dir = V_PORT_REF;
 
+   const bool explicit_ref = *dir == V_PORT_REF;
+   const bool explicit_net = scan(tSUPPLY0, tSUPPLY1, tTRI, tTRIAND, tTRIOR,
+                                  tTRIREG, tTRI0, tTRI1, tUWIRE, tWIRE,
+                                  tWAND, tWOR);
    p_net_port_type(net_kind, dt, is_var);
+   if (explicit_ref && explicit_net)
+      error_at(&state.last_loc, "ref port cannot have a net type");
 }
 
 static void p_part_select_range(vlog_node_t ps)

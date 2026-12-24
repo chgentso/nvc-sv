@@ -73,6 +73,7 @@ typedef struct {
    tree_t      parent;   // Block where the connection was written
    vlog_node_t port;
    vlog_node_t value;    // NULL for implicit connection by name
+   ident_t     effective_mp;
    loc_t       loc;
 } elab_iface_conn_t;
 
@@ -2377,6 +2378,12 @@ static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t body,
                 "23.3.3.4): elaborate the module which instantiates %pQ "
                 "and its interfaces instead", vlog_ident2(body));
       diag_emit(d);
+      return;
+   }
+   else if (conn == NULL && wildcard != NULL
+            && vlog_ident2(port) == ident_new("interface")) {
+      error_at(vlog_loc(wildcard), "cannot use wildcard connection '.*' for "
+               "generic interface port %pQ", name);
       return;
    }
    else if ((conn == NULL && wildcard == NULL)
@@ -4695,6 +4702,16 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       }
 
       if (value == NULL) {
+         if (vlog_subkind(port) == V_PORT_REF
+             && ctx->parent != NULL && ctx->parent->parent != NULL) {
+            diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst));
+            diag_printf(d, "ref port %pQ cannot be left unconnected",
+                        port_name);
+            diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
+            diag_emit(d);
+            continue;
+         }
+
          if ((vlog_subkind(port) == V_PORT_INPUT
               || vlog_subkind(port) == V_PORT_INOUT)
              && (vlog_flags(port) & (VLOG_F_PULL0 | VLOG_F_PULL1))) {
@@ -4739,6 +4756,18 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                         port_name);
             diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
             diag_emit(d);
+            continue;
+         }
+      }
+
+      // IEEE 1800-2017 23.3.3.6: interconnect ports can only connect to nets
+      if (vlog_has_type(port)) {
+         vlog_node_t pt = vlog_type(port);
+         if (vlog_kind(pt) == V_DATA_TYPE && vlog_subkind(pt) == DT_IMPLICIT
+             && (vlog_flags(pt) & VLOG_F_USERNET)
+             && !vlog_is_net(value)) {
+            error_at(where, "cannot connect non-net expression to interconnect "
+                     "port %pQ", port_name);
             continue;
          }
       }
@@ -15636,7 +15665,18 @@ static tree_t elab_iface_conn_target(const elab_iface_conn_t *c,
    return elab_walk_mod_refs(next, c->parent, ctx->block_parents);
 }
 
-static void elab_iface_conn_resolve(const elab_iface_conn_t *c,
+static ident_t elab_iface_conn_parent_mp(tree_t parent_blk, ident_t port_name,
+                                         const elab_ctx_t *ctx)
+{
+   for (int i = 0; i < ctx->iface_conns->count; i++) {
+      const elab_iface_conn_t *pc = &(ctx->iface_conns->items[i]);
+      if (pc->owner == parent_blk && vlog_ident(pc->port) == port_name)
+         return pc->effective_mp;
+   }
+   return NULL;
+}
+
+static void elab_iface_conn_resolve(elab_iface_conn_t *c,
                                     const elab_ctx_t *ctx)
 {
    tree_t target = elab_iface_conn_target(c, ctx);
@@ -15663,6 +15703,46 @@ static void elab_iface_conn_resolve(const elab_iface_conn_t *c,
       return;
    }
 
+   // Check modport compatibility (IEEE 1800-2017 25.5)
+   ident_t actual_mp = NULL;
+   if (c->value == NULL) {
+      actual_mp = elab_iface_conn_parent_mp(c->parent, vlog_ident(c->port), ctx);
+   }
+   else if (vlog_kind(c->value) == V_HIER_REF) {
+      ident_t hid = vlog_ident(c->value);
+      if (hid != ident_new("$self")) {
+         if (elab_hier_ref_modport(target, hid) != NULL)
+            actual_mp = hid;
+      }
+      else {
+         vlog_node_t prefix = vlog_value(c->value);
+         if (prefix != NULL && vlog_kind(prefix) == V_MOD_REF
+             && vlog_has_ref(prefix)
+             && vlog_kind(vlog_ref(prefix)) == V_IFACE_PORT) {
+            vlog_node_t pport = vlog_ref(prefix);
+            actual_mp = elab_iface_conn_parent_mp(c->parent, vlog_ident(pport),
+                                                  ctx);
+            if (actual_mp == NULL && vlog_has_ref(pport))
+               actual_mp = vlog_ident(vlog_ref(pport));
+         }
+      }
+   }
+
+   ident_t port_mp = vlog_has_ref(c->port)
+      ? vlog_ident(vlog_ref(c->port)) : NULL;
+   if (port_mp != NULL && elab_hier_ref_modport(target, port_mp) == NULL) {
+      error_at(&c->loc, "interface %pQ has no modport %pQ required by port %pQ",
+               vlog_ident2(body), port_mp, vlog_ident(c->port));
+      return;
+   }
+   if (port_mp != NULL && actual_mp != NULL && port_mp != actual_mp) {
+      error_at(&c->loc, "cannot connect modport %pQ.%pQ to port %pQ requiring "
+               "modport %pQ.%pQ", vlog_ident2(body), actual_mp,
+               vlog_ident(c->port), vlog_ident2(body), port_mp);
+      return;
+   }
+
+   c->effective_mp = port_mp ?: actual_mp;
    tree_set_ref(c->wrap, target);
 }
 
@@ -15688,7 +15768,7 @@ static void elab_early_iface_conns(const elab_ctx_t *ctx, int first)
    diag_set_consumer(elab_ignore_diag, NULL);
 
    for (int i = first; i < ctx->iface_conns->count; i++) {
-      const elab_iface_conn_t *c = &(ctx->iface_conns->items[i]);
+      elab_iface_conn_t *c = &(ctx->iface_conns->items[i]);
       if (!tree_has_ref(c->wrap))
          elab_iface_conn_resolve(c, ctx);
    }

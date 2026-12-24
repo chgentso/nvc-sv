@@ -2402,6 +2402,17 @@ static void vlog_check_port_decl(vlog_node_t v)
       vlog_check_ranges(v);
    }
 
+   if (vlog_kind(v) == V_PORT_DECL) {
+      if (vlog_subkind(v) == V_PORT_INOUT
+          && ((vlog_flags(v) & VLOG_F_VAR_PORT)
+              || (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_VAR_DECL)))
+         error_at(vlog_loc(v), "variable port %pQ cannot have direction "
+                  "'inout'", vlog_ident(v));
+      else if (vlog_subkind(v) == V_PORT_REF
+               && vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_NET_DECL)
+         error_at(vlog_loc(v), "ref port %pQ cannot be a net", vlog_ident(v));
+   }
+
    if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
 
