@@ -56,6 +56,7 @@ static void restore_parse_state(parse_state_t *saved)
    free(saved);
 }
 static vlog_kind_t      param_kind;
+static bool             in_param_port_list;
 static int              systf_depth;
 static vlog_net_kind_t  implicit_kind;
 static int              unconnected_drive;
@@ -19759,8 +19760,14 @@ static void p_type_assignments(vlog_node_t parent, bool is_param)
             error_at(CURRENT_LOC, "type parameter %pQ requires a %s type",
                      vlog_ident(v), vlog_type_restrict_str(restrict_flags));
       }
-      else
+      else {
+         if (!is_param || !in_param_port_list)
+            error_at(CURRENT_LOC, "%s type %pQ requires a default type",
+                     is_param ? "parameter" : "localparam", vlog_ident(v));
+         else
+            vlog_set_flags(v, vlog_flags(v) | VLOG_F_NO_DEFAULT);
          vlog_set_type(v, logic_type());
+      }
 
       vlog_set_loc(v, CURRENT_LOC);
       vlog_symtab_put(symtab, v);
@@ -32227,6 +32234,8 @@ static void p_parameter_port_list(vlog_node_t mod)
    consume(tHASH);
    consume(tLPAREN);
 
+   const bool saved_ppl = in_param_port_list;
+   in_param_port_list = true;
    if (peek() != tRPAREN) {
       do {
          if (peek() == tID && peek_nth(2) != tID && !is_scoped_type_start())
@@ -32235,6 +32244,7 @@ static void p_parameter_port_list(vlog_node_t mod)
             p_parameter_port_declaration(mod);
       } while(optional(tCOMMA));
    }
+   in_param_port_list = saved_ppl;
 
    consume(tRPAREN);
 }
