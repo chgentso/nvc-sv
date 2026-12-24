@@ -7642,6 +7642,14 @@ static vlog_node_t p_pattern_elem_expr(int array_depth, vlog_node_t dt)
 {
    // The value of an item that gives an element of an array pattern
 
+   if (dt != NULL && peek() == tLPAREN
+       && peek_nth(2) == tTICK && peek_nth(3) == tLBRACE) {
+      consume(tLPAREN);
+      vlog_node_t v = p_pattern_elem_expr(array_depth, dt);
+      consume(tRPAREN);
+      return v;
+   }
+
    const bool nested_brace = peek() == tLBRACE
       && (array_depth > 1
           || (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
@@ -8574,7 +8582,10 @@ static vlog_node_t p_cast(vlog_node_t head)
    consume(tTICK);
    consume(tLPAREN);
 
-   vlog_set_value(v, p_expression());
+   vlog_node_t rhs = vlog_subkind(v) == V_CAST_TYPE
+      ? p_expression_of_type(vlog_type(v))
+      : p_expression();
+   vlog_set_value(v, rhs);
 
    consume(tRPAREN);
 
@@ -9128,9 +9139,13 @@ static vlog_node_t p_primary(void)
    switch (peek()) {
    case tTYPE:
       {
-         // The type reference operand of an equality or case comparison
+         // Type reference: type(expr)'{...} or type(expr) comparison operand
 
          vlog_node_t dt = p_data_type();
+         if (peek() == tTICK && peek_nth(2) == tLBRACE) {
+            head = p_assignment_pattern_expression(dt);
+            break;
+         }
 
          vlog_node_t zero = vlog_new(V_NUMBER);
          vlog_set_number(zero, number_from_int(0));
@@ -9347,7 +9362,7 @@ static vlog_node_t p_primary(void)
          vlog_set_type(v, type);
          consume(tTICK);
          consume(tLPAREN);
-         vlog_set_value(v, p_expression());
+         vlog_set_value(v, p_expression_of_type(type));
          consume(tRPAREN);
          vlog_set_loc(v, CURRENT_LOC);
          return v;
