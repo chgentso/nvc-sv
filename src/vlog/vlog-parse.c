@@ -17195,10 +17195,10 @@ static void p_static_local_decls(vlog_node_t parent, vlog_node_t home,
       vlog_node_t local = sl.found;
 
       if (local != NULL && vlog_kind(vlog_ref(local)) == V_TF_PORT_DECL
-          && !proc_automatic) {
-         // The arguments of a static subroutine are static variables so
-         // before time 0 an initial value sees the initial value of the
-         // argument (6.21)
+          && (!proc_automatic || (vlog_flags(vlog_ref(local)) & VLOG_F_STATIC))) {
+         // The arguments of a static subroutine (or ref static arguments)
+         // have static lifetime so before time 0 an initial value sees the
+         // initial value of the argument (6.21)
          static_init_args_t ia = { .home = home };
          vlog_visit(vlog_value(d), static_init_arg_cb, &ia);
          local = NULL;
@@ -17998,10 +17998,11 @@ static v_port_kind_t p_port_direction(void)
 }
 
 static bool tf_port_const;
+static bool tf_port_static;
 
 static v_port_kind_t p_tf_port_direction(void)
 {
-   // port_direction | const ref
+   // port_direction | [ const ] ref [ static ]
 
    BEGIN("task or function port direction");
 
@@ -18009,6 +18010,12 @@ static v_port_kind_t p_tf_port_direction(void)
 
    const v_port_kind_t kind = p_port_direction();
    tf_port_const = is_const && kind == V_PORT_REF;
+   tf_port_static = false;
+   if (kind == V_PORT_REF && optional(tSTATIC)) {
+      if (sv_standard() < SV_STD_23)
+         error_at(&state.last_loc, "'ref static' requires --sv-std=2023");
+      tf_port_static = true;
+   }
    return kind;
 }
 
@@ -18049,6 +18056,8 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
 
    if (*kind == V_PORT_REF && tf_port_const)
       vlog_set_flags(v, vlog_flags(v) | VLOG_F_CONST);
+   if (*kind == V_PORT_REF && tf_port_static)
+      vlog_set_flags(v, vlog_flags(v) | VLOG_F_STATIC);
 
    if (peek() == tID) {
       vlog_set_ident(v, p_identifier());
@@ -18091,6 +18100,7 @@ static void p_tf_port_list(vlog_node_t tf)
 
    v_port_kind_t kind = V_PORT_INPUT;
    vlog_node_t dt = NULL;
+   tf_port_const = tf_port_static = false;
    do {
       vlog_node_t v = p_tf_port_item(&kind, &dt);
       vlog_add_port(tf, v);
@@ -19128,6 +19138,7 @@ static void p_class_constructor_arg_list(vlog_node_t parent)
 
    v_port_kind_t kind = V_PORT_INPUT;
    vlog_node_t dt = NULL;
+   tf_port_const = tf_port_static = false;
    do {
       p_class_constructor_arg(parent, &kind, &dt);
    } while (optional(tCOMMA));

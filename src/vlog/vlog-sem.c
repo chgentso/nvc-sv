@@ -995,7 +995,7 @@ static bool vlog_nba_target_is_automatic(vlog_node_t target)
             vlog_node_t d = vlog_ref(target);
             switch (vlog_kind(d)) {
             case V_TF_PORT_DECL:
-               return !(vlog_flags(d) & VLOG_F_IMPLICIT_STATIC);
+               return !(vlog_flags(d) & (VLOG_F_IMPLICIT_STATIC | VLOG_F_STATIC));
             case V_LOCAL_DECL:
                return true;
             default:
@@ -3326,6 +3326,14 @@ static void vlog_check_ref_arg(vlog_node_t port, vlog_node_t arg)
    // (13.5.2)
 
    vlog_node_t decl = NULL;
+
+   if ((vlog_flags(port) & VLOG_F_STATIC)
+       && (vlog_nba_target_is_automatic(arg)
+           || vlog_nba_target_is_dynamic_elem(arg))) {
+      error_at(vlog_loc(arg), "cannot pass automatic variable or dynamic "
+               "element to ref static argument %pQ", vlog_ident(port));
+      return;
+   }
 
    switch (vlog_kind(arg)) {
    case V_NUMBER:

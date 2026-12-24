@@ -4466,3 +4466,4 @@ vlog_const_sysfn1 verilog
 vlog_bits_cast_past1 verilog
 vlog_pat_cast_type1 verilog
 vlog_iter_index_rename1 verilog
+vlog_ref_static1 verilog
