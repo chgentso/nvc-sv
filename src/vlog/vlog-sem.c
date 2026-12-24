@@ -64,6 +64,7 @@ static void vlog_check_ref_ports(vlog_node_t v);
 static type_mask_t vlog_check_cast_call(vlog_node_t v);
 static bool in_constructor = false;
 static unsigned in_generate = 0;
+static unsigned in_constraint = 0;
 static unsigned check_depth = 0;
 static A(vlog_node_t) const_funcs = AINIT;
 
@@ -5032,6 +5033,18 @@ static void vlog_check_assoc_key(vlog_node_t aty, vlog_node_t expr,
       return;
 
    vlog_node_t key = vlog_assoc_key(aty);
+   if (in_constraint > 0 && key != NULL) {
+      const type_mask_t kmask = get_type_mask(key);
+      if (kmask != TM_ERROR && !(kmask & (TM_INTEGRAL | TM(DT_STRING)))) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(expr));
+         diag_printf(d, "associative array %s in a constraint must have an "
+                     "integral or string type", what);
+         diag_hint(d, vlog_loc(expr), "have '%s'", type_mask_str(kmask));
+         diag_emit(d);
+         return;
+      }
+   }
+
    if (key != NULL && vlog_kind(key) == V_DATA_TYPE
        && vlog_subkind(key) == DT_STRING) {
       if (!(mask & TM(DT_STRING)) && !vlog_is_string_literal(expr)
@@ -6623,6 +6636,25 @@ static void vlog_check_cons_item(vlog_node_t v)
       break;
    case V_CONS_FOREACH:
       (void)vlog_check_expr(vlog_value(v));
+      {
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            if (vlog_has_type(d)) {
+               const type_mask_t kmask = get_type_mask(vlog_type(d));
+               if (kmask != TM_ERROR
+                   && !(kmask & (TM_INTEGRAL | TM(DT_STRING)))) {
+                  diag_t *dg = diag_new(DIAG_ERROR, vlog_loc(d));
+                  diag_printf(dg, "foreach loop variable %pQ in a constraint "
+                              "must have an integral or string type",
+                              vlog_ident(d));
+                  diag_hint(dg, vlog_loc(d), "have '%s'",
+                            type_mask_str(kmask));
+                  diag_emit(dg);
+               }
+            }
+         }
+      }
       vlog_check_cons_items(v);
       break;
    case V_CONS_UNIQUE:
@@ -6645,9 +6677,11 @@ static void vlog_check_cons_item(vlog_node_t v)
 
 static void vlog_check_cons_items(vlog_node_t v)
 {
+   in_constraint++;
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++)
       vlog_check_cons_item(vlog_stmt(v, i));
+   in_constraint--;
 }
 
 static void vlog_check_randomize_args(vlog_node_t v)

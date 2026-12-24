@@ -6640,6 +6640,33 @@ START_TEST(test_wirereal1)
 }
 END_TEST
 
+START_TEST(test_crvassoc1)
+{
+   const error_t expect[] = {
+      { 29, "associative array index in a constraint must have an integral "
+        "or string type" },
+      { 35, "foreach loop variable 'i' in a constraint must have an integral "
+        "or string type" },
+      { 35, "associative array index in a constraint must have an integral "
+        "or string type" },
+      { 42, "foreach loop variable 'j' in a constraint must have an integral "
+        "or string type" },
+      { 42, "associative array index in a constraint must have an integral "
+        "or string type" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crvassoc1.sv");
+
+   vlog_check(do_parse_only(V_MODULE));
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -6876,6 +6903,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);
    tcase_add_test(tc, test_wirereal1);
+   tcase_add_test(tc, test_crvassoc1);
    suite_add_tcase(s, tc);
 
    return s;
