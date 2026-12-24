@@ -26487,10 +26487,24 @@ static void clocking_synthesise(vlog_node_t parent, ident_t name,
       }
       if (sig == NULL) {
          sig = vlog_symtab_query(symtab, cv->sig);
-         if (sig != NULL && vlog_kind(sig) == V_MOD_INST)
-            sig = NULL;   // Type name not declared so parsed as instance
-         else if (sig != NULL && vlog_has_type(sig))
-            sigtype = vlog_type(sig);
+         if (sig != NULL) {
+            switch (vlog_kind(sig)) {
+            case V_NET_DECL:
+            case V_VAR_DECL:
+            case V_PORT_DECL:
+            case V_LOCAL_DECL:
+               if (vlog_has_type(sig))
+                  sigtype = vlog_type(sig);
+               break;
+            case V_MOD_INST:
+               sig = NULL;   // Type name not declared so parsed as instance
+               break;
+            default:
+               error_at(loc, "clocking signal %pi must be a net or variable",
+                        cv->sig);
+               continue;
+            }
+         }
       }
 
       if (sig == NULL || sigtype == NULL) {
