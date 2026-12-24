@@ -1336,12 +1336,12 @@ static tri_t seq_as_property(const sva_t *s, int id, int64_t start,
                              bool strong)
 {
    const sva_node_t *n = &(s->nodes[id]);
-   if (n->op == SVA_LEAF) {
+   if (!mc_active(s) && n->op == SVA_LEAF) {
       if (start >= s->nticks)
          return at_end(s, strong);
       return sva_leaf(s, n->leaf, start) ? TRI_TRUE : TRI_FALSE;
    }
-   else if (n->op == V_SVA_DELAY && n->a < 0
+   else if (!mc_active(s) && n->op == V_SVA_DELAY && n->a < 0
             && s->nodes[n->b].op == SVA_LEAF) {
       const int64_t last = n->hi < 0 ? s->nticks - 1
          : MIN(start + n->hi, s->nticks - 1);
