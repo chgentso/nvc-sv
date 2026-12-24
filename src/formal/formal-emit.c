@@ -23,6 +23,7 @@
 #include "diag.h"
 #include "ident.h"
 #include "lib.h"
+#include "object.h"
 #include "synth/expr-synth.h"
 #include "synth/rtlil.h"
 #include "tree.h"
@@ -278,6 +279,8 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
    if (top_name == NULL || top_name[0] == '\0')
       fatal("formal synthesis: missing top-level design unit name");
 
+   make_scratch_arena();
+
    lib_t work = lib_work();
    ident_t top_id;
    object_t *obj = find_top_object(work, top_name, &top_id);
@@ -485,6 +488,8 @@ int formal_emit_sv(const char *out_path, const char *top_name)
 {
    if (top_name == NULL || top_name[0] == '\0')
       fatal("formal synthesis: missing top-level design unit name");
+
+   make_scratch_arena();
 
    rtlil_design_t *d = rtlil_design_new();
    vlog_node_t vmod = NULL;

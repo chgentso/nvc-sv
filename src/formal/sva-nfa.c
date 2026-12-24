@@ -3456,6 +3456,318 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v, bool align)
    #undef FINISH_ALWAYS
 }
 
+
+// ---------------------------------------------------------------------------
+// M4 LV-free sub-expression monitors with custom start trigger
+
+static bool is_const0_sig(rtlil_sig_t s);
+static bool is_const1_sig(rtlil_sig_t s);
+
+static rtlil_sig_t m4_truth(rtlil_mod_t *m, rtlil_sig_t *leaf_sigs,
+                            const uint8_t *table, int level)
+{
+   if (level < 0)
+      return table[0] ? rtlil_sig_one(m, 1) : rtlil_sig_zero(m, 1);
+   int half = 1 << level;
+   bool all0 = true, all1 = true;
+   for (int i = 0; i < half * 2; i++) {
+      if (table[i]) all0 = false;
+      else all1 = false;
+   }
+   if (all0)
+      return rtlil_sig_zero(m, 1);
+   if (all1)
+      return rtlil_sig_one(m, 1);
+   rtlil_sig_t low = m4_truth(m, leaf_sigs, table, level - 1);
+   rtlil_sig_t high = m4_truth(m, leaf_sigs, table + half, level - 1);
+   return rtlil_mux(m, leaf_sigs[level], high, low);
+}
+
+static rtlil_sig_t m4_and(rtlil_mod_t *m, rtlil_sig_t a, rtlil_sig_t b)
+{
+   if (is_const0_sig(a) || is_const0_sig(b))
+      return rtlil_sig_zero(m, 1);
+   if (is_const1_sig(a))
+      return b;
+   if (is_const1_sig(b))
+      return a;
+   return rtlil_binop(m, "$logic_and", a, b, 1, false, false);
+}
+
+static rtlil_sig_t m4_or(rtlil_mod_t *m, rtlil_sig_t a, rtlil_sig_t b)
+{
+   if (is_const1_sig(a) || is_const1_sig(b))
+      return rtlil_sig_one(m, 1);
+   if (is_const0_sig(a))
+      return b;
+   if (is_const0_sig(b))
+      return a;
+   return rtlil_binop(m, "$logic_or", a, b, 1, false, false);
+}
+
+static bool is_const0_sig(rtlil_sig_t s)
+{
+   return s.width == 1 && s.bits[0].is_const && s.bits[0].cval == RTLIL_CONST_0;
+}
+
+static bool is_const1_sig(rtlil_sig_t s)
+{
+   return s.width == 1 && s.bits[0].is_const && s.bits[0].cval == RTLIL_CONST_1;
+}
+
+static rtlil_sig_t m4_leaf_sig(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t v)
+{
+   rtlil_sig_t s = synth_vlog_expr(m, v, ctx);
+   if (s.width != 1)
+      s = rtlil_sig_bool(m, s);
+   return s;
+}
+
+static void m4_ff_bit(rtlil_mod_t *m, rtlil_sig_t clk, bool rising,
+                      bool multiclock, rtlil_sig_t mc_edge,
+                      const char *name, rtlil_sig_t d, rtlil_sig_t q)
+{
+   if (multiclock) {
+      rtlil_cell_t *c = rtlil_add_cell(m, "$ff", name);
+      rtlil_cell_param_int(c, "WIDTH", 1);
+      rtlil_cell_connect(c, "D", rtlil_mux(m, mc_edge, d, q));
+      rtlil_cell_connect(c, "Q", q);
+   }
+   else {
+      rtlil_cell_t *c = rtlil_add_cell(m, "$dff", name);
+      rtlil_cell_param_int(c, "WIDTH", 1);
+      rtlil_cell_param_bits(c, "CLK_POLARITY", 1, rising ? 1 : 0);
+      rtlil_cell_connect(c, "CLK", clk);
+      rtlil_cell_connect(c, "D", d);
+      rtlil_cell_connect(c, "Q", q);
+   }
+}
+
+sva_m4_t sva_emit_lvfree_seq(rtlil_mod_t *m, synth_ctx_t *ctx,
+                             vlog_node_t mod, vlog_node_t node,
+                             vlog_node_t clk_expr, bool rising,
+                             rtlil_sig_t start_en, rtlil_sig_t enable,
+                             bool multiclock, rtlil_sig_t mc_edge,
+                             int tag)
+{
+   sva_builder_t b = {
+      .mod = m, .ctx = ctx, .vmod = mod,
+      .clock_expr = clk_expr, .clk_rising = rising,
+      .root_clk = 0, .nclks = 0, .multiclock = false,
+   };
+   collect_leaves(&b, node);
+   b.nvals = 1 << b.nleaves;
+
+   seq_dfa_t *d = compile_seq_dfa(&b, node);
+   rtlil_sig_t *leaf = xcalloc_array(b.nleaves > 0 ? b.nleaves : 1,
+                                     sizeof(rtlil_sig_t));
+   for (int i = 0; i < b.nleaves; i++)
+      leaf[i] = m4_leaf_sig(m, ctx, b.leaves[i]);
+
+   rtlil_sig_t clk = { 0, NULL };
+   if (!multiclock)
+      clk = m4_leaf_sig(m, ctx, clk_expr);
+
+   const int ns = d->nstates;
+   const int nvals = b.nvals;
+   rtlil_sig_t *q = xcalloc_array(ns > 0 ? ns : 1, sizeof(rtlil_sig_t));
+   rtlil_sig_t *act = xcalloc_array(ns > 0 ? ns : 1, sizeof(rtlil_sig_t));
+   rtlil_sig_t *nxt = xcalloc_array(ns > 0 ? ns : 1, sizeof(rtlil_sig_t));
+   uint8_t *table = xcalloc_array(nvals, sizeof(uint8_t));
+   for (int s = 0; s < ns; s++) {
+      char name[64];
+      snprintf(name, sizeof(name), "m4_%d_seq_q%d", tag, s);
+      rtlil_wire_t *w = rtlil_add_wire(m, name, 1, RTLIL_PORT_NONE);
+      rtlil_wire_set_init(w, rtlil_sig_zero(m, 1));
+      q[s] = rtlil_sig_from_wire(m, w);
+      rtlil_sig_t base = q[s];
+      if (s == d->start)
+         base = m4_or(m, base, start_en);
+      act[s] = m4_and(m, base, enable);
+      nxt[s] = rtlil_sig_zero(m, 1);
+   }
+
+   rtlil_sig_t match = rtlil_sig_zero(m, 1);
+   rtlil_sig_t fail = rtlil_sig_zero(m, 1);
+   for (int s = 0; s < ns; s++) {
+      bool any_succ = false, any_fail = false;
+      for (int v = 0; v < nvals; v++) {
+         size_t idx = (size_t)s * nvals + v;
+         bool sc = d->succ[idx] != 0;
+         bool fl = !sc && d->nxt[idx] < 0;
+         table[v] = sc;
+         any_succ |= sc;
+         if (fl) any_fail = true;
+      }
+      if (any_succ) {
+         rtlil_sig_t cond = m4_truth(m, leaf, table, b.nleaves - 1);
+         match = m4_or(m, match, m4_and(m, act[s], cond));
+      }
+      if (any_fail) {
+         for (int v = 0; v < nvals; v++) {
+            size_t idx = (size_t)s * nvals + v;
+            table[v] = !d->succ[idx] && d->nxt[idx] < 0;
+         }
+         rtlil_sig_t cond = m4_truth(m, leaf, table, b.nleaves - 1);
+         fail = m4_or(m, fail, m4_and(m, act[s], cond));
+      }
+      for (int t = 0; t < ns; t++) {
+         bool any = false;
+         for (int v = 0; v < nvals; v++) {
+            size_t idx = (size_t)s * nvals + v;
+            bool hit = d->nxt[idx] == t;
+            table[v] = hit;
+            any |= hit;
+         }
+         if (!any)
+            continue;
+         rtlil_sig_t cond = m4_truth(m, leaf, table, b.nleaves - 1);
+         nxt[t] = m4_or(m, nxt[t], m4_and(m, act[s], cond));
+      }
+   }
+   if (d->empty)
+      match = m4_or(m, match, m4_and(m, start_en, enable));
+
+   if (multiclock) {
+      match = m4_and(m, match, mc_edge);
+      fail = m4_and(m, fail, mc_edge);
+   }
+
+   for (int s = 0; s < ns; s++) {
+      char name[64];
+      snprintf(name, sizeof(name), "m4_%d_seq_ff%d", tag, s);
+      m4_ff_bit(m, clk, rising, multiclock, mc_edge, name, nxt[s], q[s]);
+   }
+
+   rtlil_sig_t alive = rtlil_sig_zero(m, 1);
+   for (int s = 0; s < ns; s++)
+      alive = m4_or(m, alive, act[s]);
+
+   free(table);
+   free(nxt);
+   free(act);
+   free(q);
+   free(leaf);
+   seq_dfa_free(d);
+   return (sva_m4_t){ .match = match, .fail = fail,
+                      .succ_vac = rtlil_sig_zero(m, 1), .alive = alive };
+}
+
+sva_m4_t sva_emit_lvfree_prop(rtlil_mod_t *m, synth_ctx_t *ctx,
+                              vlog_node_t mod, vlog_node_t node,
+                              vlog_node_t clk_expr, bool rising,
+                              rtlil_sig_t start_en, rtlil_sig_t enable,
+                              bool multiclock, rtlil_sig_t mc_edge,
+                              int tag)
+{
+   sva_builder_t b = {
+      .mod = m, .ctx = ctx, .vmod = mod,
+      .clock_expr = clk_expr, .clk_rising = rising,
+      .root_clk = 0, .nclks = 0, .multiclock = false,
+   };
+   collect_leaves(&b, node);
+   b.nvals = 1 << b.nleaves;
+
+   pa_t *p = compile_prop(&b, node, true);
+   rtlil_sig_t *leaf = xcalloc_array(b.nleaves > 0 ? b.nleaves : 1,
+                                     sizeof(rtlil_sig_t));
+   for (int i = 0; i < b.nleaves; i++)
+      leaf[i] = m4_leaf_sig(m, ctx, b.leaves[i]);
+
+   rtlil_sig_t clk = { 0, NULL };
+   if (!multiclock)
+      clk = m4_leaf_sig(m, ctx, clk_expr);
+
+   const int ns = p->nstates;
+   const int nvals = b.nvals;
+   rtlil_sig_t *q = xcalloc_array(ns > 0 ? ns : 1, sizeof(rtlil_sig_t));
+   rtlil_sig_t *act = xcalloc_array(ns > 0 ? ns : 1, sizeof(rtlil_sig_t));
+   rtlil_sig_t *nxt = xcalloc_array(ns > 0 ? ns : 1, sizeof(rtlil_sig_t));
+   uint8_t *table = xcalloc_array(nvals, sizeof(uint8_t));
+   for (int s = 0; s < ns; s++) {
+      char name[64];
+      snprintf(name, sizeof(name), "m4_%d_prop_q%d", tag, s);
+      rtlil_wire_t *w = rtlil_add_wire(m, name, 1, RTLIL_PORT_NONE);
+      rtlil_wire_set_init(w, rtlil_sig_zero(m, 1));
+      q[s] = rtlil_sig_from_wire(m, w);
+      rtlil_sig_t base = q[s];
+      if (s == p->start)
+         base = m4_or(m, base, start_en);
+      act[s] = m4_and(m, base, enable);
+      nxt[s] = rtlil_sig_zero(m, 1);
+   }
+
+   rtlil_sig_t succ_nv = rtlil_sig_zero(m, 1);
+   rtlil_sig_t succ_vac = rtlil_sig_zero(m, 1);
+   rtlil_sig_t fail = rtlil_sig_zero(m, 1);
+   rtlil_sig_t alive = rtlil_sig_zero(m, 1);
+   for (int s = 0; s < ns; s++) {
+      for (int kind = TEMP_OUT_SUCC_NV; kind <= TEMP_OUT_FAIL; kind++) {
+         bool any = false;
+         for (int v = 0; v < nvals; v++) {
+            size_t idx = (size_t)s * nvals + v;
+            bool hit = p->out[idx] == kind;
+            table[v] = hit;
+            any |= hit;
+         }
+         if (!any)
+            continue;
+         rtlil_sig_t cond = m4_truth(m, leaf, table, b.nleaves - 1);
+         rtlil_sig_t ev = m4_and(m, act[s], cond);
+         if (kind == TEMP_OUT_FAIL)
+            fail = m4_or(m, fail, ev);
+         else if (kind == TEMP_OUT_SUCC_NV)
+            succ_nv = m4_or(m, succ_nv, ev);
+         else
+            succ_vac = m4_or(m, succ_vac, ev);
+      }
+      for (int t = 0; t < ns; t++) {
+         bool any = false;
+         for (int v = 0; v < nvals; v++) {
+            size_t idx = (size_t)s * nvals + v;
+            bool hit = p->out[idx] == TEMP_OUT_NEXT && p->nxt[idx] == t;
+            table[v] = hit;
+            any |= hit;
+         }
+         if (!any)
+            continue;
+         rtlil_sig_t cond = m4_truth(m, leaf, table, b.nleaves - 1);
+         nxt[t] = m4_or(m, nxt[t], m4_and(m, act[s], cond));
+      }
+      {
+         bool any = false;
+         for (int v = 0; v < nvals; v++) {
+            size_t idx = (size_t)s * nvals + v;
+            bool hit = p->out[idx] == TEMP_OUT_NEXT;
+            table[v] = hit;
+            any |= hit;
+         }
+         if (any) {
+            rtlil_sig_t cond = m4_truth(m, leaf, table, b.nleaves - 1);
+            alive = m4_or(m, alive, m4_and(m, act[s], cond));
+         }
+      }
+   }
+   if (multiclock) {
+      succ_nv = m4_and(m, succ_nv, mc_edge);
+      succ_vac = m4_and(m, succ_vac, mc_edge);
+      fail = m4_and(m, fail, mc_edge);
+   }
+   for (int s = 0; s < ns; s++) {
+      char name[64];
+      snprintf(name, sizeof(name), "m4_%d_prop_ff%d", tag, s);
+      m4_ff_bit(m, clk, rising, multiclock, mc_edge, name, nxt[s], q[s]);
+   }
+   free(table);
+   free(nxt);
+   free(act);
+   free(q);
+   free(leaf);
+   pa_free(p);
+   return (sva_m4_t){ .match = succ_nv, .fail = fail,
+                      .succ_vac = succ_vac, .alive = alive };
+}
+
 // ---------------------------------------------------------------------------
 // Assertion extraction and emission
 

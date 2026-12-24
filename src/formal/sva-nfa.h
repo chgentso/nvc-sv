@@ -25,4 +25,26 @@
 bool formal_sva_present(vlog_node_t mod);
 int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod);
 
+// M4 LV-free sub-expression monitors with a custom start trigger (used by
+// SVA local-variable live-range splitting).
+typedef struct {
+   rtlil_sig_t match;
+   rtlil_sig_t fail;
+   rtlil_sig_t succ_vac;
+   rtlil_sig_t alive;
+} sva_m4_t;
+
+sva_m4_t sva_emit_lvfree_seq(rtlil_mod_t *m, synth_ctx_t *ctx,
+                             vlog_node_t mod, vlog_node_t node,
+                             vlog_node_t clk_expr, bool rising,
+                             rtlil_sig_t start_en, rtlil_sig_t enable,
+                             bool multiclock, rtlil_sig_t mc_edge,
+                             int tag);
+sva_m4_t sva_emit_lvfree_prop(rtlil_mod_t *m, synth_ctx_t *ctx,
+                              vlog_node_t mod, vlog_node_t node,
+                              vlog_node_t clk_expr, bool rising,
+                              rtlil_sig_t start_en, rtlil_sig_t enable,
+                              bool multiclock, rtlil_sig_t mc_edge,
+                              int tag);
+
 #endif  // _FORMAL_SVA_NFA_H

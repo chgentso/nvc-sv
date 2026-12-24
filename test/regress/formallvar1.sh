@@ -17,34 +17,22 @@ grep -q 'sva_lv_0_turn0' formallvar1.il
 grep -q 'sva_lv_1_turn0' formallvar1.il
 grep -q 'sva_lv_2_turn0' formallvar1.il
 
-# Verify unbounded overlapping local-variable lifetime gives a clean sorry
-# for both assert and assume directives
-cat > unb_assert.sv <<'EOF'
-module unb_assert(input bit clk, input bit en, input bit a, input bit [3:0] d);
+# M7b: unbounded overlapping local-variable lifetimes use verified M-slot
+# pools with a mandatory $assert(!lv_pool_overflow) and zero $anyseq.
+for kw in assert assume; do
+cat > unb_$kw.sv <<EOF
+module unb_$kw(input bit clk, input bit en, input bit a, input bit [3:0] d);
   property p_u;
     bit [3:0] v;
-    @(posedge clk) (en, v = d) ##[1:$] a |-> (d == v);
+    @(posedge clk) (en, v = d) ##[1:\$] a |-> (d == v);
   endproperty
-  assert property (p_u);
+  $kw property (p_u);
 endmodule
 EOF
-if nvc -a --no-save unb_assert.sv --emit-formal-rtlil=unb_a.il unb_assert 2>unb_a.err; then
-  echo "expected unbounded assert with local vars to fail with sorry"
+nvc -a --no-save unb_$kw.sv --emit-formal-rtlil=unb_$kw.il unb_$kw
+grep -q 'cell \$assert \\lv_pool_overflow_0' unb_$kw.il
+if grep -q 'cell \$anyseq \|cell \$anyconst ' unb_$kw.il; then
+  echo "unexpected \$anyseq/\$anyconst in unbounded $kw pool"
   exit 1
 fi
-grep -qi 'sorry.*unbounded overlapping local-variable lifetime' unb_a.err
-
-cat > unb_assume.sv <<'EOF'
-module unb_assume(input bit clk, input bit en, input bit a, input bit [3:0] d);
-  property p_u;
-    bit [3:0] v;
-    @(posedge clk) (en, v = d) ##[1:$] a |-> (d == v);
-  endproperty
-  assume property (p_u);
-endmodule
-EOF
-if nvc -a --no-save unb_assume.sv --emit-formal-rtlil=unb_m.il unb_assume 2>unb_m.err; then
-  echo "expected unbounded assume with local vars to fail with sorry"
-  exit 1
-fi
-grep -qi 'sorry.*unbounded overlapping local-variable lifetime' unb_m.err
+done
