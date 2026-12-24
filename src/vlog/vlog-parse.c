@@ -5029,7 +5029,11 @@ static vlog_node_t p_select(ident_t id)
                      || vlog_subkind(ptype) == DT_SEMAPHORE
                      || vlog_subkind(ptype) == DT_MAILBOX))) {
             // Parentheses are optional when there are no arguments
+            const bool had_parens = (peek_nth(2) == tLPAREN);
             prefix = p_method_call_tail(prefix);
+            if (!had_parens && peek() == tDOT)
+               error_at(vlog_loc(prefix), "parentheses are required when "
+                        "chaining method calls");
             continue;
          }
 

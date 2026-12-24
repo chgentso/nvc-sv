@@ -14000,8 +14000,6 @@ static void elab_check_handle_value(vlog_node_t value, vlog_node_t type,
 
    vlog_node_t spec = vlog_virtual_spec(type);
    const bool unresolved = spec == NULL && vlog_virtual_unresolved(type);
-   if (spec == NULL && !unresolved)
-      return;
 
    tree_t b = elab_walk_mod_refs(vlog_value(value), hctx->where,
                                  hctx->parents);
@@ -14015,6 +14013,19 @@ static void elab_check_handle_value(vlog_node_t value, vlog_node_t type,
 
    vlog_node_t body = tree_vlog(tree_ref(h));
    if (!(vlog_flags(body) & VLOG_F_INTERFACE))
+      return;
+
+   if (vlog_has_ident(type)) {
+      ident_t bname = ident_rfrom(vlog_ident2(body), '.');
+      ident_t tname = ident_rfrom(vlog_ident(type), '.');
+      if (bname != tname) {
+         error_at(vlog_loc(value), "cannot assign an instance of interface %pQ "
+                  "to virtual interface %pQ", bname, tname);
+         return;
+      }
+   }
+
+   if (spec == NULL && !unresolved)
       return;
    else if (unresolved)
       warn_at(vlog_loc(value), "the parameters of the virtual interface type "
@@ -14059,14 +14070,34 @@ static void elab_check_handle_pattern(vlog_node_t pattern, vlog_node_t type,
    }
 }
 
+static vlog_node_t elab_expand_instance_array_expr(vlog_node_t value,
+                                                   vlog_node_t ttype,
+                                                   const elab_href_ctx_t *hctx);
+
 static void elab_check_array_copy(vlog_node_t value, vlog_node_t target_type,
                                   const elab_href_ctx_t *hctx)
 {
-   // Handles in an assignment pattern for an array of virtual interfaces
+   // Handles in an assignment pattern or concatenation for an array of
+   // virtual interfaces
 
    vlog_node_t ttype = elab_virtual_element(target_type);
-   if (ttype != NULL && vlog_kind(value) == V_PATTERN_EXPR)
+   if (ttype == NULL)
+      return;
+
+   if (vlog_kind(value) == V_PATTERN_EXPR)
       elab_check_handle_pattern(value, ttype, hctx);
+   else if (vlog_kind(value) == V_CONCAT) {
+      const int nparams = vlog_params(value);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(value, i);
+         vlog_node_t expanded = elab_expand_instance_array_expr(
+            p, target_type, hctx);
+         if (expanded != p && vlog_kind(expanded) == V_PATTERN_EXPR)
+            elab_check_handle_pattern(expanded, ttype, hctx);
+         else
+            elab_check_handle_value(p, ttype, hctx);
+      }
+   }
 }
 
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg);
@@ -14175,13 +14206,50 @@ static void elab_expand_instance_array(vlog_node_t v,
       vlog_set_value(v, expanded);
 }
 
+static bool elab_structs_compatible(vlog_node_t a, vlog_node_t b, int depth)
+{
+   if (a == b || depth > 8)
+      return true;
+   if (vlog_decls(a) != vlog_decls(b))
+      return false;
+
+   const int ndecls = vlog_decls(a);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t fa = vlog_decl(a, i), fb = vlog_decl(b, i);
+      if (vlog_ident(fa) != vlog_ident(fb))
+         return false;
+      vlog_node_t ta = vlog_has_type(fa) ? vlog_get_type(vlog_type(fa)) : NULL;
+      vlog_node_t tb = vlog_has_type(fb) ? vlog_get_type(vlog_type(fb)) : NULL;
+      if (ta == NULL || tb == NULL)
+         continue;
+      if (vlog_kind(ta) != vlog_kind(tb))
+         return false;
+      if (vlog_kind(ta) == V_DATA_TYPE && vlog_subkind(ta) != vlog_subkind(tb))
+         return false;
+      if (vlog_kind(ta) == V_STRUCT_DECL
+          && !elab_structs_compatible(ta, tb, depth + 1))
+         return false;
+   }
+   return true;
+}
+
 static void elab_check_handle_assign(vlog_node_t v,
                                      const elab_href_ctx_t *hctx)
 {
    elab_check_net_assign(v);
    elab_expand_instance_array(v, hctx);
-   elab_check_handle_value(vlog_value(v), vlog_get_type(vlog_target(v)), hctx);
-   elab_check_array_copy(vlog_value(v), vlog_get_type(vlog_target(v)), hctx);
+   vlog_node_t ltype = vlog_get_type(vlog_target(v));
+   vlog_node_t rtype = vlog_get_type(vlog_value(v));
+   if (ltype != NULL && rtype != NULL && ltype != rtype
+       && vlog_kind(ltype) == V_STRUCT_DECL
+       && vlog_kind(rtype) == V_STRUCT_DECL
+       && !(vlog_flags(ltype) & VLOG_F_PACKED)
+       && !(vlog_flags(rtype) & VLOG_F_PACKED)
+       && !elab_structs_compatible(ltype, rtype, 0))
+      error_at(vlog_loc(vlog_value(v)), "incompatible unpacked struct types "
+               "in assignment");
+   elab_check_handle_value(vlog_value(v), ltype, hctx);
+   elab_check_array_copy(vlog_value(v), ltype, hctx);
 }
 
 static vlog_node_t elab_find_ctor(vlog_node_t class)
@@ -15156,6 +15224,12 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    }
    else if (vlog_kind(v) == V_BASSIGN || vlog_kind(v) == V_NBASSIGN) {
       elab_check_handle_assign(v, hctx);
+      return v;
+   }
+   else if (vlog_kind(v) == V_ASSIGN) {
+      vlog_node_t ltype = vlog_get_type(vlog_target(v));
+      elab_check_handle_value(vlog_value(v), ltype, hctx);
+      elab_check_array_copy(vlog_value(v), ltype, hctx);
       return v;
    }
    else if (vlog_kind(v) == V_SYS_TCALL || vlog_kind(v) == V_SYS_FCALL) {

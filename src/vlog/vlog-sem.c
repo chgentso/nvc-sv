@@ -251,6 +251,23 @@ static const char *type_mask_str(type_mask_t tm)
 static int vlog_unpacked_dims(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      {
+         int ndims = vlog_ranges(v);
+         if (vlog_has_type(v)) {
+            vlog_node_t dt = vlog_get_type(vlog_type(v));
+            if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+                && vlog_subkind(dt) == DT_DYNARRAY)
+               ndims += vlog_ranges(dt);
+         }
+         return ndims;
+      }
    case V_REF:
    case V_MEMBER_REF:
       {
@@ -575,6 +592,95 @@ static bool vlog_same_assoc_type(vlog_node_t a, vlog_node_t b)
    return get_type_mask(ea) == get_type_mask(eb);
 }
 
+static vlog_node_t vlog_unpacked_dim_at(vlog_node_t v, int idx)
+{
+   vlog_node_t decl = NULL;
+   switch (vlog_kind(v)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      decl = v;
+      break;
+   case V_REF:
+   case V_MEMBER_REF:
+      decl = vlog_has_ref(v) ? vlog_ref(v) : NULL;
+      break;
+   default:
+      return NULL;
+   }
+
+   if (decl == NULL)
+      return NULL;
+
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      break;
+   default:
+      return NULL;
+   }
+
+   const int dr = vlog_ranges(decl);
+   if (idx < dr)
+      return vlog_range(decl, idx);
+   idx -= dr;
+   if (vlog_has_type(decl)) {
+      vlog_node_t dt = vlog_get_type(vlog_type(decl));
+      if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+          && vlog_subkind(dt) == DT_DYNARRAY && idx < vlog_ranges(dt))
+         return vlog_range(dt, idx);
+   }
+   return NULL;
+}
+
+static void vlog_check_unpacked_dims_match(vlog_node_t left, vlog_node_t right)
+{
+   const int ldims = vlog_unpacked_dims(left);
+   const int rdims = vlog_unpacked_dims(right);
+   if (ldims <= 0 || rdims <= 0)
+      return;
+
+   if (ldims != rdims) {
+      error_at(vlog_loc(right), "unpacked array dimensions do not match "
+               "(%d vs %d)", rdims, ldims);
+      return;
+   }
+
+   for (int i = 0; i < ldims; i++) {
+      vlog_node_t ld = vlog_unpacked_dim_at(left, i);
+      vlog_node_t rd = vlog_unpacked_dim_at(right, i);
+      if (ld == NULL || rd == NULL)
+         continue;
+      if (vlog_subkind(ld) != V_DIM_UNPACKED
+          || vlog_subkind(rd) != V_DIM_UNPACKED)
+         continue;
+      if (!vlog_has_left(ld) || !vlog_has_right(ld)
+          || !vlog_has_left(rd) || !vlog_has_right(rd))
+         continue;
+      int64_t l1, l2, r1, r2;
+      if (!vlog_stable_const(vlog_left(ld), &l1)
+          || !vlog_stable_const(vlog_right(ld), &l2)
+          || !vlog_stable_const(vlog_left(rd), &r1)
+          || !vlog_stable_const(vlog_right(rd), &r2))
+         continue;
+      if (llabs(l1 - l2) != llabs(r1 - r2)) {
+         error_at(vlog_loc(right), "unpacked array size mismatch "
+                  "(%"PRIi64" vs %"PRIi64")",
+                  (int64_t)llabs(r1 - r2) + 1, (int64_t)llabs(l1 - l2) + 1);
+         return;
+      }
+   }
+}
+
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                                  vlog_node_t right, type_mask_t rmask)
 {
@@ -610,6 +716,8 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                && (vlog_subkind(ltype) == DT_QUEUE
                    || vlog_subkind(ltype) == DT_DYNARRAY))))
       return;   // Streaming concatenation unpacked into bit-stream target (11.4.14)
+
+   vlog_check_unpacked_dims_match(left, right);
 
    if (vlog_is_assoc_type(ltype) || vlog_is_assoc_type(rtype)) {
       if (vlog_kind(right) == V_PATTERN_EXPR
@@ -2788,7 +2896,13 @@ static void vlog_check_param_unbounded(vlog_node_t v)
 static void vlog_check_param_decl(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
-      vlog_check_expr(vlog_value(v));
+      type_mask_t rmask = vlog_check_expr(vlog_value(v));
+      if (vlog_has_type(v)) {
+         vlog_node_t dt = vlog_get_type(vlog_type(v));
+         if (dt != NULL && !(vlog_kind(dt) == V_DATA_TYPE
+                             && vlog_subkind(dt) == DT_IMPLICIT))
+            vlog_check_same_type(v, get_type_mask(v), vlog_value(v), rmask);
+      }
       vlog_check_empty_pattern(v, vlog_value(v));
       vlog_check_param_pattern(v);
       vlog_check_param_unbounded(v);
@@ -3618,7 +3732,13 @@ static void vlog_check_dimension(vlog_node_t v)
 static void vlog_check_localparam(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
-      vlog_check_expr(vlog_value(v));
+      type_mask_t rmask = vlog_check_expr(vlog_value(v));
+      if (vlog_has_type(v)) {
+         vlog_node_t dt = vlog_get_type(vlog_type(v));
+         if (dt != NULL && !(vlog_kind(dt) == V_DATA_TYPE
+                             && vlog_subkind(dt) == DT_IMPLICIT))
+            vlog_check_same_type(v, get_type_mask(v), vlog_value(v), rmask);
+      }
       vlog_check_empty_pattern(v, vlog_value(v));
       vlog_check_param_pattern(v);
       vlog_check_param_unbounded(v);
@@ -3841,8 +3961,33 @@ static void vlog_check_ref_arg(vlog_node_t port, vlog_node_t arg)
 
    vlog_node_t atype = vlog_simple_integral_type(decl);
    vlog_node_t ptype = vlog_simple_integral_type(port);
-   if (atype == NULL || ptype == NULL)
+   if (atype == NULL || ptype == NULL) {
+      vlog_node_t adt = vlog_get_type(decl);
+      vlog_node_t pdt = vlog_get_type(port);
+      if (adt != NULL && pdt != NULL && vlog_kind(adt) == V_DATA_TYPE
+          && vlog_kind(pdt) == V_DATA_TYPE
+          && vlog_subkind(adt) == vlog_subkind(pdt)
+          && (vlog_subkind(adt) == DT_QUEUE
+              || vlog_subkind(adt) == DT_DYNARRAY)
+          && vlog_has_type(adt) && vlog_has_type(pdt)) {
+         vlog_node_t ae = vlog_get_type(vlog_type(adt));
+         vlog_node_t pe = vlog_get_type(vlog_type(pdt));
+         if (ae != NULL && pe != NULL && vlog_kind(ae) == V_DATA_TYPE
+             && vlog_kind(pe) == V_DATA_TYPE
+             && (get_type_mask(ae) & TM_INTEGRAL)
+             && (get_type_mask(pe) & TM_INTEGRAL)
+             && (vlog_size(ae) != vlog_size(pe)
+                 || vlog_is_signed(ae) != vlog_is_signed(pe)
+                 || vlog_is_two_state(ae) != vlog_is_two_state(pe))) {
+            diag_t *d = diag_new_relaxable(vlog_loc(arg));
+            diag_printf(d, "element type of actual for ref argument %pQ is not "
+                        "equivalent to %s", vlog_ident(port),
+                        vlog_type_name(pe));
+            diag_emit(d);
+         }
+      }
       return;
+   }
 
    if (vlog_size(atype) * vlog_size(decl) != vlog_size(ptype) * vlog_size(port)
        || vlog_is_signed(atype) != vlog_is_signed(ptype)
@@ -6199,6 +6344,12 @@ static type_mask_t vlog_check_part_select(vlog_node_t v)
 
    const type_mask_t mask = vlog_check_index(v);
 
+   vlog_node_t btype = vlog_get_type(vlog_value(v));
+   if (btype != NULL && vlog_kind(btype) == V_DATA_TYPE
+       && vlog_subkind(btype) == DT_STRING
+       && vlog_unpacked_dims(vlog_value(v)) == 0)
+      error_at(vlog_loc(v), "cannot take a part-select of a string");
+
    if (vlog_subkind(v) == V_RANGE_CONST && in_generate == 0) {
       int64_t sl, sr, dl, dr;
       if (!vlog_expr_has_param(vlog_left(v), 0)
@@ -6324,6 +6475,9 @@ static void vlog_check_replication(vlog_node_t v)
          error_at(vlog_loc(v), "a replication with a constant of zero can "
                   "only be an operand of a concatenation with another "
                   "operand");
+      else if (count > (1 << 24))
+         error_at(vlog_loc(repeat), "replication multiplier %"PRIi64
+                  " exceeds maximum vector width", count);
    }
 }
 
@@ -6339,17 +6493,35 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
    }
 
    type_mask_t mask = TM_ANY;
+   bool has_string = false, has_non_string = false;
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
       zero_repl_ok = (nparams > 1 && !vlog_has_value(v)) ? p : NULL;
       type_mask_t pmask = vlog_check_expr(p);
       zero_repl_ok = NULL;
-      if (!real_ok && pmask != TM_ERROR && (pmask & TM_REAL)
-          && !(pmask & TM_INTEGRAL))
-         error_at(vlog_loc(p), "real operand is not allowed in concatenation");
+      if (pmask != TM_ERROR) {
+         if (!real_ok && (pmask & TM_REAL) && !(pmask & TM_INTEGRAL))
+            error_at(vlog_loc(p), "real operand is not allowed in "
+                     "concatenation");
+         else if ((pmask & TM(DT_EVENT)) && !(pmask & TM_INTEGRAL))
+            error_at(vlog_loc(p), "event operand is not allowed in "
+                     "concatenation");
+
+         vlog_node_t pt = vlog_get_type(p);
+         if (vlog_kind(p) != V_STRING && pt != NULL
+             && vlog_kind(pt) == V_DATA_TYPE && vlog_subkind(pt) == DT_STRING)
+            has_string = true;
+         else if (vlog_kind(p) != V_STRING && !(pmask & TM(DT_STRING))
+                  && !(pmask & TM_CONST))
+            has_non_string = true;
+      }
       mask &= pmask;
    }
+
+   if (!real_ok && has_string && has_non_string)
+      error_at(vlog_loc(v), "cannot mix string and non-string operands in "
+               "concatenation");
 
    return TM(DT_LOGIC) | mask;
 }
@@ -7022,7 +7194,33 @@ static type_mask_t vlog_check_op_assign(vlog_node_t v)
 
    vlog_check_variable_lvalue(target, target);
 
-   vlog_check_expr(vlog_value(v));
+   vlog_node_t val = vlog_value(v);
+   type_mask_t rmask = vlog_check_expr(val);
+
+   if (vlog_subkind(v) != V_ASSIGN_EQUALS && tmask != TM_ERROR
+       && rmask != TM_ERROR) {
+      if (vlog_unpacked_dims(target) > 0 || vlog_unpacked_dims(val) > 0)
+         error_at(vlog_loc(v), "compound assignment cannot be used with an "
+                  "unpacked array");
+
+      switch (vlog_subkind(v)) {
+      case V_ASSIGN_MOD:
+      case V_ASSIGN_AND:
+      case V_ASSIGN_OR:
+      case V_ASSIGN_XOR:
+      case V_ASSIGN_SHIFT_LL:
+      case V_ASSIGN_SHIFT_RL:
+      case V_ASSIGN_SHIFT_LA:
+      case V_ASSIGN_SHIFT_RA:
+         if (((tmask & TM_REAL) && !(tmask & TM_INTEGRAL))
+             || ((rmask & TM_REAL) && !(rmask & TM_INTEGRAL)))
+            error_at(vlog_loc(v), "invalid real operand to compound "
+                     "assignment");
+         break;
+      default:
+         break;
+      }
+   }
 
    vlog_node_t ttype = vlog_get_type(target);
    if (ttype != NULL && vlog_kind(ttype) == V_ENUM_DECL) {
@@ -7030,7 +7228,7 @@ static type_mask_t vlog_check_op_assign(vlog_node_t v)
          error_at(vlog_loc(v), "an arithmetic assignment cannot be used with "
                   "a variable of enumeration type");
       else
-         vlog_check_enum_value(target, vlog_value(v));
+         vlog_check_enum_value(target, val);
    }
 
    return tmask;
@@ -7246,6 +7444,11 @@ static type_mask_t vlog_check_cast(vlog_node_t v)
    const type_mask_t vmask = vlog_check_expr(vlog_value(v));
    if (vmask == TM_ERROR)
       return TM_ERROR;
+
+   if ((vlog_subkind(v) == V_CAST_WIDTH || vlog_subkind(v) == V_CAST_SIGN)
+       && (!(vmask & TM_INTEGRAL) || vlog_unpacked_dims(vlog_value(v)) > 0))
+      error_at(vlog_loc(v), "cannot change width or signedness of "
+               "non-integral expression");
 
    return TM_INTEGRAL | (wmask & vmask & TM_CONST);
 }
