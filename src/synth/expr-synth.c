@@ -37,6 +37,8 @@ struct _synth_ctx {
    char        *scope;
    synth_psl_fcall_fn_t psl_fcall;
    void                 *psl_user;
+   synth_vlog_fcall_fn_t vlog_fcall;
+   void                 *vlog_user;
 };
 
 synth_ctx_t *synth_ctx_new(rtlil_mod_t *m, const char *scope)
@@ -67,9 +69,21 @@ void synth_ctx_set_psl_callback(synth_ctx_t *ctx, synth_psl_fcall_fn_t fn,
    ctx->psl_user = user;
 }
 
+void synth_ctx_set_vlog_callback(synth_ctx_t *ctx, synth_vlog_fcall_fn_t fn,
+                                 void *user)
+{
+   ctx->vlog_fcall = fn;
+   ctx->vlog_user = user;
+}
+
 void *synth_ctx_user(synth_ctx_t *ctx)
 {
    return ctx->psl_user;
+}
+
+void *synth_ctx_vlog_user(synth_ctx_t *ctx)
+{
+   return ctx->vlog_user;
 }
 
 void synth_ctx_set_scope(synth_ctx_t *ctx, const char *scope)
@@ -185,6 +199,14 @@ static rtlil_sig_t sv_ref(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
                "for formal");
 
    vlog_node_t decl = vlog_ref(v);
+   if (ctx != NULL && ctx->vlog_fcall != NULL && vlog_has_ident(decl)
+       && ident_starts_with(vlog_ident(decl), ident_new("$sampled."))) {
+      rtlil_sig_t s = ctx->vlog_fcall(ctx, v, rw, ctx_signed);
+      if (s.width != rw)
+         s = sig_extend(m, s, rw, ctx_signed >= 0 ? (ctx_signed != 0)
+                        : vlog_is_signed(v));
+      return s;
+   }
    switch (vlog_kind(decl)) {
    case V_PARAM_DECL:
    case V_LOCALPARAM:
@@ -774,6 +796,14 @@ static rtlil_sig_t sv_sys_fcall(rtlil_mod_t *m, vlog_node_t v,
       rtlil_sig_t s = sig_from_value(m, 32, vlog_width(vlog_param(v, 0)));
       bool sign = ctx_signed >= 0 ? ctx_signed : vlog_is_signed(v);
       return sig_extend(m, s, rw, sign);
+   }
+
+   if (ctx != NULL && ctx->vlog_fcall != NULL) {
+      rtlil_sig_t s = ctx->vlog_fcall(ctx, v, rw, ctx_signed);
+      if (s.width != rw)
+         s = sig_extend(m, s, rw, ctx_signed >= 0 ? (ctx_signed != 0)
+                        : vlog_is_signed(v));
+      return s;
    }
 
    fatal_at(vlog_loc(v), "sorry, expression kind %s is not synthesizable "

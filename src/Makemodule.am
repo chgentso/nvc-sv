@@ -146,4 +146,8 @@ lib_libnvc_a_SOURCES += \
 	src/formal/formal-emit.h \
 	src/formal/formal-emit.c \
 	src/formal/psl-rtlil.h \
-	src/formal/psl-rtlil.c
+	src/formal/psl-rtlil.c \
+	src/formal/temp-nfa.h \
+	src/formal/temp-nfa.c \
+	src/formal/sva-nfa.h \
+	src/formal/sva-nfa.c

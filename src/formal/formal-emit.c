@@ -17,6 +17,7 @@
 
 #include "formal/formal-emit.h"
 #include "formal/psl-rtlil.h"
+#include "formal/sva-nfa.h"
 
 #include "common.h"
 #include "ident.h"
@@ -287,8 +288,31 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
       if (vlog_kind(vmod) != V_MODULE)
          fatal("formal synthesis: '%s' is not a SystemVerilog module",
                top_name);
-      rtlil_mod_t *m = rtlil_add_module(d, top_name);
-      emit_vlog_module(m, vmod);
+      if (formal_sva_present(vmod)) {
+         char modname[512];
+         snprintf(modname, sizeof(modname), "%s_formal", top_name);
+         rtlil_mod_t *fm = rtlil_add_module(d, modname);
+         const int nports = vlog_ports(vmod);
+         for (int i = 0; i < nports; i++) {
+            vlog_node_t p = vlog_port(vmod, i);
+            if (vlog_kind(p) == V_REF && vlog_has_ref(p))
+               p = vlog_ref(p);
+            if (vlog_subkind(p) == V_PORT_INPUT
+                || vlog_subkind(p) == V_PORT_INOUT) {
+               int width = (int)vlog_width(p);
+               if (width > 0)
+                  rtlil_add_wire(fm, simple_name(istr(vlog_ident(p))),
+                                 width, RTLIL_PORT_INPUT);
+            }
+         }
+         synth_ctx_t *fctx = synth_ctx_new(fm, NULL);
+         formal_sva_emit(fm, fctx, vmod);
+         synth_ctx_free(fctx);
+      }
+      else {
+         rtlil_mod_t *m = rtlil_add_module(d, top_name);
+         emit_vlog_module(m, vmod);
+      }
    }
    else {
       tree_t unit = tree_from_object(obj);
