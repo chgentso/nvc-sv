@@ -236,6 +236,7 @@ static bool vlog_is_handle_member(vlog_node_t v)
 
 static bool in_pca_process = false;
 static vlog_node_t stmt_method_call = NULL;
+static vlog_node_t void_call_target = NULL;
 
 static bool vlog_stable_const(vlog_node_t v, int64_t *value)
 {
@@ -5641,6 +5642,13 @@ static type_mask_t vlog_check_user_fcall(vlog_node_t v)
       diag_emit(d);
    }
 
+   if (vlog_kind(func) == V_FUNC_DECL && !vlog_has_type(func)
+       && !(vlog_flags(func) & VLOG_F_LET) && v != void_call_target) {
+      error_at(vlog_loc(v), "void function %pQ cannot be called in an "
+               "expression", vlog_ident(func));
+      return TM_ERROR;
+   }
+
    vlog_check_call_args(v, func);
 
    type_mask_t tmask = get_type_mask(func);
@@ -7143,6 +7151,11 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
              && v != stmt_method_call)
             error_at(vlog_loc(v), "task %pQ cannot be called in an "
                      "expression", vlog_ident(v));
+         else if (is_user_meth && vlog_kind(vlog_ref(v)) == V_FUNC_DECL
+                  && !vlog_has_type(vlog_ref(v))
+                  && v != stmt_method_call && v != void_call_target)
+            error_at(vlog_loc(v), "void function %pQ cannot be called in an "
+                     "expression", vlog_ident(v));
 
          vlog_check_assoc_method(v);
          vlog_check_process_method(v);
@@ -7964,7 +7977,12 @@ void vlog_check(vlog_node_t v)
       vlog_check_super_call(v);
       break;
    case V_VOID_CALL:
-      vlog_check_expr(vlog_value(v));
+      {
+         vlog_node_t prev = void_call_target;
+         void_call_target = vlog_value(v);
+         vlog_check_expr(vlog_value(v));
+         void_call_target = prev;
+      }
       break;
    case V_EVENT_CONTROL:
       vlog_check_event_control(v);
