@@ -19920,6 +19920,25 @@ static void p_class_constructor_arg_list(vlog_node_t parent)
    do {
       p_class_constructor_arg(parent, &kind, &dt);
    } while (optional(tCOMMA));
+
+   const int nparams = vlog_params(parent);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t a = vlog_param(parent, i);
+      if (!vlog_has_ident(a))
+         continue;
+      for (int j = i + 1; j < nparams; j++) {
+         vlog_node_t b = vlog_param(parent, j);
+         if (vlog_has_ident(b) && vlog_ident(a) == vlog_ident(b)) {
+            diag_t *d = diag_new(DIAG_ERROR, vlog_loc(b));
+            diag_printf(d, "duplicate constructor argument %pQ",
+                        vlog_ident(b));
+            diag_hint(d, vlog_loc(a), "previous declaration of %pQ was here",
+                      vlog_ident(a));
+            diag_emit(d);
+            break;
+         }
+      }
+   }
 }
 
 static vlog_node_t p_class_constructor_declaration(bool prototype)
