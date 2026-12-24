@@ -1220,23 +1220,6 @@ static vlog_node_t fold_part_select(vlog_node_t v, fold_ctx_t *ctx)
          error_at(vlog_loc(v), "sorry, part-select [%"PRIi64":%"PRIi64"] has "
                   "more than the maximum supported %d bits", lval, rval,
                   INT32_MAX);
-      else if (vlog_kind(ctx->mod) == V_INST_BODY && lval != rval) {
-         vlog_node_t base = vlog_value(v);
-         while (vlog_kind(base) == V_BIT_SELECT)
-            base = vlog_value(base);
-         if ((vlog_kind(base) == V_REF || vlog_kind(base) == V_MEMBER_REF
-              || vlog_kind(base) == V_HIER_REF) && vlog_has_ref(base)) {
-            vlog_node_t dim = vlog_get_dim(vlog_value(v), 0);
-            int64_t dl, dr;
-            if (dim != NULL && vlog_subkind(dim) != V_DIM_UNSIZED
-                && vlog_subkind(dim) != V_DIM_ASSOC
-                && vlog_bounds(dim, &dl, &dr) && dl != dr
-                && (lval > rval) != (dl > dr))
-               error_at(vlog_loc(v), "part-select direction [%"PRIi64":%"PRIi64"] "
-                        "does not match declared range [%"PRIi64":%"PRIi64"]",
-                        lval, rval, dl, dr);
-         }
-      }
    }
 
    return v;
@@ -2216,6 +2199,224 @@ static void fold_check_gen_body(vlog_node_t body)
    hset_free(ctx.types);
 }
 
+typedef struct {
+   fold_ctx_t *fctx;
+   hset_t     *dead;
+   unsigned    skip_depth;
+} partsel_check_ctx_t;
+
+static void fold_mark_dead_if(vlog_node_t v, partsel_check_ctx_t *ctx)
+{
+   const int nconds = vlog_conds(v);
+   bool taken = false;
+
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+      if (taken) {
+         hset_insert(ctx->dead, c);
+         continue;
+      }
+
+      if (!vlog_has_value(c)) {
+         taken = true;
+         continue;
+      }
+
+      number_t n;
+      if (fold_eval_number(vlog_value(c), ctx->fctx, &n)
+          && number_is_defined(n)) {
+         if (number_truthy(n))
+            taken = true;
+         else {
+            const int nstmts = vlog_stmts(c);
+            for (int j = 0; j < nstmts; j++)
+               hset_insert(ctx->dead, vlog_stmt(c, j));
+         }
+      }
+   }
+}
+
+static void fold_mark_dead_case(vlog_node_t v, partsel_check_ctx_t *ctx)
+{
+   const vlog_case_kind_t ckind = vlog_subkind(v);
+   if (ckind != V_CASE_NORMAL && ckind != V_CASE_X && ckind != V_CASE_Z)
+      return;
+
+   number_t sel_num;
+   if (!fold_eval_number(vlog_value(v), ctx->fctx, &sel_num))
+      return;
+
+   const int nitems = vlog_stmts(v);
+   int nexprs = 0, default_item = -1;
+   for (int i = 0; i < nitems; i++) {
+      vlog_node_t item = vlog_stmt(v, i);
+      const int np = vlog_params(item);
+      if (np == 0)
+         default_item = i;
+      else
+         nexprs += np;
+   }
+
+   number_t *pnums LOCAL = xmalloc_array(MAX(nexprs, 1), sizeof(number_t));
+   unsigned max_width = number_width(sel_num);
+   bool all_signed = number_signed(sel_num);
+
+   for (int i = 0, idx = 0; i < nitems; i++) {
+      vlog_node_t item = vlog_stmt(v, i);
+      const int np = vlog_params(item);
+      for (int j = 0; j < np; j++) {
+         number_t pn;
+         if (!fold_eval_number(vlog_param(item, j), ctx->fctx, &pn))
+            return;
+         max_width = MAX(max_width, number_width(pn));
+         all_signed &= number_signed(pn);
+         pnums[idx++] = pn;
+      }
+   }
+
+   int matched = -1;
+   for (int i = 0, idx = 0; i < nitems; i++) {
+      vlog_node_t item = vlog_stmt(v, i);
+      const int np = vlog_params(item);
+      for (int j = 0; j < np; j++) {
+         if (matched < 0
+             && case_numbers_match(sel_num, pnums[idx], max_width,
+                                   all_signed, ckind))
+            matched = i;
+         idx++;
+      }
+   }
+
+   if (matched < 0)
+      matched = default_item;
+
+   for (int i = 0; i < nitems; i++) {
+      if (i != matched)
+         hset_insert(ctx->dead, vlog_stmt(v, i));
+   }
+}
+
+static bool is_implicit_event(vlog_node_t e)
+{
+   if (vlog_kind(e) != V_EVENT || vlog_subkind(e) != V_EVENT_LEVEL)
+      return false;
+
+   const loc_t *eloc = vlog_loc(e);
+   const loc_t *vloc = vlog_loc(vlog_value(e));
+   if (eloc->file_ref != vloc->file_ref)
+      return true;
+
+   if (vloc->first_line < eloc->first_line)
+      return true;
+
+   const unsigned e_end_line = eloc->first_line + eloc->line_delta;
+   if (vloc->first_line > e_end_line)
+      return true;
+
+   if (vloc->first_line == e_end_line
+       && vloc->first_column > eloc->first_column + eloc->column_delta)
+      return true;
+
+   return false;
+}
+
+static void partsel_check_pre_cb(vlog_node_t v, void *context)
+{
+   partsel_check_ctx_t *ctx = context;
+   const vlog_kind_t kind = vlog_kind(v);
+
+   if (ctx->skip_depth > 0 || kind == V_GEN_BLOCK
+       || is_implicit_event(v)
+       || hset_contains(ctx->dead, v)) {
+      ctx->skip_depth++;
+      return;
+   }
+
+   switch (kind) {
+   case V_IF:
+      fold_mark_dead_if(v, ctx);
+      break;
+   case V_CASE:
+      fold_mark_dead_case(v, ctx);
+      break;
+   case V_COND_EXPR:
+      {
+         number_t n;
+         if (fold_eval_number(vlog_value(v), ctx->fctx, &n)
+             && number_is_defined(n))
+            hset_insert(ctx->dead,
+                        number_truthy(n) ? vlog_right(v) : vlog_left(v));
+      }
+      break;
+   case V_PART_SELECT:
+      {
+         int64_t lval, rval;
+         if (vlog_subkind(v) == V_RANGE_CONST
+             && vlog_get_const(vlog_left(v), &lval)
+             && vlog_get_const(vlog_right(v), &rval)
+             && lval != rval) {
+            vlog_node_t base = vlog_value(v);
+            while (vlog_kind(base) == V_BIT_SELECT)
+               base = vlog_value(base);
+            if ((vlog_kind(base) == V_REF || vlog_kind(base) == V_MEMBER_REF
+                 || vlog_kind(base) == V_HIER_REF) && vlog_has_ref(base)) {
+               vlog_node_t dim = vlog_get_dim(vlog_value(v), 0);
+               int64_t dl, dr;
+               if (dim != NULL && vlog_subkind(dim) != V_DIM_UNSIZED
+                   && vlog_subkind(dim) != V_DIM_ASSOC
+                   && vlog_bounds(dim, &dl, &dr) && dl != dr
+                   && (lval > rval) != (dl > dr))
+                  error_at(vlog_loc(v), "part-select direction "
+                           "[%"PRIi64":%"PRIi64"] does not match declared "
+                           "range [%"PRIi64":%"PRIi64"]",
+                           lval, rval, dl, dr);
+            }
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static void partsel_unmark_cb(vlog_node_t v, void *context)
+{
+}
+
+static void partsel_check_post_cb(vlog_node_t v, void *context)
+{
+   partsel_check_ctx_t *ctx = context;
+   if (ctx->skip_depth > 0) {
+      ctx->skip_depth--;
+      // An implicit sensitivity event (always @* / always_comb) shares the
+      // expression node with the process body and may be visited before it;
+      // advance its visit generation so the live body visit still checks it.
+      if (ctx->skip_depth == 0 && is_implicit_event(v))
+         vlog_visit(vlog_value(v), partsel_unmark_cb, NULL);
+   }
+}
+
+static void fold_check_part_selects(vlog_node_t mod, fold_ctx_t *fctx)
+{
+   // Check deferred parameter-dependent part-select directions after
+   // fold_if/fold_case have pruned dead branches, while also skipping
+   // statically unreachable arms that were kept in the AST (e.g. inside
+   // functions, unique/priority statements, or when fold_preserve_stmts
+   // is set).
+
+   fctx->funcdeps = hset_new(4);
+
+   partsel_check_ctx_t ctx = {
+      .fctx = fctx,
+      .dead = hset_new(32),
+   };
+   vlog_visit_prepost(mod, partsel_check_pre_cb, partsel_check_post_cb, &ctx);
+
+   hset_free(ctx.dead);
+   hset_free(fctx->funcdeps);
+   fctx->funcdeps = NULL;
+}
+
 void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
 {
    fold_ctx_t ctx = {
@@ -2247,6 +2448,9 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
    if ((vlog_kind(mod) == V_MODULE || vlog_kind(mod) == V_INST_BODY)
        && error_count() == base_errors)
       fold_check_port_ranges(mod);
+
+   if (vlog_kind(mod) == V_INST_BODY && error_count() == base_errors)
+      fold_check_part_selects(mod, &ctx);
 
    if (vlog_kind(mod) == V_INST_BODY && (vlog_flags(mod) & VLOG_F_GEN_BODY))
       fold_check_gen_body(mod);

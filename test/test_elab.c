@@ -2676,6 +2676,38 @@ START_TEST(test_vlogparam1)
 }
 END_TEST
 
+START_TEST(test_vlogpartsel1)
+{
+   const error_t expect[] = {
+      { 13, "part-select direction [1:2] does not match declared range [7:0]" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/elab/vlogpartsel1.sv");
+
+   analyse_file();
+
+   object_t *obj = lib_get_generic(lib_work(), ident_new("WORK.VLOGPARTSEL1"),
+                                   NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = get_mir();
+   unit_registry_t *ur = get_registry();
+   jit_t *j = jit_new(ur, mc);
+   rt_model_t *m = model_new(j, NULL);
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, j, ur, mc, NULL, NULL, m);
+   fail_unless(top == NULL);
+
+   model_free(m);
+   jit_free(j);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_partial1)
 {
    set_standard(STD_08);
@@ -2846,6 +2878,7 @@ Suite *get_elab_tests(void)
    tcase_add_test(tc, test_udnport2);
    tcase_add_test(tc, test_vlogarrwidth1);
    tcase_add_test(tc, test_vlogparam1);
+   tcase_add_test(tc, test_vlogpartsel1);
    suite_add_tcase(s, tc);
 
    return s;
