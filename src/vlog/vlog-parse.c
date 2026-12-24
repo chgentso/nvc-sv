@@ -34268,6 +34268,19 @@ static void p_non_port_program_item(vlog_node_t parent)
    optional_attributes();
 
    switch (peek()) {
+   case tASSIGN:
+      p_continuous_assign(parent);
+      break;
+   case tFOR:
+      p_loop_generate_construct(parent);
+      break;
+   case tIF:
+   case tCASE:
+      vlog_add_stmt(parent, p_conditional_generate_construct());
+      break;
+   case tGENERATE:
+      p_generate_region(parent);
+      break;
    case tINITIAL:
       vlog_add_stmt(parent, p_program_initial());
       break;
