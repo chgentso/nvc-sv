@@ -5159,9 +5159,6 @@ static void vlog_check_format_call(vlog_node_t v)
          i = next;
          continue;
       }
-      if (vlog_is_unformatted_bad_arg(p))
-         error_at(vlog_loc(p), "cannot display aggregate argument without a "
-                  "format specification");
       i++;
    }
 }

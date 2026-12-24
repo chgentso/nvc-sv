@@ -24,6 +24,7 @@ module ok_fmt;
       $fatal(1, "sscanf failed");
     if (i != 12 || j != 34)
       $fatal(1, "sscanf values mismatch");
+    $display(arr);
     $display("PASSED %s", s);
   end
 endmodule
@@ -60,14 +61,14 @@ grep -q "cannot have a real type" err2.out
 cat > bad_disp_arr.sv <<'EOF'
 module bad_disp_arr;
   int ua[3];
-  initial $display(ua);
+  initial $display("%d", ua);
 endmodule
 EOF
 if nvc -a bad_disp_arr.sv > err3.out 2>&1; then
-  echo "FAIL: unformatted unpacked array in $display accepted"
+  echo "FAIL: unpacked array with %d in $display accepted"
   exit 1
 fi
-grep -q "aggregate argument without a format" err3.out
+grep -q "invalid aggregate argument" err3.out
 
 cat > bad_fmt_spec.sv <<'EOF'
 module bad_fmt_spec;
