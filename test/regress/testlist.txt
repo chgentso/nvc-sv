@@ -4473,3 +4473,4 @@ vlog_ctor_default_arg1 verilog
 vlog_wait_order1 verilog
 vlog_nettype_arr_scope1 verilog
 vlog_enum_typedef_dim1 verilog
+vlog_class_proto_unnamed1 verilog

@@ -18603,8 +18603,11 @@ static void p_extern_subr_body(vlog_node_t tmp)
       bool match = vlog_ports(hdr) == nports;
       for (int i = 0; match && i < nports; i++) {
          vlog_node_t a = vlog_port(proto, i), b = vlog_port(hdr, i);
-         match = vlog_has_ident(a) == vlog_has_ident(b)
-            && (!vlog_has_ident(a) || vlog_ident(a) == vlog_ident(b));
+         if (!vlog_has_ident(a) && vlog_has_ident(b))
+            vlog_set_ident(a, vlog_ident(b));
+         else
+            match = vlog_has_ident(a) == vlog_has_ident(b)
+               && (!vlog_has_ident(a) || vlog_ident(a) == vlog_ident(b));
       }
 
       if (!match) {
