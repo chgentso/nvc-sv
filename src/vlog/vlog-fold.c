@@ -90,6 +90,24 @@ static bool is_array_query(vlog_node_t v)
    return false;
 }
 
+static bool is_const_sysfunc_name(ident_t id)
+{
+   // Conversion, bit-vector, and unbounded query constant system functions
+   // (IEEE 1800-2023 11.2.1, 20.5, 20.6.3, 20.9)
+   static const char *const names[] = {
+      "$isunbounded", "$itor", "$bitstoreal", "$realtobits",
+      "$bitstoshortreal", "$shortrealtobits",
+      "$countbits", "$countones", "$onehot", "$onehot0", "$isunknown",
+   };
+
+   for (int i = 0; i < ARRAY_LEN(names); i++) {
+      if (id == ident_new(names[i]))
+         return true;
+   }
+
+   return false;
+}
+
 static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx);
 
 static fold_state_t get_ranges_state(vlog_node_t v, fold_ctx_t *ctx)
@@ -381,7 +399,14 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
                return state == FOLD_CONST || state == FOLD_POSSIBLE
                   ? FOLD_LATER : state;
             }
-            else if (vlog_ident(v) != ident_new("$isunbounded")) {
+            else if (vlog_ident(v) == ident_new("$typename")
+                     && vlog_params(v) == 1) {
+               // Type name is resolved during lowering once type parameters
+               // and enclosing scopes are known
+               ctx->later++;
+               return FOLD_LATER;
+            }
+            else if (!is_const_sysfunc_name(vlog_ident(v))) {
                ctx->nonconst = v;
                return FOLD_NON_CONST;
             }
