@@ -3694,6 +3694,42 @@ static void vlog_check_task_decl(vlog_node_t v)
    loop_depth = was_loop_depth;
 }
 
+static unsigned vlog_udp_level_mask(int64_t ch)
+{
+   switch (ch) {
+   case '0': return 1u << 0;
+   case '1': return 1u << 1;
+   case 'x':
+   case 'X': return 1u << 2;
+   case 'b':
+   case 'B': return (1u << 0) | (1u << 1);
+   case '?': return (1u << 0) | (1u << 1) | (1u << 2);
+   default:  return 0;
+   }
+}
+
+static unsigned vlog_udp_edge_mask(vlog_node_t sym)
+{
+   const unsigned lm = vlog_udp_level_mask(vlog_ival(vlog_left(sym)));
+   const unsigned rm = vlog_udp_level_mask(vlog_ival(vlog_right(sym)));
+   unsigned mask = 0;
+   for (int a = 0; a < 3; a++) {
+      if (!(lm & (1u << a)))
+         continue;
+      for (int b = 0; b < 3; b++) {
+         if (a != b && (rm & (1u << b)))
+            mask |= (1u << (a * 3 + b));
+      }
+   }
+   return mask;
+}
+
+static char vlog_udp_out_char(vlog_node_t sym)
+{
+   int64_t c = vlog_ival(sym);
+   return (c == 'X') ? 'x' : (char)c;
+}
+
 static void vlog_check_primitive(vlog_node_t udp)
 {
    const int nports = vlog_ports(udp);
@@ -3726,9 +3762,11 @@ static void vlog_check_primitive(vlog_node_t udp)
    assert(vlog_kind(table) == V_UDP_TABLE);
 
    const vlog_udp_kind_t kind = vlog_subkind(table);
+   const int ninputs = nports - 1;
    const int expect = kind == V_UDP_SEQ ? nports + 1 : nports;
 
    const int nparams = vlog_params(table);
+   bool ok_len = true;
    for (int i = 0; i < nparams; i++) {
       vlog_node_t row = vlog_param(table, i);
       assert(vlog_kind(row) == V_UDP_ENTRY);
@@ -3737,7 +3775,87 @@ static void vlog_check_primitive(vlog_node_t udp)
       if (nsymbols != expect) {
          error_at(vlog_loc(row), "expected %d symbols in UDP table entry but "
                   "have %d", expect, nsymbols);
+         ok_len = false;
          break;
+      }
+
+      // IEEE 1800-2017 29.3.6: a row with all 'x' inputs must output 'x'
+      // (or '-' when current state is 'x')
+      bool all_x = ninputs > 0;
+      for (int c = 0; c < ninputs && all_x; c++) {
+         vlog_node_t sym = vlog_param(row, c);
+         if (vlog_kind(sym) != V_UDP_LEVEL
+             || (vlog_ival(sym) != 'x' && vlog_ival(sym) != 'X'))
+            all_x = false;
+      }
+      if (all_x) {
+         const char outc = vlog_udp_out_char(vlog_param(row, expect - 1));
+         bool valid = (outc == 'x');
+         if (!valid && kind == V_UDP_SEQ && outc == '-') {
+            vlog_node_t cur = vlog_param(row, ninputs);
+            if (vlog_kind(cur) == V_UDP_LEVEL
+                && (vlog_ival(cur) == 'x' || vlog_ival(cur) == 'X'))
+               valid = true;
+         }
+         if (!valid)
+            error_at(vlog_loc(row), "UDP table row with all 'x' inputs must "
+                     "have 'x' output");
+      }
+   }
+
+   if (!ok_len)
+      return;
+
+   // Check for overlapping rows with conflicting outputs (IEEE 1800 29.4)
+   const int ncond = expect - 1;
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t ri = vlog_param(table, i);
+      int edge_i = -1;
+      for (int c = 0; c < ninputs; c++) {
+         if (vlog_kind(vlog_param(ri, c)) == V_UDP_EDGE) {
+            edge_i = c;
+            break;
+         }
+      }
+      const char out_i = vlog_udp_out_char(vlog_param(ri, expect - 1));
+
+      for (int j = i + 1; j < nparams; j++) {
+         vlog_node_t rj = vlog_param(table, j);
+         const char out_j = vlog_udp_out_char(vlog_param(rj, expect - 1));
+         if (out_i == out_j)
+            continue;
+
+         int edge_j = -1;
+         for (int c = 0; c < ninputs; c++) {
+            if (vlog_kind(vlog_param(rj, c)) == V_UDP_EDGE) {
+               edge_j = c;
+               break;
+            }
+         }
+         if (edge_i != edge_j)
+            continue;
+
+         bool overlap = true;
+         for (int c = 0; c < ncond && overlap; c++) {
+            vlog_node_t si = vlog_param(ri, c);
+            vlog_node_t sj = vlog_param(rj, c);
+            if (c == edge_i) {
+               if ((vlog_udp_edge_mask(si) & vlog_udp_edge_mask(sj)) == 0)
+                  overlap = false;
+            }
+            else if ((vlog_udp_level_mask(vlog_ival(si))
+                      & vlog_udp_level_mask(vlog_ival(sj))) == 0)
+               overlap = false;
+         }
+
+         if (overlap) {
+            diag_t *d = diag_new(DIAG_ERROR, vlog_loc(rj));
+            diag_printf(d, "UDP table row overlaps with an earlier row with "
+                        "a different output");
+            diag_hint(d, vlog_loc(ri), "earlier conflicting row here");
+            diag_emit(d);
+            break;
+         }
       }
    }
 }
@@ -9124,6 +9242,12 @@ static void vlog_check_tcheck_event(vlog_node_t v)
    case V_PORT_DECL:
    case V_VAR_DECL:
    case V_NET_DECL:
+      {
+         type_mask_t tm = get_type_mask(ref);
+         if (tm != TM_ERROR && !(tm & TM_INTEGRAL))
+            error_at(vlog_loc(val), "specify timing check terminal %pQ must "
+                     "have an integral type", vlog_ident(val));
+      }
       break;
    default:
       {
@@ -9245,6 +9369,18 @@ static void vlog_check_path_terminal(vlog_node_t v)
    }
 }
 
+static void vlog_path_cond_param_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      if (vlog_kind(d) == V_PARAM_DECL
+          || (vlog_kind(d) == V_LOCALPARAM
+              && !(vlog_flags(d) & VLOG_F_SPECPARAM)))
+         error_at(vlog_loc(v), "cannot refer to parameter %pQ in a "
+                  "state-dependent path condition", vlog_ident(v));
+   }
+}
+
 static void vlog_check_path(vlog_node_t v)
 {
    const int nin = vlog_params(v);
@@ -9255,8 +9391,10 @@ static void vlog_check_path(vlog_node_t v)
    for (int i = 0; i < nout; i++)
       vlog_check_path_terminal(vlog_decl(v, i));
 
-   if (vlog_has_value(v))
+   if (vlog_has_value(v)) {
       (void)vlog_check_expr(vlog_value(v));
+      vlog_visit_only(vlog_value(v), vlog_path_cond_param_cb, NULL, V_REF);
+   }
 
    const int ndelays = vlog_stmts(v);
    for (int i = 0; i < ndelays; i++)

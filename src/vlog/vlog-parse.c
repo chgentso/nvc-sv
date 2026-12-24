@@ -29768,8 +29768,13 @@ static vlog_node_t p_notifier(void)
    ident_t id = p_identifier();
 
    vlog_node_t decl = vlog_symtab_query(symtab, id);
-   if (decl == NULL || vlog_kind(decl) != V_VAR_DECL)
+   if (decl == NULL)
       return NULL;
+   else if (vlog_kind(decl) != V_VAR_DECL) {
+      error_at(&state.last_loc, "timing check notifier %pQ must be a variable",
+               id);
+      return NULL;
+   }
 
    vlog_node_t ref = vlog_new(V_REF);
    vlog_set_ident(ref, id);
@@ -30071,7 +30076,17 @@ static void p_showcancelled_declaration(void)
    one_of(tSHOWCANCEL, tNOSHOWCANCEL, tPULSEONEVENT, tPULSEONDETECT);
 
    do {
-      (void)p_specify_terminal_descriptor(false);
+      vlog_node_t term = p_specify_terminal_descriptor(false);
+      vlog_node_t root = term;
+      while (root != NULL && (vlog_kind(root) == V_BIT_SELECT
+                              || vlog_kind(root) == V_PART_SELECT))
+         root = vlog_value(root);
+      if (root != NULL && vlog_kind(root) == V_REF && vlog_has_ref(root)) {
+         vlog_node_t d = vlog_ref(root);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_subkind(d) == V_PORT_INPUT)
+            error_at(vlog_loc(root), "specify path destination %pQ must be an "
+                     "output or inout port", vlog_ident(root));
+      }
    } while (optional(tCOMMA));
 
    consume(tSEMI);

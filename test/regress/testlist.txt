@@ -4501,3 +4501,4 @@ vlog_builtin_meth_err1 shell
 vlog_systf_checks_err1 shell
 vlog_fmt_checks_err1 shell
 vlog_elab_task_err1 shell
+vlog_specify_udp_err1 shell
