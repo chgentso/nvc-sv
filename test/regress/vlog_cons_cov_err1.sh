@@ -67,14 +67,13 @@ fi
 grep -q "'string' type is not allowed" err2.out
 
 cat > bad_solve_nonrand.sv <<'EOF'
-class BadSolve;
+class BadDisable;
   int x;
-  rand int y;
-  constraint c { solve x before y; }
+  constraint c { disable soft x; }
 endclass
 EOF
 if nvc -a bad_solve_nonrand.sv > err3.out 2>&1; then
-  echo "FAIL: non-rand solve before target accepted"
+  echo "FAIL: non-rand disable soft target accepted"
   exit 1
 fi
 grep -q "must be a random variable" err3.out

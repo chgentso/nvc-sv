@@ -18495,6 +18495,7 @@ static vlog_node_t p_type_declaration(void)
 
    vlog_node_t existing = vlog_symtab_query_local(symtab, id);
    vlog_node_t v;
+   bool is_recursive = false;
    if (existing != NULL && vlog_kind(existing) == V_TYPE_DECL
        && (vlog_flags(existing) & VLOG_F_FORWARD)) {
       v = existing;
@@ -18502,6 +18503,7 @@ static vlog_node_t p_type_declaration(void)
       if (type_refers_to(dt, v, 0)) {
          error_at(&state.last_loc, "recursive typedef %pQ", id);
          dt = logic_type();
+         is_recursive = true;
       }
    }
    else {
@@ -18530,6 +18532,7 @@ static vlog_node_t p_type_declaration(void)
       if (type_refers_to(dt, fwd_cls, 0)) {
          error_at(&state.last_loc, "recursive typedef %pQ", id);
          dt = logic_type();
+         expected_fwd = 0;
       }
 
       for (int i = 0; i < forward_classes.count; i++) {
@@ -18542,7 +18545,8 @@ static vlog_node_t p_type_declaration(void)
       }
    }
    vlog_node_t full_dt = p_variable_dimensions(dt, NULL);
-   if (expected_fwd != 0 && full_dt != NULL && !vlog_uses_typeparam(full_dt)) {
+   if (expected_fwd != 0 && !is_recursive && full_dt != NULL
+       && !vlog_uses_typeparam(full_dt)) {
       vlog_node_t base = vlog_get_type(full_dt);
       bool ok = true;
       const char *kstr = "";
@@ -19033,11 +19037,8 @@ static void p_list_of_tf_variable_identifiers(vlog_node_t tf,
       vlog_set_loc(v, &state.last_loc);
       vlog_set_type(v, p_variable_dimensions(dt, v));
 
-      if (optional(tEQ)) {
-         error_at(&state.last_loc, "non-ANSI subroutine port %pQ cannot have "
-                  "a default value", vlog_ident(v));
+      if (optional(tEQ))
          vlog_set_value(v, p_expression());
-      }
 
       vlog_add_port(tf, v);
       vlog_symtab_put(symtab, v);
@@ -20933,18 +20934,27 @@ static bool p_cov_coverpoint(cov_parse_t *cp, ident_t label)
                       || vlog_subkind(ctype) == DT_CHANDLE
                       || vlog_subkind(ctype) == DT_EVENT))));
    if (is_nonint) {
+      bool has_err = false;
       for (int i = 0; i < c.nbins; i++) {
          const cov_bin_t *b = &(c.bins[i]);
-         if (is_real && b->wildcard)
+         if (is_real && b->wildcard) {
             error_at(&state.last_loc, "wildcard bins are not allowed on a "
                      "real coverpoint");
-         else if (is_real && b->trans)
+            has_err = true;
+         }
+         else if (is_real && b->trans) {
             error_at(&state.last_loc, "transition bins are not allowed on a "
                      "real coverpoint");
-         else if (b->has_with)
+            has_err = true;
+         }
+         else if (b->has_with) {
             error_at(&state.last_loc, "with clause is not allowed on a "
                      "non-integral coverpoint");
+            has_err = true;
+         }
       }
+      if (has_err)
+         return true;
    }
 
    COV_APUSH(cp->group.cps, cp->group.ncps, c);

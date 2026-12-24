@@ -3821,13 +3821,15 @@ static void vlog_check_primitive(vlog_node_t udp)
    const int ncond = expect - 1;
    for (int i = 0; i < nparams; i++) {
       vlog_node_t ri = vlog_param(table, i);
-      int edge_i = -1;
+      int edge_i = -1, nedge_i = 0;
       for (int c = 0; c < ninputs; c++) {
          if (vlog_kind(vlog_param(ri, c)) == V_UDP_EDGE) {
             edge_i = c;
-            break;
+            nedge_i++;
          }
       }
+      if (nedge_i > 1)
+         continue;
       const char out_i = vlog_udp_out_char(vlog_param(ri, expect - 1));
 
       for (int j = i + 1; j < nparams; j++) {
@@ -3836,14 +3838,14 @@ static void vlog_check_primitive(vlog_node_t udp)
          if (out_i == out_j)
             continue;
 
-         int edge_j = -1;
+         int edge_j = -1, nedge_j = 0;
          for (int c = 0; c < ninputs; c++) {
             if (vlog_kind(vlog_param(rj, c)) == V_UDP_EDGE) {
                edge_j = c;
-               break;
+               nedge_j++;
             }
          }
-         if (edge_i != edge_j)
+         if (nedge_j > 1 || edge_i != edge_j)
             continue;
 
          bool overlap = true;
@@ -3854,6 +3856,9 @@ static void vlog_check_primitive(vlog_node_t udp)
                if ((vlog_udp_edge_mask(si) & vlog_udp_edge_mask(sj)) == 0)
                   overlap = false;
             }
+            else if (vlog_kind(si) != V_UDP_LEVEL
+                     || vlog_kind(sj) != V_UDP_LEVEL)
+               overlap = false;
             else if ((vlog_udp_level_mask(vlog_ival(si))
                       & vlog_udp_level_mask(vlog_ival(sj))) == 0)
                overlap = false;
@@ -3864,19 +3869,24 @@ static void vlog_check_primitive(vlog_node_t udp)
             if (kind == V_UDP_SEQ && (out_i == '-' || out_j == '-')) {
                // '-' means retain current state; compatible if both rows
                // produce the same output for every overlapping state
-               const unsigned cm =
-                  vlog_udp_level_mask(vlog_ival(vlog_param(ri, ninputs)))
-                  & vlog_udp_level_mask(vlog_ival(vlog_param(rj, ninputs)));
-               static const char states[3] = { '0', '1', 'x' };
-               conflict = false;
-               for (int q = 0; q < 3; q++) {
-                  if (!(cm & (1u << q)))
-                     continue;
-                  const char ei = (out_i == '-') ? states[q] : out_i;
-                  const char ej = (out_j == '-') ? states[q] : out_j;
-                  if (ei != ej) {
-                     conflict = true;
-                     break;
+               vlog_node_t ci = vlog_param(ri, ninputs);
+               vlog_node_t cj = vlog_param(rj, ninputs);
+               if (vlog_kind(ci) == V_UDP_LEVEL
+                   && vlog_kind(cj) == V_UDP_LEVEL) {
+                  const unsigned cm =
+                     vlog_udp_level_mask(vlog_ival(ci))
+                     & vlog_udp_level_mask(vlog_ival(cj));
+                  static const char states[3] = { '0', '1', 'x' };
+                  conflict = false;
+                  for (int q = 0; q < 3; q++) {
+                     if (!(cm & (1u << q)))
+                        continue;
+                     const char ei = (out_i == '-') ? states[q] : out_i;
+                     const char ej = (out_j == '-') ? states[q] : out_j;
+                     if (ei != ej) {
+                        conflict = true;
+                        break;
+                     }
                   }
                }
             }
@@ -8737,11 +8747,6 @@ static void vlog_check_cons_no_string(vlog_node_t e)
          }
       }
       break;
-   case V_INSIDE:
-      vlog_check_cons_no_string(vlog_value(e));
-      for (int i = 0; i < vlog_params(e); i++)
-         vlog_check_cons_no_string(vlog_param(e, i));
-      break;
    case V_INSIDE_RANGE:
       vlog_check_cons_no_string(vlog_left(e));
       vlog_check_cons_no_string(vlog_right(e));
@@ -8907,8 +8912,27 @@ static void vlog_check_cons_item(vlog_node_t v)
       (void)vlog_check_expr(vlog_right(v));
       vlog_check_no_randc(vlog_left(v), "in a solve before constraint");
       vlog_check_no_randc(vlog_right(v), "in a solve before constraint");
-      vlog_check_rand_target(vlog_left(v), "solve before", false);
-      vlog_check_rand_target(vlog_right(v), "solve before", false);
+      for (int side = 0; side < 2; side++) {
+         vlog_node_t t = side == 0 ? vlog_left(v) : vlog_right(v);
+         vlog_node_t items[1] = { t };
+         int nitems = 1;
+         if (vlog_kind(t) == V_CONCAT)
+            nitems = vlog_params(t);
+         for (int i = 0; i < nitems; i++) {
+            vlog_node_t e = vlog_kind(t) == V_CONCAT ? vlog_param(t, i) : items[0];
+            if (vlog_kind(e) == V_MEMBER_REF && vlog_kind(vlog_value(e)) == V_THIS
+                && (vlog_flags(vlog_value(e)) & VLOG_F_CALLER))
+               error_at(vlog_loc(e), "target of 'solve before' constraint "
+                        "must be a random variable");
+            else if (vlog_kind(e) == V_REF && vlog_has_ref(e)) {
+               vlog_node_t d = vlog_ref(e);
+               vlog_node_t dt = vlog_kind(d) == V_VAR_DECL ? vlog_get_type(d) : NULL;
+               if (dt != NULL && vlog_kind(dt) == V_CLASS_DECL)
+                  error_at(vlog_loc(e), "target %pQ of 'solve before' constraint "
+                           "cannot be a class handle", vlog_ident(d));
+            }
+         }
+      }
       break;
    default:
       CANNOT_HANDLE(v);

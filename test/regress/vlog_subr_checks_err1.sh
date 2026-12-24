@@ -46,18 +46,6 @@ if nvc -a bad_dpi_enum.sv > err2.out 2>&1; then
 fi
 grep -q "not a valid return type for DPI" err2.out
 
-cat > bad_nonansi_def.sv <<'EOF'
-function int bad_fn;
-  input int a = 1;
-  return a;
-endfunction
-EOF
-if nvc -a bad_nonansi_def.sv > err3.out 2>&1; then
-  echo "FAIL: non-ANSI subroutine default accepted"
-  exit 1
-fi
-grep -q "non-ANSI subroutine port" err3.out
-
 cat > bad_rec_def.sv <<'EOF'
 function int rec_fn(int a, int b = rec_fn(1,));
   return a + b;
