@@ -4452,6 +4452,46 @@ static void elab_warn_vhdl_paths(vlog_node_t mod, vlog_node_t body)
    }
 }
 
+static void elab_find_ref_decl_cb(vlog_node_t v, void *ctx)
+{
+   vlog_node_t *target = ctx;
+   if (*target != NULL && vlog_has_ref(v) && vlog_ref(v) == *target)
+      *target = NULL;
+}
+
+static vlog_node_t elab_wildcard_imported(vlog_node_t parent, ident_t port_name)
+{
+   const int ndecls = vlog_decls(parent);
+   for (int j = 0; j < ndecls; j++) {
+      vlog_node_t imp = vlog_decl(parent, j);
+      if (vlog_kind(imp) != V_IMPORT_DECL || (vlog_flags(imp) & VLOG_F_EXPORT)
+          || !vlog_has_ref(imp))
+         continue;
+      if (vlog_has_ident(imp) && vlog_ident(imp) != port_name)
+         continue;
+
+      vlog_node_t pkg = vlog_ref(imp);
+      if (vlog_kind(pkg) != V_PACKAGE)
+         continue;
+
+      vlog_node_t d = vlog_scope_member(pkg, port_name);
+      if (d == NULL || (vlog_kind(d) != V_NET_DECL
+                        && vlog_kind(d) != V_VAR_DECL))
+         continue;
+
+      if (vlog_has_ident(imp))
+         return d;
+
+      // Wildcard-imported item is only visible to .* if already imported by
+      // another reference in the scope (IEEE 1800-2017 23.3.2.4, 26.3)
+      vlog_node_t probe = d;
+      vlog_visit_only(parent, elab_find_ref_decl_cb, &probe, V_REF);
+      if (probe == NULL)
+         return d;
+   }
+   return NULL;
+}
+
 static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                                bool nocase, const elab_ctx_t *ctx)
 {
@@ -4673,6 +4713,16 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
             }
          }
 
+         if (value == NULL) {
+            vlog_node_t d = elab_wildcard_imported(parent, port_name);
+            if (d != NULL) {
+               value = vlog_new(V_REF);
+               vlog_set_ident(value, port_name);
+               vlog_set_ref(value, d);
+               vlog_set_loc(value, wloc);
+            }
+         }
+
          where = wloc;
       }
 
@@ -4702,6 +4752,16 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       }
 
       if (value == NULL) {
+         if (wildcard != NULL && conn == NULL
+             && !(vlog_flags(wildcard) & VLOG_F_BIND_WILDCARD)) {
+            diag_t *d = diag_new(DIAG_ERROR, vlog_loc(wildcard));
+            diag_printf(d, "could not find connection for wildcard port %pQ",
+                        port_name);
+            diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
+            diag_emit(d);
+            continue;
+         }
+
          if (vlog_subkind(port) == V_PORT_REF
              && ctx->parent != NULL && ctx->parent->parent != NULL) {
             diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst));
@@ -15275,7 +15335,7 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
             && vlog_ident(vlog_value(v)) == ident_new("$unit"))
       return v;
 
-   if (vlog_ident(v) == ident_new("$global_clock$v") && !vlog_has_ref(v)) {
+   if (vlog_ident(v) == ident_new("$global_clock$v")) {
       // The global clocking of this instance or the closest enclosing one
       tree_t found = NULL;
       for (tree_t it = hctx->where; it != NULL && found == NULL;
@@ -15292,10 +15352,12 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          return v;
       }
 
-      vlog_node_t mr = vlog_new(V_MOD_REF);
-      vlog_set_ident(mr, tree_ident(found));
-      vlog_set_loc(mr, vlog_loc(v));
-      vlog_set_value(v, mr);
+      if (!vlog_has_ref(v)) {
+         vlog_node_t mr = vlog_new(V_MOD_REF);
+         vlog_set_ident(mr, tree_ident(found));
+         vlog_set_loc(mr, vlog_loc(v));
+         vlog_set_value(v, mr);
+      }
    }
 
    if (vlog_kind(vlog_value(v)) == V_MOD_REF && !vlog_has_ref(vlog_value(v))
@@ -15450,6 +15512,45 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 
    if (id == ident_new("$self"))
       return v;   // Context of the instance itself
+
+   {
+      bool target_prog = false, caller_prog = false;
+      for (tree_t it = b; it != NULL && tree_kind(it) == T_BLOCK;
+           it = hash_get(hctx->parents, it)) {
+         if (tree_decls(it) == 0)
+            continue;
+         tree_t h = tree_decl(it, 0);
+         if (tree_kind(h) != T_HIER || !tree_has_ref(h)
+             || tree_kind(tree_ref(h)) != T_VERILOG)
+            continue;
+         vlog_node_t body = tree_vlog(tree_ref(h));
+         if (vlog_flags(body) & VLOG_F_GEN_BODY)
+            continue;
+         target_prog = !!(vlog_flags(body) & VLOG_F_PROGRAM);
+         break;
+      }
+      if (target_prog) {
+         for (tree_t it = hctx->where; it != NULL && tree_kind(it) == T_BLOCK;
+              it = hash_get(hctx->parents, it)) {
+            if (tree_decls(it) == 0)
+               continue;
+            tree_t h = tree_decl(it, 0);
+            if (tree_kind(h) != T_HIER || !tree_has_ref(h)
+                || tree_kind(tree_ref(h)) != T_VERILOG)
+               continue;
+            vlog_node_t body = tree_vlog(tree_ref(h));
+            if (vlog_flags(body) & VLOG_F_GEN_BODY)
+               continue;
+            caller_prog = !!(vlog_flags(body) & VLOG_F_PROGRAM);
+            break;
+         }
+         if (!caller_prog) {
+            error_at(vlog_loc(v), "cannot reference program item %pQ from "
+                     "outside a program", id);
+            return v;
+         }
+      }
+   }
 
    vlog_node_t mp = elab_hier_ref_modport(b, id);
    if (mp != NULL) {

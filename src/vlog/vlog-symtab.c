@@ -55,6 +55,8 @@ typedef struct {
    ident_t     name;
    vlog_node_t node;
    bool        imported;   // Made visible by a wildcard import
+   bool        used;       // Wildcard import was referenced in this scope
+   bool        ambiguous;  // Multiple conflicting wildcard imports
    ident_t     via;        // Package whose own import made it visible
    ident_t     from;       // Package it was imported from
 } vlog_symbol_t;
@@ -1400,8 +1402,17 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
       }
    }
    else if (sym->node != POISON_NODE) {
+      vlog_symbol_t *msym = (vlog_symbol_t *)sym;
+      if (msym->imported) {
+         if (msym->ambiguous) {
+            error_at(vlog_loc(v), "multiple wildcard imports found for %pQ",
+                     name);
+            msym->ambiguous = false;
+         }
+         msym->used = true;
+      }
       vlog_set_ref(v, sym->node);
-      note_indirect((vlog_symbol_t *)sym, vlog_loc(v));
+      note_indirect(msym, vlog_loc(v));
 
       // A subroutine call bound to the compilation unit scope may still
       // be shadowed by a later local declaration in an enclosing scope
@@ -1467,8 +1478,18 @@ void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
       return;
 
    if (sym->imported) {
-      // A declaration takes precedence over a name from a wildcard import
+      if (sym->used) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+         diag_printf(d, "declaration of %pQ collides with previously "
+                     "referenced wildcard import", name);
+         diag_hint(d, vlog_loc(sym->node), "imported %pQ declared here", name);
+         diag_suppress(d, name == well_known(W_ERROR) || st->top->suppress);
+         diag_emit(d);
+      }
+      // A declaration takes precedence over an unused wildcard import
       sym->imported = false;
+      sym->used = false;
+      sym->ambiguous = false;
       sym->via = sym->from = NULL;
       sym->node = v;
       return;
@@ -1782,24 +1803,36 @@ ident_t vlog_symtab_hier_suffix(vlog_symtab_t *st, hier_owner_t *owner,
 static void put_imported(vlog_symtab_t *st, vlog_node_t d, ident_t via,
                          ident_t from)
 {
-   // Names with the same name from different wildcard imports are only an
-   // error if one is used which is not checked.  A name which is only
-   // visible through the import of another package (via is not NULL) is
-   // given way to by any other.
+   // Names with the same name from different wildcard imports are an error
+   // if referenced before being resolved (IEEE 1800-2017 26.3).  A name
+   // which is only visible through the import of another package (via is
+   // not NULL) is given way to by any other.
 
    vlog_symbol_t *sym = fresh_symbol_for(st, vlog_ident(d));
-   if (sym->node != NULL && !(sym->imported && sym->via != NULL
-                              && via == NULL))
+   if (sym->node != NULL) {
+      if (sym->imported && sym->via != NULL && via == NULL) {
+         sym->node = d;
+         sym->via = NULL;
+         sym->from = from;
+         sym->ambiguous = false;
+      }
+      else if (sym->imported && !sym->used && sym->node != d
+               && via == NULL && sym->via == NULL) {
+         sym->ambiguous = true;
+      }
       return;
+   }
 
    sym->node = d;
    sym->imported = true;
+   sym->used = false;
+   sym->ambiguous = false;
    sym->via = via;
    sym->from = from;
 }
 
-static void import_package(vlog_symtab_t *st, vlog_node_t pack, ident_t match,
-                           ident_t via, ident_t from, int depth)
+static bool import_package(vlog_symtab_t *st, vlog_node_t pack, ident_t match,
+                           ident_t via, ident_t from, bool wild, int depth)
 {
    assert(vlog_kind(pack) == V_PACKAGE);
 
@@ -1807,6 +1840,7 @@ static void import_package(vlog_symtab_t *st, vlog_node_t pack, ident_t match,
    // visible to its users unless they are exported, but a name which is
    // only imported indirectly is found with a warning under --relaxed
    const bool relaxed = relaxed_rules();
+   bool found = false;
 
    const int ndecls = vlog_decls(pack);
    for (int i = 0; i < ndecls; i++) {
@@ -1822,15 +1856,16 @@ static void import_package(vlog_symtab_t *st, vlog_node_t pack, ident_t match,
             if (relaxed && match == NULL && depth < 8 && vlog_has_ref(d)
                 && vlog_kind(vlog_ref(d)) == V_PACKAGE && item == NULL) {
                vlog_node_t q = vlog_ref(d);
-               import_package(st, q, NULL, via ?: vlog_ident(pack),
-                              via ? from : vlog_ident(q), depth + 1);
+               found |= import_package(st, q, NULL, via ?: vlog_ident(pack),
+                                       via ? from : vlog_ident(q), true,
+                                       depth + 1);
             }
             continue;
          }
 
          if (vlog_has_ref(d) && vlog_kind(vlog_ref(d)) == V_PACKAGE)
-            import_package(st, vlog_ref(d), item ?: match, via, from,
-                           depth + 1);
+            found |= import_package(st, vlog_ref(d), item ?: match, via, from,
+                                    wild, depth + 1);
          else if (!vlog_has_ref(d)) {
             for (int j = 0; j < ndecls; j++) {
                vlog_node_t imp = vlog_decl(pack, j);
@@ -1838,18 +1873,25 @@ static void import_package(vlog_symtab_t *st, vlog_node_t pack, ident_t match,
                    && !(vlog_flags(imp) & VLOG_F_EXPORT)
                    && vlog_has_ref(imp)
                    && vlog_kind(vlog_ref(imp)) == V_PACKAGE)
-                  import_package(st, vlog_ref(imp),
-                                 vlog_has_ident(imp) ? vlog_ident(imp)
-                                 : match, via, from, depth + 1);
+                  found |= import_package(st, vlog_ref(imp),
+                                          vlog_has_ident(imp) ? vlog_ident(imp)
+                                          : match, via, from, wild, depth + 1);
             }
          }
          continue;
       }
 
-      if (match == NULL)
+      if (match == NULL) {
          put_imported(st, d, via, from);
-      else if (vlog_ident(d) == match)
-         vlog_symtab_put(st, d);
+         found = true;
+      }
+      else if (vlog_ident(d) == match) {
+         if (wild)
+            put_imported(st, d, via, from);
+         else
+            vlog_symtab_put(st, d);
+         found = true;
+      }
 
       // The names of an enumeration are declared in the package too
       if (vlog_kind(d) != V_TYPE_DECL && vlog_kind(d) != V_VAR_DECL)
@@ -1862,12 +1904,21 @@ static void import_package(vlog_symtab_t *st, vlog_node_t pack, ident_t match,
       const int nnames = vlog_decls(e);
       for (int j = 0; j < nnames; j++) {
          vlog_node_t n = vlog_decl(e, j);
-         if (match == NULL)
+         if (match == NULL) {
             put_imported(st, n, via, from);
-         else if (vlog_ident(n) == match)
-            vlog_symtab_put(st, n);
+            found = true;
+         }
+         else if (vlog_ident(n) == match) {
+            if (wild)
+               put_imported(st, n, via, from);
+            else
+               vlog_symtab_put(st, n);
+            found = true;
+         }
       }
    }
+
+   return found;
 }
 
 void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v)
@@ -1881,5 +1932,9 @@ void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v)
    if (vlog_has_ident(v))
       match = vlog_ident(v);
 
-   import_package(st, vlog_ref(v), match, NULL, NULL, 0);
+   const bool found = import_package(st, vlog_ref(v), match, NULL, NULL,
+                                     match == NULL, 0);
+   if (match != NULL && !found)
+      error_at(vlog_loc(v), "%pQ is not exported by package %pQ",
+               match, vlog_ident(vlog_ref(v)));
 }

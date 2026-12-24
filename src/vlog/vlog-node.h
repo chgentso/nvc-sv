@@ -649,6 +649,7 @@ typedef enum {
    VLOG_F_BLACKBOX = VLOG_F_UNIQUE0,   // On a module made for a missing unit
    VLOG_F_NESTED_INST = VLOG_F_SPEC,   // On a variable for an interface instance
    VLOG_F_CHECKER = VLOG_F_DISABLE,  // On a module which is a checker
+   VLOG_F_PROGRAM = VLOG_F_UNIQUE,   // On an instance body of a program
    VLOG_F_LET = VLOG_F_SOFT,         // On a function declaration
    VLOG_F_NAMED_DISABLE = VLOG_F_VIRTUAL,  // On a block named by a disable
    VLOG_F_UNPACKED_VIEW = VLOG_F_FILL, // On a packed union declared unpacked

@@ -1009,6 +1009,19 @@ static void vlog_check_pkg_export(vlog_node_t d, vlog_node_t pkg)
    if (!imported)
       error_at(vlog_loc(d), "cannot export %pQ from package %pQ without "
                "importing it", id, vlog_ident(from));
+
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t other = vlog_decl(pkg, i);
+      if (other == d)
+         break;
+      if (vlog_kind(other) == V_IMPORT_DECL && (vlog_flags(other) & VLOG_F_EXPORT)
+          && vlog_has_ident(other) && vlog_ident(other) == id
+          && vlog_has_ref(other) && vlog_ref(other) != from) {
+         error_at(vlog_loc(d), "export of %pQ collides with an earlier export "
+                  "from package %pQ", id, vlog_ident(vlog_ref(other)));
+         break;
+      }
+   }
 }
 
 static void vlog_check_decls(vlog_node_t v)
@@ -2905,6 +2918,21 @@ static void vlog_check_param_unbounded(vlog_node_t v)
                vlog_ident(v));
 }
 
+static void vlog_const_hier_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_has_ident(v) && vlog_ident(v) == ident_new("$self"))
+      return;
+
+   vlog_node_t base = vlog_value(v);
+   while (base != NULL && vlog_kind(base) == V_MOD_REF && vlog_has_value(base))
+      base = vlog_value(base);
+
+   if (base != NULL && vlog_kind(base) == V_MOD_REF && vlog_has_ref(base)
+       && vlog_kind(vlog_ref(base)) == V_MOD_INST)
+      error_at(vlog_loc(v), "hierarchical reference %pQ is not allowed in a "
+               "constant expression", vlog_ident(v));
+}
+
 static void vlog_check_param_decl(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
@@ -2919,6 +2947,7 @@ static void vlog_check_param_decl(vlog_node_t v)
       vlog_check_param_pattern(v);
       vlog_check_param_unbounded(v);
       vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
+      vlog_visit_only(vlog_value(v), vlog_const_hier_cb, NULL, V_HIER_REF);
    }
 }
 
@@ -3891,6 +3920,7 @@ static void vlog_check_localparam(vlog_node_t v)
       vlog_check_param_unbounded(v);
       if (!(vlog_flags(v) & VLOG_F_SPECPARAM))
          vlog_visit(vlog_value(v), vlog_specparam_cb, NULL);
+      vlog_visit_only(vlog_value(v), vlog_const_hier_cb, NULL, V_HIER_REF);
    }
    else
       error_at(vlog_loc(v), "local parameter declaration must have a "
@@ -6421,6 +6451,15 @@ static type_mask_t vlog_check_hier_ref(vlog_node_t v)
    // An instance of an interface used as a value
    if (vlog_has_ident(v) && vlog_ident(v) == ident_new("$self"))
       return TM(DT_VIRTUAL) | TM_CLASS;
+
+   if (vlog_kind(vlog_value(v)) == V_MOD_REF && vlog_has_ref(vlog_value(v))) {
+      vlog_node_t mr = vlog_value(v);
+      vlog_node_t d = vlog_ref(mr);
+      if ((vlog_kind(d) == V_MOD_INST || vlog_kind(d) == V_IFACE_PORT)
+          && vlog_ranges(d) > vlog_params(mr))
+         error_at(vlog_loc(v), "instance array %pQ must be indexed before "
+                  "selecting member %pQ", vlog_ident(mr), vlog_ident(v));
+   }
 
    if (!vlog_has_ref(v))
       return ~TM_CONST;   // Not known until elaboration
