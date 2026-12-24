@@ -4470,3 +4470,4 @@ vlog_ref_static1 verilog
 vlog_inside_tol1 verilog
 vlog_assoc_handle_key1 verilog
 vlog_ctor_default_arg1 verilog
+vlog_wait_order1 verilog

@@ -13853,6 +13853,160 @@ static vlog_node_t p_loop_statement_body(void)
    }
 }
 
+static vlog_node_t p_wait_order_statement(void)
+{
+   // wait_order ( hierarchical_identifier { , hierarchical_identifier } )
+   //   action_block
+
+   BEGIN("wait_order statement");
+
+   consume(tID);   // wait_order
+   const loc_t wloc = state.last_loc;
+
+   consume(tLPAREN);
+   SCOPED_A(vlog_node_t) events = AINIT;
+   do {
+      vlog_node_t ev = p_select(p_identifier());
+      vlog_node_t et = vlog_get_type(ev);
+      if (et != NULL && !(vlog_kind(et) == V_DATA_TYPE
+                          && vlog_subkind(et) == DT_EVENT))
+         error_at(vlog_loc(ev), "wait_order argument must have event type");
+      APUSH(events, ev);
+   } while (optional(tCOMMA));
+   consume(tRPAREN);
+
+   vlog_node_t pass_stmt = NULL, fail_stmt = NULL;
+   if (peek() != tELSE)
+      pass_stmt = p_statement_or_null();
+   if (optional(tELSE))
+      fail_stmt = p_statement_or_null();
+
+   vlog_node_t blk = vlog_new(V_SEQ_BLOCK);
+   vlog_set_ident(blk, default_label("wait_order"));
+   vlog_set_loc(blk, &wloc);
+
+   vlog_node_t bt = vlog_new(V_DATA_TYPE);
+   vlog_set_subkind(bt, DT_BIT);
+   vlog_set_loc(bt, &wloc);
+
+   vlog_node_t one = vlog_new(V_NUMBER);
+   vlog_set_number(one, number_from_int(1));
+   vlog_set_loc(one, &wloc);
+
+   vlog_node_t zero = vlog_new(V_NUMBER);
+   vlog_set_number(zero, number_from_int(0));
+   vlog_set_loc(zero, &wloc);
+
+   vlog_node_t ok = vlog_new(V_LOCAL_DECL);
+   vlog_set_ident(ok, ident_uniq("wo_ok"));
+   vlog_set_type(ok, bt);
+   vlog_set_value(ok, one);
+   vlog_set_loc(ok, &wloc);
+   vlog_add_decl(blk, ok);
+
+   for (unsigned k = 0; k < events.count; k++) {
+      vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
+      vlog_set_loc(ctrl, &wloc);
+      for (unsigned j = k; j < events.count; j++) {
+         vlog_node_t ev = vlog_new(V_EVENT);
+         vlog_set_subkind(ev, V_EVENT_LEVEL);
+         vlog_set_value(ev, j == k ? events.items[j]
+                        : clone_disable_expr(events.items[j]));
+         vlog_set_loc(ev, vlog_loc(events.items[j]));
+         vlog_add_param(ctrl, ev);
+      }
+
+      vlog_node_t timing = vlog_new(V_TIMING);
+      vlog_set_value(timing, ctrl);
+      vlog_set_loc(timing, &wloc);
+
+      vlog_node_t step = vlog_new(V_SEQ_BLOCK);
+      vlog_set_ident(step, default_label("wo_step"));
+      vlog_set_loc(step, &wloc);
+      vlog_add_stmt(step, timing);
+
+      if (k + 1 < events.count) {
+         vlog_node_t trig = vlog_new(V_METHOD_CALL);
+         vlog_set_value(trig, clone_disable_expr(events.items[k]));
+         vlog_set_ident(trig, ident_new("triggered"));
+         vlog_set_subkind(trig, V_METHOD_EVENT_TRIGGERED);
+         vlog_set_loc(trig, vlog_loc(events.items[k]));
+
+         vlog_node_t not_trig = vlog_new(V_UNARY);
+         vlog_set_subkind(not_trig, V_UNARY_NOT);
+         vlog_set_value(not_trig, trig);
+         vlog_set_loc(not_trig, &wloc);
+
+         vlog_node_t ok_lhs = vlog_new(V_REF);
+         vlog_set_ident(ok_lhs, vlog_ident(ok));
+         vlog_set_ref(ok_lhs, ok);
+         vlog_set_loc(ok_lhs, &wloc);
+
+         vlog_node_t set0 = vlog_new(V_BASSIGN);
+         vlog_set_target(set0, ok_lhs);
+         vlog_set_value(set0, clone_disable_expr(zero));
+         vlog_set_loc(set0, &wloc);
+
+         vlog_node_t c0 = vlog_new(V_COND);
+         vlog_set_value(c0, not_trig);
+         vlog_add_stmt(c0, set0);
+         vlog_set_loc(c0, &wloc);
+
+         vlog_node_t chk = vlog_new(V_IF);
+         vlog_add_cond(chk, c0);
+         vlog_set_loc(chk, &wloc);
+         vlog_add_stmt(step, chk);
+      }
+
+      if (k == 0)
+         vlog_add_stmt(blk, step);
+      else {
+         vlog_node_t ok_ref = vlog_new(V_REF);
+         vlog_set_ident(ok_ref, vlog_ident(ok));
+         vlog_set_ref(ok_ref, ok);
+         vlog_set_loc(ok_ref, &wloc);
+
+         vlog_node_t c0 = vlog_new(V_COND);
+         vlog_set_value(c0, ok_ref);
+         vlog_add_stmt(c0, step);
+         vlog_set_loc(c0, &wloc);
+
+         vlog_node_t guard = vlog_new(V_IF);
+         vlog_add_cond(guard, c0);
+         vlog_set_loc(guard, &wloc);
+         vlog_add_stmt(blk, guard);
+      }
+   }
+
+   if (pass_stmt != NULL || fail_stmt != NULL) {
+      vlog_node_t ok_ref = vlog_new(V_REF);
+      vlog_set_ident(ok_ref, vlog_ident(ok));
+      vlog_set_ref(ok_ref, ok);
+      vlog_set_loc(ok_ref, &wloc);
+
+      vlog_node_t act = vlog_new(V_IF);
+      vlog_set_loc(act, &wloc);
+
+      vlog_node_t c0 = vlog_new(V_COND);
+      vlog_set_value(c0, ok_ref);
+      vlog_set_loc(c0, &wloc);
+      if (pass_stmt != NULL)
+         vlog_add_stmt(c0, pass_stmt);
+      vlog_add_cond(act, c0);
+
+      if (fail_stmt != NULL) {
+         vlog_node_t c1 = vlog_new(V_COND);
+         vlog_set_loc(c1, &wloc);
+         vlog_add_stmt(c1, fail_stmt);
+         vlog_add_cond(act, c1);
+      }
+
+      vlog_add_stmt(blk, act);
+   }
+
+   return blk;
+}
+
 static vlog_node_t p_wait_statement(void)
 {
    // wait ( expression ) statement_or_null
@@ -16015,6 +16169,10 @@ static vlog_node_t p_statement_item(ident_t id)
          consume(tSEMI);
          return v;
       }
+
+      if (peek() == tID && peek_ident_nth(1) == ident_new("wait_order")
+          && peek_nth(2) == tLPAREN)
+         return p_wait_order_statement();
 
       if (peek_nth(2) == tSCOPE || is_specialised_scope())
          qualify_scope = p_scope_prefix();
