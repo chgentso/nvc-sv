@@ -144,18 +144,37 @@ if nvc -e bad_wild_port > err6.out 2>&1; then
 fi
 grep -q "could not find connection for wildcard port" err6.out
 
+cat > ok_prog_proc.sv <<'EOF'
+program prg_ok;
+  int v = 0;
+  task bump();
+    v = v + 1;
+  endtask
+endprogram
+module ok_prog_proc;
+  prg_ok p();
+  initial begin
+    p.bump();
+    if (p.v !== 1) $fatal(1, "program task mismatch");
+  end
+endmodule
+EOF
+nvc -a ok_prog_proc.sv
+nvc -e ok_prog_proc
+nvc -r ok_prog_proc
+
 cat > bad_prog_ref.sv <<'EOF'
 program prg;
   int v;
 endprogram
 module bad_prog_ref;
   prg p();
-  initial $display("%0d", p.v);
+  wire int w = p.v;
 endmodule
 EOF
 nvc -a bad_prog_ref.sv
 if nvc -e bad_prog_ref > err8.out 2>&1; then
-  echo "FAIL: module reference to program item accepted"
+  echo "FAIL: module structural reference to program item accepted"
   exit 1
 fi
 grep -q "cannot reference program item" err8.out

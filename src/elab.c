@@ -104,6 +104,7 @@ typedef struct {
    const iface_conn_list_t *iface_conns;
    vlog_node_t             root;
    unsigned                gen_depth;
+   unsigned                proc_depth;
 } elab_href_ctx_t;
 typedef struct _generic_list generic_list_t;
 
@@ -14767,6 +14768,11 @@ static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg)
    elab_href_ctx_t *hctx = arg;
    if (vlog_kind(v) == V_GEN_BLOCK && v != hctx->root)
       hctx->gen_depth++;
+   else if (hctx->gen_depth == 0
+            && (vlog_kind(v) == V_INITIAL || vlog_kind(v) == V_ALWAYS
+                || vlog_kind(v) == V_FINAL || vlog_kind(v) == V_TASK_DECL
+                || vlog_kind(v) == V_FUNC_DECL))
+      hctx->proc_depth++;
    else if (vlog_kind(v) == V_DEFPARAM) {
       // The target is resolved when the parameter is overridden
       if (defparam_targets == NULL)
@@ -15305,6 +15311,13 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    }
    else if (hctx->gen_depth > 0)
       return v;
+   else if (vlog_kind(v) == V_INITIAL || vlog_kind(v) == V_ALWAYS
+            || vlog_kind(v) == V_FINAL || vlog_kind(v) == V_TASK_DECL
+            || vlog_kind(v) == V_FUNC_DECL) {
+      assert(hctx->proc_depth > 0);
+      hctx->proc_depth--;
+      return v;
+   }
    else if (defparam_targets != NULL && hset_contains(defparam_targets, v))
       return v;
    else if (vlog_kind(v) == V_METHOD_CALL) {
@@ -15594,7 +15607,7 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
             caller_prog = !!(vlog_flags(body) & VLOG_F_PROGRAM);
             break;
          }
-         if (!caller_prog) {
+         if (!caller_prog && hctx->proc_depth == 0) {
             error_at(vlog_loc(v), "cannot reference program item %pQ from "
                      "outside a program", id);
             return v;
