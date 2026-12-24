@@ -54,6 +54,7 @@ STATIC_ASSERT(sizeof(loc_t) == 8);
    })
 
 void fmt_loc(FILE *f, const loc_t *loc);
+void loc_print_plain(FILE *f, const loc_t *loc);
 const char *loc_file_str(const loc_t *loc);
 loc_t get_loc(unsigned first_line, unsigned first_column,
               unsigned last_line, unsigned last_column,

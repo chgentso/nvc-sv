@@ -28,6 +28,7 @@
 typedef enum {
    TEMP_EXPR_VLOG,
    TEMP_EXPR_VHDL,
+   TEMP_EXPR_CLOCK_EDGE,
 } temp_expr_kind_t;
 
 typedef struct {
@@ -35,8 +36,14 @@ typedef struct {
    union {
       vlog_node_t vlog;
       tree_t      vhdl;
+      int         clock_id;
    } u;
 } temp_expr_t;
+
+typedef struct {
+   temp_expr_t expr;
+   bool        rising;
+} temp_clock_t;
 
 typedef enum {
    TEMP_OUT_NEXT = 0,
@@ -54,6 +61,7 @@ typedef enum {
    TEMP_ASSERT,
    TEMP_ASSUME,
    TEMP_COVER,
+   TEMP_COVER_SEQ,
    TEMP_RESTRICT,
    TEMP_FAIRNESS,
 } temp_directive_t;
@@ -66,6 +74,7 @@ typedef enum {
 
 typedef struct _temp_leaf {
    temp_expr_t expr;
+   int         clk_domain;
 } temp_leaf_t;
 
 typedef struct _temp_edge {
@@ -106,6 +115,11 @@ typedef struct _temp_nfa {
    bool              clock_rising;
    temp_expr_t       disable;
    bool              has_disable;
+
+   // Multi-clock table (nclocks > 0 enables global-$ff edge-pulse mode).
+   temp_clock_t     *clocks;
+   unsigned          nclocks;
+   int               root_clk;
 
    // Abort hooks (compiled into the automaton when used)
    temp_expr_t       abort_cond;

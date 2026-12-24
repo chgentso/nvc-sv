@@ -17,6 +17,7 @@
 
 #include "formal/sva-nfa.h"
 
+#include "diag.h"
 #include "formal/temp-nfa.h"
 #include "ident.h"
 #include "vlog/vlog-node.h"
@@ -31,10 +32,26 @@
 #define MAX_DFA_STATES 1024
 #define MAX_PA_STATES 1024
 
+#define MAX_CLOCKS 8
+
 typedef struct {
    vlog_node_t *leaves;
+   int         *leaf_edge_clk;  // >= 0 for clock-edge leaves
    int          nleaves;
    int          nvals;
+
+   vlog_node_t  clks[MAX_CLOCKS];
+   int          nclks;
+   int          root_clk;
+   int          edge_leaf[MAX_CLOCKS];
+   bool         multiclock;
+   bool         cover_seq;
+
+   struct {
+      vlog_node_t node;
+      int         clk;
+   } *node_clks;
+   int nnode_clks;
 
    vlog_node_t  clock_expr;
 
@@ -46,9 +63,15 @@ typedef struct {
       vlog_node_t expr;
       vlog_node_t gate;
       int         ticks;
+      int         clk;
       rtlil_sig_t sig;
    } *past;
    int npast, cap_past;
+
+   rtlil_sig_t mc_edge_sig[MAX_CLOCKS];
+   bool        mc_clk_ready[MAX_CLOCKS];
+   rtlil_sig_t mc_any_edge;
+   bool        mc_any_edge_ready;
 
    rtlil_sig_t clk_sig;
    bool        clk_ready;
@@ -58,6 +81,9 @@ typedef struct {
    vlog_node_t  vmod;
    synth_ctx_t *ctx;
 } sva_builder_t;
+
+static bool parse_event_control(vlog_node_t evc, vlog_node_t *clk_expr,
+                                bool *rising);
 
 static void __attribute__((noreturn)) fatal_sva(vlog_node_t v, const char *msg)
 {
@@ -77,8 +103,80 @@ static int get_leaf(sva_builder_t *b, vlog_node_t v)
       fatal_sva(v, "too many distinct Boolean leaves in one SVA property");
    b->leaves = xrealloc_array(b->leaves, b->nleaves + 1,
                               sizeof(vlog_node_t));
+   b->leaf_edge_clk = xrealloc_array(b->leaf_edge_clk, b->nleaves + 1,
+                                     sizeof(int));
    b->leaves[b->nleaves] = v;
+   b->leaf_edge_clk[b->nleaves] = -1;
    return b->nleaves++;
+}
+
+static int get_edge_leaf(sva_builder_t *b, int clk)
+{
+   if (b->edge_leaf[clk] >= 0)
+      return b->edge_leaf[clk];
+   if (b->nleaves >= MAX_LEAVES)
+      fatal_at(b->node_clks != NULL ? vlog_loc(b->node_clks[0].node) : NULL,
+               "sorry, too many Boolean leaves and clock edges in one SVA "
+               "property for formal synthesis");
+   int id = b->nleaves++;
+   b->leaves = xrealloc_array(b->leaves, b->nleaves, sizeof(vlog_node_t));
+   b->leaf_edge_clk = xrealloc_array(b->leaf_edge_clk, b->nleaves,
+                                     sizeof(int));
+   b->leaves[id] = NULL;
+   b->leaf_edge_clk[id] = clk;
+   b->edge_leaf[clk] = id;
+   return id;
+}
+
+static bool val_edge(sva_builder_t *b, int val, int clk)
+{
+   if (!b->multiclock)
+      return true;
+   return ((val >> b->edge_leaf[clk]) & 1) != 0;
+}
+
+static int node_clk(sva_builder_t *b, vlog_node_t v)
+{
+   for (int i = 0; i < b->nnode_clks; i++)
+      if (b->node_clks[i].node == v)
+         return b->node_clks[i].clk;
+   if (vlog_kind(v) == V_SVA_OP && vlog_subkind(v) == V_SVA_CLOCKED
+       && vlog_params(v) > 0)
+      return node_clk(b, vlog_param(v, 0));
+   return b->root_clk;
+}
+
+static void map_clocks(sva_builder_t *b, vlog_node_t v, int clk)
+{
+   if (v == NULL)
+      return;
+   if (vlog_kind(v) != V_SVA_OP) {
+      if (b->nnode_clks == 0 || b->node_clks[b->nnode_clks - 1].node != v) {
+         b->node_clks = xrealloc_array(b->node_clks, b->nnode_clks + 1,
+                                       sizeof(*b->node_clks));
+         b->node_clks[b->nnode_clks].node = v;
+         b->node_clks[b->nnode_clks].clk = clk;
+         b->nnode_clks++;
+      }
+      return;
+   }
+   if (vlog_subkind(v) == V_SVA_CLOCKED) {
+      int idx = vlog_sva_find_clock(vlog_value(v), b->clks, b->nclks);
+      if (idx >= 0)
+         clk = idx;
+      if (vlog_params(v) > 0)
+         map_clocks(b, vlog_param(v, 0), clk);
+      return;
+   }
+   b->node_clks = xrealloc_array(b->node_clks, b->nnode_clks + 1,
+                                 sizeof(*b->node_clks));
+   b->node_clks[b->nnode_clks].node = v;
+   b->node_clks[b->nnode_clks].clk = clk;
+   b->nnode_clks++;
+   if (vlog_has_value(v) && vlog_kind(v) == V_SVA_OP)
+      map_clocks(b, vlog_value(v), clk);
+   for (int i = 0; i < vlog_params(v); i++)
+      map_clocks(b, vlog_param(v, i), clk);
 }
 
 static void collect_leaves(sva_builder_t *b, vlog_node_t v)
@@ -201,9 +299,127 @@ static rtlil_sig_t sva_clock_sig(sva_builder_t *b)
    return b->clk_sig;
 }
 
+static rtlil_sig_t mc_ff(rtlil_mod_t *m, rtlil_sig_t d, bool init_one)
+{
+   rtlil_wire_t *w = rtlil_add_wire(m, NULL, d.width, RTLIL_PORT_NONE);
+   rtlil_wire_set_init(w, init_one ? rtlil_sig_one(m, d.width)
+                                   : rtlil_sig_zero(m, d.width));
+   rtlil_sig_t q = rtlil_sig_from_wire(m, w);
+   rtlil_cell_t *c = rtlil_add_cell(m, "$ff", NULL);
+   rtlil_cell_param_int(c, "WIDTH", d.width);
+   rtlil_cell_connect(c, "D", d);
+   rtlil_cell_connect(c, "Q", q);
+   return q;
+}
+
+static rtlil_sig_t sva_mc_edge_sig(sva_builder_t *b, int clk)
+{
+   if (clk < 0 || clk >= b->nclks)
+      clk = b->root_clk;
+   if (b->mc_clk_ready[clk])
+      return b->mc_edge_sig[clk];
+
+   vlog_node_t ce = NULL;
+   bool cr = true;
+   if (!parse_event_control(b->clks[clk], &ce, &cr))
+      fatal_sva(b->clks[clk], "unsupported SVA clocking event");
+
+   rtlil_mod_t *m = b->mod;
+   rtlil_sig_t raw = synth_vlog_expr(m, ce, b->ctx);
+   if (raw.width != 1)
+      fatal_sva(ce, "SVA clock must be one bit");
+
+   rtlil_sig_t prev = mc_ff(m, raw, cr);
+   rtlil_sig_t edge;
+   if (cr)
+      edge = rtlil_binop(m, "$logic_and", raw, rtlil_not(m, prev),
+                         1, false, false);
+   else
+      edge = rtlil_binop(m, "$logic_and", rtlil_not(m, raw), prev,
+                         1, false, false);
+
+   b->mc_edge_sig[clk] = edge;
+   b->mc_clk_ready[clk] = true;
+   return edge;
+}
+
+static rtlil_sig_t sva_mc_any_edge(sva_builder_t *b)
+{
+   if (b->mc_any_edge_ready)
+      return b->mc_any_edge;
+
+   rtlil_mod_t *m = b->mod;
+   rtlil_sig_t edge = sva_mc_edge_sig(b, 0);
+   for (int c = 1; c < b->nclks; c++) {
+      rtlil_sig_t e = sva_mc_edge_sig(b, c);
+      edge = rtlil_binop(m, "$logic_or", edge, e, 1, false, false);
+   }
+   b->mc_any_edge = edge;
+   b->mc_any_edge_ready = true;
+   return edge;
+}
+
+static rtlil_sig_t sva_mc_past_sig(sva_builder_t *b, vlog_node_t expr,
+                                   int ticks, vlog_node_t gate, int clk)
+{
+   (void)clk;
+   for (int i = 0; i < b->npast; i++) {
+      if (b->past[i].expr == expr && b->past[i].gate == gate
+          && b->past[i].ticks == ticks)
+         return b->past[i].sig;
+   }
+
+   rtlil_mod_t *m = b->mod;
+   rtlil_sig_t raw = synth_vlog_expr(m, expr, b->ctx);
+   // nvc-sv's multi-clock assertion process ticks on any clock edge of the
+   // property and shifts the sampled-value history at every such tick.
+   rtlil_sig_t edge = sva_mc_any_edge(b);
+   rtlil_sig_t sig = mc_ff(m, raw, false);
+
+   rtlil_sig_t gate_q = { 0, NULL };
+   if (gate != NULL) {
+      rtlil_sig_t g = synth_vlog_expr(m, gate, b->ctx);
+      if (g.width != 1)
+         g = rtlil_sig_bool(m, g);
+      gate_q = mc_ff(m, g, false);
+   }
+
+   rtlil_sig_t eff = sig;
+   for (int i = 0; i < ticks; i++) {
+      rtlil_wire_t *w = rtlil_add_wire(m, NULL, sig.width, RTLIL_PORT_NONE);
+      rtlil_wire_set_init(w, rtlil_sig_zero(m, sig.width));
+      rtlil_sig_t q = rtlil_sig_from_wire(m, w);
+      rtlil_sig_t d = gate != NULL ? rtlil_mux(m, gate_q, sig, q) : sig;
+      d = rtlil_mux(m, edge, d, q);
+      rtlil_cell_t *c = rtlil_add_cell(m, "$ff", NULL);
+      rtlil_cell_param_int(c, "WIDTH", sig.width);
+      rtlil_cell_connect(c, "D", d);
+      rtlil_cell_connect(c, "Q", q);
+      eff = d;
+      sig = q;
+   }
+
+   if (b->npast == b->cap_past) {
+      int cap = b->cap_past ? b->cap_past * 2 : 8;
+      b->past = xrealloc_array(b->past, cap, sizeof(*b->past));
+      b->cap_past = cap;
+   }
+   b->past[b->npast].expr = expr;
+   b->past[b->npast].gate = gate;
+   b->past[b->npast].ticks = ticks;
+   b->past[b->npast].clk = -1;
+   b->past[b->npast].sig = eff;
+   b->npast++;
+   return eff;
+}
+
 static rtlil_sig_t sva_past_sig(sva_builder_t *b, vlog_node_t expr,
                                 int ticks, vlog_node_t gate)
 {
+   if (b->multiclock)
+      return sva_mc_past_sig(b, expr, ticks, gate,
+                             synth_ctx_vlog_clock(b->ctx));
+
    for (int i = 0; i < b->npast; i++) {
       if (b->past[i].expr == expr && b->past[i].gate == gate
           && b->past[i].ticks == ticks)
@@ -249,6 +465,7 @@ static rtlil_sig_t sva_past_sig(sva_builder_t *b, vlog_node_t expr,
    b->past[b->npast].expr = expr;
    b->past[b->npast].gate = gate;
    b->past[b->npast].ticks = ticks;
+   b->past[b->npast].clk = -1;
    b->past[b->npast].sig = sig;
    b->npast++;
    return sig;
@@ -388,6 +605,7 @@ typedef struct {
    snfa_edge_t *edges;
    int          nedges, cap_edges;
    uint8_t     *accept;  // 0 none, 1 normal, 2 empty
+   int         *domain;  // clock domain, or -1 for always enabled
 } snfa_t;
 
 typedef struct {
@@ -426,7 +644,7 @@ static uint8_t *guard_table(sva_builder_t *b, int leaf, bool neg)
    return g;
 }
 
-static int snfa_add_state(snfa_t *nfa, vlog_node_t where)
+static int snfa_add_state(snfa_t *nfa, vlog_node_t where, int domain)
 {
    if (nfa->nstates >= MAX_NFA_STATES) {
       if (where != NULL)
@@ -437,6 +655,8 @@ static int snfa_add_state(snfa_t *nfa, vlog_node_t where)
    int id = nfa->nstates++;
    nfa->accept = xrealloc_array(nfa->accept, nfa->nstates, sizeof(uint8_t));
    nfa->accept[id] = 0;
+   nfa->domain = xrealloc_array(nfa->domain, nfa->nstates, sizeof(int));
+   nfa->domain[id] = domain;
    return id;
 }
 
@@ -480,6 +700,7 @@ static void snfa_free(snfa_t *nfa)
       free(nfa->edges[i].guard);
    free(nfa->edges);
    free(nfa->accept);
+   free(nfa->domain);
    memset(nfa, 0, sizeof(*nfa));
 }
 
@@ -507,7 +728,7 @@ static void get_delay_bounds(sva_builder_t *b, vlog_node_t v, int64_t *lo,
 }
 
 static void connect_delay(sva_builder_t *b, snfa_t *nfa, int src, int64_t lo,
-                          int64_t hi, int dst, vlog_node_t where)
+                          int64_t hi, int dst, vlog_node_t where, int clk)
 {
    if (lo == 0)
       snfa_add_edge(nfa, src, dst, false, guard_table(b, -1, false));
@@ -521,7 +742,7 @@ static void connect_delay(sva_builder_t *b, snfa_t *nfa, int src, int64_t lo,
    int prev = src;
    int64_t start = 1;
    for (int64_t k = start; hi < 0 || k <= hi; k++) {
-      int cur = snfa_add_state(nfa, where);
+      int cur = snfa_add_state(nfa, where, clk);
       snfa_add_edge(nfa, prev, cur, true, guard_table(b, -1, false));
       if (k >= lo)
          snfa_add_edge(nfa, cur, dst, false, guard_table(b, -1, false));
@@ -550,8 +771,8 @@ static nfa_frag_t add_dfa_as_nfa(sva_builder_t *b, snfa_t *nfa,
    }
    int map[MAX_NFA_STATES];
    for (int i = 0; i < dfa->nstates; i++)
-      map[i] = snfa_add_state(nfa, where);
-   int acc_state = snfa_add_state(nfa, where);
+      map[i] = snfa_add_state(nfa, where, -1);
+   int acc_state = snfa_add_state(nfa, where, -1);
 
    for (int s = 0; s < dfa->nstates; s++) {
       // Success transitions to a common accept state
@@ -612,8 +833,9 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
 {
    if (vlog_kind(v) != V_SVA_OP) {
       int leaf = get_leaf(b, v);
-      int s = snfa_add_state(nfa, v);
-      int a = snfa_add_state(nfa, v);
+      int clk = node_clk(b, v);
+      int s = snfa_add_state(nfa, v, clk);
+      int a = snfa_add_state(nfa, v, clk);
       snfa_add_edge(nfa, s, a, false, guard_table(b, leaf, false));
       nfa_frag_t f = { .start = s };
       frag_add_acc(&f, a, 1);
@@ -621,6 +843,8 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
    }
 
    const vlog_sva_op_t op = vlog_subkind(v);
+   if (op == V_SVA_CLOCKED)
+      return build_nfa_frag(b, nfa, vlog_param(v, 0));
    if (is_seq_combinator(op)) {
       seq_dfa_t *dfa = compile_seq_dfa(b, v);
       nfa_frag_t f = add_dfa_as_nfa(b, nfa, dfa, v);
@@ -638,6 +862,7 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
          int64_t lo, hi;
          get_delay_bounds(b, v, &lo, &hi);
          if (np == 2) {
+            int rclk = node_clk(b, vlog_param(v, 1));
             nfa_frag_t fl = build_nfa_frag(b, nfa, vlog_param(v, 0));
             nfa_frag_t fr = build_nfa_frag(b, nfa, vlog_param(v, 1));
             bool fr_empty = false;
@@ -646,7 +871,7 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
                   fr_empty = true;
             int rempty_acc = -1;
             if (fr_empty)
-               rempty_acc = snfa_add_state(nfa, v);
+               rempty_acc = snfa_add_state(nfa, v, rclk);
 
             bool delay_empty = false;
             if (lo >= 1) {
@@ -657,7 +882,7 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
                      int64_t dlo = lo - 1;
                      int64_t dhi = hi < 0 ? -1 : hi - 1;
                      if (dhi < 0 || dhi >= dlo)
-                        connect_delay(b, nfa, src, dlo, dhi, fr.start, v);
+                        connect_delay(b, nfa, src, dlo, dhi, fr.start, v, rclk);
                      if (fr_empty && rempty_acc >= 0) {
                         if (lo == 1)
                            delay_empty = true;
@@ -669,26 +894,52 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
                         int64_t d2hi = hi < 0 ? -1 : hi - 1;
                         if (d2hi < 0 || d2hi >= d2lo)
                            connect_delay(b, nfa, src, d2lo, d2hi,
-                                         rempty_acc, v);
+                                         rempty_acc, v, rclk);
                      }
                   }
                   else {
-                     connect_delay(b, nfa, src, lo, hi, fr.start, v);
+                     connect_delay(b, nfa, src, lo, hi, fr.start, v, rclk);
                      if (fr_empty && rempty_acc >= 0)
-                        connect_delay(b, nfa, src, lo, hi, rempty_acc, v);
+                        connect_delay(b, nfa, src, lo, hi, rempty_acc, v,
+                                      rclk);
                   }
                }
             }
             else {
-               for (int i = 0; i < fl.nacc; i++)
-                  connect_delay(b, nfa, fl.acc[i].state, lo, hi, fr.start, v);
+               for (int i = 0; i < fl.nacc; i++) {
+                  int src = fl.acc[i].state;
+                  if (fl.acc[i].kind == 2) {
+                     // Empty left match ends at start - 1.  With ##[0:hi]
+                     // the right operand is evaluated from start up to
+                     // start + hi - 1 (empty when hi == 0).
+                     if (hi != 0) {
+                        int64_t dhi = hi < 0 ? -1 : hi - 1;
+                        connect_delay(b, nfa, src, 0, dhi, fr.start, v, rclk);
+                     }
+                     if (fr_empty && rempty_acc >= 0) {
+                        delay_empty = true;
+                        if (hi < 0 || hi >= 2) {
+                           int64_t d2hi = hi < 0 ? -1 : hi - 1;
+                           connect_delay(b, nfa, src, 1, d2hi, rempty_acc, v,
+                                         rclk);
+                        }
+                     }
+                  }
+                  else {
+                     connect_delay(b, nfa, src, lo, hi, fr.start, v,
+                                   rclk);
+                     if (fr_empty && rempty_acc >= 0)
+                        connect_delay(b, nfa, src, lo, hi, rempty_acc, v,
+                                      rclk);
+                  }
+               }
             }
             nfa_frag_t out = { .start = fl.start };
             for (int i = 0; i < fr.nacc; i++)
                if (fr.acc[i].kind != 2)
                   frag_add_acc(&out, fr.acc[i].state, fr.acc[i].kind);
             if (rempty_acc >= 0)
-               frag_add_acc(&out, rempty_acc, 1);
+               frag_add_acc(&out, rempty_acc, 3);
             if (delay_empty)
                frag_add_acc(&out, out.start, 2);
             frag_free(&fl);
@@ -696,26 +947,31 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
             return out;
          }
          else if (np == 1) {
+            int rclk = node_clk(b, vlog_param(v, 0));
             nfa_frag_t fr = build_nfa_frag(b, nfa, vlog_param(v, 0));
             bool fr_empty = false;
             for (int i = 0; i < fr.nacc; i++)
                if (fr.acc[i].kind == 2)
                   fr_empty = true;
-            int s = snfa_add_state(nfa, v);
-            connect_delay(b, nfa, s, lo, hi, fr.start, v);
+            int s = snfa_add_state(nfa, v, rclk);
+            connect_delay(b, nfa, s, lo, hi, fr.start, v, rclk);
             int rempty_acc = -1;
-            if (fr_empty && lo >= 1) {
-               rempty_acc = snfa_add_state(nfa, v);
+            if (fr_empty) {
+               rempty_acc = snfa_add_state(nfa, v, rclk);
                // Empty matches of the right operand are discovered at the
                // tick where the right operand is evaluated (s2 = start + k).
-               connect_delay(b, nfa, s, lo, hi, rempty_acc, v);
+               // With lo == 0 the k == 0 match is the empty match of the
+               // whole sequence (kind 2 at s); k >= 1 is discovered later.
+               int64_t klo = lo < 1 ? 1 : lo;
+               if (hi < 0 || hi >= klo)
+                  connect_delay(b, nfa, s, klo, hi, rempty_acc, v, rclk);
             }
             nfa_frag_t out = { .start = s };
             for (int i = 0; i < fr.nacc; i++)
                if (fr.acc[i].kind != 2)
                   frag_add_acc(&out, fr.acc[i].state, fr.acc[i].kind);
             if (rempty_acc >= 0)
-               frag_add_acc(&out, rempty_acc, 1);
+               frag_add_acc(&out, rempty_acc, 3);
             if (fr_empty && lo == 0)
                frag_add_acc(&out, s, 2);
             frag_free(&fr);
@@ -729,7 +985,7 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
          int64_t lo, hi;
          get_delay_bounds(b, v, &lo, &hi);
          if (hi == 0) {
-            int s = snfa_add_state(nfa, v);
+            int s = snfa_add_state(nfa, v, node_clk(b, v));
             nfa_frag_t out = { .start = s };
             if (lo == 0)
                frag_add_acc(&out, s, 2);
@@ -808,8 +1064,9 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
          if (lo < 1)
             fatal_sva(v, "goto/non-consecutive repetition with lower bound 0");
 
+         int gclk = node_clk(b, v);
          nfa_frag_t out = { .start = -1 };
-         int acc_state = snfa_add_state(nfa, v);
+         int acc_state = snfa_add_state(nfa, v, gclk);
          nfa_frag_t tmp = { .start = -1 };
          frag_add_acc(&tmp, acc_state, 1);
 
@@ -819,7 +1076,7 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
             if (nst > 64)
                fatal_sva(v, "repetition bound too large");
             for (int i = 0; i < nst; i++)
-               states[i] = snfa_add_state(nfa, v);
+               states[i] = snfa_add_state(nfa, v, gclk);
             out.start = states[0];
             for (int k = 0; k < lo; k++) {
                if (!noncons) {
@@ -863,7 +1120,7 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
             fatal_sva(v, "repetition bound too large");
          int states[64];
          for (int i = 0; i < nstates; i++)
-            states[i] = snfa_add_state(nfa, v);
+            states[i] = snfa_add_state(nfa, v, gclk);
          out.start = states[0];
 
          if (!noncons) {
@@ -953,8 +1210,10 @@ static seq_dfa_t *nfa_to_dfa(sva_builder_t *b, snfa_t *nfa, int start,
    for (int i = 0; i < nacc; i++) {
       if (acc[i].kind == 1)
          acc_kind[acc[i].state] |= 1;
-      else
+      else if (acc[i].kind == 2)
          acc_kind[acc[i].state] |= 2;
+      else
+         acc_kind[acc[i].state] |= 4;
    }
 
    dfa_key_t *keys = NULL;
@@ -1015,6 +1274,76 @@ static seq_dfa_t *nfa_to_dfa(sva_builder_t *b, snfa_t *nfa, int start,
    for (int i = 0; i < cap_states * nvals; i++)
       nxt[i] = -1;
 
+   if (b->multiclock) {
+      for (int si = 0; si < nstates; si++) {
+         if (si >= cap_states) {
+            int old = cap_states;
+            while (cap_states <= si)
+               cap_states *= 2;
+            succ = xrealloc_array(succ, (size_t)cap_states * nvals,
+                                  sizeof(uint8_t));
+            memset(succ + (size_t)old * nvals, 0,
+                   (size_t)(cap_states - old) * nvals);
+            nxt = xrealloc_array(nxt, (size_t)cap_states * nvals,
+                                 sizeof(int));
+            for (int i = old * nvals; i < cap_states * nvals; i++)
+               nxt[i] = -1;
+         }
+         uint64_t subset = keys[si].subset;
+         for (int val = 0; val < nvals; val++) {
+            uint64_t nextset = 0;
+            uint64_t work = subset;
+            uint64_t processed = 0;
+            bool ok = false;
+            while (work != 0) {
+               int st = __builtin_ctzll(work);
+               work &= work - 1;
+               if ((processed >> st) & 1)
+                  continue;
+               processed |= 1ULL << st;
+               int dom = nfa->domain[st];
+               bool enabled = dom < 0
+                  || ((val >> b->edge_leaf[dom]) & 1) != 0;
+               if (!enabled) {
+                  nextset |= 1ULL << st;
+                  continue;
+               }
+               if ((acc_kind[st] & 1)
+                   || (!b->cover_seq && (acc_kind[st] & 4)))
+                  ok = true;
+               for (int e = 0; e < nfa->nedges; e++) {
+                  snfa_edge_t *edge = &nfa->edges[e];
+                  if (edge->src != st || !edge->guard[val])
+                     continue;
+                  if (edge->next)
+                     nextset |= 1ULL << edge->dst;
+                  else
+                     work |= 1ULL << edge->dst;
+               }
+            }
+            succ[(size_t)si * nvals + val] = ok ? 1 : 0;
+            if (nextset != 0) {
+               int nid = ADD_DFA_STATE(nextset, false);
+               nxt[(size_t)si * nvals + val] = nid;
+            }
+         }
+      }
+      seq_dfa_t *mdfa = seq_dfa_new(nstates, nvals);
+      mdfa->start = start_id;
+      mdfa->empty = dfa_empty;
+      for (int s = 0; s < nstates; s++) {
+         memcpy(mdfa->succ + (size_t)s * nvals,
+                succ + (size_t)s * nvals, nvals);
+         memcpy(mdfa->nxt + (size_t)s * nvals,
+                nxt + (size_t)s * nvals, nvals * sizeof(int));
+      }
+      free(succ);
+      free(nxt);
+      free(keys);
+      free(acc_kind);
+      return mdfa;
+   }
+
    for (int si = 0; si < nstates; si++) {
       if (si >= cap_states) {
          int old = cap_states;
@@ -1053,7 +1382,8 @@ static seq_dfa_t *nfa_to_dfa(sva_builder_t *b, snfa_t *nfa, int start,
          for (int s = 0; s < nfa->nstates; s++) {
             if (!((closure >> s) & 1))
                continue;
-            if (acc_kind[s] & 1)
+            if ((acc_kind[s] & 1)
+                || (!b->cover_seq && (acc_kind[s] & 4)))
                ok = true;
          }
 
@@ -1502,6 +1832,8 @@ static seq_dfa_t *compile_seq_dfa(sva_builder_t *b, vlog_node_t v)
 {
    if (vlog_kind(v) == V_SVA_OP) {
       vlog_sva_op_t op = vlog_subkind(v);
+      if (op == V_SVA_CLOCKED)
+         return compile_seq_dfa(b, vlog_param(v, 0));
       switch (op) {
       case V_SVA_AND:
          {
@@ -1643,6 +1975,45 @@ static pa_t *pa_force_nv(pa_t *p)
       p->nv[i] = 1;
    }
    return p;
+}
+
+static pa_t *pa_align_start(sva_builder_t *b, pa_t *p, int clk)
+{
+   if (!b->multiclock)
+      return p;
+   const int nvals = b->nvals;
+   const int nstates = 1 + p->nstates;
+   if (nstates > MAX_PA_STATES)
+      fatal("sorry, SVA property automaton exceeded state limit (%d) "
+            "for formal synthesis", MAX_PA_STATES);
+   pa_t *r = pa_new(nstates, b->nleaves);
+   r->start = 0;
+   for (int val = 0; val < nvals; val++) {
+      if (!val_edge(b, val, clk)) {
+         r->out[val] = TEMP_OUT_NEXT;
+         r->nv[val] = 1;
+         r->nxt[val] = 0;
+      }
+      else {
+         size_t src = (size_t)p->start * nvals + val;
+         r->out[val] = p->out[src];
+         r->nv[val] = p->nv[src];
+         if (p->out[src] == TEMP_OUT_NEXT)
+            r->nxt[val] = p->nxt[src] + 1;
+      }
+   }
+   for (int s = 0; s < p->nstates; s++) {
+      for (int val = 0; val < nvals; val++) {
+         size_t src = (size_t)s * nvals + val;
+         size_t dst = (size_t)(s + 1) * nvals + val;
+         r->out[dst] = p->out[src];
+         r->nv[dst] = p->nv[src];
+         if (p->out[src] == TEMP_OUT_NEXT)
+            r->nxt[dst] = p->nxt[src] + 1;
+      }
+   }
+   pa_free(p);
+   return r;
 }
 
 static pa_t *pa_not(sva_builder_t *b, const pa_t *a)
@@ -1912,13 +2283,15 @@ static pa_t *pa_select(sva_builder_t *b, int cond_leaf, pa_t *p, pa_t *q)
    return r;
 }
 
-static pa_t *pa_abort(sva_builder_t *b, int cond_leaf, pa_t *p, bool accept)
+static pa_t *pa_abort(sva_builder_t *b, int cond_leaf, pa_t *p, bool accept,
+                      int clk, bool sync)
 {
    pa_t *r = pa_clone(p);
    const int nvals = b->nvals;
    for (int s = 0; s < r->nstates; s++) {
       for (int val = 0; val < nvals; val++) {
-         if ((val >> cond_leaf) & 1) {
+         bool cond = ((val >> cond_leaf) & 1) != 0;
+         if (cond && (!b->multiclock || !sync || val_edge(b, val, clk))) {
             size_t idx = (size_t)s * nvals + val;
             r->out[idx] = accept ? TEMP_OUT_SUCC_NV : TEMP_OUT_FAIL;
             r->nv[idx] = 1;
@@ -1929,7 +2302,7 @@ static pa_t *pa_abort(sva_builder_t *b, int cond_leaf, pa_t *p, bool accept)
    return r;
 }
 
-static pa_t *pa_delay(sva_builder_t *b, pa_t *p, int ticks)
+static pa_t *pa_delay(sva_builder_t *b, pa_t *p, int ticks, int clk)
 {
    if (ticks == 0)
       return pa_clone(p);
@@ -1944,9 +2317,16 @@ static pa_t *pa_delay(sva_builder_t *b, pa_t *p, int ticks)
    for (int i = 0; i < ticks; i++) {
       for (int val = 0; val < nvals; val++) {
          size_t idx = (size_t)i * nvals + val;
-         r->out[idx] = TEMP_OUT_NEXT;
-         r->nv[idx] = 1;
-         r->nxt[idx] = i + 1;
+         if (b->multiclock && !val_edge(b, val, clk)) {
+            r->out[idx] = TEMP_OUT_NEXT;
+            r->nv[idx] = 1;
+            r->nxt[idx] = i;
+         }
+         else {
+            r->out[idx] = TEMP_OUT_NEXT;
+            r->nv[idx] = 1;
+            r->nxt[idx] = i + 1;
+         }
       }
    }
    for (int s = 0; s < p->nstates; s++) {
@@ -2735,25 +3115,51 @@ static bool is_sva_seq_expr(vlog_node_t v)
    }
 }
 
-static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
+static pa_t *compile_leaf_prop(sva_builder_t *b, vlog_node_t v)
+{
+   int leaf = get_leaf(b, v);
+   pa_t *p = pa_new(1, b->nleaves);
+   p->start = 0;
+   for (int val = 0; val < p->nvals; val++) {
+      bool bit = ((val >> leaf) & 1) != 0;
+      p->out[val] = bit ? TEMP_OUT_SUCC_NV : TEMP_OUT_FAIL;
+      p->nv[val] = 1;
+      p->nxt[val] = -1;
+   }
+   return p;
+}
+
+static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v, bool align)
 {
    if (vlog_kind(v) != V_SVA_OP) {
-      seq_dfa_t *d = compile_seq_dfa(b, v);
-      pa_t *p = pa_from_dfa(d, b->nleaves);
-      seq_dfa_free(d);
+      pa_t *p = compile_leaf_prop(b, v);
+      if (b->multiclock && align)
+         p = pa_align_start(b, p, node_clk(b, v));
       return p;
    }
 
    const vlog_sva_op_t op = vlog_subkind(v);
+   if (op == V_SVA_CLOCKED)
+      return compile_prop(b, vlog_param(v, 0), align);
+
    const int np = vlog_params(v);
+   const int clk = node_clk(b, v);
+   #define FINISH_PROP(R) do {                                            \
+      if (b->multiclock && align) (R) = pa_align_start(b, (R), clk);      \
+      return (R);                                                          \
+   } while (0)
+   #define FINISH_ALWAYS(R) do {                                          \
+      if (b->multiclock) (R) = pa_align_start(b, (R), clk);               \
+      return (R);                                                          \
+   } while (0)
 
    switch (op) {
    case V_SVA_NOT:
       {
-         pa_t *a = compile_prop(b, vlog_param(v, 0));
+         pa_t *a = compile_prop(b, vlog_param(v, 0), false);
          pa_t *r = pa_not(b, a);
          pa_free(a);
-         return r;
+         FINISH_PROP(r);
       }
    case V_SVA_AND:
       {
@@ -2761,13 +3167,13 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
             seq_dfa_t *d = compile_seq_dfa(b, v);
             pa_t *r = pa_from_dfa(d, b->nleaves);
             seq_dfa_free(d);
-            return r;
+            FINISH_PROP(r);
          }
-         pa_t *a = compile_prop(b, vlog_param(v, 0));
-         pa_t *c = compile_prop(b, vlog_param(v, 1));
+         pa_t *a = compile_prop(b, vlog_param(v, 0), true);
+         pa_t *c = compile_prop(b, vlog_param(v, 1), true);
          pa_t *r = pa_product(b, a, c, true);
          pa_free(a); pa_free(c);
-         return r;
+         FINISH_PROP(r);
       }
    case V_SVA_OR:
       {
@@ -2775,38 +3181,38 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
             seq_dfa_t *d = compile_seq_dfa(b, v);
             pa_t *r = pa_from_dfa(d, b->nleaves);
             seq_dfa_free(d);
-            return r;
+            FINISH_PROP(r);
          }
-         pa_t *a = compile_prop(b, vlog_param(v, 0));
-         pa_t *c = compile_prop(b, vlog_param(v, 1));
+         pa_t *a = compile_prop(b, vlog_param(v, 0), true);
+         pa_t *c = compile_prop(b, vlog_param(v, 1), true);
          pa_t *r = pa_product(b, a, c, false);
          pa_free(a); pa_free(c);
-         return r;
+         FINISH_PROP(r);
       }
    case V_SVA_IMPLIES:
       {
-         pa_t *a = compile_prop(b, vlog_param(v, 0));
-         pa_t *c = compile_prop(b, vlog_param(v, 1));
+         pa_t *a = compile_prop(b, vlog_param(v, 0), true);
+         pa_t *c = compile_prop(b, vlog_param(v, 1), true);
          pa_t *r = pa_implies(b, a, c);
          pa_free(a); pa_free(c);
-         return r;
+         FINISH_PROP(r);
       }
    case V_SVA_IFF:
       {
-         pa_t *a = compile_prop(b, vlog_param(v, 0));
-         pa_t *c = compile_prop(b, vlog_param(v, 1));
+         pa_t *a = compile_prop(b, vlog_param(v, 0), true);
+         pa_t *c = compile_prop(b, vlog_param(v, 1), true);
          pa_t *r = pa_iff(b, a, c);
          pa_free(a); pa_free(c);
-         return r;
+         FINISH_PROP(r);
       }
    case V_SVA_IF:
       {
          int cond_leaf = get_leaf(b, vlog_value(v));
-         pa_t *p = compile_prop(b, vlog_param(v, 0));
-         pa_t *q = np > 1 ? compile_prop(b, vlog_param(v, 1)) : NULL;
+         pa_t *p = compile_prop(b, vlog_param(v, 0), true);
+         pa_t *q = np > 1 ? compile_prop(b, vlog_param(v, 1), true) : NULL;
          pa_t *r = pa_select(b, cond_leaf, p, q);
          pa_free(p); pa_free(q);
-         return r;
+         FINISH_ALWAYS(r);
       }
    case V_SVA_NEXTTIME:
    case V_SVA_S_NEXTTIME:
@@ -2824,10 +3230,12 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
             fatal_sva(v, "unbounded SVA nexttime range");
          if (hi > MAX_PA_STATES)
             fatal_sva(v, "SVA nexttime bound too large");
-         pa_t *p = compile_prop(b, vlog_param(v, 0));
+         pa_t *p = compile_prop(b, vlog_param(v, 0), false);
+         if (b->multiclock)
+            p = pa_align_start(b, p, clk);
          pa_t *acc = NULL;
          for (int64_t k = lo; k <= hi; k++) {
-            pa_t *d = pa_delay(b, p, (int)k);
+            pa_t *d = pa_delay(b, p, (int)k, clk);
             if (acc == NULL)
                acc = d;
             else {
@@ -2837,7 +3245,8 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
             }
          }
          pa_free(p);
-         return pa_force_nv(acc);
+         pa_t *r = pa_force_nv(acc);
+         FINISH_ALWAYS(r);
       }
    case V_SVA_ALWAYS:
    case V_SVA_S_ALWAYS:
@@ -2853,12 +3262,14 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
             fatal_sva(v, "negative SVA always bound");
          if (lo > MAX_PA_STATES || (hi >= 0 && hi > MAX_PA_STATES))
             fatal_sva(v, "SVA always bound too large");
-         pa_t *p = compile_prop(b, vlog_param(v, 0));
+         pa_t *p = compile_prop(b, vlog_param(v, 0), false);
+         if (b->multiclock)
+            p = pa_align_start(b, p, clk);
          pa_t *r;
          if (hi < 0) {
             pa_t *au = pa_always_unbounded(b, p);
             if (lo > 0)
-               r = pa_delay(b, au, (int)lo);
+               r = pa_delay(b, au, (int)lo, clk);
             else
                r = pa_clone(au);
             pa_free(au);
@@ -2868,7 +3279,7 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
                fatal_sva(v, "reversed SVA always range");
             pa_t *acc = NULL;
             for (int64_t k = lo; k <= hi; k++) {
-               pa_t *d = pa_delay(b, p, (int)k);
+               pa_t *d = pa_delay(b, p, (int)k, clk);
                if (acc == NULL)
                   acc = d;
                else {
@@ -2880,7 +3291,8 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
             r = acc;
          }
          pa_free(p);
-         return pa_force_nv(r);
+         r = pa_force_nv(r);
+         FINISH_ALWAYS(r);
       }
    case V_SVA_UNTIL:
    case V_SVA_S_UNTIL:
@@ -2899,6 +3311,12 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
          pa_t *r = pa_new(1, b->nleaves);
          r->start = 0;
          for (int val = 0; val < r->nvals; val++) {
+            r->nv[val] = 1;
+            if (b->multiclock && !val_edge(b, val, clk)) {
+               r->out[val] = TEMP_OUT_NEXT;
+               r->nxt[val] = 0;
+               continue;
+            }
             bool p = (val >> p_leaf) & 1;
             bool q = (val >> q_leaf) & 1;
             if (q) {
@@ -2913,9 +3331,8 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
                r->out[val] = TEMP_OUT_NEXT;
                r->nxt[val] = 0;
             }
-            r->nv[val] = 1;
          }
-         return r;
+         FINISH_ALWAYS(r);
       }
    case V_SVA_ACCEPT_ON:
    case V_SVA_REJECT_ON:
@@ -2923,11 +3340,13 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
    case V_SVA_SYNC_REJECT_ON:
       {
          int cond_leaf = get_leaf(b, vlog_value(v));
-         pa_t *p = compile_prop(b, vlog_param(v, 0));
+         pa_t *p = compile_prop(b, vlog_param(v, 0), false);
          bool accept = op == V_SVA_ACCEPT_ON || op == V_SVA_SYNC_ACCEPT_ON;
-         pa_t *r = pa_abort(b, cond_leaf, p, accept);
+         bool sync = op == V_SVA_SYNC_ACCEPT_ON
+            || op == V_SVA_SYNC_REJECT_ON;
+         pa_t *r = pa_abort(b, cond_leaf, p, accept, clk, sync);
          pa_free(p);
-         return r;
+         FINISH_PROP(r);
       }
    case V_SVA_DISABLE:
       fatal_sva(v, "nested SVA disable iff");
@@ -2935,34 +3354,39 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
    case V_SVA_IMPL_NON:
       {
          seq_dfa_t *ante = compile_seq_dfa(b, vlog_param(v, 0));
-         pa_t *cons = compile_prop(b, vlog_param(v, 1));
+         pa_t *cons = compile_prop(b, vlog_param(v, 1), true);
          pa_t *r = pa_implication(b, ante, cons, op == V_SVA_IMPL_OVER);
          seq_dfa_free(ante);
          pa_free(cons);
-         return r;
+         FINISH_PROP(r);
       }
    case V_SVA_FOLLOW_OVER:
    case V_SVA_FOLLOW_NON:
       {
          seq_dfa_t *ante = compile_seq_dfa(b, vlog_param(v, 0));
-         pa_t *cons = compile_prop(b, vlog_param(v, 1));
+         pa_t *cons = compile_prop(b, vlog_param(v, 1), true);
          pa_t *r = pa_followed_by(b, ante, cons,
                                   op == V_SVA_FOLLOW_OVER);
          seq_dfa_free(ante);
          pa_free(cons);
-         return r;
+         FINISH_PROP(r);
       }
    case V_SVA_STRONG:
       fatal_sva(v, "strong SVA sequence (liveness)");
    case V_SVA_WEAK:
       {
-         seq_dfa_t *d = compile_seq_dfa(b, vlog_param(v, 0));
-         pa_t *r = pa_from_dfa(d, b->nleaves);
-         seq_dfa_free(d);
-         return r;
+         vlog_node_t child = vlog_param(v, 0);
+         pa_t *r;
+         if (vlog_kind(child) != V_SVA_OP) {
+            r = compile_leaf_prop(b, child);
+         }
+         else {
+            seq_dfa_t *d = compile_seq_dfa(b, child);
+            r = pa_from_dfa(d, b->nleaves);
+            seq_dfa_free(d);
+         }
+         FINISH_PROP(r);
       }
-   case V_SVA_CLOCKED:
-      fatal_sva(v, "multi-clock SVA property");
    case V_SVA_MATCH:
       fatal_sva(v, "SVA local variables");
    default:
@@ -2975,10 +3399,12 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
       seq_dfa_t *d = compile_seq_dfa(b, v);
       pa_t *p = pa_from_dfa(d, b->nleaves);
       seq_dfa_free(d);
-      return p;
+      FINISH_PROP(p);
    }
 
    fatal_sva(v, "unsupported SVA property operator");
+   #undef FINISH_PROP
+   #undef FINISH_ALWAYS
 }
 
 // ---------------------------------------------------------------------------
@@ -2986,6 +3412,8 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
 
 typedef struct {
    vlog_node_t *items;
+   void       **envs;
+   int         *nenvs;
    int          n, cap;
 } assert_list_t;
 
@@ -3265,30 +3693,368 @@ static void collect_imm_dirs(vlog_node_t mod, sva_imm_list_t *out)
    free(w.entries);
 }
 
-static void collect_asserts_cb(vlog_node_t v, void *ctx)
+static char *sva_loc_attr(const loc_t *loc)
 {
-   assert_list_t *list = ctx;
+   if (loc == NULL || loc_invalid_p(loc))
+      return NULL;
+   char *buf = NULL;
+   size_t len = 0;
+   FILE *f = open_memstream(&buf, &len);
+   if (f == NULL)
+      return NULL;
+   loc_print_plain(f, loc);
+   fclose(f);
+   return buf;
+}
+
+typedef struct {
+   vlog_node_t decl;
+   int64_t     value;
+} sva_genvar_t;
+
+typedef struct {
+   sva_genvar_t *v;
+   int           n, cap;
+} sva_genenv_t;
+
+static void assert_list_add(assert_list_t *list, vlog_node_t node,
+                            const sva_genenv_t *env)
+{
+   if (list->n == list->cap) {
+      int cap = list->cap ? list->cap * 2 : 8;
+      list->items = xrealloc_array(list->items, cap, sizeof(vlog_node_t));
+      list->envs = xrealloc_array(list->envs, cap, sizeof(sva_genvar_t *));
+      list->nenvs = xrealloc_array(list->nenvs, cap, sizeof(int));
+      list->cap = cap;
+   }
+   list->items[list->n] = node;
+   list->nenvs[list->n] = env != NULL ? env->n : 0;
+   if (env != NULL && env->n > 0) {
+      list->envs[list->n] = xmalloc_array(env->n, sizeof(sva_genvar_t));
+      memcpy(list->envs[list->n], env->v, env->n * sizeof(sva_genvar_t));
+   }
+   else
+      list->envs[list->n] = NULL;
+   list->n++;
+}
+
+static void assert_list_free(assert_list_t *list)
+{
+   for (int i = 0; i < list->n; i++)
+      free(list->envs[i]);
+   free(list->items);
+   free(list->envs);
+   free(list->nenvs);
+   memset(list, 0, sizeof(*list));
+}
+
+static bool genenv_lookup(const sva_genenv_t *env, vlog_node_t decl,
+                          int64_t *value)
+{
+   if (env == NULL)
+      return false;
+   for (int i = env->n - 1; i >= 0; i--) {
+      if (env->v[i].decl == decl) {
+         *value = env->v[i].value;
+         return true;
+      }
+   }
+   return false;
+}
+
+static void genenv_set(sva_genenv_t *env, vlog_node_t decl, int64_t value)
+{
+   for (int i = env->n - 1; i >= 0; i--) {
+      if (env->v[i].decl == decl) {
+         env->v[i].value = value;
+         return;
+      }
+   }
+   if (env->n == env->cap) {
+      int cap = env->cap ? env->cap * 2 : 4;
+      env->v = xrealloc_array(env->v, cap, sizeof(sva_genvar_t));
+      env->cap = cap;
+   }
+   env->v[env->n].decl = decl;
+   env->v[env->n].value = value;
+   env->n++;
+}
+
+static bool eval_gen_const(vlog_node_t v, const sva_genenv_t *env,
+                           int64_t *out)
+{
+   if (v == NULL)
+      return false;
+
+   int64_t c;
+   if (vlog_get_const(v, &c)) {
+      *out = c;
+      return true;
+   }
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         if (vlog_kind(d) == V_GENVAR_DECL)
+            return genenv_lookup(env, d, out);
+         if ((vlog_kind(d) == V_PARAM_DECL || vlog_kind(d) == V_LOCALPARAM
+              || vlog_kind(d) == V_ENUM_NAME) && vlog_has_value(d))
+            return eval_gen_const(vlog_value(d), env, out);
+      }
+      return false;
+   case V_UNARY:
+      {
+         int64_t a;
+         if (!eval_gen_const(vlog_left(v), env, &a))
+            return false;
+         switch (vlog_subkind(v)) {
+         case V_UNARY_NEG: *out = -a; return true;
+         case V_UNARY_NOT: *out = !a; return true;
+         case V_UNARY_IDENTITY: *out = a; return true;
+         case V_UNARY_BITNEG: *out = ~a; return true;
+         default: return false;
+         }
+      }
+   case V_BINARY:
+      {
+         int64_t a, b;
+         if (!eval_gen_const(vlog_left(v), env, &a)
+             || !eval_gen_const(vlog_right(v), env, &b))
+            return false;
+         switch (vlog_subkind(v)) {
+         case V_BINARY_PLUS: *out = a + b; return true;
+         case V_BINARY_MINUS: *out = a - b; return true;
+         case V_BINARY_TIMES: *out = a * b; return true;
+         case V_BINARY_DIVIDE:
+            if (b == 0) return false;
+            *out = a / b; return true;
+         case V_BINARY_MOD:
+            if (b == 0) return false;
+            *out = a % b; return true;
+         case V_BINARY_SHIFT_LL: *out = a << b; return true;
+         case V_BINARY_SHIFT_RL: *out = (int64_t)((uint64_t)a >> b); return true;
+         case V_BINARY_SHIFT_LA: *out = a >> b; return true;
+         case V_BINARY_SHIFT_RA: *out = a >> b; return true;
+         case V_BINARY_AND: *out = a & b; return true;
+         case V_BINARY_OR: *out = a | b; return true;
+         case V_BINARY_XOR: *out = a ^ b; return true;
+         case V_BINARY_LOG_AND: *out = a && b; return true;
+         case V_BINARY_LOG_OR: *out = a || b; return true;
+         case V_BINARY_LOG_EQ: *out = a == b; return true;
+         case V_BINARY_LOG_NEQ: *out = a != b; return true;
+         case V_BINARY_CASE_EQ: *out = a == b; return true;
+         case V_BINARY_CASE_NEQ: *out = a != b; return true;
+         case V_BINARY_LT: *out = a < b; return true;
+         case V_BINARY_GT: *out = a > b; return true;
+         case V_BINARY_LEQ: *out = a <= b; return true;
+         case V_BINARY_GEQ: *out = a >= b; return true;
+         default: return false;
+         }
+      }
+   case V_COND_EXPR:
+      {
+         int64_t cond;
+         if (!eval_gen_const(vlog_value(v), env, &cond))
+            return false;
+         return eval_gen_const(cond ? vlog_left(v) : vlog_right(v),
+                               env, out);
+      }
+   default:
+      return false;
+   }
+}
+
+static bool apply_gen_step(vlog_node_t step, sva_genenv_t *env)
+{
+   if (step == NULL)
+      return true;
+   for (int i = 0; i < vlog_stmts(step); i++) {
+      vlog_node_t st = vlog_stmt(step, i);
+      vlog_node_t target = vlog_target(st);
+      if (target == NULL || vlog_kind(target) != V_REF
+          || !vlog_has_ref(target)
+          || vlog_kind(vlog_ref(target)) != V_GENVAR_DECL)
+         return false;
+      vlog_node_t decl = vlog_ref(target);
+      int64_t cur;
+      if (!genenv_lookup(env, decl, &cur))
+         return false;
+      switch (vlog_kind(st)) {
+      case V_PREFIX:
+      case V_POSTFIX:
+         genenv_set(env, decl, cur
+                    + (vlog_subkind(st) == V_INCDEC_PLUS ? 1 : -1));
+         break;
+      case V_BASSIGN:
+         {
+            int64_t v;
+            if (!eval_gen_const(vlog_value(st), env, &v))
+               return false;
+            genenv_set(env, decl, v);
+         }
+         break;
+      case V_OP_ASSIGN:
+         {
+            int64_t v;
+            if (!eval_gen_const(vlog_value(st), env, &v))
+               return false;
+            switch (vlog_subkind(st)) {
+            case V_ASSIGN_PLUS: cur += v; break;
+            case V_ASSIGN_MINUS: cur -= v; break;
+            case V_ASSIGN_TIMES: cur *= v; break;
+            case V_ASSIGN_DIVIDE: if (v == 0) return false; cur /= v; break;
+            case V_ASSIGN_MOD: if (v == 0) return false; cur %= v; break;
+            case V_ASSIGN_AND: cur &= v; break;
+            case V_ASSIGN_OR: cur |= v; break;
+            case V_ASSIGN_XOR: cur ^= v; break;
+            case V_ASSIGN_SHIFT_LL: cur <<= v; break;
+            case V_ASSIGN_SHIFT_RL: cur = (int64_t)((uint64_t)cur >> v); break;
+            case V_ASSIGN_SHIFT_LA: cur >>= v; break;
+            case V_ASSIGN_SHIFT_RA: cur >>= v; break;
+            default: return false;
+            }
+            genenv_set(env, decl, cur);
+         }
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static void collect_generate_stmt(vlog_node_t stmt, sva_genenv_t *env,
+                                  assert_list_t *list);
+
+static void collect_asserts_env_cb(vlog_node_t v, void *ctx)
+{
+   struct {
+      assert_list_t *list;
+      sva_genenv_t  *env;
+   } *c = ctx;
+
    if (vlog_kind(v) != V_ASSERT && vlog_kind(v) != V_ASSUME
        && vlog_kind(v) != V_COVER)
       return;
    if (!vlog_has_value(v) || vlog_kind(vlog_value(v)) != V_PROP_SPEC)
       return;
-
-   if (list->n == list->cap) {
-      int cap = list->cap ? list->cap * 2 : 8;
-      list->items = xrealloc_array(list->items, cap, sizeof(vlog_node_t));
-      list->cap = cap;
-   }
-   list->items[list->n++] = v;
+   assert_list_add(c->list, v, c->env);
 }
 
-static bool parse_clock_event(vlog_node_t spec, vlog_node_t *clk_expr,
-                              bool *rising)
+static void collect_generate_stmt(vlog_node_t stmt, sva_genenv_t *env,
+                                  assert_list_t *list)
 {
-   if (!vlog_has_target(spec))
-      return false;
-   vlog_node_t evc = vlog_target(spec);
-   if (vlog_kind(evc) != V_EVENT_CONTROL || vlog_params(evc) != 1)
+   if (stmt == NULL)
+      return;
+
+   switch (vlog_kind(stmt)) {
+   case V_GEN_BLOCK:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         collect_generate_stmt(vlog_stmt(stmt, i), env, list);
+      return;
+   case V_IF_GENERATE:
+      for (int i = 0; i < vlog_conds(stmt); i++) {
+         vlog_node_t c = vlog_cond(stmt, i);
+         bool take = true;
+         if (vlog_has_value(c)) {
+            int64_t cv;
+            if (!eval_gen_const(vlog_value(c), env, &cv))
+               fatal_at(vlog_loc(stmt), "sorry, generate if condition is "
+                        "not a constant expression for formal synthesis");
+            take = cv != 0;
+         }
+         if (take) {
+            for (int j = 0; j < vlog_stmts(c); j++)
+               collect_generate_stmt(vlog_stmt(c, j), env, list);
+            break;
+         }
+      }
+      return;
+   case V_FOR_GENERATE:
+      {
+         vlog_node_t init = vlog_left(stmt);
+         vlog_node_t step = vlog_right(stmt);
+         vlog_node_t gdecl = NULL;
+         int64_t gval = 0;
+         for (int i = 0; i < vlog_stmts(init); i++) {
+            vlog_node_t st = vlog_stmt(init, i);
+            if (vlog_kind(st) == V_BASSIGN) {
+               vlog_node_t target = vlog_target(st);
+               if (vlog_kind(target) == V_REF && vlog_has_ref(target)
+                   && vlog_kind(vlog_ref(target)) == V_GENVAR_DECL) {
+                  gdecl = vlog_ref(target);
+                  if (!eval_gen_const(vlog_value(st), env, &gval))
+                     fatal_at(vlog_loc(st), "sorry, generate loop initial "
+                              "value is not a constant expression for formal "
+                              "synthesis");
+               }
+            }
+         }
+         if (gdecl == NULL)
+            fatal_at(vlog_loc(stmt), "sorry, unsupported generate loop "
+                     "for formal synthesis");
+
+         int saved_n = env->n;
+         sva_genvar_t *saved = NULL;
+         if (saved_n > 0) {
+            saved = xmalloc_array(saved_n, sizeof(sva_genvar_t));
+            memcpy(saved, env->v, saved_n * sizeof(sva_genvar_t));
+         }
+         genenv_set(env, gdecl, gval);
+
+         int iters = 0;
+         for (;;) {
+            int64_t cond;
+            if (!eval_gen_const(vlog_value(stmt), env, &cond))
+               fatal_at(vlog_loc(stmt), "sorry, generate loop condition is "
+                        "not a constant expression for formal synthesis");
+            if (!cond)
+               break;
+            if (++iters > 100000)
+               fatal_at(vlog_loc(stmt), "sorry, generate loop iteration "
+                        "limit exceeded for formal synthesis");
+
+            for (int i = 0; i < vlog_stmts(stmt); i++)
+               collect_generate_stmt(vlog_stmt(stmt, i), env, list);
+
+            if (!apply_gen_step(step, env))
+               fatal_at(vlog_loc(stmt), "sorry, unsupported generate loop "
+                        "step for formal synthesis");
+         }
+
+         if (saved_n > 0) {
+            memcpy(env->v, saved, saved_n * sizeof(sva_genvar_t));
+            free(saved);
+         }
+         env->n = saved_n;
+      }
+      return;
+   default:
+      {
+         struct {
+            assert_list_t *list;
+            sva_genenv_t  *env;
+         } c = { list, env };
+         vlog_visit(stmt, collect_asserts_env_cb, &c);
+      }
+      return;
+   }
+}
+
+static void collect_formal_asserts(vlog_node_t mod, assert_list_t *list)
+{
+   sva_genenv_t env = {};
+   for (int i = 0; i < vlog_stmts(mod); i++)
+      collect_generate_stmt(vlog_stmt(mod, i), &env, list);
+   free(env.v);
+}
+
+static bool parse_event_control(vlog_node_t evc, vlog_node_t *clk_expr,
+                                bool *rising)
+{
+   if (evc == NULL || vlog_kind(evc) != V_EVENT_CONTROL
+       || vlog_params(evc) != 1)
       return false;
    vlog_node_t ev = vlog_param(evc, 0);
    if (vlog_kind(ev) != V_EVENT)
@@ -3300,6 +4066,14 @@ static bool parse_clock_event(vlog_node_t spec, vlog_node_t *clk_expr,
    }
    *clk_expr = vlog_value(ev);
    return true;
+}
+
+static bool parse_clock_event(vlog_node_t spec, vlog_node_t *clk_expr,
+                              bool *rising)
+{
+   if (!vlog_has_target(spec))
+      return false;
+   return parse_event_control(vlog_target(spec), clk_expr, rising);
 }
 
 static bool is_disable_helper_ref(vlog_node_t v)
@@ -3329,11 +4103,11 @@ static vlog_node_t strip_disable_helper(vlog_node_t v)
 bool formal_sva_present(vlog_node_t mod)
 {
    assert_list_t list = {};
-   vlog_visit(mod, collect_asserts_cb, &list);
+   collect_formal_asserts(mod, &list);
    sva_imm_list_t imm = {};
    collect_imm_dirs(mod, &imm);
    bool present = list.n > 0 || imm.n > 0;
-   free(list.items);
+   assert_list_free(&list);
    free(imm.items);
    return present;
 }
@@ -3341,11 +4115,11 @@ bool formal_sva_present(vlog_node_t mod)
 int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
 {
    assert_list_t list = {};
-   vlog_visit(mod, collect_asserts_cb, &list);
+   collect_formal_asserts(mod, &list);
    sva_imm_list_t imm = {};
    collect_imm_dirs(mod, &imm);
    if (list.n == 0 && imm.n == 0) {
-      free(list.items);
+      assert_list_free(&list);
       free(imm.items);
       return 0;
    }
@@ -3365,6 +4139,11 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          vlog_node_t v = list.items[i];
          vlog_node_t spec = vlog_value(v);
 
+         synth_ctx_clear_genvars(ctx);
+         sva_genvar_t *genv = list.envs[i];
+         for (int g = 0; g < list.nenvs[i]; g++)
+            synth_ctx_add_genvar(ctx, genv[g].decl, genv[g].value);
+
          vlog_node_t clk_expr = NULL;
          bool rising = true;
          if (!parse_clock_event(spec, &clk_expr, &rising))
@@ -3377,26 +4156,53 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
 
          b.nleaves = 0;
          b.leaves = NULL;
+         b.leaf_edge_clk = NULL;
+         b.nnode_clks = 0;
+         b.node_clks = NULL;
+         for (int c = 0; c < MAX_CLOCKS; c++) {
+            b.edge_leaf[c] = -1;
+            b.mc_clk_ready[c] = false;
+         }
+         b.mc_any_edge_ready = false;
          b.npast = 0;
          b.past = NULL;
          b.cap_past = 0;
+         b.cover_seq = false;
 
          vlog_node_t body = vlog_value(spec);
          vlog_node_t disable = vlog_has_left(spec)
             ? strip_disable_helper(vlog_left(spec)) : NULL;
+         b.nclks = vlog_sva_collect_clocks(spec, b.clks, MAX_CLOCKS);
+         b.root_clk = 0;
+         b.multiclock = b.nclks > 1;
+         if (b.multiclock) {
+            for (int c = 0; c < b.nclks; c++)
+               get_edge_leaf(&b, c);
+         }
          collect_leaves(&b, body);
+         if (b.multiclock)
+            map_clocks(&b, body, b.root_clk);
          b.nvals = 1 << b.nleaves;
-
-         pa_t *pa = compile_prop(&b, body);
 
          temp_directive_t dir;
          if (vlog_kind(v) == V_ASSUME)
             dir = vlog_subkind(v) == V_ASSERT_RESTRICT
                ? TEMP_RESTRICT : TEMP_ASSUME;
          else if (vlog_kind(v) == V_COVER)
-            dir = TEMP_COVER;
+            dir = vlog_subkind(v) == V_ASSERT_COVER_SEQ
+               ? TEMP_COVER_SEQ : TEMP_COVER;
          else
             dir = TEMP_ASSERT;
+
+         pa_t *pa = NULL;
+         seq_dfa_t *cover_dfa = NULL;
+         if (dir == TEMP_COVER_SEQ) {
+            b.cover_seq = true;
+            cover_dfa = compile_seq_dfa(&b, body);
+            b.cover_seq = false;
+         }
+         else
+            pa = compile_prop(&b, body, false);
 
          const char *label = vlog_has_ident(v) ? istr(vlog_ident(v)) : NULL;
          temp_nfa_t *nfa = temp_nfa_new(dir, label, vlog_loc(v));
@@ -3405,47 +4211,104 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          nfa->leaves = xcalloc_array(b.nleaves > 0 ? b.nleaves : 1,
                                      sizeof(temp_leaf_t));
          for (int l = 0; l < b.nleaves; l++) {
-            nfa->leaves[l].expr.kind = TEMP_EXPR_VLOG;
-            nfa->leaves[l].expr.u.vlog = b.leaves[l];
+            nfa->leaves[l].clk_domain = b.leaf_edge_clk[l] >= 0
+               ? 0 : (b.multiclock ? node_clk(&b, b.leaves[l]) : 0);
+            if (b.leaf_edge_clk[l] >= 0) {
+               nfa->leaves[l].expr.kind = TEMP_EXPR_CLOCK_EDGE;
+               nfa->leaves[l].expr.u.clock_id = b.leaf_edge_clk[l];
+            }
+            else {
+               nfa->leaves[l].expr.kind = TEMP_EXPR_VLOG;
+               nfa->leaves[l].expr.u.vlog = b.leaves[l];
+            }
          }
          nfa->clock.kind = TEMP_EXPR_VLOG;
          nfa->clock.u.vlog = clk_expr;
          nfa->clock_rising = rising;
+         if (b.multiclock) {
+            nfa->nclocks = b.nclks;
+            nfa->root_clk = b.root_clk;
+            nfa->clocks = xcalloc_array(b.nclks, sizeof(temp_clock_t));
+            for (int c = 0; c < b.nclks; c++) {
+               vlog_node_t ce = NULL;
+               bool cr = true;
+               if (!parse_event_control(b.clks[c], &ce, &cr))
+                  fatal_sva(v, "unsupported SVA clocking event");
+               nfa->clocks[c].expr.kind = TEMP_EXPR_VLOG;
+               nfa->clocks[c].expr.u.vlog = ce;
+               nfa->clocks[c].rising = cr;
+            }
+         }
          if (disable != NULL) {
             nfa->has_disable = true;
             nfa->disable.kind = TEMP_EXPR_VLOG;
             nfa->disable.u.vlog = disable;
          }
 
-         nfa->nstates = pa->nstates;
-         nfa->states = xcalloc_array(pa->nstates, sizeof(temp_nfa_state_t));
-         for (int s = 0; s < pa->nstates; s++) {
-            nfa->states[s].id = s;
-            nfa->states[s].is_initial = (s == pa->start);
-            nfa->states[s].outcome =
-               xmalloc_array(pa->nvals, sizeof(uint8_t));
-            nfa->states[s].next =
-               xmalloc_array(pa->nvals, sizeof(int));
-            memcpy(nfa->states[s].outcome,
-                   pa->out + (size_t)s * pa->nvals, pa->nvals);
-            memcpy(nfa->states[s].next,
-                   pa->nxt + (size_t)s * pa->nvals,
-                   pa->nvals * sizeof(int));
+         if (cover_dfa != NULL) {
+            nfa->nstates = cover_dfa->nstates;
+            nfa->states = xcalloc_array(cover_dfa->nstates,
+                                        sizeof(temp_nfa_state_t));
+            for (int s = 0; s < cover_dfa->nstates; s++) {
+               nfa->states[s].id = s;
+               nfa->states[s].is_initial = (s == cover_dfa->start);
+               nfa->states[s].outcome =
+                  xmalloc_array(cover_dfa->nvals, sizeof(uint8_t));
+               nfa->states[s].next =
+                  xmalloc_array(cover_dfa->nvals, sizeof(int));
+               for (int val = 0; val < cover_dfa->nvals; val++) {
+                  size_t di = (size_t)s * cover_dfa->nvals + val;
+                  bool succ = cover_dfa->succ[di] != 0;
+                  int nxt = cover_dfa->nxt[di];
+                  nfa->states[s].outcome[val] = succ ? TEMP_OUT_SUCC_NV
+                     : (nxt >= 0 ? TEMP_OUT_NEXT : TEMP_OUT_FAIL);
+                  nfa->states[s].next[val] = nxt;
+               }
+            }
+            seq_dfa_free(cover_dfa);
+         }
+         else {
+            nfa->nstates = pa->nstates;
+            nfa->states = xcalloc_array(pa->nstates, sizeof(temp_nfa_state_t));
+            for (int s = 0; s < pa->nstates; s++) {
+               nfa->states[s].id = s;
+               nfa->states[s].is_initial = (s == pa->start);
+               nfa->states[s].outcome =
+                  xmalloc_array(pa->nvals, sizeof(uint8_t));
+               nfa->states[s].next =
+                  xmalloc_array(pa->nvals, sizeof(int));
+               memcpy(nfa->states[s].outcome,
+                      pa->out + (size_t)s * pa->nvals, pa->nvals);
+               memcpy(nfa->states[s].next,
+                      pa->nxt + (size_t)s * pa->nvals,
+                      pa->nvals * sizeof(int));
+            }
+            pa_free(pa);
          }
 
          if (temp_nfa_emit_rtlil(nfa, m, ctx, emitted))
             emitted++;
 
          temp_nfa_free(nfa);
-         pa_free(pa);
          free(b.leaves);
+         free(b.leaf_edge_clk);
+         free(b.node_clks);
          free(b.past);
       }
 
       free(b.sampled_decl);
       free(b.sampled_expr);
       synth_ctx_set_vlog_callback(ctx, NULL, NULL);
+      synth_ctx_clear_genvars(ctx);
    }
+
+   sva_builder_t ib = {
+      .mod = m,
+      .vmod = mod,
+      .ctx = ctx,
+   };
+   if (imm.n > 0)
+      vlog_visit(mod, collect_sampled_cb, &ib);
 
    for (int i = 0; i < imm.n; i++) {
       sva_imm_t *im = &imm.items[i];
@@ -3463,6 +4326,16 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          ? istr(vlog_ident(im->node)) : NULL;
 
       if (im->has_clk) {
+         ib.clock_expr = im->clk_expr;
+         ib.clk_ready = false;
+         ib.clk_rising = im->rising;
+         ib.clk_sig = (rtlil_sig_t){ 0, NULL };
+         ib.nleaves = 0;
+         ib.leaves = NULL;
+         ib.npast = 0;
+         ib.past = NULL;
+         ib.cap_past = 0;
+         synth_ctx_set_vlog_callback(ctx, sva_vlog_cb, &ib);
          temp_nfa_t *nfa = temp_nfa_new(dir, label, loc);
          nfa->nleaves = 1;
          nfa->nvals = 2;
@@ -3485,6 +4358,8 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          if (temp_nfa_emit_rtlil(nfa, m, ctx, emitted))
             emitted++;
          temp_nfa_free(nfa);
+         free(ib.past);
+         synth_ctx_set_vlog_callback(ctx, NULL, NULL);
       }
       else {
          rtlil_sig_t cond = synth_vlog_expr(m, im->expr, ctx);
@@ -3492,38 +4367,47 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
             cond = rtlil_sig_bool(m, cond);
          rtlil_sig_t one = rtlil_sig_one(m, 1);
          char cname[64], oname[64];
+         char *src = sva_loc_attr(loc);
          if (dir == TEMP_ASSERT || dir == TEMP_ASSUME || dir == TEMP_RESTRICT) {
             snprintf(cname, sizeof(cname), "sva_%d_%s", emitted,
                      dir == TEMP_ASSERT ? "assert" : "assume");
+            rtlil_cell_t *fc;
             if (dir == TEMP_ASSERT)
-               rtlil_assert(m, cname, cond, one);
+               fc = rtlil_assert(m, cname, cond, one);
             else
-               rtlil_assume(m, cname, cond, one);
+               fc = rtlil_assume(m, cname, cond, one);
+            rtlil_cell_set_src(fc, src);
             snprintf(oname, sizeof(oname), "formal_fail_%d", emitted);
             rtlil_wire_t *ow = rtlil_add_wire(m, oname, 1,
                                               RTLIL_PORT_OUTPUT);
             rtlil_sig_t fail = rtlil_not(m, cond);
             rtlil_cell_t *bc = rtlil_add_cell(m, "$buf", NULL);
             rtlil_cell_param_int(bc, "WIDTH", 1);
+            rtlil_cell_set_src(bc, src);
             rtlil_cell_connect(bc, "A", fail);
             rtlil_cell_connect(bc, "Y", rtlil_sig_from_wire(m, ow));
          }
          else {
             snprintf(cname, sizeof(cname), "sva_%d_cover", emitted);
-            rtlil_cover(m, cname, cond, one);
+            rtlil_cell_t *fc = rtlil_cover(m, cname, cond, one);
+            rtlil_cell_set_src(fc, src);
             snprintf(oname, sizeof(oname), "formal_cover_%d", emitted);
             rtlil_wire_t *ow = rtlil_add_wire(m, oname, 1,
                                               RTLIL_PORT_OUTPUT);
             rtlil_cell_t *bc = rtlil_add_cell(m, "$buf", NULL);
             rtlil_cell_param_int(bc, "WIDTH", 1);
+            rtlil_cell_set_src(bc, src);
             rtlil_cell_connect(bc, "A", cond);
             rtlil_cell_connect(bc, "Y", rtlil_sig_from_wire(m, ow));
          }
+         free(src);
          emitted++;
       }
    }
 
-   free(list.items);
+   free(ib.sampled_decl);
+   free(ib.sampled_expr);
+   assert_list_free(&list);
    free(imm.items);
    synth_ctx_set_vlog_callback(ctx, NULL, NULL);
    return emitted;

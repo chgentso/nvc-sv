@@ -39,6 +39,11 @@ struct _synth_ctx {
    void                 *psl_user;
    synth_vlog_fcall_fn_t vlog_fcall;
    void                 *vlog_user;
+   int                   vlog_clock;
+
+   vlog_node_t          *genvar_decls;
+   int64_t              *genvar_vals;
+   int                   ngenvars, cap_genvars;
 };
 
 synth_ctx_t *synth_ctx_new(rtlil_mod_t *m, const char *scope)
@@ -54,6 +59,8 @@ void synth_ctx_free(synth_ctx_t *ctx)
    if (ctx == NULL)
       return;
    free(ctx->scope);
+   free(ctx->genvar_decls);
+   free(ctx->genvar_vals);
    free(ctx);
 }
 
@@ -84,6 +91,53 @@ void *synth_ctx_user(synth_ctx_t *ctx)
 void *synth_ctx_vlog_user(synth_ctx_t *ctx)
 {
    return ctx->vlog_user;
+}
+
+void synth_ctx_set_vlog_clock(synth_ctx_t *ctx, int clk)
+{
+   ctx->vlog_clock = clk;
+}
+
+int synth_ctx_vlog_clock(synth_ctx_t *ctx)
+{
+   return ctx->vlog_clock;
+}
+
+void synth_ctx_clear_genvars(synth_ctx_t *ctx)
+{
+   ctx->ngenvars = 0;
+}
+
+void synth_ctx_add_genvar(synth_ctx_t *ctx, vlog_node_t decl, int64_t value)
+{
+   for (int i = 0; i < ctx->ngenvars; i++) {
+      if (ctx->genvar_decls[i] == decl) {
+         ctx->genvar_vals[i] = value;
+         return;
+      }
+   }
+   if (ctx->ngenvars == ctx->cap_genvars) {
+      int cap = ctx->cap_genvars ? ctx->cap_genvars * 2 : 4;
+      ctx->genvar_decls = xrealloc_array(ctx->genvar_decls, cap,
+                                         sizeof(vlog_node_t));
+      ctx->genvar_vals = xrealloc_array(ctx->genvar_vals, cap, sizeof(int64_t));
+      ctx->cap_genvars = cap;
+   }
+   ctx->genvar_decls[ctx->ngenvars] = decl;
+   ctx->genvar_vals[ctx->ngenvars] = value;
+   ctx->ngenvars++;
+}
+
+bool synth_ctx_lookup_genvar(synth_ctx_t *ctx, vlog_node_t decl,
+                             int64_t *value)
+{
+   for (int i = 0; i < ctx->ngenvars; i++) {
+      if (ctx->genvar_decls[i] == decl) {
+         *value = ctx->genvar_vals[i];
+         return true;
+      }
+   }
+   return false;
 }
 
 void synth_ctx_set_scope(synth_ctx_t *ctx, const char *scope)
@@ -207,6 +261,20 @@ static rtlil_sig_t sv_ref(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
                         : vlog_is_signed(v));
       return s;
    }
+   if (vlog_kind(decl) == V_GENVAR_DECL) {
+      int64_t gval;
+      if (ctx == NULL || !synth_ctx_lookup_genvar(ctx, decl, &gval))
+         fatal_at(vlog_loc(v), "sorry, unbound genvar '%s' is not "
+                  "synthesizable for formal", istr(vlog_ident(decl)));
+      unsigned natural = vlog_width(v);
+      if (natural == 0 || natural > 64)
+         fatal_at(vlog_loc(v), "sorry, genvar '%s' has unsupported width",
+                  istr(vlog_ident(decl)));
+      rtlil_sig_t s = sig_from_value(m, natural, (uint64_t)gval);
+      bool sign = ctx_signed >= 0 ? ctx_signed : vlog_is_signed(v);
+      return sig_extend(m, s, rw, sign);
+   }
+
    switch (vlog_kind(decl)) {
    case V_PARAM_DECL:
    case V_LOCALPARAM:

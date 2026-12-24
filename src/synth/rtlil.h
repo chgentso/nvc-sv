@@ -73,6 +73,8 @@ const char *rtlil_wire_name(const rtlil_wire_t *w);
 int rtlil_wire_width(const rtlil_wire_t *w);
 rtlil_port_dir_t rtlil_wire_dir(const rtlil_wire_t *w);
 void rtlil_wire_set_init(rtlil_wire_t *w, rtlil_sig_t init);
+int rtlil_wire_count(const rtlil_mod_t *m);
+rtlil_wire_t *rtlil_wire_at(const rtlil_mod_t *m, int index);
 
 // Signal constructors
 rtlil_sig_t rtlil_sig_from_wire(rtlil_mod_t *m, rtlil_wire_t *w);
@@ -105,6 +107,7 @@ rtlil_cell_t *rtlil_cell_param_bits(rtlil_cell_t *c, const char *name,
                                     int width, uint64_t value);
 rtlil_cell_t *rtlil_cell_connect(rtlil_cell_t *c, const char *port,
                                  rtlil_sig_t sig);
+rtlil_cell_t *rtlil_cell_set_src(rtlil_cell_t *c, const char *src);
 
 // Combinational cells
 rtlil_sig_t rtlil_unop(rtlil_mod_t *m, const char *type, rtlil_sig_t a,

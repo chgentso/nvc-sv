@@ -16,6 +16,7 @@
 //
 
 #include "test_util.h"
+#include "synth/expr-synth.h"
 #include "synth/rtlil.h"
 
 #include <stdlib.h>
@@ -336,6 +337,51 @@ START_TEST(test_rtlil_seq_formal_cells)
 }
 END_TEST
 
+START_TEST(test_rtlil_wire_accessors_and_src)
+{
+   rtlil_design_t *d = rtlil_design_new();
+   rtlil_mod_t *m = rtlil_add_module(d, "top");
+   rtlil_wire_t *a = rtlil_add_wire(m, "a", 1, RTLIL_PORT_INPUT);
+   rtlil_wire_t *y = rtlil_add_wire(m, "y", 1, RTLIL_PORT_OUTPUT);
+   ck_assert_int_eq(rtlil_wire_count(m), 2);
+   ck_assert_ptr_eq(rtlil_wire_at(m, 0), a);
+   ck_assert_ptr_eq(rtlil_wire_at(m, 1), y);
+
+   rtlil_sig_t sa = rtlil_sig_from_wire(m, a);
+   rtlil_sig_t sy = rtlil_sig_from_wire(m, y);
+   rtlil_cell_t *c = rtlil_add_cell(m, "$buf", "u_buf");
+   rtlil_cell_param_int(c, "WIDTH", 1);
+   rtlil_cell_set_src(c, "top.sv:12");
+   rtlil_cell_connect(c, "A", sa);
+   rtlil_cell_connect(c, "Y", sy);
+
+   char *il = emit_design("rtlil_wire_src", d);
+   has(il, "  attribute \\src \"top.sv:12\"\n  cell $buf \\u_buf\n");
+   free(il);
+   rtlil_design_free(d);
+}
+END_TEST
+
+START_TEST(test_synth_ctx_genvars)
+{
+   rtlil_design_t *d = rtlil_design_new();
+   rtlil_mod_t *m = rtlil_add_module(d, "top");
+   synth_ctx_t *ctx = synth_ctx_new(m, NULL);
+   vlog_node_t g0 = (vlog_node_t)(uintptr_t)0x10;
+   vlog_node_t g1 = (vlog_node_t)(uintptr_t)0x20;
+   int64_t v = 0;
+   ck_assert(!synth_ctx_lookup_genvar(ctx, g0, &v));
+   synth_ctx_add_genvar(ctx, g0, 3);
+   synth_ctx_add_genvar(ctx, g1, 7);
+   ck_assert(synth_ctx_lookup_genvar(ctx, g0, &v) && v == 3);
+   ck_assert(synth_ctx_lookup_genvar(ctx, g1, &v) && v == 7);
+   synth_ctx_clear_genvars(ctx);
+   ck_assert(!synth_ctx_lookup_genvar(ctx, g0, &v));
+   synth_ctx_free(ctx);
+   rtlil_design_free(d);
+}
+END_TEST
+
 Suite *get_formal_synth_tests(void)
 {
    Suite *s = suite_create("formal_synth");
@@ -346,6 +392,8 @@ Suite *get_formal_synth_tests(void)
    tcase_add_test(tc_core, test_rtlil_comb_cells);
    tcase_add_test(tc_core, test_rtlil_wide_chunks_and_strings);
    tcase_add_test(tc_core, test_rtlil_seq_formal_cells);
+   tcase_add_test(tc_core, test_rtlil_wire_accessors_and_src);
+   tcase_add_test(tc_core, test_synth_ctx_genvars);
    suite_add_tcase(s, tc_core);
 
    return s;

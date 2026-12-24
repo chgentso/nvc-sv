@@ -20,6 +20,7 @@
 #include "formal/sva-nfa.h"
 
 #include "common.h"
+#include "diag.h"
 #include "ident.h"
 #include "lib.h"
 #include "synth/expr-synth.h"
@@ -373,7 +374,331 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
    return 0;
 }
 
+typedef struct {
+   const char   *name;
+   int           width;
+   rtlil_port_dir_t dir;
+} sv_wrap_port_t;
+
+static char *formal_loc_string(const loc_t *loc)
+{
+   if (loc == NULL || loc_invalid_p(loc))
+      return NULL;
+   char *buf = NULL;
+   size_t len = 0;
+   FILE *f = open_memstream(&buf, &len);
+   if (f == NULL)
+      return NULL;
+   loc_print_plain(f, loc);
+   fclose(f);
+   return buf;
+}
+
+static const char *sv_dir_str(rtlil_port_dir_t dir)
+{
+   switch (dir) {
+   case RTLIL_PORT_INPUT: return "input";
+   case RTLIL_PORT_OUTPUT: return "output";
+   case RTLIL_PORT_INOUT: return "inout";
+   default: return "input";
+   }
+}
+
+static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
+                                vlog_node_t *vmod_out, tree_t *arch_out,
+                                bool *is_vhdl)
+{
+   lib_t work = lib_work();
+   ident_t top_id;
+   object_t *obj = find_top_object(work, top_name, &top_id);
+   vlog_node_t vmod = vlog_from_object(obj);
+   *vmod_out = NULL;
+   *arch_out = NULL;
+   *is_vhdl = false;
+
+   if (vmod != NULL) {
+      if (vlog_kind(vmod) != V_MODULE)
+         fatal("formal synthesis: '%s' is not a SystemVerilog module",
+               top_name);
+      if (!formal_sva_present(vmod))
+         fatal("formal synthesis: no concurrent SVA found in module '%s'",
+               top_name);
+      *vmod_out = vmod;
+      char modname[512];
+      snprintf(modname, sizeof(modname), "%s_formal", top_name);
+      rtlil_mod_t *fm = rtlil_add_module(d, modname);
+      const int nports = vlog_ports(vmod);
+      for (int i = 0; i < nports; i++) {
+         vlog_node_t p = vlog_port(vmod, i);
+         if (vlog_kind(p) == V_REF && vlog_has_ref(p))
+            p = vlog_ref(p);
+         if (vlog_subkind(p) == V_PORT_INPUT
+             || vlog_subkind(p) == V_PORT_INOUT) {
+            int width = (int)vlog_width(p);
+            if (width > 0)
+               rtlil_add_wire(fm, simple_name(istr(vlog_ident(p))),
+                              width, RTLIL_PORT_INPUT);
+         }
+      }
+      synth_ctx_t *fctx = synth_ctx_new(fm, NULL);
+      formal_sva_emit(fm, fctx, vmod);
+      synth_ctx_free(fctx);
+      return 1;
+   }
+
+   tree_t unit = tree_from_object(obj);
+   if (unit == NULL)
+      fatal("formal synthesis: unsupported design unit '%s'", top_name);
+   tree_t arch;
+   if (tree_kind(unit) == T_ARCH)
+      arch = unit;
+   else if (tree_kind(unit) == T_ENTITY)
+      arch = find_architecture(work, top_id);
+   else
+      fatal("formal synthesis: design unit '%s' is a %s, not an entity "
+            "or module", top_name, tree_kind_str(tree_kind(unit)));
+   if (!formal_psl_present(arch))
+      fatal("formal synthesis: no PSL directives found in architecture '%s'",
+            top_name);
+   *arch_out = arch;
+   *is_vhdl = true;
+   char modname[512];
+   snprintf(modname, sizeof(modname), "%s_formal", top_name);
+   rtlil_mod_t *fm = rtlil_add_module(d, modname);
+   tree_t ent = find_port_entity(arch);
+   for (int i = 0; i < (int)tree_ports(ent); i++) {
+      tree_t p = tree_port(ent, i);
+      if (tree_subkind(p) == PORT_IN || tree_subkind(p) == PORT_INOUT) {
+         int width = synth_vhdl_type_width(tree_type(p));
+         if (width > 0)
+            rtlil_add_wire(fm, simple_name(istr(tree_ident(p))),
+                           width, RTLIL_PORT_INPUT);
+      }
+   }
+   synth_ctx_t *fctx = synth_ctx_new(fm, NULL);
+   formal_psl_emit(fm, fctx, arch);
+   synth_ctx_free(fctx);
+   return 1;
+}
+
 int formal_emit_sv(const char *out_path, const char *top_name)
 {
-   fatal("formal synthesis: --emit-formal-sv is not implemented yet");
+   if (top_name == NULL || top_name[0] == '\0')
+      fatal("formal synthesis: missing top-level design unit name");
+
+   rtlil_design_t *d = rtlil_design_new();
+   vlog_node_t vmod = NULL;
+   tree_t arch = NULL;
+   bool is_vhdl = false;
+   build_formal_monitor(d, top_name, &vmod, &arch, &is_vhdl);
+
+   char monname[512];
+   snprintf(monname, sizeof(monname), "%s_formal", top_name);
+   rtlil_mod_t *mon = rtlil_find_module(d, monname);
+   if (mon == NULL)
+      fatal("formal synthesis: monitor module was not emitted");
+
+   sv_wrap_port_t ports[256];
+   int nports = 0;
+   const loc_t *top_loc = NULL;
+
+   if (vmod != NULL) {
+      top_loc = vlog_loc(vmod);
+      FILE *out = stdout;
+      bool close = false;
+      if (out_path != NULL && strcmp(out_path, "-") != 0) {
+         out = fopen(out_path, "w");
+         if (out == NULL)
+            fatal("formal synthesis: cannot open '%s' for writing", out_path);
+         close = true;
+      }
+      char *locstr = formal_loc_string(top_loc);
+      if (locstr != NULL)
+         fprintf(out, "// Formal bind for %s at %s\n", top_name, locstr);
+      else
+         fprintf(out, "// Formal bind for %s\n", top_name);
+      free(locstr);
+      fprintf(out, "// Monitor module: %s\n", monname);
+      fprintf(out, "bind %s %s u_formal (\n", top_name, monname);
+      int nmon = rtlil_wire_count(mon);
+      int total = 0;
+      for (int i = 0; i < nmon; i++) {
+         rtlil_wire_t *w = rtlil_wire_at(mon, i);
+         if (rtlil_wire_dir(w) == RTLIL_PORT_INPUT
+             || rtlil_wire_dir(w) == RTLIL_PORT_OUTPUT)
+            total++;
+      }
+      int nconn = 0;
+      for (int i = 0; i < nmon; i++) {
+         rtlil_wire_t *w = rtlil_wire_at(mon, i);
+         rtlil_port_dir_t dir = rtlil_wire_dir(w);
+         if (dir != RTLIL_PORT_INPUT && dir != RTLIL_PORT_OUTPUT)
+            continue;
+         const char *name = rtlil_wire_name(w);
+         if (dir == RTLIL_PORT_INPUT)
+            fprintf(out, "  .%s(%s)%s\n", name, name,
+                    ++nconn < total ? "," : "");
+         else
+            fprintf(out, "  .%s()%s\n", name,
+                    ++nconn < total ? "," : "");
+      }
+      fprintf(out, ");\n");
+      if (close)
+         fclose(out);
+      rtlil_design_free(d);
+      return 0;
+   }
+
+   if (vmod != NULL) {
+      top_loc = vlog_loc(vmod);
+      for (int i = 0; i < vlog_ports(vmod) && nports < 256; i++) {
+         vlog_node_t p = vlog_port(vmod, i);
+         if (vlog_kind(p) == V_REF && vlog_has_ref(p))
+            p = vlog_ref(p);
+         rtlil_port_dir_t dir = RTLIL_PORT_INPUT;
+         switch (vlog_subkind(p)) {
+         case V_PORT_INPUT: dir = RTLIL_PORT_INPUT; break;
+         case V_PORT_OUTPUT: dir = RTLIL_PORT_OUTPUT; break;
+         case V_PORT_INOUT: dir = RTLIL_PORT_INOUT; break;
+         default: break;
+         }
+         int width = (int)vlog_width(p);
+         if (width <= 0)
+            width = 1;
+         ports[nports++] = (sv_wrap_port_t){
+            .name = simple_name(istr(vlog_ident(p))),
+            .width = width, .dir = dir,
+         };
+      }
+   }
+   else {
+      top_loc = tree_loc(arch);
+      tree_t ent = find_port_entity(arch);
+      for (int i = 0; i < (int)tree_ports(ent) && nports < 256; i++) {
+         tree_t p = tree_port(ent, i);
+         rtlil_port_dir_t dir = RTLIL_PORT_INPUT;
+         switch (tree_subkind(p)) {
+         case PORT_IN: dir = RTLIL_PORT_INPUT; break;
+         case PORT_OUT:
+         case PORT_BUFFER: dir = RTLIL_PORT_OUTPUT; break;
+         case PORT_INOUT: dir = RTLIL_PORT_INOUT; break;
+         default: break;
+         }
+         int width = synth_vhdl_type_width(tree_type(p));
+         if (width <= 0)
+            width = 1;
+         ports[nports++] = (sv_wrap_port_t){
+            .name = simple_name(istr(tree_ident(p))),
+            .width = width, .dir = dir,
+         };
+      }
+   }
+
+   // Monitor output ports are exposed on the wrapper as well.
+   int nmon = rtlil_wire_count(mon);
+   for (int i = 0; i < nmon && nports < 256; i++) {
+      rtlil_wire_t *w = rtlil_wire_at(mon, i);
+      if (rtlil_wire_dir(w) == RTLIL_PORT_OUTPUT)
+         ports[nports++] = (sv_wrap_port_t){
+            .name = rtlil_wire_name(w),
+            .width = rtlil_wire_width(w),
+            .dir = RTLIL_PORT_OUTPUT,
+         };
+   }
+
+   FILE *out = stdout;
+   bool close = false;
+   if (out_path != NULL && strcmp(out_path, "-") != 0) {
+      out = fopen(out_path, "w");
+      if (out == NULL)
+         fatal("formal synthesis: cannot open '%s' for writing", out_path);
+      close = true;
+   }
+
+   char *locstr = formal_loc_string(top_loc);
+   if (locstr != NULL)
+      fprintf(out, "// Formal wrapper for %s at %s\n", top_name, locstr);
+   else
+      fprintf(out, "// Formal wrapper for %s\n", top_name);
+   fprintf(out, "// Monitor module: %s\n", monname);
+   free(locstr);
+   fprintf(out, "module %s_formal_wrap (\n", top_name);
+   for (int i = 0; i < nports; i++) {
+      sv_wrap_port_t *p = &ports[i];
+      fprintf(out, "  %s wire", sv_dir_str(p->dir));
+      if (p->width > 1)
+         fprintf(out, " [%d:0]", p->width - 1);
+      fprintf(out, " %s%s\n", p->name, i + 1 < nports ? "," : "");
+   }
+   fprintf(out, ");\n");
+
+   // Instantiate the DUT.
+   fprintf(out, "  %s u_dut (\n", top_name);
+   int dut_nports = 0;
+   if (vmod != NULL) {
+      for (int i = 0; i < vlog_ports(vmod); i++) {
+         vlog_node_t p = vlog_port(vmod, i);
+         if (vlog_kind(p) == V_REF && vlog_has_ref(p))
+            p = vlog_ref(p);
+         const char *name = simple_name(istr(vlog_ident(p)));
+         fprintf(out, "    .%s(%s)%s\n", name, name,
+                 i + 1 < vlog_ports(vmod) ? "," : "");
+         dut_nports++;
+      }
+   }
+   else {
+      tree_t ent = find_port_entity(arch);
+      for (int i = 0; i < (int)tree_ports(ent); i++) {
+         tree_t p = tree_port(ent, i);
+         const char *name = simple_name(istr(tree_ident(p)));
+         fprintf(out, "    .%s(%s)%s\n", name, name,
+                 i + 1 < (int)tree_ports(ent) ? "," : "");
+         dut_nports++;
+      }
+   }
+   (void)dut_nports;
+   fprintf(out, "  );\n");
+
+   // Instantiate the monitor; internal signals are tapped hierarchically.
+   fprintf(out, "  %s u_mon (\n", monname);
+   int nconn = 0;
+   int total_mon_ports = 0;
+   for (int i = 0; i < nmon; i++) {
+      rtlil_wire_t *w = rtlil_wire_at(mon, i);
+      if (rtlil_wire_dir(w) == RTLIL_PORT_INPUT
+          || rtlil_wire_dir(w) == RTLIL_PORT_OUTPUT)
+         total_mon_ports++;
+   }
+   for (int i = 0; i < nmon; i++) {
+      rtlil_wire_t *w = rtlil_wire_at(mon, i);
+      rtlil_port_dir_t dir = rtlil_wire_dir(w);
+      if (dir != RTLIL_PORT_INPUT && dir != RTLIL_PORT_OUTPUT)
+         continue;
+      const char *name = rtlil_wire_name(w);
+      const char *expr = name;
+      char hname[512];
+      if (dir == RTLIL_PORT_INPUT) {
+         bool is_dut_port = false;
+         for (int k = 0; k < nports; k++) {
+            if (strcmp(ports[k].name, name) == 0) {
+               is_dut_port = true;
+               break;
+            }
+         }
+         if (!is_dut_port) {
+            snprintf(hname, sizeof(hname), "u_dut.%s", name);
+            expr = hname;
+         }
+      }
+      fprintf(out, "    .%s(%s)%s\n", name, expr,
+              ++nconn < total_mon_ports ? "," : "");
+   }
+   fprintf(out, "  );\n");
+   fprintf(out, "endmodule\n");
+
+   if (close)
+      fclose(out);
+
+   rtlil_design_free(d);
+   return 0;
 }

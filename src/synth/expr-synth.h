@@ -34,6 +34,14 @@ void synth_ctx_set_vlog_callback(synth_ctx_t *ctx, synth_vlog_fcall_fn_t fn,
                                  void *user);
 void *synth_ctx_user(synth_ctx_t *ctx);
 void *synth_ctx_vlog_user(synth_ctx_t *ctx);
+void synth_ctx_set_vlog_clock(synth_ctx_t *ctx, int clk);
+int synth_ctx_vlog_clock(synth_ctx_t *ctx);
+
+// Generate-block genvar bindings used while synthesising an unrolled assertion
+void synth_ctx_clear_genvars(synth_ctx_t *ctx);
+void synth_ctx_add_genvar(synth_ctx_t *ctx, vlog_node_t decl, int64_t value);
+bool synth_ctx_lookup_genvar(synth_ctx_t *ctx, vlog_node_t decl,
+                             int64_t *value);
 
 synth_ctx_t *synth_ctx_new(rtlil_mod_t *m, const char *scope);
 void synth_ctx_free(synth_ctx_t *ctx);

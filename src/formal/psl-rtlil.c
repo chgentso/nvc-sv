@@ -15,6 +15,7 @@
 //  along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //
 
+#include "diag.h"
 #include "formal/psl-rtlil.h"
 
 #include "common.h"
@@ -73,6 +74,20 @@ static rtlil_sig_t const1(rtlil_mod_t *m)
 static rtlil_sig_t const0(rtlil_mod_t *m)
 {
    return rtlil_sig_zero(m, 1);
+}
+
+static char *psl_loc_attr(const loc_t *loc)
+{
+   if (loc == NULL || loc_invalid_p(loc))
+      return NULL;
+   char *buf = NULL;
+   size_t len = 0;
+   FILE *f = open_memstream(&buf, &len);
+   if (f == NULL)
+      return NULL;
+   loc_print_plain(f, loc);
+   fclose(f);
+   return buf;
 }
 
 static rtlil_sig_t psl_dff_init(rtlil_mod_t *m, rtlil_sig_t clk,
@@ -502,29 +517,33 @@ static void psl_emit_fsm(rtlil_mod_t *m, synth_ctx_t *ctx, psl_state_t *st,
 
    char name[64];
    char outname[64];
+   char *src = psl_loc_attr(psl_loc(decl));
    switch (psl_kind(decl)) {
    case P_ASSERT:
       snprintf(name, sizeof(name), "psl_%d_assert", didx);
       snprintf(outname, sizeof(outname), "formal_fail_%d", didx);
-      rtlil_assert(m, name, sig_not(m, fail), const1(m));
+      rtlil_cell_set_src(rtlil_assert(m, name, sig_not(m, fail), const1(m)),
+                         src);
       expose_output(m, outname, fail);
       break;
    case P_ASSUME:
    case P_RESTRICT:
       snprintf(name, sizeof(name), "psl_%d_assume", didx);
       snprintf(outname, sizeof(outname), "formal_fail_%d", didx);
-      rtlil_assume(m, name, sig_not(m, fail), const1(m));
+      rtlil_cell_set_src(rtlil_assume(m, name, sig_not(m, fail), const1(m)),
+                         src);
       expose_output(m, outname, fail);
       break;
    case P_COVER:
       snprintf(name, sizeof(name), "psl_%d_cover", didx);
       snprintf(outname, sizeof(outname), "formal_cover_%d", didx);
-      rtlil_cover(m, name, hit, const1(m));
+      rtlil_cell_set_src(rtlil_cover(m, name, hit, const1(m)), src);
       expose_output(m, outname, hit);
       break;
    default:
       should_not_reach_here();
    }
+   free(src);
 
    free(q);
    free(active);
@@ -557,7 +576,9 @@ static void psl_emit_fairness(rtlil_mod_t *m, synth_ctx_t *ctx,
    char name[64], outname[64];
    snprintf(name, sizeof(name), "psl_%d_fair", didx);
    snprintf(outname, sizeof(outname), "formal_fair_%d", didx);
-   rtlil_fair(m, name, cond, const1(m));
+   char *src = psl_loc_attr(psl_loc(decl));
+   rtlil_cell_set_src(rtlil_fair(m, name, cond, const1(m)), src);
+   free(src);
    expose_output(m, outname, cond);
 }
 

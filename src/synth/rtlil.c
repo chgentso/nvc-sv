@@ -50,6 +50,7 @@ struct _rtlil_cell {
    int            nconns;
    int            cap_conns;
    rtlil_conn_t  *conns;
+   char          *src;
    rtlil_cell_t  *next;
 };
 
@@ -250,6 +251,23 @@ int rtlil_wire_width(const rtlil_wire_t *w)
 rtlil_port_dir_t rtlil_wire_dir(const rtlil_wire_t *w)
 {
    return w->dir;
+}
+
+int rtlil_wire_count(const rtlil_mod_t *m)
+{
+   int n = 0;
+   for (const rtlil_wire_t *w = m->wires; w != NULL; w = w->next)
+      n++;
+   return n;
+}
+
+rtlil_wire_t *rtlil_wire_at(const rtlil_mod_t *m, int index)
+{
+   int i = 0;
+   for (rtlil_wire_t *w = m->wires; w != NULL; w = w->next, i++)
+      if (i == index)
+         return w;
+   return NULL;
 }
 
 void rtlil_wire_set_init(rtlil_wire_t *w, rtlil_sig_t init)
@@ -529,6 +547,16 @@ rtlil_cell_t *rtlil_cell_connect(rtlil_cell_t *c, const char *port,
    rtlil_conn_t *k = &c->conns[c->nconns++];
    k->port = pool_strdup(c->design, port);
    k->sig = sig;
+   return c;
+}
+
+rtlil_cell_t *rtlil_cell_set_src(rtlil_cell_t *c, const char *src)
+{
+   assert(c != NULL);
+   if (src == NULL)
+      c->src = NULL;
+   else
+      c->src = pool_strdup(c->design, src);
    return c;
 }
 
@@ -1118,6 +1146,15 @@ void rtlil_write(const rtlil_design_t *d, FILE *out)
       }
 
       for (const rtlil_cell_t *c = m->cells; c != NULL; c = c->next) {
+         if (c->src != NULL) {
+            fprintf(out, "  attribute \\src \"");
+            for (const char *s = c->src; *s != '\0'; s++) {
+               if (*s == '"' || *s == '\\')
+                  fputc('\\', out);
+               fputc(*s, out);
+            }
+            fputs("\"\n", out);
+         }
          fprintf(out, "  cell %s \\%s\n", c->type, c->name);
          for (int i = 0; i < c->nparams; i++)
             emit_param(out, &c->params[i]);
