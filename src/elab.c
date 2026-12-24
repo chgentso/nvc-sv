@@ -10466,6 +10466,10 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
       case V_FOR_GENERATE:
       case V_DEFPARAM:
          break;
+      case V_ASSUME:
+         if (vlog_subkind(s) == V_ASSERT_RESTRICT)
+            break;   // Formal-only constraint; ignored by simulation
+         // Fall through
       default:
          fatal_at(vlog_loc(s), "sorry, this Verilog statement is not "
                   "currently supported");

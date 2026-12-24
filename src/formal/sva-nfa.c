@@ -3391,7 +3391,8 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
 
          temp_directive_t dir;
          if (vlog_kind(v) == V_ASSUME)
-            dir = TEMP_ASSUME;
+            dir = vlog_subkind(v) == V_ASSERT_RESTRICT
+               ? TEMP_RESTRICT : TEMP_ASSUME;
          else if (vlog_kind(v) == V_COVER)
             dir = TEMP_COVER;
          else

@@ -14714,7 +14714,7 @@ static vlog_node_t p_procedural_concurrent_assertion(void)
    BEGIN("procedural concurrent assertion");
 
    vlog_node_t v = p_concurrent_assertion_statement(NULL);
-   if (v == NULL) {
+   if (v == NULL || vlog_subkind(v) == V_ASSERT_RESTRICT) {
       vlog_node_t empty = vlog_new(V_SEQ_BLOCK);
       vlog_set_loc(empty, CURRENT_LOC);
       return empty;
@@ -25575,7 +25575,7 @@ static vlog_node_t p_concurrent_assertion_statement(ident_t label)
    case tASSERT: kind = V_ASSERT; break;
    case tASSUME: kind = V_ASSUME; break;
    case tCOVER:  kind = V_COVER; break;
-   default:      kind = V_ASSERT; is_restrict = true; break;
+   default:      kind = V_ASSUME; is_restrict = true; break;
    }
    const bool cover_seq = kind == V_COVER && peek() == tSEQUENCE;
 
@@ -25588,7 +25588,8 @@ static vlog_node_t p_concurrent_assertion_statement(ident_t label)
 
    vlog_node_t v = vlog_new(kind);
    vlog_set_ident(v, label);
-   vlog_set_subkind(v, cover_seq ? V_ASSERT_COVER_SEQ : V_ASSERT_CONCURRENT);
+   vlog_set_subkind(v, is_restrict ? V_ASSERT_RESTRICT
+                    : (cover_seq ? V_ASSERT_COVER_SEQ : V_ASSERT_CONCURRENT));
 
    vlog_node_t spec = p_property_spec();
    sva_apply_defaults(spec);
@@ -25598,7 +25599,8 @@ static vlog_node_t p_concurrent_assertion_statement(ident_t label)
 
    if (is_restrict) {
       consume(tSEMI);
-      return NULL;
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
    }
 
    if (kind == V_COVER) {
@@ -25874,7 +25876,11 @@ static vlog_node_t p_assertion_item(void)
 
    if (peek_nth(2) == tPROPERTY || peek_nth(2) == tSEQUENCE) {
       vlog_node_t v = p_concurrent_assertion_statement(label);
-      return v != NULL ? p_assertion_process(v) : NULL;
+      if (v == NULL)
+         return NULL;
+      if (vlog_subkind(v) == V_ASSERT_RESTRICT)
+         return v;   // Formal-only constraint; no simulation process
+      return p_assertion_process(v);
    }
 
    if (label != NULL)
