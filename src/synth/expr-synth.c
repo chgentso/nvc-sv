@@ -330,7 +330,7 @@ static rtlil_sig_t sv_bit_select(rtlil_mod_t *m, vlog_node_t v,
       int64_t cval = sv_const_int(idx, &is_const);
       if (is_const) {
          int64_t off = (left >= right) ? cval - right : right - cval;
-         if (off < 0 || off + elem_width > (int64_t)cur_width)
+         if (off < 0 || (off + 1) * elem_width > (int64_t)cur_width)
             fatal_at(vlog_loc(v), "sorry, out-of-bounds constant select is "
                      "not synthesizable for formal");
          cur = rtlil_sig_slice(m, cur, (int)off * elem_width, elem_width);
@@ -404,6 +404,9 @@ static rtlil_sig_t sv_part_select(rtlil_mod_t *m, vlog_node_t v,
          int64_t lo = offa < offb ? offa : offb;
          int64_t hi = offa > offb ? offa : offb;
          int elems = (int)(hi - lo + 1);
+         if (lo < 0 || (hi + 1) * elem_width > (int64_t)base_w)
+            fatal_at(vlog_loc(v), "sorry, out-of-bounds constant part select "
+                     "is not synthesizable for formal");
          rtlil_sig_t s = rtlil_sig_slice(m, cur, (int)lo * elem_width,
                                          elems * elem_width);
          if (offa < offb && elem_width == 1) {
@@ -444,7 +447,7 @@ static rtlil_sig_t sv_part_select(rtlil_mod_t *m, vlog_node_t v,
          off = left_b >= right_b ? idx - right_b - (width_elems - 1)
             : right_b - idx;
       }
-      if (off < 0 || off + width_elems > (int64_t)base_w)
+      if (off < 0 || (off + width_elems) * elem_width > (int64_t)base_w)
          fatal_at(vlog_loc(v), "sorry, out-of-bounds constant part select is "
                   "not synthesizable for formal");
       rtlil_sig_t s = rtlil_sig_slice(m, cur, (int)off * elem_width,
@@ -834,31 +837,9 @@ static rtlil_sig_t sv_synth(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
    case V_MEMBER_REF:
       return sv_member_ref(m, v, ctx, rw, ctx_signed);
    case V_BINARY:
-      if (vlog_subkind(v) == V_BINARY_PLUS || vlog_subkind(v) == V_BINARY_MINUS
-          || vlog_subkind(v) == V_BINARY_TIMES
-          || vlog_subkind(v) == V_BINARY_DIVIDE
-          || vlog_subkind(v) == V_BINARY_MOD
-          || vlog_subkind(v) == V_BINARY_EXP
-          || vlog_subkind(v) == V_BINARY_AND
-          || vlog_subkind(v) == V_BINARY_OR
-          || vlog_subkind(v) == V_BINARY_XOR
-          || vlog_subkind(v) == V_BINARY_XNOR
-          || vlog_subkind(v) == V_BINARY_NAND
-          || vlog_subkind(v) == V_BINARY_NOR
-          || vlog_subkind(v) == V_BINARY_SHIFT_LL
-          || vlog_subkind(v) == V_BINARY_SHIFT_RL
-          || vlog_subkind(v) == V_BINARY_SHIFT_LA
-          || vlog_subkind(v) == V_BINARY_SHIFT_RA)
-         return sv_binary(m, v, ctx, rw, ctx_signed);
-      else
-         return sv_binary(m, v, ctx, rw, ctx_signed);
+      return sv_binary(m, v, ctx, rw, ctx_signed);
    case V_UNARY:
-      if (vlog_subkind(v) == V_UNARY_BITNEG
-          || vlog_subkind(v) == V_UNARY_NEG
-          || vlog_subkind(v) == V_UNARY_IDENTITY)
-         return sv_unary(m, v, ctx, rw, ctx_signed);
-      else
-         return sv_unary(m, v, ctx, rw, ctx_signed);
+      return sv_unary(m, v, ctx, rw, ctx_signed);
    case V_CONCAT:
       return sv_concat(m, v, ctx, rw, ctx_signed);
    case V_COND_EXPR:
@@ -889,29 +870,36 @@ static rtlil_sig_t sv_synth(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
 rtlil_sig_t synth_vlog_expr(rtlil_mod_t *m, vlog_node_t expr,
                             synth_ctx_t *ctx)
 {
+   synth_ctx_t *owned = NULL;
    if (ctx == NULL)
-      ctx = synth_ctx_new(m, NULL);
+      ctx = owned = synth_ctx_new(m, NULL);
    assert(synth_ctx_module(ctx) == m);
-   return sv_synth(m, expr, ctx, 0, -1);
+   rtlil_sig_t s = sv_synth(m, expr, ctx, 0, -1);
+   synth_ctx_free(owned);
+   return s;
 }
 
 rtlil_sig_t synth_vlog_expr_sized(rtlil_mod_t *m, vlog_node_t expr,
                                   synth_ctx_t *ctx, int width)
 {
    assert(width > 0);
+   synth_ctx_t *owned = NULL;
    if (ctx == NULL)
-      ctx = synth_ctx_new(m, NULL);
+      ctx = owned = synth_ctx_new(m, NULL);
    assert(synth_ctx_module(ctx) == m);
 
    unsigned natural = vlog_width(expr);
    int ctxw = width > (int)natural ? width : (int)natural;
    rtlil_sig_t s = sv_synth(m, expr, ctx, ctxw, -1);
+   synth_ctx_free(owned);
    if (s.width == width)
       return s;
    return rtlil_sig_resize(m, s, width, false);
 }
 
 // VHDL expression synthesis
+
+static bool vhdl_type_is_std_logic(type_t type);
 
 static int vhdl_type_width(type_t type)
 {
@@ -923,6 +911,16 @@ static int vhdl_type_width(type_t type)
    }
    else if (type_is_integer(type))
       return 32;
+   else if (type_is_enum(type)) {
+      if (vhdl_type_is_std_logic(type))
+         return 1;
+      type_t base = type_base_recur(type);
+      unsigned nlits = type_enum_literals(base);
+      int bits = 1;
+      while ((1ULL << bits) < nlits && bits < 32)
+         bits++;
+      return bits;
+   }
    else if (type_is_scalar(type))
       return 1;
    else
@@ -996,18 +994,14 @@ static rtlil_sig_t vhdl_synth_ref(rtlil_mod_t *m, tree_t t, synth_ctx_t *ctx)
          int width = vhdl_type_width(tree_type(t));
          type_t etype = tree_type(decl);
          int64_t pos = (int64_t)tree_pos(decl);
-         int bit = 0;
+         uint64_t val = 0;
          if (vhdl_type_is_std_logic(etype))
-            bit = pos == 3 ? 1 : 0;
+            val = pos == 3 ? 1 : 0;
          else if (vhdl_type_is_bit(etype))
-            bit = pos == 1 ? 1 : 0;
-         else if (etype == tree_type(decl) && type_is_enum(etype)) {
-            // Boolean and other two-value enums: position 1 is true
-            bit = pos != 0;
-         }
+            val = pos == 1 ? 1 : 0;
          else
-            bit = pos != 0;
-         return sig_from_value(m, width, (uint64_t)bit);
+            val = (uint64_t)pos;
+         return sig_from_value(m, width, val);
       }
    case T_CONST_DECL:
    case T_GENERIC_DECL:
@@ -1060,8 +1054,8 @@ static rtlil_sig_t vhdl_dynamic_select(rtlil_mod_t *m, rtlil_sig_t base,
 }
 
 static rtlil_sig_t vhdl_index_offset(rtlil_mod_t *m, tree_t idx,
-                                     int64_t low, int64_t high, bool asc,
-                                     int elem_width)
+                                     synth_ctx_t *ctx, int64_t low,
+                                     int64_t high, bool asc, int elem_width)
 {
    int64_t cval;
    if (folded_int(idx, &cval)) {
@@ -1069,7 +1063,7 @@ static rtlil_sig_t vhdl_index_offset(rtlil_mod_t *m, tree_t idx,
       return sig_from_value(m, 32, (uint64_t)(off * elem_width));
    }
 
-   rtlil_sig_t iv = vhdl_synth(m, idx, NULL);
+   rtlil_sig_t iv = vhdl_synth(m, idx, ctx);
    iv = rtlil_sig_resize(m, iv, 32, true);
    rtlil_sig_t off;
    if (asc)
@@ -1106,7 +1100,8 @@ static rtlil_sig_t vhdl_array_ref(rtlil_mod_t *m, tree_t t, synth_ctx_t *ctx)
                   "synthesizable for formal");
 
       int elem_width = vhdl_type_width(type_elem(btype));
-      rtlil_sig_t off = vhdl_index_offset(m, idx, low, high, asc, elem_width);
+      rtlil_sig_t off = vhdl_index_offset(m, idx, ctx, low, high, asc,
+                                          elem_width);
       cur = vhdl_dynamic_select(m, cur, off, elem_width);
       btype = type_elem(btype);
    }
@@ -1684,8 +1679,11 @@ static rtlil_sig_t vhdl_synth(rtlil_mod_t *m, tree_t t, synth_ctx_t *ctx)
 
 rtlil_sig_t synth_vhdl_expr(rtlil_mod_t *m, tree_t expr, synth_ctx_t *ctx)
 {
+   synth_ctx_t *owned = NULL;
    if (ctx == NULL)
-      ctx = synth_ctx_new(m, NULL);
+      ctx = owned = synth_ctx_new(m, NULL);
    assert(synth_ctx_module(ctx) == m);
-   return vhdl_synth(m, expr, ctx);
+   rtlil_sig_t s = vhdl_synth(m, expr, ctx);
+   synth_ctx_free(owned);
+   return s;
 }

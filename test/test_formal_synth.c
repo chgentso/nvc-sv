@@ -236,6 +236,49 @@ START_TEST(test_rtlil_comb_cells)
    has(il, "    parameter \\WIDTH 4\n");
    has(il, "    parameter \\S_WIDTH 3\n");
    has(il, "    connect \\S 3'101\n");
+   // S[0] selects cases[0] (\\a) in the LSBs of B; S[2] selects cases[2] in MSBs
+   has(il, "    connect \\B { \\auto_w31 \\b \\a }\n");
+   free(il);
+   rtlil_design_free(d);
+}
+END_TEST
+
+START_TEST(test_rtlil_wide_chunks_and_strings)
+{
+   rtlil_design_t *d = rtlil_design_new();
+   rtlil_mod_t *m = rtlil_add_module(d, "top");
+
+   // Build a signal with >128 distinct chunks to exercise dynamic chunk growth
+   const int n = 160;
+   rtlil_sig_t parts[160];
+   for (int i = 0; i < n; i++) {
+      char wname[32];
+      snprintf(wname, sizeof(wname), "w_%d", i);
+      rtlil_wire_t *w = rtlil_add_wire(m, wname, 1, RTLIL_PORT_INPUT);
+      parts[i] = rtlil_sig_from_wire(m, w);
+   }
+   rtlil_sig_t big = rtlil_sig_concat(m, parts, n);
+
+   // Pass stack-allocated strings to param/connect APIs and clobber them
+   rtlil_cell_t *c = rtlil_add_cell(m, "$buf", "wide_buf");
+   char pname[16], pval[16], portname[16];
+   strcpy(pname, "NOTE");
+   strcpy(pval, "hello");
+   strcpy(portname, "A");
+   rtlil_cell_param_int(c, "WIDTH", n);
+   rtlil_cell_param_str(c, pname, pval);
+   rtlil_cell_connect(c, portname, big);
+   memset(pname, 'X', sizeof(pname) - 1);
+   memset(pval, 'Y', sizeof(pval) - 1);
+   memset(portname, 'Z', sizeof(portname) - 1);
+
+   rtlil_wire_t *y = rtlil_add_wire(m, "y", n, RTLIL_PORT_OUTPUT);
+   rtlil_cell_connect(c, "Y", rtlil_sig_from_wire(m, y));
+
+   char *il = emit_design("rtlil_wide", d);
+   has(il, "    parameter \\NOTE \"hello\"\n");
+   has(il, "    connect \\A { \\w_0 \\w_1 ");
+   has(il, " \\w_159 }\n");
    free(il);
    rtlil_design_free(d);
 }
@@ -301,6 +344,7 @@ Suite *get_formal_synth_tests(void)
    tcase_add_test(tc_core, test_rtlil_basic);
    tcase_add_test(tc_core, test_rtlil_sigs);
    tcase_add_test(tc_core, test_rtlil_comb_cells);
+   tcase_add_test(tc_core, test_rtlil_wide_chunks_and_strings);
    tcase_add_test(tc_core, test_rtlil_seq_formal_cells);
    suite_add_tcase(s, tc_core);
 

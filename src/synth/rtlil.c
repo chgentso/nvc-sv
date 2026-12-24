@@ -16,6 +16,7 @@
 //
 
 #include "synth/rtlil.h"
+#include "hash.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -67,6 +68,7 @@ struct _rtlil_mod {
    char           *name;
    rtlil_wire_t   *wires;
    rtlil_wire_t  **wtail;
+   shash_t        *wire_map;
    rtlil_cell_t   *cells;
    rtlil_cell_t  **ctail;
    int             next_wire_id;
@@ -123,6 +125,14 @@ void rtlil_design_free(rtlil_design_t *d)
    if (d == NULL)
       return;
 
+   for (rtlil_mod_t *m = d->mods; m != NULL; m = m->next) {
+      for (rtlil_cell_t *c = m->cells; c != NULL; c = c->next) {
+         free(c->params);
+         free(c->conns);
+      }
+      shash_free(m->wire_map);
+   }
+
    pool_free(d->pool);
    free(d);
 }
@@ -137,6 +147,7 @@ rtlil_mod_t *rtlil_add_module(rtlil_design_t *d, const char *name)
    m->name = pool_strdup(d, name);
    m->wires = NULL;
    m->wtail = &m->wires;
+   m->wire_map = shash_new(64);
    m->cells = NULL;
    m->ctail = &m->cells;
    m->next_wire_id = 1;
@@ -182,11 +193,7 @@ const char *rtlil_module_name(const rtlil_mod_t *m)
 
 static rtlil_wire_t *find_wire_in(const rtlil_mod_t *m, const char *name)
 {
-   for (rtlil_wire_t *w = m->wires; w != NULL; w = w->next) {
-      if (strcmp(w->name, name) == 0)
-         return w;
-   }
-   return NULL;
+   return shash_get(m->wire_map, name);
 }
 
 rtlil_wire_t *rtlil_add_wire(rtlil_mod_t *m, const char *name, int width,
@@ -220,6 +227,7 @@ rtlil_wire_t *rtlil_add_wire(rtlil_mod_t *m, const char *name, int width,
 
    *(m->wtail) = w;
    m->wtail = &w->next;
+   shash_put(m->wire_map, w->name, w);
 
    return w;
 }
@@ -454,7 +462,7 @@ static rtlil_param_t *add_param(rtlil_cell_t *c, const char *name)
 
    rtlil_param_t *p = &c->params[c->nparams++];
    memset(p, 0, sizeof(*p));
-   p->name = (char *)name;
+   p->name = pool_strdup(c->design, name);
    return p;
 }
 
@@ -471,7 +479,7 @@ rtlil_cell_t *rtlil_cell_param_str(rtlil_cell_t *c, const char *name,
 {
    rtlil_param_t *p = add_param(c, name);
    p->is_str = true;
-   p->sval = (char *)value;
+   p->sval = pool_strdup(c->design, value);
    return c;
 }
 
@@ -519,7 +527,7 @@ rtlil_cell_t *rtlil_cell_connect(rtlil_cell_t *c, const char *port,
    }
 
    rtlil_conn_t *k = &c->conns[c->nconns++];
-   k->port = (char *)port;
+   k->port = pool_strdup(c->design, port);
    k->sig = sig;
    return c;
 }
@@ -749,7 +757,9 @@ rtlil_sig_t rtlil_pmux(rtlil_mod_t *m, rtlil_sig_t sel,
    rtlil_sig_t *bparts = xcalloc_array(ncases, sizeof(rtlil_sig_t));
    for (int i = 0; i < ncases; i++) {
       assert(cases[i].width == width);
-      bparts[i] = cases[i];
+      // Yosys $pmux selects B[i*WIDTH +: WIDTH] when S[i] is set; concat
+      // places parts[0] in the MSBs and parts[ncases-1] in the LSBs.
+      bparts[ncases - 1 - i] = cases[i];
    }
    rtlil_sig_t b = rtlil_sig_concat(m, bparts, ncases);
    free(bparts);
@@ -979,12 +989,23 @@ static void emit_sig(FILE *out, rtlil_sig_t s)
 {
    assert(s.width > 0);
 
-   sig_chunk_t chunks[128];
+   sig_chunk_t inline_chunks[128];
+   sig_chunk_t *chunks = inline_chunks;
+   int cap = 128;
    int nchunks = 0;
    int i = s.width - 1;
    while (i >= 0) {
       rtlil_bit_t b = s.bits[i];
-      assert(nchunks < 128);
+      if (nchunks == cap) {
+         int ncap = cap * 2;
+         if (chunks == inline_chunks) {
+            chunks = xmalloc_array(ncap, sizeof(sig_chunk_t));
+            memcpy(chunks, inline_chunks, nchunks * sizeof(sig_chunk_t));
+         }
+         else
+            chunks = xrealloc_array(chunks, ncap, sizeof(sig_chunk_t));
+         cap = ncap;
+      }
 
       sig_chunk_t *ch = &chunks[nchunks++];
       memset(ch, 0, sizeof(*ch));
@@ -1029,6 +1050,9 @@ static void emit_sig(FILE *out, rtlil_sig_t s)
       }
       fputs(" }", out);
    }
+
+   if (chunks != inline_chunks)
+      free(chunks);
 }
 
 static void emit_param(FILE *out, const rtlil_param_t *p)
