@@ -63,6 +63,7 @@ static type_mask_t vlog_check_expr(vlog_node_t v);
 static void vlog_check_ref_ports(vlog_node_t v);
 static type_mask_t vlog_check_cast_call(vlog_node_t v);
 static bool in_constructor = false;
+static bool in_interface = false;
 static unsigned in_generate = 0;
 static unsigned in_constraint = 0;
 static unsigned check_depth = 0;
@@ -556,9 +557,33 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                   && vlog_subkind(ltype) == vlog_subkind(rtype)) {
             // These types are built in and have no declaration to compare
             if (vlog_subkind(ltype) != DT_VIRTUAL
-                || !vlog_has_ref(ltype) || !vlog_has_ref(rtype)
-                || vlog_ref(ltype) == vlog_ref(rtype))
+                || !vlog_has_ref(ltype) || !vlog_has_ref(rtype))
                return;
+
+            if (vlog_ref(ltype) == vlog_ref(rtype)) {
+               // Compare constant parameter overrides of virtual interfaces
+               const int nlp = vlog_params(ltype), nrp = vlog_params(rtype);
+               if (nlp > 0 && nlp == nrp) {
+                  for (int i = 0; i < nlp; i++) {
+                     vlog_node_t lp = vlog_param(ltype, i);
+                     vlog_node_t rp = vlog_param(rtype, i);
+                     if (vlog_has_ident(lp) && vlog_has_ident(rp)
+                         && vlog_ident(lp) != vlog_ident(rp))
+                        continue;
+                     int64_t lv, rv;
+                     if (vlog_has_value(lp) && vlog_has_value(rp)
+                         && vlog_get_const(vlog_value(lp), &lv)
+                         && vlog_get_const(vlog_value(rp), &rv)
+                         && lv != rv) {
+                        error_at(vlog_loc(right), "cannot assign virtual "
+                                 "interface %pQ with different parameter "
+                                 "values", vlog_ident(ltype));
+                        return;
+                     }
+                  }
+               }
+               return;
+            }
          }
 
          if (ltype != rtype)
@@ -2527,10 +2552,46 @@ static void vlog_check_rand_var(vlog_node_t v)
    }
 }
 
+static bool vlog_type_has_virtual(vlog_node_t t, int depth)
+{
+   if (t == NULL || depth > 16)
+      return false;
+
+   t = vlog_get_type(t);
+   if (t == NULL)
+      return false;
+
+   switch (vlog_kind(t)) {
+   case V_DATA_TYPE:
+      if (vlog_subkind(t) == DT_VIRTUAL)
+         return true;
+      if ((vlog_subkind(t) == DT_QUEUE || vlog_subkind(t) == DT_DYNARRAY
+           || vlog_subkind(t) == DT_ASSOC) && vlog_has_type(t))
+         return vlog_type_has_virtual(vlog_type(t), depth + 1);
+      return false;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      for (int i = 0; i < vlog_decls(t); i++) {
+         vlog_node_t d = vlog_decl(t, i);
+         if (vlog_kind(d) == V_VAR_DECL && vlog_has_type(d)
+             && vlog_type_has_virtual(vlog_type(d), depth + 1))
+            return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
 static void vlog_check_var_decl(vlog_node_t v)
 {
    vlog_check_type(v);
    vlog_check_ranges(v);
+
+   if (in_interface && vlog_kind(v) == V_VAR_DECL && vlog_has_type(v)
+       && vlog_type_has_virtual(vlog_type(v), 0))
+      error_at(vlog_loc(v), "virtual interface cannot be used as the type for "
+               "interface item %pQ", vlog_ident(v));
 
    if (vlog_has_value(v)) {
       vlog_node_t val = vlog_value(v);
@@ -2611,6 +2672,21 @@ static void vlog_check_type_decl(vlog_node_t v)
 static void vlog_check_data_type(vlog_node_t v)
 {
    vlog_check_ranges(v);
+
+   if (vlog_subkind(v) == DT_VIRTUAL) {
+      vlog_node_t iface = vlog_virtual_iface(v);
+      if (iface != NULL) {
+         const int ndecls = vlog_decls(iface);
+         for (int i = 0; i < ndecls; i++) {
+            if (vlog_kind(vlog_decl(iface, i)) == V_IFACE_PORT) {
+               error_at(vlog_loc(v), "interface %pQ with interface ports "
+                        "cannot be used in a virtual interface",
+                        vlog_ident(iface));
+               break;
+            }
+         }
+      }
+   }
 
    if (vlog_has_type(v)) {
       vlog_node_t inner = vlog_type(v);
@@ -3063,6 +3139,9 @@ static void vlog_check_union_decl(vlog_node_t v)
                 && vlog_subkind(dt) == DT_CHANDLE)
                error_at(vlog_loc(d), "chandle cannot be a member of an "
                         "untagged union");
+            else if (vlog_type_has_virtual(vlog_type(d), 0))
+               error_at(vlog_loc(d), "virtual interface cannot be a member of "
+                        "an untagged union");
          }
       }
    }
@@ -3214,8 +3293,10 @@ static void vlog_check_func_decl(vlog_node_t v)
 
    const bool was_in_function = in_function;
    const bool was_in_static = in_static_method;
+   const bool was_in_interface = in_interface;
    in_static_method = vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_CLASS_DECL
       && (vlog_flags(v) & VLOG_F_STATIC);
+   in_interface = false;
 
    vlog_check_decls(v);
 
@@ -3223,6 +3304,7 @@ static void vlog_check_func_decl(vlog_node_t v)
    vlog_check_stmts(v);
    in_function = was_in_function;
    in_static_method = was_in_static;
+   in_interface = was_in_interface;
 
    const_func_ctx_t cfctx = {
       .func        = v,
@@ -3261,12 +3343,15 @@ static void vlog_check_task_decl(vlog_node_t v)
       vlog_check(vlog_port(v, i));
 
    const bool was_in_static = in_static_method;
+   const bool was_in_interface = in_interface;
    in_static_method = vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_CLASS_DECL
       && (vlog_flags(v) & VLOG_F_STATIC);
+   in_interface = false;
 
    vlog_check_decls(v);
    vlog_check_stmts(v);
    in_static_method = was_in_static;
+   in_interface = was_in_interface;
 }
 
 static void vlog_check_primitive(vlog_node_t udp)
@@ -5145,6 +5230,10 @@ static void vlog_check_gate_inst(vlog_node_t v)
       return;
    }
 
+   if (in_interface)
+      error_at(vlog_loc(v), "cannot instantiate a gate primitive inside an "
+               "interface");
+
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
@@ -6069,6 +6158,16 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    }
 
    const vlog_binary_t binop = vlog_subkind(v);
+   if ((binop == V_BINARY_LOG_EQ || binop == V_BINARY_LOG_NEQ
+        || binop == V_BINARY_CASE_EQ || binop == V_BINARY_CASE_NEQ)
+       && vlog_kind(left) == V_HIER_REF
+       && vlog_ident(left) == ident_new("$self")
+       && vlog_kind(right) == V_HIER_REF
+       && vlog_ident(right) == ident_new("$self")) {
+      error_at(vlog_loc(v), "cannot compare two interface instances directly; "
+               "at least one operand must be a virtual interface");
+      return TM_ERROR;
+   }
    if ((binop == V_BINARY_LOG_AND || binop == V_BINARY_LOG_OR)
        && ((lmask | rmask) & TM_CLASS)) {
       // A class handle is true when it is not null
@@ -7981,6 +8080,8 @@ static void vlog_check_class_protos(vlog_node_t v)
 
 static void vlog_check_class(vlog_node_t v)
 {
+   const bool was_in_interface = in_interface;
+   in_interface = false;
    vlog_check_arg_order(v);
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
@@ -7996,6 +8097,7 @@ static void vlog_check_class(vlog_node_t v)
    }
    vlog_check_class_protos(v);
    vlog_check_iface_conflicts(v);
+   in_interface = was_in_interface;
 
    // An abstract class need not implement everything
    if (vlog_flags(v) & VLOG_F_VIRTUAL)
@@ -8019,9 +8121,11 @@ void vlog_check(vlog_node_t v)
    case V_MODULE:
       {
          const bool was_sv = in_sv_unit;
+         const bool was_iface = in_interface;
          in_sv_unit = !!(vlog_flags(v) & (VLOG_F_SYSTEMVERILOG
                                           | VLOG_F_INTERFACE
                                           | VLOG_F_CHECKER));
+         in_interface = !!(vlog_flags(v) & VLOG_F_INTERFACE);
          if (vlog_flags(v) & VLOG_F_INTERFACE) {
             const int ndecls = vlog_decls(v);
             for (int i = 0; i < ndecls; i++) {
@@ -8032,6 +8136,7 @@ void vlog_check(vlog_node_t v)
          }
          vlog_check_module(v);
          in_sv_unit = was_sv;
+         in_interface = was_iface;
       }
       break;
    case V_PACKAGE:

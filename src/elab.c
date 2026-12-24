@@ -7410,10 +7410,38 @@ static bool elab_has_real_upward_call(vlog_node_t mod, mod_cache_t *mc)
    return mc->upward_real;
 }
 
+static bool elab_inside_interface(const elab_ctx_t *ctx)
+{
+   for (const elab_ctx_t *c = ctx; c != NULL; c = c->parent) {
+      if (c->out == NULL || tree_decls(c->out) == 0)
+         continue;
+      tree_t h = tree_decl(c->out, 0);
+      if (tree_kind(h) != T_HIER || !tree_has_ref(h)
+          || tree_kind(tree_ref(h)) != T_VERILOG)
+         return false;
+      vlog_node_t body = tree_vlog(tree_ref(h));
+      if (vlog_flags(body) & VLOG_F_GEN_BODY)
+         continue;
+      return !!(vlog_flags(body) & VLOG_F_INTERFACE);
+   }
+   return false;
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst,
                                 tree_t entity, const elab_ctx_t *ctx)
 {
+   if (elab_inside_interface(ctx)
+       && (vlog_kind(mod) == V_PRIMITIVE
+           || (vlog_kind(mod) == V_MODULE
+               && !(vlog_flags(mod) & (VLOG_F_INTERFACE | VLOG_F_CHECKER))))) {
+      error_at(vlog_loc(inst ?: list), "cannot instantiate %s %pQ inside an "
+               "interface",
+               vlog_kind(mod) == V_PRIMITIVE ? "primitive" : "module",
+               vlog_ident(mod));
+      return;
+   }
+
    list = elab_resolve_param_hrefs(list, ctx);
 
    if (opt_get_int(OPT_LINT))
@@ -13910,12 +13938,36 @@ static void elab_check_handle_value(vlog_node_t value, vlog_node_t type,
       return;
    }
 
-   if (vlog_kind(value) != V_HIER_REF || vlog_ident(value) != ident_new("$self"))
-      return;
-
    if (type == NULL || vlog_kind(type) != V_DATA_TYPE
        || vlog_subkind(type) != DT_VIRTUAL)
       return;
+
+   if (vlog_kind(value) != V_HIER_REF
+       || vlog_ident(value) != ident_new("$self")) {
+      vlog_node_t vtype = vlog_get_type(value);
+      if (vtype != NULL && vlog_kind(vtype) == V_DATA_TYPE
+          && vlog_subkind(vtype) == DT_VIRTUAL) {
+         vlog_node_t lspec = vlog_virtual_spec(type);
+         vlog_node_t rspec = vlog_virtual_spec(vtype);
+         if (lspec != NULL && rspec != NULL
+             && vlog_ident(lspec) != vlog_ident(rspec))
+            error_at(vlog_loc(value), "cannot assign virtual interface of "
+                     "type %pQ with different parameter values",
+                     vlog_ident2(rspec));
+      }
+      return;
+   }
+
+   vlog_node_t mr = vlog_value(value);
+   if (mr != NULL && vlog_kind(mr) == V_MOD_REF && vlog_has_ref(mr)) {
+      vlog_node_t mdecl = vlog_ref(mr);
+      if ((vlog_kind(mdecl) == V_IFACE_PORT || vlog_kind(mdecl) == V_MOD_INST)
+          && vlog_ranges(mdecl) > vlog_params(mr)) {
+         error_at(vlog_loc(value), "cannot assign interface array %pQ to a "
+                  "scalar virtual interface", vlog_ident(mdecl));
+         return;
+      }
+   }
 
    vlog_node_t spec = vlog_virtual_spec(type);
    const bool unresolved = spec == NULL && vlog_virtual_unresolved(type);
