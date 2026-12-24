@@ -8,7 +8,6 @@ set -x
 # - associative array parameter cannot be initialized with a string literal
 # - compound assignments disallowed on unpacked arrays and real modulo/bitwise
 # - excessive replication width rejected
-# - chained method calls require parentheses
 # - unpacked array assignments check fixed dimension sizes
 # - ref queue/dynarray arguments check element type equivalence
 # - unpacked structs with differing field types are incompatible
@@ -29,12 +28,17 @@ module ok_expr;
   int b[2];
   real r = 1.5;
   int x;
+  typedef enum logic [1:0] { E0, E1, E2 } e_t;
+  e_t ev;
 
   initial begin
     va = '{ia1, ia2[0], ia2[1]};
     t = {s, "!"};
     b = a;
     x = int'(r);
+    ev = ev.first.next.next;
+    if (ev !== E2)
+      $fatal(1, "chained enum method mismatch");
     if (s[1] != "e")
       $fatal(1, "string index mismatch");
     if (b[0] != 1 || b[1] != 2)
@@ -142,19 +146,6 @@ if nvc -a bad_repl_wide.sv > err8.out 2>&1; then
   exit 1
 fi
 grep -q "exceeds maximum vector width" err8.out
-
-cat > bad_chain.sv <<'EOF'
-module bad_chain;
-  int a[3] = '{1, 2, 3};
-  int n;
-  initial n = a.unique.size;
-endmodule
-EOF
-if nvc -a bad_chain.sv > err9.out 2>&1; then
-  echo "FAIL: parenless chained method accepted"
-  exit 1
-fi
-grep -q "parentheses are required" err9.out
 
 cat > bad_unpacked_sz.sv <<'EOF'
 module bad_unpacked_sz;
