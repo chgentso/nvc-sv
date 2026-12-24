@@ -5898,6 +5898,8 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
       vlog_set_ident(call, ident_new(swrite_radix ?: "$sformatf"));
       vlog_set_subkind(call, V_SYSTF_NONE);
       vlog_set_ival(call, vlog_ival(v));
+      if (id == ident_new("$swrite") || swrite_radix != NULL)
+         vlog_set_flags(call, VLOG_F_EXTERN);
       vlog_set_loc(call, CURRENT_LOC);
 
       const int nparams = vlog_params(v);

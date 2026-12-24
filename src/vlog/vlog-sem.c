@@ -2164,6 +2164,10 @@ static void vlog_check_nbassign(vlog_node_t v)
    }
 
    vlog_check_same_type(target, lmask, value, rmask);
+   if (vlog_kind(value) == V_SYS_FCALL && vlog_is_sformatf(vlog_ident(value))
+       && lmask != TM_ERROR && (lmask & TM_REAL) && !(lmask & TM_INTEGRAL))
+      error_at(vlog_loc(target), "output variable of string formatting call "
+               "cannot have a real type");
    vlog_check_enum_value(target, value);
    vlog_check_unpacked_assign(target, value);
    vlog_check_unpacked_scalar_assign(target, value, rmask);
@@ -2193,6 +2197,10 @@ static void vlog_check_bassign(vlog_node_t v)
    allow_real_concat = prev_real_concat;
 
    vlog_check_same_type(target, lmask, value, rmask);
+   if (vlog_kind(value) == V_SYS_FCALL && vlog_is_sformatf(vlog_ident(value))
+       && lmask != TM_ERROR && (lmask & TM_REAL) && !(lmask & TM_INTEGRAL))
+      error_at(vlog_loc(target), "output variable of string formatting call "
+               "cannot have a real type");
    vlog_check_enum_value(target, value);
    vlog_check_unpacked_assign(target, value);
    vlog_check_unpacked_scalar_assign(target, value, rmask);
@@ -4707,6 +4715,378 @@ static bool vlog_is_pla_task(ident_t id)
    return strstr(s, "$array") != NULL || strstr(s, "$plane") != NULL;
 }
 
+static bool vlog_aggregate_has_real(vlog_node_t type, int depth);
+static bool vlog_has_unpacked_union(vlog_node_t type, int depth);
+
+static bool vlog_is_unformatted_bad_arg(vlog_node_t arg)
+{
+   if (vlog_unpacked_dims(arg) > 0)
+      return true;
+   vlog_node_t t = vlog_get_type(arg);
+   if (t == NULL)
+      return false;
+   if (vlog_kind(t) == V_DATA_TYPE) {
+      switch (vlog_subkind(t)) {
+      case DT_DYNARRAY:
+      case DT_QUEUE:
+      case DT_ASSOC:
+         return true;
+      default:
+         return false;
+      }
+   }
+   if ((vlog_kind(t) == V_STRUCT_DECL || vlog_kind(t) == V_UNION_DECL)
+       && !(vlog_flags(t) & VLOG_F_PACKED))
+      return true;
+   return false;
+}
+
+static bool vlog_is_byte_array(vlog_node_t arg)
+{
+   if (vlog_unpacked_dims(arg) != 1)
+      return false;
+   vlog_node_t t = vlog_get_type(arg);
+   if (t != NULL && vlog_kind(t) == V_DATA_TYPE && vlog_subkind(t) == DT_BYTE)
+      return true;
+   return false;
+}
+
+static void vlog_check_fmt_string(vlog_node_t call, int fmt_idx, int *next_arg,
+                                  bool strict_extra)
+{
+   vlog_node_t str = vlog_param(call, fmt_idx);
+   if (vlog_kind(str) == V_REF && vlog_has_ref(str)) {
+      vlog_node_t d = vlog_ref(str);
+      if ((vlog_kind(d) == V_LOCALPARAM || vlog_kind(d) == V_PARAM_DECL)
+          && vlog_has_value(d) && vlog_kind(vlog_value(d)) == V_STRING)
+         str = vlog_value(d);
+   }
+   if (vlog_kind(str) != V_STRING)
+      return;
+
+   number_t n = vlog_number(str);
+   if (!number_is_defined(n))
+      return;
+
+   const int len = number_width(n) / 8;
+   char *text LOCAL = xmalloc(len + 1);
+   for (int i = 0; i < len; i++)
+      text[i] = number_byte(n, len - 1 - i);
+   text[len] = '\0';
+
+   const int nparams = vlog_params(call);
+   int arg = *next_arg;
+
+   for (const char *p = text; *p; p++) {
+      if (*p != '%')
+         continue;
+
+      p++;
+      bool has_prec = false;
+      while (*p == '-' || *p == '+' || *p == '0'
+             || (*p >= '0' && *p <= '9') || *p == '.') {
+         if (*p == '.')
+            has_prec = true;
+         p++;
+      }
+
+      if (*p == '{') {
+         while (*p != '}' && *p != '\0')
+            p++;
+         if (*p == '}')
+            p++;
+      }
+
+      const char spec = *p;
+      if (spec == '\0') {
+         error_at(vlog_loc(str), "incomplete format specifier at end of "
+                  "format string");
+         break;
+      }
+
+      switch (spec) {
+      case '%':
+      case 'm': case 'M':
+      case 'l': case 'L':
+         continue;
+      case 'b': case 'B': case 'o': case 'O': case 'd': case 'D':
+      case 'h': case 'H': case 'x': case 'X':
+      case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
+      case 'v': case 'V': case 't': case 'T': case 'c': case 'C':
+      case 's': case 'S': case 'u': case 'U': case 'z': case 'Z':
+      case 'p': case 'P':
+         break;
+      default:
+         error_at(vlog_loc(str), "unknown format specifier '%%%c'", spec);
+         continue;
+      }
+
+      if (has_prec && (spec == 'd' || spec == 'D' || spec == 'b' || spec == 'B'
+                       || spec == 'o' || spec == 'O' || spec == 'h'
+                       || spec == 'H' || spec == 'x' || spec == 'X'))
+         error_at(vlog_loc(str), "precision is not allowed on '%%%c' format "
+                  "specifier", spec);
+
+      if (arg >= nparams) {
+         error_at(vlog_loc(call), "missing argument for '%%%c' format "
+                  "specifier", spec);
+         continue;
+      }
+
+      vlog_node_t a = vlog_param(call, arg++);
+      if (vlog_kind(a) == V_EMPTY) {
+         error_at(vlog_loc(a), "empty argument not allowed for '%%%c' format "
+                  "specifier", spec);
+         continue;
+      }
+
+      vlog_node_t at = vlog_get_type(a);
+      if (spec == 'u' || spec == 'U' || spec == 'z' || spec == 'Z') {
+         if (at != NULL && ((vlog_kind(at) == V_DATA_TYPE
+                             && vlog_subkind(at) == DT_STRING)
+                            || vlog_aggregate_has_real(at, 0)
+                            || vlog_has_unpacked_union(at, 0)))
+            error_at(vlog_loc(a), "invalid argument type for '%%%c' format "
+                     "specifier", spec);
+      }
+      else if (spec != 'p' && spec != 'P') {
+         if (vlog_is_unformatted_bad_arg(a)
+             && !((spec == 's' || spec == 'S') && vlog_is_byte_array(a)))
+            error_at(vlog_loc(a), "invalid aggregate argument for '%%%c' "
+                     "format specifier", spec);
+      }
+   }
+
+   if (strict_extra && arg < nparams)
+      error_at(vlog_loc(vlog_param(call, arg)), "too many arguments for "
+               "format string in %pQ", vlog_ident(call));
+
+   *next_arg = arg;
+}
+
+static int vlog_display_start_arg(ident_t id, bool *is_sformat_out,
+                                  bool *is_fmt_only)
+{
+   *is_sformat_out = false;
+   *is_fmt_only = false;
+
+   if (vlog_is_sformatf(id)) {
+      *is_fmt_only = true;
+      return 0;
+   }
+   else if (id == ident_new("$sformat")) {
+      *is_sformat_out = true;
+      *is_fmt_only = true;
+      return 1;
+   }
+   else if (id == ident_new("$swrite") || id == ident_new("$swriteb")
+            || id == ident_new("$swriteh") || id == ident_new("$swriteo")) {
+      *is_sformat_out = true;
+      return 1;
+   }
+   else if (id == ident_new("$display") || id == ident_new("$displayb")
+            || id == ident_new("$displayh") || id == ident_new("$displayo")
+            || id == ident_new("$write") || id == ident_new("$writeb")
+            || id == ident_new("$writeh") || id == ident_new("$writeo")
+            || id == ident_new("$strobe") || id == ident_new("$strobeb")
+            || id == ident_new("$strobeh") || id == ident_new("$strobeo")
+            || id == ident_new("$monitor") || id == ident_new("$monitorb")
+            || id == ident_new("$monitorh") || id == ident_new("$monitoro")
+            || id == ident_new("$info") || id == ident_new("$warning")
+            || id == ident_new("$error"))
+      return 0;
+   else if (id == ident_new("$fdisplay") || id == ident_new("$fdisplayb")
+            || id == ident_new("$fdisplayh") || id == ident_new("$fdisplayo")
+            || id == ident_new("$fwrite") || id == ident_new("$fwriteb")
+            || id == ident_new("$fwriteh") || id == ident_new("$fwriteo")
+            || id == ident_new("$fstrobe") || id == ident_new("$fstrobeb")
+            || id == ident_new("$fstrobeh") || id == ident_new("$fstrobeo")
+            || id == ident_new("$fmonitor") || id == ident_new("$fmonitorb")
+            || id == ident_new("$fmonitorh") || id == ident_new("$fmonitoro")
+            || id == ident_new("$fatal"))
+      return 1;
+   else
+      return -1;
+}
+
+static void vlog_check_format_call(vlog_node_t v)
+{
+   bool is_sformat_out = false, is_fmt_only = false;
+   const int start = vlog_display_start_arg(vlog_ident(v), &is_sformat_out,
+                                            &is_fmt_only);
+   if (start < 0)
+      return;
+
+   if (vlog_kind(v) == V_SYS_FCALL && (vlog_flags(v) & VLOG_F_EXTERN))
+      is_fmt_only = false;
+
+   const int nparams = vlog_params(v);
+   if (is_sformat_out && nparams >= 1) {
+      vlog_node_t out = vlog_param(v, 0);
+      if (vlog_kind(out) != V_EMPTY) {
+         type_mask_t om = vlog_check_expr(out);
+         vlog_check_variable_lvalue(out, out);
+         if (om != TM_ERROR
+             && (vlog_unpacked_dims(out) > 0
+                 || !(om & (TM(DT_STRING) | TM_INTEGRAL))))
+            error_at(vlog_loc(out), "first argument of %pQ must be a string "
+                     "or integral variable", vlog_ident(v));
+      }
+   }
+
+   if (is_fmt_only) {
+      if (start < nparams) {
+         vlog_node_t fmt = vlog_param(v, start);
+         if (vlog_kind(fmt) == V_EMPTY)
+            error_at(vlog_loc(fmt), "empty format argument in %pQ",
+                     vlog_ident(v));
+         else {
+            type_mask_t fm = vlog_check_expr(fmt);
+            if (fm != TM_ERROR
+                && (vlog_unpacked_dims(fmt) > 0
+                    || !(fm & (TM(DT_STRING) | TM_INTEGRAL))))
+               error_at(vlog_loc(fmt), "format argument of %pQ must be a "
+                        "string or integral expression", vlog_ident(v));
+         }
+         for (int j = start + 1; j < nparams; j++) {
+            if (vlog_kind(vlog_param(v, j)) == V_EMPTY)
+               error_at(vlog_loc(vlog_param(v, j)), "empty argument not "
+                        "allowed in %pQ", vlog_ident(v));
+         }
+         int next = start + 1;
+         vlog_check_fmt_string(v, start, &next, true);
+      }
+      return;
+   }
+
+   for (int i = start; i < nparams; ) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) == V_EMPTY) {
+         i++;
+         continue;
+      }
+      if (vlog_kind(p) == V_STRING) {
+         int next = i + 1;
+         vlog_check_fmt_string(v, i, &next, false);
+         i = next;
+         continue;
+      }
+      if (vlog_is_unformatted_bad_arg(p))
+         error_at(vlog_loc(p), "cannot display aggregate argument without a "
+                  "format specification");
+      i++;
+   }
+}
+
+static void vlog_check_scanf_call(vlog_node_t v)
+{
+   ident_t id = vlog_ident(v);
+   if (id != ident_new("$sscanf") && id != ident_new("$fscanf"))
+      return;
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      if (vlog_kind(vlog_param(v, i)) == V_EMPTY)
+         error_at(vlog_loc(vlog_param(v, i)), "empty argument not allowed in "
+                  "%pQ", id);
+   }
+
+   if (nparams < 2)
+      return;
+
+   vlog_node_t fmt = vlog_param(v, 1);
+   if (vlog_kind(fmt) != V_STRING)
+      return;
+
+   number_t n = vlog_number(fmt);
+   if (!number_is_defined(n))
+      return;
+
+   const int len = number_width(n) / 8;
+   char *text LOCAL = xmalloc(len + 1);
+   for (int i = 0; i < len; i++)
+      text[i] = number_byte(n, len - 1 - i);
+   text[len] = '\0';
+
+   int arg = 2;
+   for (const char *p = text; *p; p++) {
+      if (*p != '%')
+         continue;
+
+      p++;
+      bool suppress = false;
+      if (*p == '*') {
+         suppress = true;
+         p++;
+      }
+      while (*p >= '0' && *p <= '9')
+         p++;
+      if (*p == '.') {
+         error_at(vlog_loc(fmt), "precision is not allowed in %pQ format "
+                  "string", id);
+         while (*p == '.' || (*p >= '0' && *p <= '9'))
+            p++;
+      }
+
+      const char spec = *p;
+      if (spec == '\0') {
+         error_at(vlog_loc(fmt), "incomplete format specifier in %pQ", id);
+         break;
+      }
+
+      switch (spec) {
+      case '%':
+         continue;
+      case 'b': case 'B': case 'o': case 'O': case 'd': case 'D':
+      case 'h': case 'H': case 'x': case 'X':
+      case 'f': case 'F': case 'e': case 'E': case 'g': case 'G':
+      case 'v': case 'V': case 't': case 'T': case 'c': case 'C':
+      case 's': case 'S': case 'u': case 'U': case 'z': case 'Z':
+      case 'm': case 'M':
+         break;
+      default:
+         error_at(vlog_loc(fmt), "unknown format specifier '%%%c' in %pQ",
+                  spec, id);
+         continue;
+      }
+
+      if (suppress)
+         continue;
+
+      if (arg >= nparams) {
+         error_at(vlog_loc(v), "missing argument for '%%%c' in %pQ", spec, id);
+         continue;
+      }
+
+      vlog_node_t a = vlog_param(v, arg++);
+      if (vlog_kind(a) == V_EMPTY)
+         continue;
+
+      type_mask_t am = vlog_check_expr(a);
+      if (am == TM_ERROR)
+         continue;
+
+      if (vlog_is_unformatted_bad_arg(a)
+          && !((spec == 's' || spec == 'S') && vlog_is_byte_array(a)))
+         error_at(vlog_loc(a), "invalid target argument for '%%%c' in %pQ",
+                  spec, id);
+      else if ((spec == 's' || spec == 'S' || spec == 'u' || spec == 'U'
+                || spec == 'z' || spec == 'Z')
+               && (am & TM_REAL) && !(am & TM_INTEGRAL))
+         error_at(vlog_loc(a), "real variable cannot be used with '%%%c' "
+                  "in %pQ", spec, id);
+      else if ((spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E'
+                || spec == 'g' || spec == 'G')
+               && (am & TM(DT_STRING)) && !(am & (TM_REAL | TM_INTEGRAL)))
+         error_at(vlog_loc(a), "string variable cannot be used with '%%%c' "
+                  "in %pQ", spec, id);
+   }
+
+   if (arg < nparams)
+      error_at(vlog_loc(vlog_param(v, arg)), "too many arguments for format "
+               "string in %pQ", id);
+}
+
 static void vlog_check_sys_tcall(vlog_node_t v)
 {
    ident_t id = vlog_ident(v);
@@ -4807,6 +5187,7 @@ static void vlog_check_sys_tcall(vlog_node_t v)
    }
 
    (void)vlog_check_systf_params(v);
+   vlog_check_format_call(v);
 }
 
 static void vlog_check_timing(vlog_node_t v)
@@ -6626,7 +7007,6 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
    }
 
    type_mask_t mask = TM_ANY;
-   bool has_string = false, has_non_string = false;
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
@@ -6640,21 +7020,9 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
          else if ((pmask & TM(DT_EVENT)) && !(pmask & TM_INTEGRAL))
             error_at(vlog_loc(p), "event operand is not allowed in "
                      "concatenation");
-
-         vlog_node_t pt = vlog_get_type(p);
-         if (vlog_kind(p) != V_STRING && pt != NULL
-             && vlog_kind(pt) == V_DATA_TYPE && vlog_subkind(pt) == DT_STRING)
-            has_string = true;
-         else if (vlog_kind(p) != V_STRING && !(pmask & TM(DT_STRING))
-                  && !(pmask & TM_CONST))
-            has_non_string = true;
       }
       mask &= pmask;
    }
-
-   if (!real_ok && has_string && has_non_string)
-      error_at(vlog_loc(v), "cannot mix string and non-string operands in "
-               "concatenation");
 
    return TM(DT_LOGIC) | mask;
 }
@@ -6702,6 +7070,8 @@ static bool vlog_aggregate_has_real(vlog_node_t type, int depth)
          const int ndecls = vlog_decls(type);
          for (int i = 0; i < ndecls; i++) {
             vlog_node_t d = vlog_decl(type, i);
+            if (vlog_kind(d) == V_VAR_DECL && (vlog_flags(d) & VLOG_F_REALVIEW))
+               return true;
             if (vlog_has_type(d)
                 && vlog_aggregate_has_real(vlog_type(d), depth + 1))
                return true;
@@ -7339,6 +7709,8 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
    }
 
    type_mask_t mask = vlog_check_systf_params(v);
+   vlog_check_format_call(v);
+   vlog_check_scanf_call(v);
 
    // These return a string which can also be assigned to an integral
    if (vlog_is_sformatf(vlog_ident(v))

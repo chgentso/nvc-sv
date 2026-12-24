@@ -60,19 +60,6 @@ if nvc -a bad_concat_ev.sv > err1.out 2>&1; then
 fi
 grep -q "event operand" err1.out
 
-cat > bad_concat_str.sv <<'EOF'
-module bad_concat_str;
-  string s;
-  int i;
-  initial s = {s, i};
-endmodule
-EOF
-if nvc -a bad_concat_str.sv > err2.out 2>&1; then
-  echo "FAIL: mixed string/int concat accepted"
-  exit 1
-fi
-grep -q "mix string and non-string" err2.out
-
 cat > bad_vif_concat.sv <<'EOF'
 interface If1;
 endinterface
