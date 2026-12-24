@@ -2895,11 +2895,25 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
          }
       }
       break;
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+      if (vlog_has_type(v)) {
+         vlog_node_t bt = vlog_get_type(vlog_type(v));
+         if (bt != NULL && vlog_kind(bt) == V_CLASS_DECL)
+            vlog_clear_flags(ctx->func, VLOG_F_CONST);
+      }
+      break;
    case V_USER_FCALL:
       // Callee const-ness is checked in vlog_resolve_const_funcs() after all
       // functions in the unit have been checked, so forward calls and mutually
       // recursive constant functions work regardless of declaration order.
       break;
+   case V_FORK:
+   case V_FORK_CTRL:
+   case V_CLASS_NEW:
+   case V_THIS:
+   case V_SUPER_CALL:
    case V_HIER_REF:
       vlog_clear_flags(ctx->func, VLOG_F_CONST);
       break;
