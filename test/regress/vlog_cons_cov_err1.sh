@@ -9,10 +9,11 @@ set -x
 # - coverpoint cannot be crossed with itself; embedded covergroups are const
 
 cat > ok_cons_cov.sv <<'EOF'
+`define DIST_C(v) v dist { 8'd1 := 10, [2:4] :/ 20 }
 class Ok;
   rand bit [7:0] a, b;
   rand int arr[2];
-  constraint c1 { a dist { 8'd1 := 10, [2:4] :/ 20 }; }
+  constraint c1 { `DIST_C(a); }
   constraint c2 { unique { a, b }; }
   constraint c3 { solve a before b; }
   covergroup cg;

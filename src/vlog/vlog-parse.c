@@ -10222,8 +10222,9 @@ static vlog_node_t p_dist_item(void)
       const loc_t colon_loc = state.last_loc;
       const token_t wop = one_of(tEQ, tOVER);
       const loc_t op_loc = state.last_loc;
-      if (colon_loc.first_line != op_loc.first_line
-          || colon_loc.first_column + 1 != op_loc.first_column)
+      if (colon_loc.file_ref == op_loc.file_ref
+          && (colon_loc.first_line != op_loc.first_line
+              || op_loc.first_column > colon_loc.first_column + 1))
          error_at(&op_loc, "dist weight operator '%s' cannot be split by "
                   "whitespace", wop == tOVER ? ":/" : ":=");
       if (wop == tOVER)
