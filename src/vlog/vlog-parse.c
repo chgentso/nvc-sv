@@ -18980,8 +18980,11 @@ static void p_list_of_tf_variable_identifiers(vlog_node_t tf,
       vlog_set_loc(v, &state.last_loc);
       vlog_set_type(v, p_variable_dimensions(dt, v));
 
-      if (optional(tEQ))
+      if (optional(tEQ)) {
+         error_at(&state.last_loc, "non-ANSI subroutine port %pQ cannot have "
+                  "a default value", vlog_ident(v));
          vlog_set_value(v, p_expression());
+      }
 
       vlog_add_port(tf, v);
       vlog_symtab_put(symtab, v);

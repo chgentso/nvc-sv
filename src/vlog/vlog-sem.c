@@ -938,6 +938,19 @@ static void vlog_check_decls(vlog_node_t v)
       }
       else if ((vlog_kind(d) == V_FUNC_DECL || vlog_kind(d) == V_TASK_DECL)
                && (vlog_flags(d) & VLOG_F_DPI)) {
+         if (vlog_kind(d) == V_FUNC_DECL && vlog_has_type(d)) {
+            vlog_node_t rt = vlog_get_type(vlog_type(d));
+            if (rt != NULL && vlog_kind(rt) == V_ENUM_DECL && vlog_has_type(rt))
+               rt = vlog_get_type(vlog_type(rt));
+            if (rt != NULL && vlog_kind(rt) == V_DATA_TYPE
+                && (vlog_subkind(rt) == DT_INTEGER
+                    || vlog_subkind(rt) == DT_TIME))
+               error_at(vlog_loc(d), "'%s' is not a valid return type for DPI "
+                        "function %pQ",
+                        vlog_subkind(rt) == DT_TIME ? "time" : "integer",
+                        vlog_ident(d));
+         }
+
          ident_t cid = vlog_has_ident3(d) ? vlog_ident3(d) : vlog_ident(d);
          for (int j = 0; j < i; j++) {
             vlog_node_t prev = vlog_decl(v, j);
@@ -3370,6 +3383,35 @@ static void vlog_let_call_cb(vlog_node_t v, void *context)
       (void)vlog_check_callee(v);
 }
 
+typedef struct {
+   vlog_node_t func;
+   int         port_idx;
+   bool        found;
+} self_default_ctx_t;
+
+static void vlog_check_self_default_cb(vlog_node_t v, void *ctx)
+{
+   self_default_ctx_t *s = ctx;
+   if (s->found || vlog_kind(v) != V_USER_FCALL || !vlog_has_ref(v))
+      return;
+   if (vlog_ref(v) != s->func)
+      return;
+   if (s->port_idx < 0 || vlog_params(v) <= s->port_idx
+       || vlog_kind(vlog_param(v, s->port_idx)) == V_EMPTY)
+      s->found = true;
+}
+
+static void vlog_check_ret_cycle_cb(vlog_node_t v, void *ctx)
+{
+   self_default_ctx_t *s = ctx;
+   if (s->found || vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+   vlog_node_t d = vlog_ref(v);
+   if ((vlog_kind(d) == V_LOCALPARAM || vlog_kind(d) == V_PARAM_DECL)
+       && vlog_has_value(d))
+      vlog_visit_only(vlog_value(d), vlog_check_self_default_cb, s, V_USER_FCALL);
+}
+
 static void vlog_check_func_decl(vlog_node_t v)
 {
    if (vlog_flags(v) & VLOG_F_LET) {
@@ -3383,9 +3425,28 @@ static void vlog_check_func_decl(vlog_node_t v)
 
    vlog_check_ref_ports(v);
 
+   if (vlog_has_type(v)) {
+      self_default_ctx_t rctx = { .func = v, .port_idx = -1, .found = false };
+      vlog_visit_only(vlog_type(v), vlog_check_ret_cycle_cb, &rctx, V_REF);
+      if (rctx.found)
+         error_at(vlog_loc(v), "return type of function %pQ recursively "
+                  "depends on calling %pQ", vlog_ident(v), vlog_ident(v));
+   }
+
    const int nports = vlog_ports(v);
-   for (int i = 0; i < nports; i++)
-      vlog_check(vlog_port(v, i));
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(v, i);
+      vlog_check(p);
+      if (vlog_kind(p) == V_TF_PORT_DECL && vlog_has_value(p)) {
+         self_default_ctx_t dctx = { .func = v, .port_idx = i, .found = false };
+         vlog_visit_only(vlog_value(p), vlog_check_self_default_cb, &dctx,
+                         V_USER_FCALL);
+         if (dctx.found)
+            error_at(vlog_loc(vlog_value(p)), "default value of argument %pQ "
+                     "recursively depends on its own definition",
+                     vlog_ident(p));
+      }
+   }
 
    const bool was_in_function = in_function;
    const bool was_in_static = in_static_method;

@@ -4493,3 +4493,4 @@ vlog_port_checks_err1 shell
 vlog_class_ctor_vis_err1 shell
 vlog_class_method_err1 shell
 vlog_cons_cov_err1 shell
+vlog_subr_checks_err1 shell
