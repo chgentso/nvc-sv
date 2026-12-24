@@ -16617,11 +16617,14 @@ static void p_net_declaration(vlog_node_t mod)
 
          if (need_packed) {
             bool has_packed = false;
-            unsigned ranges = vlog_ranges(dt);
-            for (unsigned i = 0; i < ranges; i++) {
-               vlog_node_t r = vlog_range(dt, i);
-               if (vlog_subkind(r) == V_DIM_PACKED)
-                  has_packed |= true;
+            vlog_node_t base = vlog_get_type(dt);
+            if (base != NULL && vlog_kind(base) == V_DATA_TYPE) {
+               const unsigned ranges = vlog_ranges(base);
+               for (unsigned i = 0; i < ranges; i++) {
+                  vlog_node_t r = vlog_range(base, i);
+                  if (vlog_subkind(r) == V_DIM_PACKED)
+                     has_packed = true;
+               }
             }
             if (!has_packed)
                parse_error(&state.last_loc, "vectored and scalared keywords "
