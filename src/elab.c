@@ -2335,6 +2335,7 @@ static int elab_array_indices(vlog_node_t decl, int pos, int count,
                               int64_t *index);
 
 #define MAX_INST_DIMS 8
+#define MAX_INST_ARRAY_ELEMS 65536
 
 static void elab_verilog_iface_port(vlog_node_t inst, vlog_node_t body,
                                     vlog_node_t port, vlog_node_t wildcard,
@@ -2470,10 +2471,11 @@ static int elab_instance_array_count(vlog_node_t inst)
 
       const uint64_t span =
          left >= right ? (uint64_t)left - right : (uint64_t)right - left;
-      if (span >= INT32_MAX || (count *= span + 1) > INT32_MAX) {
+      if (span >= MAX_INST_ARRAY_ELEMS
+          || (count *= span + 1) > MAX_INST_ARRAY_ELEMS) {
          error_at(vlog_loc(inst), "sorry, array of instances %pQ has more "
                   "elements than the maximum supported %d", vlog_ident(inst),
-                  INT32_MAX);
+                  MAX_INST_ARRAY_ELEMS);
          return 0;
       }
    }

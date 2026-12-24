@@ -4453,3 +4453,4 @@ vlog_enum_param_dim1 verilog
 vlog_inline_enum_scope1 verilog
 vlog_const_func_err1 shell
 vlog_static_this_err1 shell
+vlog_inst_array_max1 shell
