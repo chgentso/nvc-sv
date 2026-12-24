@@ -28,6 +28,8 @@
 
 #define MAX_LEAVES 8
 #define MAX_NFA_STATES 64
+#define MAX_DFA_STATES 1024
+#define MAX_PA_STATES 1024
 
 typedef struct {
    vlog_node_t *leaves;
@@ -426,9 +428,12 @@ static uint8_t *guard_table(sva_builder_t *b, int leaf, bool neg)
 
 static int snfa_add_state(snfa_t *nfa, vlog_node_t where)
 {
-   if (nfa->nstates >= MAX_NFA_STATES)
-      fatal_at(vlog_loc(where), "sorry, SVA sequence automaton is too large "
-               "for formal synthesis");
+   if (nfa->nstates >= MAX_NFA_STATES) {
+      if (where != NULL)
+         fatal_at(vlog_loc(where), "sorry, SVA sequence automaton is too large "
+                  "for formal synthesis");
+      fatal("sorry, SVA sequence automaton is too large for formal synthesis");
+   }
    int id = nfa->nstates++;
    nfa->accept = xrealloc_array(nfa->accept, nfa->nstates, sizeof(uint8_t));
    nfa->accept[id] = 0;
@@ -502,7 +507,7 @@ static void get_delay_bounds(sva_builder_t *b, vlog_node_t v, int64_t *lo,
 }
 
 static void connect_delay(sva_builder_t *b, snfa_t *nfa, int src, int64_t lo,
-                          int64_t hi, int dst)
+                          int64_t hi, int dst, vlog_node_t where)
 {
    if (lo == 0)
       snfa_add_edge(nfa, src, dst, false, guard_table(b, -1, false));
@@ -516,7 +521,7 @@ static void connect_delay(sva_builder_t *b, snfa_t *nfa, int src, int64_t lo,
    int prev = src;
    int64_t start = 1;
    for (int64_t k = start; hi < 0 || k <= hi; k++) {
-      int cur = snfa_add_state(nfa, NULL);
+      int cur = snfa_add_state(nfa, where);
       snfa_add_edge(nfa, prev, cur, true, guard_table(b, -1, false));
       if (k >= lo)
          snfa_add_edge(nfa, cur, dst, false, guard_table(b, -1, false));
@@ -534,15 +539,19 @@ static seq_dfa_t *nfa_to_dfa(sva_builder_t *b, snfa_t *nfa, int start,
                              nfa_acc_t *acc, int nacc);
 
 static nfa_frag_t add_dfa_as_nfa(sva_builder_t *b, snfa_t *nfa,
-                                 seq_dfa_t *dfa)
+                                 seq_dfa_t *dfa, vlog_node_t where)
 {
    int base = nfa->nstates;
-   if (base + dfa->nstates + 1 > MAX_NFA_STATES)
+   if (base + dfa->nstates + 1 > MAX_NFA_STATES) {
+      if (where != NULL)
+         fatal_at(vlog_loc(where), "sorry, SVA sequence automaton is too large "
+                  "for formal synthesis");
       fatal("sorry, SVA sequence automaton is too large for formal synthesis");
-   int map[256];
+   }
+   int map[MAX_NFA_STATES];
    for (int i = 0; i < dfa->nstates; i++)
-      map[i] = snfa_add_state(nfa, NULL);
-   int acc_state = snfa_add_state(nfa, NULL);
+      map[i] = snfa_add_state(nfa, where);
+   int acc_state = snfa_add_state(nfa, where);
 
    for (int s = 0; s < dfa->nstates; s++) {
       // Success transitions to a common accept state
@@ -614,7 +623,7 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
    const vlog_sva_op_t op = vlog_subkind(v);
    if (is_seq_combinator(op)) {
       seq_dfa_t *dfa = compile_seq_dfa(b, v);
-      nfa_frag_t f = add_dfa_as_nfa(b, nfa, dfa);
+      nfa_frag_t f = add_dfa_as_nfa(b, nfa, dfa, v);
       free(dfa->succ);
       free(dfa->nxt);
       free(dfa);
@@ -648,7 +657,7 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
                      int64_t dlo = lo - 1;
                      int64_t dhi = hi < 0 ? -1 : hi - 1;
                      if (dhi < 0 || dhi >= dlo)
-                        connect_delay(b, nfa, src, dlo, dhi, fr.start);
+                        connect_delay(b, nfa, src, dlo, dhi, fr.start, v);
                      if (fr_empty && rempty_acc >= 0) {
                         if (lo == 1)
                            delay_empty = true;
@@ -660,19 +669,19 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
                         int64_t d2hi = hi < 0 ? -1 : hi - 1;
                         if (d2hi < 0 || d2hi >= d2lo)
                            connect_delay(b, nfa, src, d2lo, d2hi,
-                                         rempty_acc);
+                                         rempty_acc, v);
                      }
                   }
                   else {
-                     connect_delay(b, nfa, src, lo, hi, fr.start);
+                     connect_delay(b, nfa, src, lo, hi, fr.start, v);
                      if (fr_empty && rempty_acc >= 0)
-                        connect_delay(b, nfa, src, lo, hi, rempty_acc);
+                        connect_delay(b, nfa, src, lo, hi, rempty_acc, v);
                   }
                }
             }
             else {
                for (int i = 0; i < fl.nacc; i++)
-                  connect_delay(b, nfa, fl.acc[i].state, lo, hi, fr.start);
+                  connect_delay(b, nfa, fl.acc[i].state, lo, hi, fr.start, v);
             }
             nfa_frag_t out = { .start = fl.start };
             for (int i = 0; i < fr.nacc; i++)
@@ -693,13 +702,13 @@ static nfa_frag_t build_nfa_frag(sva_builder_t *b, snfa_t *nfa, vlog_node_t v)
                if (fr.acc[i].kind == 2)
                   fr_empty = true;
             int s = snfa_add_state(nfa, v);
-            connect_delay(b, nfa, s, lo, hi, fr.start);
+            connect_delay(b, nfa, s, lo, hi, fr.start, v);
             int rempty_acc = -1;
             if (fr_empty && lo >= 1) {
                rempty_acc = snfa_add_state(nfa, v);
                // Empty matches of the right operand are discovered at the
                // tick where the right operand is evaluated (s2 = start + k).
-               connect_delay(b, nfa, s, lo, hi, rempty_acc);
+               connect_delay(b, nfa, s, lo, hi, rempty_acc, v);
             }
             nfa_frag_t out = { .start = s };
             for (int i = 0; i < fr.nacc; i++)
@@ -957,6 +966,9 @@ static seq_dfa_t *nfa_to_dfa(sva_builder_t *b, snfa_t *nfa, int start,
       ({                                                                  \
          int __id = dfa_find_state(&keys, nstates, (SUB), (ADV));         \
          if (__id < 0) {                                                  \
+            if (nstates >= MAX_DFA_STATES)                                \
+               fatal("sorry, SVA sequence DFA exceeded state limit (%d) " \
+                     "for formal synthesis", MAX_DFA_STATES);             \
             if (nstates == cap) {                                         \
                cap = cap ? cap * 2 : 16;                                  \
                keys = xrealloc_array(keys, cap, sizeof(dfa_key_t));       \
@@ -1105,6 +1117,9 @@ static seq_dfa_t *seq_dfa_or(sva_builder_t *b, seq_dfa_t *a, seq_dfa_t *c)
    #define ADD_OR_STATE(KEY) do {                                         \
       int __id = pair_find(&keys, nstates, (KEY));                       \
       if (__id < 0) {                                                    \
+         if (nstates >= MAX_DFA_STATES)                                  \
+            fatal("sorry, SVA sequence DFA exceeded state limit (%d) "   \
+                  "for formal synthesis", MAX_DFA_STATES);               \
          if (nstates == cap) {                                           \
             cap = cap ? cap * 2 : 16;                                    \
             keys = xrealloc_array(keys, cap, sizeof(pair_key_t));        \
@@ -1179,6 +1194,9 @@ static seq_dfa_t *seq_dfa_and(sva_builder_t *b, seq_dfa_t *a, seq_dfa_t *c)
    #define ADD_AND_STATE(KEY) do {                                        \
       int __id = pair_find(&keys, nstates, (KEY));                       \
       if (__id < 0) {                                                    \
+         if (nstates >= MAX_DFA_STATES)                                  \
+            fatal("sorry, SVA sequence DFA exceeded state limit (%d) "   \
+                  "for formal synthesis", MAX_DFA_STATES);               \
          if (nstates == cap) {                                           \
             cap = cap ? cap * 2 : 16;                                    \
             keys = xrealloc_array(keys, cap, sizeof(pair_key_t));        \
@@ -1260,6 +1278,9 @@ static seq_dfa_t *seq_dfa_intersect(sva_builder_t *b, seq_dfa_t *a,
    #define ADD_IN_STATE(KEY) do {                                         \
       int __id = pair_find(&keys, nstates, (KEY));                       \
       if (__id < 0) {                                                    \
+         if (nstates >= MAX_DFA_STATES)                                  \
+            fatal("sorry, SVA sequence DFA exceeded state limit (%d) "   \
+                  "for formal synthesis", MAX_DFA_STATES);               \
          if (nstates == cap) {                                           \
             cap = cap ? cap * 2 : 16;                                    \
             keys = xrealloc_array(keys, cap, sizeof(pair_key_t));        \
@@ -1401,6 +1422,9 @@ static seq_dfa_t *seq_dfa_within(sva_builder_t *b, seq_dfa_t *s1,
    #define ADD_W_STATE(KEY) do {                                          \
       int __id = within_find(&keys, nstates, (KEY));                     \
       if (__id < 0) {                                                    \
+         if (nstates >= MAX_DFA_STATES)                                  \
+            fatal("sorry, SVA sequence DFA exceeded state limit (%d) "   \
+                  "for formal synthesis", MAX_DFA_STATES);               \
          if (nstates == cap) {                                           \
             cap = cap ? cap * 2 : 16;                                    \
             keys = xrealloc_array(keys, cap, sizeof(within_key_t));      \
@@ -1705,6 +1729,9 @@ static pa_t *pa_product(sva_builder_t *b, pa_t *a, pa_t *c, bool is_and)
    #define ADD_PA_STATE(KEY) do {                                         \
       int __id = pa_key_find(&keys, nstates, (KEY));                     \
       if (__id < 0) {                                                    \
+         if (nstates >= MAX_PA_STATES)                                   \
+            fatal("sorry, SVA property automaton exceeded state limit "  \
+                  "(%d) for formal synthesis", MAX_PA_STATES);           \
          if (nstates == cap) {                                           \
             cap = cap ? cap * 2 : 16;                                    \
             keys = xrealloc_array(keys, cap, sizeof(pakey_t));           \
@@ -1830,6 +1857,9 @@ static pa_t *pa_select(sva_builder_t *b, int cond_leaf, pa_t *p, pa_t *q)
    const int off_p = 1;
    const int off_q = 1 + p->nstates;
    const int nstates = 1 + p->nstates + (q ? q->nstates : 0);
+   if (nstates > MAX_PA_STATES)
+      fatal("sorry, SVA property automaton exceeded state limit (%d) "
+            "for formal synthesis", MAX_PA_STATES);
    pa_t *r = pa_new(nstates, b->nleaves);
    r->start = 0;
 
@@ -1905,6 +1935,9 @@ static pa_t *pa_delay(sva_builder_t *b, pa_t *p, int ticks)
       return pa_clone(p);
 
    const int nvals = b->nvals;
+   if (ticks > MAX_PA_STATES || ticks + p->nstates > MAX_PA_STATES)
+      fatal("sorry, SVA property delay exceeded state limit (%d) "
+            "for formal synthesis", MAX_PA_STATES);
    const int nstates = ticks + p->nstates;
    pa_t *r = pa_new(nstates, b->nleaves);
    r->start = 0;
@@ -1945,6 +1978,9 @@ static pa_t *pa_always_unbounded(sva_builder_t *b, pa_t *p)
       for (int __i = 0; __i < nstates; __i++)                             \
          if (keys[__i] == (SUB)) { __id = __i; break; }                   \
       if (__id < 0) {                                                     \
+         if (nstates >= MAX_PA_STATES)                                    \
+            fatal("sorry, SVA property automaton exceeded state limit "   \
+                  "(%d) for formal synthesis", MAX_PA_STATES);            \
          if (nstates == cap) {                                            \
             cap = cap ? cap * 2 : 16;                                     \
             keys = xrealloc_array(keys, cap, sizeof(uint64_t));           \
@@ -2077,6 +2113,9 @@ static pa_t *pa_implication(sva_builder_t *b, seq_dfa_t *ante, pa_t *cons,
              && keys[__i].any == (KEY).any) { __id = __i; break; }        \
       }                                                                   \
       if (__id < 0) {                                                     \
+         if (nstates >= MAX_PA_STATES)                                    \
+            fatal("sorry, SVA property automaton exceeded state limit "   \
+                  "(%d) for formal synthesis", MAX_PA_STATES);            \
          if (nstates == cap) {                                            \
             cap = cap ? cap * 2 : 16;                                     \
             keys = xrealloc_array(keys, cap, sizeof(imp_key_t));          \
@@ -2252,7 +2291,23 @@ static pa_t *pa_implies(sva_builder_t *b, pa_t *a, pa_t *c)
    int *nxt = NULL;
    int cap_states = 0;
 
-   #define ADD_IMPL_STATE(KEY) do {                                             int __id = -1;                                                            for (int __i = 0; __i < nstates; __i++)                                      if (keys[__i].sa == (KEY).sa && keys[__i].sc == (KEY).sc) {                  __id = __i; break; }                                                if (__id < 0) {                                                              if (nstates == cap) {                                                        cap = cap ? cap * 2 : 16;                                                 keys = xrealloc_array(keys, cap, sizeof(imp2_key_t));                  }                                                                         __id = nstates++;                                                         keys[__id] = (KEY);                                                    }                                                                      } while (0)
+   #define ADD_IMPL_STATE(KEY) do {                                       \
+      int __id = -1;                                                      \
+      for (int __i = 0; __i < nstates; __i++)                             \
+         if (keys[__i].sa == (KEY).sa && keys[__i].sc == (KEY).sc) {      \
+            __id = __i; break; }                                          \
+      if (__id < 0) {                                                     \
+         if (nstates >= MAX_PA_STATES)                                    \
+            fatal("sorry, SVA property automaton exceeded state limit "   \
+                  "(%d) for formal synthesis", MAX_PA_STATES);            \
+         if (nstates == cap) {                                            \
+            cap = cap ? cap * 2 : 16;                                     \
+            keys = xrealloc_array(keys, cap, sizeof(imp2_key_t));         \
+         }                                                                \
+         __id = nstates++;                                                \
+         keys[__id] = (KEY);                                              \
+      }                                                                   \
+   } while (0)
 
    #define ENSURE_IMPL_STATES() do {                                            if (nstates > cap_states) {                                                  int old = cap_states;                                                     cap_states = cap_states ? cap_states * 2 : 16;                            while (cap_states < nstates) cap_states *= 2;                             out = xrealloc_array(out, (size_t)cap_states * nvals,                                          sizeof(uint8_t));                                    memset(out + (size_t)old * nvals, 0,                                             (size_t)(cap_states - old) * nvals);                               nvout = xrealloc_array(nvout, (size_t)cap_states * nvals,                                      sizeof(uint8_t));                                    memset(nvout + (size_t)old * nvals, 0,                                           (size_t)(cap_states - old) * nvals);                             nxt = xrealloc_array(nxt, (size_t)cap_states * nvals,                                          sizeof(int));                                        for (int i = old * nvals; i < cap_states * nvals; i++)                       nxt[i] = -1;                                                        }                                                                      } while (0)
 
@@ -2389,6 +2444,9 @@ static pa_t *pa_followed_by(sva_builder_t *b, seq_dfa_t *ante,
             __id = __i; break; }                                          \
       }                                                                   \
       if (__id < 0) {                                                     \
+         if (nstates >= MAX_PA_STATES)                                    \
+            fatal("sorry, SVA property automaton exceeded state limit "   \
+                  "(%d) for formal synthesis", MAX_PA_STATES);            \
          if (nstates == cap) {                                            \
             cap = cap ? cap * 2 : 16;                                     \
             keys = xrealloc_array(keys, cap, sizeof(fb_key_t));           \
@@ -2531,7 +2589,23 @@ static pa_t *pa_iff(sva_builder_t *b, pa_t *a, pa_t *c)
    int *nxt = NULL;
    int cap_states = 0;
 
-   #define ADD_IFF_STATE(KEY) do {                                              int __id = -1;                                                            for (int __i = 0; __i < nstates; __i++)                                      if (keys[__i].sa == (KEY).sa && keys[__i].sc == (KEY).sc) {                  __id = __i; break; }                                                if (__id < 0) {                                                              if (nstates == cap) {                                                        cap = cap ? cap * 2 : 16;                                                 keys = xrealloc_array(keys, cap, sizeof(iff_key_t));                   }                                                                         __id = nstates++;                                                         keys[__id] = (KEY);                                                    }                                                                      } while (0)
+   #define ADD_IFF_STATE(KEY) do {                                        \
+      int __id = -1;                                                      \
+      for (int __i = 0; __i < nstates; __i++)                             \
+         if (keys[__i].sa == (KEY).sa && keys[__i].sc == (KEY).sc) {      \
+            __id = __i; break; }                                          \
+      if (__id < 0) {                                                     \
+         if (nstates >= MAX_PA_STATES)                                    \
+            fatal("sorry, SVA property automaton exceeded state limit "   \
+                  "(%d) for formal synthesis", MAX_PA_STATES);            \
+         if (nstates == cap) {                                            \
+            cap = cap ? cap * 2 : 16;                                     \
+            keys = xrealloc_array(keys, cap, sizeof(iff_key_t));          \
+         }                                                                \
+         __id = nstates++;                                                \
+         keys[__id] = (KEY);                                              \
+      }                                                                   \
+   } while (0)
 
    #define ENSURE_IFF_STATES() do {                                             if (nstates > cap_states) {                                                  int old = cap_states;                                                     cap_states = cap_states ? cap_states * 2 : 16;                            while (cap_states < nstates) cap_states *= 2;                             out = xrealloc_array(out, (size_t)cap_states * nvals,                                          sizeof(uint8_t));                                    memset(out + (size_t)old * nvals, 0,                                             (size_t)(cap_states - old) * nvals);                               nxt = xrealloc_array(nxt, (size_t)cap_states * nvals,                                          sizeof(int));                                        for (int i = old * nvals; i < cap_states * nvals; i++)                       nxt[i] = -1;                                                        }                                                                      } while (0)
 
@@ -2748,6 +2822,8 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
             lo = hi = 1;
          if (hi < 0 || lo < 0 || lo > hi)
             fatal_sva(v, "unbounded SVA nexttime range");
+         if (hi > MAX_PA_STATES)
+            fatal_sva(v, "SVA nexttime bound too large");
          pa_t *p = compile_prop(b, vlog_param(v, 0));
          pa_t *acc = NULL;
          for (int64_t k = lo; k <= hi; k++) {
@@ -2775,6 +2851,8 @@ static pa_t *compile_prop(sva_builder_t *b, vlog_node_t v)
          }
          if (lo < 0)
             fatal_sva(v, "negative SVA always bound");
+         if (lo > MAX_PA_STATES || (hi >= 0 && hi > MAX_PA_STATES))
+            fatal_sva(v, "SVA always bound too large");
          pa_t *p = compile_prop(b, vlog_param(v, 0));
          pa_t *r;
          if (hi < 0) {
@@ -3307,8 +3385,6 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          vlog_node_t disable = vlog_has_left(spec)
             ? strip_disable_helper(vlog_left(spec)) : NULL;
          collect_leaves(&b, body);
-         if (disable != NULL)
-            get_leaf(&b, disable);
          b.nvals = 1 << b.nleaves;
 
          pa_t *pa = compile_prop(&b, body);

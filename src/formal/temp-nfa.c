@@ -84,7 +84,10 @@ int temp_nfa_add_leaf(temp_nfa_t *nfa, temp_expr_t expr)
 {
    for (unsigned i = 0; i < nfa->nleaves; i++) {
       temp_expr_t *old = &nfa->leaves[i].expr;
-      if (old->kind == expr.kind && old->u.vlog == expr.u.vlog)
+      if (old->kind == expr.kind
+          && (expr.kind == TEMP_EXPR_VLOG
+              ? old->u.vlog == expr.u.vlog
+              : old->u.vhdl == expr.u.vhdl))
          return (int)i;
    }
 
@@ -247,6 +250,7 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
    rtlil_sig_t succ_vac = const_sig(m, false);
 
    uint8_t *table = xcalloc_array(nvals, sizeof(uint8_t));
+   bool *seen = xcalloc_array(n, sizeof(bool));
 
    for (unsigned s = 0; s < n; s++) {
       temp_nfa_state_t *st = &nfa->states[s];
@@ -276,7 +280,7 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
       }
 
       // Next-state transitions
-      bool seen[256] = {};
+      memset(seen, 0, n * sizeof(bool));
       for (unsigned v = 0; v < nvals; v++) {
          if (st->outcome[v] != TEMP_OUT_NEXT)
             continue;
@@ -365,6 +369,7 @@ bool temp_nfa_emit_rtlil(temp_nfa_t *nfa, rtlil_mod_t *m, synth_ctx_t *ctx,
       break;
    }
 
+   free(seen);
    free(table);
    free(leaf_sigs);
    free(q);
