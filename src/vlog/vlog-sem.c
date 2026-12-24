@@ -1950,7 +1950,7 @@ static void vlog_check_assign(vlog_node_t v)
    vlog_node_t target = vlog_target(v);
    type_mask_t lmask = vlog_check_expr(target);
 
-   if (lmask != TM_ERROR && (lmask & TM(DT_CHANDLE)))
+   if (lmask != TM_ERROR && (lmask & TM(DT_CHANDLE)) && !(lmask & TM_INTEGRAL))
       error_at(vlog_loc(target), "chandle cannot be driven by a continuous "
                "assignment");
 
@@ -2221,10 +2221,6 @@ static void vlog_check_force(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
    type_mask_t lmask = vlog_check_expr(target);
-
-   if (lmask != TM_ERROR && (lmask & TM(DT_CHANDLE)))
-      error_at(vlog_loc(target), "chandle cannot be driven by a continuous "
-               "assignment");
 
    vlog_check_net_lvalue(target, target);
    vlog_check_force_select(target);
@@ -5726,7 +5722,7 @@ static type_mask_t vlog_check_event(vlog_node_t v)
 {
    const type_mask_t mask = vlog_check_expr(vlog_value(v));
 
-   if (mask != TM_ERROR && (mask & TM(DT_CHANDLE)))
+   if (mask != TM_ERROR && (mask & TM(DT_CHANDLE)) && !(mask & TM_INTEGRAL))
       error_at(vlog_loc(v), "chandle cannot be used in an event expression");
 
    switch (vlog_subkind(v)) {
