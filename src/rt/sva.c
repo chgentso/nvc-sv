@@ -826,7 +826,8 @@ static bool leaf_in_range(const sva_t *s, int leaf, int64_t from, int64_t to)
 
    if (from > to)
       return false;
-   else if (to == s->nticks - 1 && s->probe_t < 0)
+   else if (to == s->nticks - 1 && s->probe_t < 0
+            && s->last_true[leaf] <= to)
       return s->last_true[leaf] >= from;
 
    for (int64_t t = from; t <= to; t++) {

@@ -1959,6 +1959,7 @@ svapre1         verilog
 svapre2         verilog
 svastrong       verilog
 svaabort1       verilog
+svaabort2       verilog
 vlog_error_exit verilog,gold,fail
 svfinal1        verilog
 svfinal2        verilog,gold,fail
