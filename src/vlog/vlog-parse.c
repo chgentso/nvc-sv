@@ -19890,6 +19890,8 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
    vlog_set_ident(v, p_identifier());
    vlog_node_t dt = p_variable_dimensions(datatype, v);
    if (is_implicit_data_type(datatype)
+       && vlog_ranges(datatype) == 0
+       && (vlog_flags(datatype) & (VLOG_F_SIGNED | VLOG_F_UNSIGNED)) == 0
        && (vlog_ranges(v) > 0 || dt != datatype))
       error_at(CURRENT_LOC, "unpacked array parameter %pQ requires an "
                "explicit data type", vlog_ident(v));

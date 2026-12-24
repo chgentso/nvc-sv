@@ -11,13 +11,16 @@ typedef struct { int a; } key_t;
 
 module ok_pe;
   parameter int arr[2] = '{1, 2};
+  parameter [3:0] rarr[0:2] = '{4'd1, 4'd2, 4'd3};
+  localparam signed [7:0] sarr[2] = '{-8'sd2, 8'sd5};
   enum logic [1:0] { E0 = 0, E3 = 3 } e;
   enum bit signed [1:0] { S_MIN = -2, S_MAX = 1 } s;
   int aa[key_t];
   initial begin
     e = E3;
     s = S_MIN;
-    if (arr[0] !== 1 || e !== 3 || s !== -2)
+    if (arr[0] !== 1 || rarr[2] !== 4'd3 || sarr[0] !== -8'sd2
+        || e !== 3 || s !== -2)
       $fatal(1, "mismatch");
     $display("PASSED");
   end
