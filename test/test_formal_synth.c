@@ -16,6 +16,7 @@
 //
 
 #include "test_util.h"
+#include "formal/buchi.h"
 #include "formal/sva-lvar.h"
 #include "object.h"
 #include "synth/expr-synth.h"
@@ -418,13 +419,32 @@ END_TEST
 START_TEST(test_buchi_and_lvar_predicates)
 {
    make_new_arena();
-   // Build small synthetic V_SVA_OP trees to unit-test sva_lvar_max_lifetime()
-   // and sva_lvar_needed().
+   // Build small synthetic V_SVA_OP trees to unit-test sva_has_liveness()
+   // and sva_lvar_max_lifetime() directly.
    vlog_node_t leaf = vlog_new(V_NUMBER);
    vlog_set_number(leaf, number_from_int(1));
 
+   ck_assert(!sva_has_liveness(leaf));
    ck_assert(!sva_lvar_needed(leaf));
    ck_assert_int_eq(sva_lvar_max_lifetime(leaf), 1);
+
+   // s_eventually leaf -> liveness = true, lifetime = -1
+   vlog_node_t sev = vlog_new(V_SVA_OP);
+   vlog_set_subkind(sev, V_SVA_S_EVENTUALLY);
+   vlog_add_param(sev, leaf);
+   ck_assert(sva_has_liveness(sev));
+   ck_assert_int_eq(sva_lvar_max_lifetime(sev), -1);
+
+   // always leaf -> safety (not liveness), but not(always leaf) -> liveness!
+   vlog_node_t alw = vlog_new(V_SVA_OP);
+   vlog_set_subkind(alw, V_SVA_ALWAYS);
+   vlog_add_param(alw, leaf);
+   ck_assert(!sva_has_liveness(alw));
+
+   vlog_node_t not_alw = vlog_new(V_SVA_OP);
+   vlog_set_subkind(not_alw, V_SVA_NOT);
+   vlog_add_param(not_alw, alw);
+   ck_assert(sva_has_liveness(not_alw));
 
    // Bounded delay: leaf ##2 leaf -> lifetime = 3
    vlog_node_t two = vlog_new(V_NUMBER);

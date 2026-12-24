@@ -18,6 +18,7 @@
 #include "formal/sva-nfa.h"
 
 #include "diag.h"
+#include "formal/buchi.h"
 #include "formal/sva-lvar.h"
 #include "formal/temp-nfa.h"
 #include "ident.h"
@@ -4153,6 +4154,26 @@ static vlog_node_t strip_disable_helper(vlog_node_t v)
    return v;
 }
 
+static buchi_seq_dfa_t *sva_buchi_seq_cb(void *user, vlog_node_t seq)
+{
+   sva_builder_t *b = user;
+   seq_dfa_t *d = compile_seq_dfa(b, seq);
+   buchi_seq_dfa_t *out = xcalloc(sizeof(buchi_seq_dfa_t));
+   out->nstates = d->nstates;
+   out->nvals = d->nvals;
+   out->start = d->start;
+   out->empty = d->empty;
+   out->succ = d->succ;
+   out->nxt = d->nxt;
+   free(d);
+   return out;
+}
+
+static int sva_buchi_leaf_cb(void *user, vlog_node_t expr)
+{
+   return get_leaf((sva_builder_t *)user, expr);
+}
+
 bool formal_sva_present(vlog_node_t mod)
 {
    assert_list_t list = {};
@@ -4308,9 +4329,33 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
                get_edge_leaf(&b, c);
          }
          collect_leaves(&b, body);
+         const bool use_buchi = dir != TEMP_COVER_SEQ
+            && sva_has_liveness(body);
+         if (use_buchi && disable != NULL)
+            (void)get_leaf(&b, disable);
          if (b.multiclock)
             map_clocks(&b, body, b.root_clk);
          b.nvals = 1 << b.nleaves;
+
+         if (use_buchi) {
+            int *leaf_clk = xcalloc_array(b.nleaves > 0 ? b.nleaves : 1,
+                                          sizeof(int));
+            for (int l = 0; l < b.nleaves; l++)
+               leaf_clk[l] = b.leaf_edge_clk[l] >= 0
+                  ? 0 : (b.multiclock ? node_clk(&b, b.leaves[l]) : 0);
+            if (sva_buchi_emit(m, ctx, v, body, disable, dir, emitted,
+                               b.nleaves, b.leaves, clk_expr, rising,
+                               b.multiclock, b.nclks, b.root_clk, b.clks,
+                               b.leaf_edge_clk, leaf_clk,
+                               sva_buchi_seq_cb, sva_buchi_leaf_cb, &b))
+               emitted++;
+            free(leaf_clk);
+            free(b.leaves);
+            free(b.leaf_edge_clk);
+            free(b.node_clks);
+            free(b.past);
+            continue;
+         }
 
          pa_t *pa = NULL;
          seq_dfa_t *cover_dfa = NULL;

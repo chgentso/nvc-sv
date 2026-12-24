@@ -42,6 +42,7 @@ typedef struct {
    synth_ctx_t *ctx;
    rtlil_sig_t  clk;
    rtlil_sig_t  init;
+   bool         has_clk;
    bool         rising;
    int          didx;
    psl_prev_t  *prevs;
@@ -114,6 +115,9 @@ static rtlil_sig_t psl_dff_zero(rtlil_mod_t *m, rtlil_sig_t clk,
 
 static rtlil_sig_t psl_prev(psl_state_t *st, tree_t expr, int cycles)
 {
+   if (!st->has_clk)
+      fatal_at(tree_loc(expr), "sorry, PSL sampled-value function in an "
+               "unclocked directive is not synthesizable for formal");
    for (int i = 0; i < st->nprevs; i++) {
       if (st->prevs[i].expr == expr && st->prevs[i].cycles == cycles)
          return st->prevs[i].sig;
@@ -321,7 +325,8 @@ typedef struct {
 
 static psl_clock_t psl_extract_clock(psl_node_t top)
 {
-   psl_node_t clk = psl_has_ref(top) ? psl_ref(top) : top;
+   psl_node_t clk = (psl_kind(top) == P_CLOCKED && psl_has_ref(top))
+      ? psl_ref(top) : top;
    tree_t expr = psl_tree(clk);
 
    if (tree_kind(expr) == T_PSL_FCALL) {
@@ -381,17 +386,21 @@ static void psl_emit_fsm(rtlil_mod_t *m, synth_ctx_t *ctx, psl_state_t *st,
                "synthesizable for formal yet");
    }
 
+   bool has_strong = false;
    for (fsm_state_t *s = fsm->states; s != NULL; s = s->next) {
       if (s->clock != NULL) {
          psl_fsm_free(fsm);
          fatal_at(psl_loc(decl), "sorry, multi-clock PSL properties are "
                   "not synthesizable for formal yet");
       }
-      if (s->strong) {
-         psl_fsm_free(fsm);
-         fatal_at(psl_loc(decl), "sorry, strong PSL temporal operators are "
-                  "not synthesizable for formal yet");
-      }
+      if (s->strong)
+         has_strong = true;
+   }
+
+   if (has_strong && psl_kind(decl) != P_ASSERT) {
+      psl_fsm_free(fsm);
+      fatal_at(psl_loc(decl), "sorry, strong PSL temporal operators in "
+               "non-assert directives are not synthesizable for formal yet");
    }
 
    int nstates = (int)fsm->next_id;
@@ -409,14 +418,38 @@ static void psl_emit_fsm(rtlil_mod_t *m, synth_ctx_t *ctx, psl_state_t *st,
       next[i] = const0(m);
    }
 
+   rtlil_sig_t fire_start = init;
+   if (has_strong && psl_fsm_repeating(fsm)) {
+      // Single-attempt free-start prophet so repeating strong properties
+      // (e.g. `always (req -> eventually! ack)`) track one arbitrary attempt
+      // without false cycles from overlapping re-entries.
+      rtlil_sig_t pick = rtlil_anyseq(m, 1);
+      rtlil_wire_t *pw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
+      rtlil_wire_set_init(pw, const0(m));
+      rtlil_sig_t picked_q = rtlil_sig_from_wire(m, pw);
+      fire_start = sig_and(m, pick, sig_not(m, picked_q));
+      rtlil_sig_t picked_d = sig_or(m, picked_q, fire_start);
+      rtlil_cell_t *pc = rtlil_add_cell(m, "$dff", NULL);
+      rtlil_cell_param_int(pc, "WIDTH", 1);
+      rtlil_cell_param_bits(pc, "CLK_POLARITY", 1, st->rising ? 1 : 0);
+      rtlil_cell_connect(pc, "CLK", st->clk);
+      rtlil_cell_connect(pc, "D", picked_d);
+      rtlil_cell_connect(pc, "Q", picked_q);
+   }
+
    for (fsm_state_t *s = fsm->states; s != NULL; s = s->next) {
       int id = (int)s->id;
-      active[id] = rtlil_mux(m, init,
-                             s->initial ? const1(m) : const0(m), q[id]);
+      if (has_strong)
+         active[id] = s->initial ? sig_or(m, fire_start, q[id]) : q[id];
+      else
+         active[id] = rtlil_mux(m, init,
+                                s->initial ? const1(m) : const0(m), q[id]);
    }
 
    rtlil_sig_t fail = const0(m);
    rtlil_sig_t hit = const0(m);
+   rtlil_sig_t any_accept = const0(m);
+   rtlil_sig_t stuck_strong = const0(m);
 
    for (fsm_state_t *s = fsm->states; s != NULL; s = s->next) {
       int id = (int)s->id;
@@ -438,6 +471,13 @@ static void psl_emit_fsm(rtlil_mod_t *m, synth_ctx_t *ctx, psl_state_t *st,
             accept_fire = sa;
          else
             accept_fire = sig_and(m, sa, guard);
+         any_accept = sig_or(m, any_accept, accept_fire);
+      }
+
+      if (has_strong && s->strong) {
+         rtlil_sig_t rem = s->accept
+            ? sig_and(m, sa, sig_not(m, accept_fire)) : sa;
+         stuck_strong = sig_or(m, stuck_strong, rem);
       }
 
       switch (fsm->kind) {
@@ -454,8 +494,8 @@ static void psl_emit_fsm(rtlil_mod_t *m, synth_ctx_t *ctx, psl_state_t *st,
          break;
       }
 
-      // Re-enter the initial state on every tick for repeating FSMs
-      if (s->initial && psl_fsm_repeating(fsm))
+      // Re-enter the initial state on every tick for repeating safety FSMs
+      if (!has_strong && s->initial && psl_fsm_repeating(fsm))
          next[id] = sig_or(m, next[id], sa);
 
       bool edges_enabled = true;
@@ -504,6 +544,44 @@ static void psl_emit_fsm(rtlil_mod_t *m, synth_ctx_t *ctx, psl_state_t *st,
       }
    }
 
+   rtlil_sig_t live_ok = const1(m);
+   if (has_strong) {
+      // Once the single tracked attempt accepts, kill all remaining states
+      // (e.g. nondeterministic `eventually! {SERE}` wait loops).
+      rtlil_wire_t *dw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
+      rtlil_wire_set_init(dw, const0(m));
+      rtlil_sig_t done_q = rtlil_sig_from_wire(m, dw);
+      rtlil_sig_t done = sig_or(m, done_q, any_accept);
+      rtlil_cell_t *dc = rtlil_add_cell(m, "$dff", NULL);
+      rtlil_cell_param_int(dc, "WIDTH", 1);
+      rtlil_cell_param_bits(dc, "CLK_POLARITY", 1, st->rising ? 1 : 0);
+      rtlil_cell_connect(dc, "CLK", st->clk);
+      rtlil_cell_connect(dc, "D", done);
+      rtlil_cell_connect(dc, "Q", done_q);
+
+      // Latch finite dead-end failures so mode live catches BOTH finite
+      // safety failures (e.g. `a until! b` when !a && !b) and infinite loops.
+      rtlil_wire_t *fw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
+      rtlil_wire_set_init(fw, const0(m));
+      rtlil_sig_t failed_q = rtlil_sig_from_wire(m, fw);
+      rtlil_sig_t failed = sig_or(m, failed_q,
+                                  sig_and(m, fail, sig_not(m, done)));
+      rtlil_cell_t *fc = rtlil_add_cell(m, "$dff", NULL);
+      rtlil_cell_param_int(fc, "WIDTH", 1);
+      rtlil_cell_param_bits(fc, "CLK_POLARITY", 1, st->rising ? 1 : 0);
+      rtlil_cell_connect(fc, "CLK", st->clk);
+      rtlil_cell_connect(fc, "D", failed);
+      rtlil_cell_connect(fc, "Q", failed_q);
+
+      rtlil_sig_t still_running = sig_not(m, done);
+      for (int i = 0; i < nstates; i++)
+         next[i] = sig_and(m, next[i], still_running);
+
+      rtlil_sig_t bad = sig_or(m, failed,
+                               sig_and(m, stuck_strong, still_running));
+      live_ok = sig_not(m, bad);
+   }
+
    for (int i = 0; i < nstates; i++) {
       char name[64];
       snprintf(name, sizeof(name), "psl_%d_dff%d", didx, i);
@@ -518,7 +596,13 @@ static void psl_emit_fsm(rtlil_mod_t *m, synth_ctx_t *ctx, psl_state_t *st,
    char name[64];
    char outname[64];
    char *src = psl_loc_attr(psl_loc(decl));
-   switch (psl_kind(decl)) {
+   if (has_strong) {
+      snprintf(name, sizeof(name), "psl_%d_live", didx);
+      snprintf(outname, sizeof(outname), "formal_live_%d", didx);
+      rtlil_cell_set_src(rtlil_live(m, name, live_ok, const1(m)), src);
+      expose_output(m, outname, live_ok);
+   }
+   else switch (psl_kind(decl)) {
    case P_ASSERT:
       snprintf(name, sizeof(name), "psl_%d_assert", didx);
       snprintf(outname, sizeof(outname), "formal_fail_%d", didx);
@@ -563,10 +647,44 @@ static void psl_emit_fairness(rtlil_mod_t *m, synth_ctx_t *ctx,
    else if (nops == 2 && (psl_flags(decl) & PSL_F_STRONG)
             && psl_kind(psl_operand(decl, 0)) == P_HDL_EXPR
             && psl_kind(psl_operand(decl, 1)) == P_HDL_EXPR) {
-      // strong fairness a, b: !a || b holds infinitely often
+      // Exact Streett strong fairness: (G F a) -> (G F b) == (F G !a) || (G F b)
+      // Zero-$assume encoding:
+      //   guess   = $anyseq(1)
+      //   frozen  = frozen_q || guess
+      //   poison  = poison_q || (frozen && a)
+      //   $fair(b || (frozen && !poison), 1'1)
+      if (!st->has_clk)
+         fatal_at(psl_loc(decl), "sorry, PSL strong fairness without a clock "
+                  "is not synthesizable for formal");
       rtlil_sig_t a = psl_bool_node(st, psl_operand(decl, 0));
       rtlil_sig_t b = psl_bool_node(st, psl_operand(decl, 1));
-      cond = sig_or(m, sig_not(m, a), b);
+
+      rtlil_sig_t guess = rtlil_anyseq(m, 1);
+
+      rtlil_wire_t *fw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
+      rtlil_wire_set_init(fw, const0(m));
+      rtlil_sig_t frozen_q = rtlil_sig_from_wire(m, fw);
+      rtlil_sig_t frozen = sig_or(m, frozen_q, guess);
+      rtlil_cell_t *fc = rtlil_add_cell(m, "$dff", NULL);
+      rtlil_cell_param_int(fc, "WIDTH", 1);
+      rtlil_cell_param_bits(fc, "CLK_POLARITY", 1, st->rising ? 1 : 0);
+      rtlil_cell_connect(fc, "CLK", st->clk);
+      rtlil_cell_connect(fc, "D", frozen);
+      rtlil_cell_connect(fc, "Q", frozen_q);
+
+      rtlil_wire_t *pw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
+      rtlil_wire_set_init(pw, const0(m));
+      rtlil_sig_t poison_q = rtlil_sig_from_wire(m, pw);
+      rtlil_sig_t poison = sig_or(m, poison_q, sig_and(m, frozen, a));
+      rtlil_cell_t *pc = rtlil_add_cell(m, "$dff", NULL);
+      rtlil_cell_param_int(pc, "WIDTH", 1);
+      rtlil_cell_param_bits(pc, "CLK_POLARITY", 1, st->rising ? 1 : 0);
+      rtlil_cell_connect(pc, "CLK", st->clk);
+      rtlil_cell_connect(pc, "D", poison);
+      rtlil_cell_connect(pc, "Q", poison_q);
+
+      rtlil_sig_t good_freeze = sig_and(m, frozen, sig_not(m, poison));
+      cond = sig_or(m, b, good_freeze);
    }
    else {
       fatal_at(psl_loc(decl), "sorry, this PSL fairness form is not "
@@ -582,18 +700,59 @@ static void psl_emit_fairness(rtlil_mod_t *m, synth_ctx_t *ctx,
    expose_output(m, outname, cond);
 }
 
-static int emit_directive(rtlil_mod_t *m, synth_ctx_t *ctx, tree_t wrapper,
-                          int didx)
+static bool find_default_psl_clock(tree_t arch, psl_clock_t *out)
+{
+   for (int i = 0; i < (int)tree_decls(arch); i++) {
+      tree_t d = tree_decl(arch, i);
+      if (tree_kind(d) == T_PSL_DECL) {
+         psl_node_t p = tree_psl(d);
+         if (psl_kind(p) == P_CLOCK_DECL) {
+            *out = psl_extract_clock(p);
+            return true;
+         }
+      }
+   }
+   // Fallback: find the clock of any clocked PSL directive in the architecture.
+   for (int i = 0; i < (int)tree_stmts(arch); i++) {
+      tree_t stmt = tree_stmt(arch, i);
+      if (tree_kind(stmt) == T_CONCURRENT && tree_stmts(stmt) > 0)
+         stmt = tree_stmt(stmt, 0);
+      if (tree_kind(stmt) == T_PSL_DIRECT) {
+         psl_node_t decl = tree_psl(stmt);
+         if (psl_kind(decl) != P_FAIRNESS) {
+            psl_node_t top = psl_value(decl);
+            if (psl_kind(top) == P_CLOCKED) {
+               *out = psl_extract_clock(top);
+               return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static int emit_directive(rtlil_mod_t *m, synth_ctx_t *ctx, tree_t arch,
+                          tree_t wrapper, int didx)
 {
    psl_node_t decl = tree_psl(wrapper);
 
    if (psl_kind(decl) == P_FAIRNESS) {
+      psl_clock_t c = { NULL, true };
+      bool has_clk = find_default_psl_clock(arch, &c);
+      rtlil_sig_t clk = const0(m);
+      if (has_clk) {
+         clk = synth_vhdl_expr(m, c.sig, ctx);
+         if (clk.width != 1)
+            fatal_at(tree_loc(c.sig), "sorry, PSL clock signal must be one bit "
+                     "for formal synthesis");
+      }
       psl_state_t st = {
          .m = m,
          .ctx = ctx,
-         .clk = const0(m),
+         .clk = clk,
          .init = rtlil_initstate(m),
-         .rising = true,
+         .has_clk = has_clk,
+         .rising = c.rising,
          .didx = didx,
          .prevs = NULL,
          .nprevs = 0,
@@ -622,6 +781,7 @@ static int emit_directive(rtlil_mod_t *m, synth_ctx_t *ctx, tree_t wrapper,
       .ctx = ctx,
       .clk = clk,
       .init = rtlil_initstate(m),
+      .has_clk = true,
       .rising = c.rising,
       .didx = didx,
       .prevs = NULL,
@@ -669,7 +829,7 @@ int formal_psl_emit(rtlil_mod_t *m, synth_ctx_t *ctx, tree_t arch)
       if (tree_kind(stmt) == T_CONCURRENT && tree_stmts(stmt) > 0)
          stmt = tree_stmt(stmt, 0);
       if (tree_kind(stmt) == T_PSL_DIRECT)
-         didx += emit_directive(m, ctx, stmt, didx);
+         didx += emit_directive(m, ctx, arch, stmt, didx);
    }
    return didx;
 }

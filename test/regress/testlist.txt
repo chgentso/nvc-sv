@@ -4445,4 +4445,6 @@ vlog_static_func_port1 verilog
 formalgen1       shell
 formalmc1        shell
 formallvar1      shell
+formallive1      shell
+formalpsllive1   shell
 svamulticlk4     verilog
