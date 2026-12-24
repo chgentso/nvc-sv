@@ -7578,6 +7578,17 @@ static void vlog_find_return_cb(vlog_node_t v, void *context)
       *(bool *)context = true;
 }
 
+static void vlog_check_fork_ref_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      if (vlog_kind(d) == V_TF_PORT_DECL && vlog_subkind(d) == V_PORT_REF
+          && !(vlog_flags(d) & VLOG_F_STATIC))
+         error_at(vlog_loc(v), "cannot reference non-static ref argument %pQ "
+                  "inside fork...join_any or fork...join_none", vlog_ident(d));
+   }
+}
+
 static void vlog_check_virtual_override(vlog_node_t class, vlog_node_t d)
 {
    // A method which overrides a virtual method must have the same
@@ -8107,6 +8118,16 @@ void vlog_check(vlog_node_t v)
          if (found_return)
             error_at(vlog_loc(v), "a return statement is not allowed inside "
                      "a fork block");
+
+         if (vlog_subkind(v) == V_FORK_JOIN_ANY
+             || vlog_subkind(v) == V_FORK_JOIN_NONE) {
+            // IEEE 1800-2017 13.5.2: non-static ref arguments may appear in
+            // fork block_item_declaration initializers, not in forked stmts
+            const int nstmts = vlog_stmts(v);
+            for (int i = 0; i < nstmts; i++)
+               vlog_visit_only(vlog_stmt(v, i), vlog_check_fork_ref_cb,
+                               NULL, V_REF);
+         }
 
          // The statements of a fork run in their own processes
          const bool was_in_function = in_function;

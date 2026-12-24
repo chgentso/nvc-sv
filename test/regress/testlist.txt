@@ -4482,3 +4482,4 @@ vlog_program_gen1 verilog
 vlog_alias_interconnect1 verilog
 vlog_lvalue_pattern1 verilog
 vlog_ctor_default_dup_err1 shell
+vlog_ref_lifetime_err1 shell
