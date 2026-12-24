@@ -1592,7 +1592,7 @@ unsigned vlog_width(vlog_node_t v)
       switch (vlog_subkind(v)) {
       case V_SYSTF_UNSIGNED:
       case V_SYSTF_SIGNED:
-         return vlog_width(vlog_param(v, 0));
+         return vlog_params(v) > 0 ? vlog_width(vlog_param(v, 0)) : 0;
       default:
          if (vlog_sampled_value_call(v))
             return vlog_width(vlog_param(v, 0));   // Type of the expression

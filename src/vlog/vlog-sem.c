@@ -6123,6 +6123,39 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
       return vlog_check_expr(vlog_param(v, 0)) & ~TM_CONST;
    else if (id == ident_new("$process_self"))
       return TM(DT_PROCESS) | TM_CLASS;
+   else if (id == ident_new("$signed") || id == ident_new("$unsigned")
+            || id == ident_new("$itor") || id == ident_new("$bitstoreal")
+            || id == ident_new("$bitstoshortreal") || id == ident_new("$rtoi")
+            || id == ident_new("$realtobits")
+            || id == ident_new("$shortrealtobits")) {
+      const bool allow_real = id == ident_new("$rtoi")
+         || id == ident_new("$realtobits")
+         || id == ident_new("$shortrealtobits");
+      const bool ret_real = id == ident_new("$itor")
+         || id == ident_new("$bitstoreal")
+         || id == ident_new("$bitstoshortreal");
+      const int nparams = vlog_params(v);
+      type_mask_t mask = TM_CONST;
+      if (nparams != 1) {
+         error_at(vlog_loc(v), "%pQ requires 1 argument but have %d",
+                  id, nparams);
+         for (int i = 0; i < nparams; i++)
+            (void)vlog_check_expr(vlog_param(v, i));
+         return TM_ERROR;
+      }
+      vlog_node_t arg = vlog_param(v, 0);
+      const type_mask_t amask = vlog_check_expr(arg);
+      mask &= amask;
+      const type_mask_t want = allow_real ? (TM_REAL | TM_INTEGRAL)
+                                          : TM_INTEGRAL;
+      if (amask != TM_ERROR
+          && (vlog_unpacked_dims(arg) > 0 || !(amask & want))) {
+         error_at(vlog_loc(arg), "argument to %pQ must be %s expression",
+                  id, allow_real ? "a real or integral" : "an integral");
+         return TM_ERROR;
+      }
+      return (ret_real ? TM_REAL : TM_INTEGRAL) | (TM_CONST & mask);
+   }
    else if (id == ident_new("$countbits") || id == ident_new("$countones")
             || id == ident_new("$onehot") || id == ident_new("$onehot0")
             || id == ident_new("$isunknown")) {

@@ -4458,3 +4458,4 @@ vlog_pfmt_large_arr1 verilog
 vlog_chandle_err1 shell
 vlog_nba_auto_event_err1 shell
 vlog_systf_str_err1 shell
+vlog_conv_sysfn_err1 shell
