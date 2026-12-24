@@ -4520,6 +4520,21 @@ static void vlog_record_driver(hash_t *map, vlog_node_t target, bool cont)
             break;
 
          vlog_node_t decl = vlog_ref(target);
+         if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+            decl = vlog_ref(decl);
+
+         if (vlog_kind(decl) == V_NET_DECL) {
+            if (cont && vlog_is_real(decl)) {
+               const uintptr_t old = (uintptr_t)hash_get(map, decl);
+               if (old == 1)
+                  error_at(vlog_loc(target), "unresolved real net %pQ cannot "
+                           "be driven by more than one continuous assignment",
+                           vlog_ident(decl));
+               hash_put(map, decl, (void *)(old | 1));
+            }
+            break;
+         }
+
          if (vlog_kind(decl) != V_VAR_DECL
              || (vlog_flags(decl) & VLOG_F_USERNET))
             break;
@@ -4648,6 +4663,12 @@ static void vlog_check_module(vlog_node_t v)
 
    // Do not look inside generate blocks as only one branch is elaborated
    hash_t *drivers = hash_new(64);
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_kind(d) == V_NET_DECL && vlog_has_value(d) && vlog_is_real(d))
+         hash_put(drivers, d, (void *)1);
+   }
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(v, i);

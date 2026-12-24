@@ -6615,6 +6615,31 @@ START_TEST(test_sdfval_codec)
 }
 END_TEST
 
+START_TEST(test_wirereal1)
+{
+   const error_t expect[] = {
+      { 6, "unresolved real net 'r1' cannot be driven by more than one "
+        "continuous assignment" },
+      { 9, "unresolved real net 'r2' cannot be driven by more than one "
+        "continuous assignment" },
+      { 13, "unresolved real net 't1' cannot be driven by more than one "
+        "continuous assignment" },
+      { 17, "unresolved real net 'u1' cannot be driven by more than one "
+        "continuous assignment" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/wirereal1.sv");
+
+   vlog_check(do_parse_only(V_MODULE));
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -6850,6 +6875,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);
+   tcase_add_test(tc, test_wirereal1);
    suite_add_tcase(s, tc);
 
    return s;
