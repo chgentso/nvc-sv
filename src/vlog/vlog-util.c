@@ -501,7 +501,7 @@ static bool type_is_four_state(vlog_node_t type)
    return !vlog_is_two_state(type);
 }
 
-static bool vlog_sampled_value_call(vlog_node_t v)
+bool vlog_sampled_value_call(vlog_node_t v)
 {
    // The sampled value functions that return the type of their argument
    // (16.9.3)
@@ -512,7 +512,7 @@ static bool vlog_sampled_value_call(vlog_node_t v)
    return id == ident_new("$past") || id == ident_new("$sampled");
 }
 
-static bool vlog_sampled_bool_call(vlog_node_t v)
+bool vlog_sampled_bool_call(vlog_node_t v)
 {
    // The sampled value functions that return a single bit (16.9.3)
    if (vlog_params(v) == 0)
@@ -705,6 +705,17 @@ bool vlog_has_static_shape(vlog_node_t v)
 
          return true;
       }
+   case V_CAST:
+      if (vlog_subkind(v) == V_CAST_TYPEREF || vlog_subkind(v) == V_CAST_TYPE)
+         return vlog_type_has_static_shape(vlog_type(v));
+      else
+         return vlog_width(v) != 0;
+   case V_SYS_FCALL:
+      if (vlog_sampled_value_call(v))
+         return vlog_has_static_shape(vlog_param(v, 0));
+      else if (vlog_sampled_bool_call(v))
+         return true;
+      return false;
    default:
       return false;
    }

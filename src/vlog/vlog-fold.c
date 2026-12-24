@@ -238,6 +238,15 @@ static fold_state_t get_shape_state(vlog_node_t arg, fold_ctx_t *ctx)
             state = MAX(state, get_shape_state(vlog_param(arg, i), ctx));
          return state;
       }
+   case V_CAST:
+      if (vlog_subkind(arg) == V_CAST_TYPEREF || vlog_subkind(arg) == V_CAST_TYPE)
+         return MAX(FOLD_POSSIBLE, get_type_state(vlog_type(arg), ctx));
+      else
+         return MAX(FOLD_POSSIBLE, get_fold_state(vlog_left(arg), ctx));
+   case V_SYS_FCALL:
+      if (vlog_sampled_value_call(arg))
+         return get_shape_state(vlog_param(arg, 0), ctx);
+      return FOLD_POSSIBLE;
    default:
       return FOLD_POSSIBLE;
    }

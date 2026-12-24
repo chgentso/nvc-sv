@@ -50,6 +50,8 @@ bool vlog_is_unsized(vlog_node_t v);
 bool is_top_level(vlog_node_t v);
 bool is_data_type(vlog_node_t v);
 bool vlog_has_static_shape(vlog_node_t v);
+bool vlog_sampled_value_call(vlog_node_t v);
+bool vlog_sampled_bool_call(vlog_node_t v);
 bool vlog_is_two_state(vlog_node_t type);
 bool vlog_is_four_state(vlog_node_t v);
 vlog_node_t vlog_bind_default(vlog_node_t subr, vlog_node_t value,
