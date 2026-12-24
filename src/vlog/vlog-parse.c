@@ -17496,6 +17496,48 @@ static bool is_associative_dimension(void)
    }
 }
 
+static bool vlog_type_invalid_assoc_key(vlog_node_t t)
+{
+   if (t == NULL)
+      return false;
+
+   t = vlog_get_type(t);
+   if (t == NULL)
+      return false;
+
+   switch (vlog_kind(t)) {
+   case V_DATA_TYPE:
+      switch (vlog_subkind(t)) {
+      case DT_REAL:
+      case DT_SHORTREAL:
+      case DT_REALTIME:
+         return true;
+      case DT_ASSOC:
+         if (vlog_flags(t) & VLOG_F_WILDCARD)
+            return true;
+         if (vlog_has_ref(t) && vlog_type_invalid_assoc_key(vlog_ref(t)))
+            return true;
+         return vlog_has_type(t) && vlog_type_invalid_assoc_key(vlog_type(t));
+      case DT_DYNARRAY:
+      case DT_QUEUE:
+         return vlog_has_type(t) && vlog_type_invalid_assoc_key(vlog_type(t));
+      default:
+         return false;
+      }
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      for (int i = 0; i < vlog_decls(t); i++) {
+         vlog_node_t d = vlog_decl(t, i);
+         if (vlog_kind(d) == V_VAR_DECL && vlog_has_type(d)
+             && vlog_type_invalid_assoc_key(vlog_type(d)))
+            return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
 static vlog_node_t p_associative_dimension(void)
 {
    // [ data_type ] | [ * ]
@@ -17510,8 +17552,14 @@ static vlog_node_t p_associative_dimension(void)
    if (optional(tTIMES))
       vlog_set_flags(v, VLOG_F_WILDCARD);
    else {
+      const bool inline_decl = peek() == tSTRUCT || peek() == tUNION
+         || peek() == tENUM;
       vlog_node_t key = p_data_type();
       vlog_node_t kt = vlog_get_type(key);
+
+      if (inline_decl)
+         parse_error(&state.last_loc, "cannot declare a new type as an "
+                     "associative array index");
 
       bool ok = false;
       if (kt != NULL) {
@@ -17531,6 +17579,8 @@ static vlog_node_t p_associative_dimension(void)
                         "the index of an associative array is not supported");
                ok = true;
             }
+            else if (vlog_type_invalid_assoc_key(kt))
+               ok = false;
             break;
          case V_DATA_TYPE:
             switch (vlog_subkind(kt)) {
@@ -19689,6 +19739,10 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
    vlog_node_t v = vlog_new(kind);
    vlog_set_ident(v, p_identifier());
    vlog_node_t dt = p_variable_dimensions(datatype, v);
+   if (is_implicit_data_type(datatype)
+       && (vlog_ranges(v) > 0 || dt != datatype))
+      error_at(CURRENT_LOC, "unpacked array parameter %pQ requires an "
+               "explicit data type", vlog_ident(v));
    vlog_set_type(v, dt);
 
    if (optional(tEQ)) {

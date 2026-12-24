@@ -4486,3 +4486,4 @@ vlog_ref_lifetime_err1 shell
 vlog_const_init_err1 shell
 vlog_typeparam_nodef_err1 shell
 vlog_type_checks_err1 shell
+vlog_param_enum_err1 shell

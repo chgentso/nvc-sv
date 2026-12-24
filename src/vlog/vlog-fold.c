@@ -860,6 +860,20 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
       return v;
 
    vlog_node_t value = vlog_value(v);
+   if (vlog_has_type(v) && vlog_ranges(v) == 0 && value != NULL) {
+      vlog_node_t dt = vlog_get_type(vlog_type(v));
+      if (dt != NULL
+          && (vlog_kind(dt) == V_STRUCT_DECL || vlog_kind(dt) == V_UNION_DECL)
+          && !(vlog_flags(dt) & VLOG_F_PACKED)
+          && (vlog_kind(value) == V_NUMBER || vlog_kind(value) == V_REAL
+              || vlog_kind(value) == V_STRING)) {
+         error_at(vlog_loc(value), "cannot assign scalar value to unpacked "
+                  "%s parameter %pQ",
+                  vlog_kind(dt) == V_UNION_DECL ? "union" : "structure",
+                  vlog_ident(v));
+         return v;
+      }
+   }
    switch (get_fold_state(value, ctx)) {
    case FOLD_CONST:
       break;

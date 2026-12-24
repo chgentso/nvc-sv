@@ -2726,6 +2726,29 @@ static void vlog_check_enum_decl(vlog_node_t v)
       }
 
       vlog_node_t value = vlog_value(n);
+      if (vlog_kind(value) == V_UNARY && vlog_subkind(value) == V_UNARY_NEG
+          && vlog_kind(vlog_value(value)) == V_NUMBER
+          && !(vlog_flags(vlog_value(value)) & VLOG_F_FILL)
+          && !vlog_has_unknown_literal(vlog_value(value))
+          && base_bits > 0 && base_bits < 64) {
+         number_t unum = vlog_number(vlog_value(value));
+         const int64_t neg = -number_integer(unum);
+         if (base_signed) {
+            const int64_t min_s = -(INT64_C(1) << (base_bits - 1));
+            const int64_t max_s = (INT64_C(1) << (base_bits - 1)) - 1;
+            if (neg < min_s || neg > max_s)
+               error_at(vlog_loc(value), "enumeration value %"PRIi64" for %pQ "
+                        "is out of range for %u-bit signed base type",
+                        neg, vlog_ident(n), base_bits);
+            sval = neg;
+            uval = (uint64_t)neg & ((UINT64_C(1) << base_bits) - 1);
+            have_val = true;
+         }
+         else
+            have_val = false;
+         continue;
+      }
+
       if (vlog_kind(value) != V_NUMBER && vlog_kind(value) != V_CONCAT) {
          have_val = false;
          continue;
@@ -2751,7 +2774,26 @@ static void vlog_check_enum_decl(vlog_node_t v)
             sval = raw ? -1 : 0;
          }
          else {
-            uint64_t raw = (uint64_t)number_integer(vlog_number(value));
+            number_t num = vlog_number(value);
+            const int64_t ival = number_integer(num);
+            if (base_bits < 64 && number_width(num) != base_bits) {
+               if (base_signed) {
+                  const int64_t min_s = -(INT64_C(1) << (base_bits - 1));
+                  const int64_t max_s = (INT64_C(1) << (base_bits - 1)) - 1;
+                  if (ival < min_s || ival > max_s)
+                     error_at(vlog_loc(value), "enumeration value %"PRIi64
+                              " for %pQ is out of range for %u-bit signed "
+                              "base type", ival, vlog_ident(n), base_bits);
+               }
+               else {
+                  const uint64_t max_u = (UINT64_C(1) << base_bits) - 1;
+                  if (ival >= 0 && (uint64_t)ival > max_u)
+                     error_at(vlog_loc(value), "enumeration value %"PRIi64
+                              " for %pQ is out of range for %u-bit unsigned "
+                              "base type", ival, vlog_ident(n), base_bits);
+               }
+            }
+            uint64_t raw = (uint64_t)ival;
             if (base_bits < 64)
                raw &= (UINT64_C(1) << base_bits) - 1;
             uval = raw;
