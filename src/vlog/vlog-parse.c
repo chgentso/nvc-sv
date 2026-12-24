@@ -19140,6 +19140,37 @@ static void p_extern_subr_body(vlog_node_t tmp)
       return;
    }
 
+   if (vlog_flags(tmp) & VLOG_F_STATIC)
+      error_at(&mloc, "class method %pQ::%pQ cannot have a static lifetime",
+               cname, id);
+
+   if (is_func) {
+      bool ret_ok = vlog_has_type(tmp) == vlog_has_type(proto);
+      if (ret_ok && vlog_has_type(tmp)
+          && !vlog_uses_typeparam(vlog_type(tmp))
+          && !vlog_uses_typeparam(vlog_type(proto))) {
+         vlog_node_t dt1 = vlog_get_type(vlog_type(tmp));
+         vlog_node_t dt2 = vlog_get_type(vlog_type(proto));
+         if (dt1 != NULL && dt2 != NULL) {
+            if (vlog_kind(dt1) != vlog_kind(dt2))
+               ret_ok = false;
+            else if (vlog_kind(dt1) == V_DATA_TYPE
+                     && vlog_subkind(dt1) != vlog_subkind(dt2)
+                     && vlog_subkind(dt1) != DT_IMPLICIT
+                     && vlog_subkind(dt2) != DT_IMPLICIT)
+               ret_ok = false;
+         }
+      }
+      if (!ret_ok) {
+         diag_t *d = diag_new(DIAG_ERROR, &mloc);
+         diag_printf(d, "return type of method %pQ does not match the "
+                     "prototype in class %pQ", id, cname);
+         diag_hint(d, vlog_loc(proto), "prototype declared here");
+         diag_hint(d, &mloc, "definition");
+         diag_emit(d);
+      }
+   }
+
    const bool saved_proc = proc_automatic, saved_subr = subr_automatic;
    vlog_node_t saved_func = current_func;
    proc_automatic = subr_automatic = true;
@@ -19492,8 +19523,12 @@ static vlog_node_t p_task_declaration(void)
    current_func = NULL;
    in_subroutine = true;
 
-   if (scan(tAUTOMATIC, tSTATIC))
+   if (scan(tAUTOMATIC, tSTATIC)) {
+      const bool explicit_static = peek() == tSTATIC;
       proc_automatic = p_method_lifetime();
+      if (explicit_static && class_depth == 0)
+         vlog_set_flags(v, vlog_flags(v) | VLOG_F_STATIC);
+   }
 
    p_task_body_declaration(v);
 
@@ -19589,13 +19624,13 @@ static void p_function_body_declaration(vlog_node_t func)
    BEGIN("function body declaration");
 
    vlog_node_t rtype = p_function_data_type_or_implicit();
+   if (rtype != NULL)
+      vlog_set_type(func, rtype);
 
    if (peek() == tID && peek_nth(2) == tSCOPE) {
       p_extern_subr_body(func);
       return;
    }
-
-   vlog_set_type(func, rtype);
 
    ident_t mp_port = NULL;
    if (peek() == tID && peek_nth(2) == tDOT) {
@@ -19699,15 +19734,23 @@ static vlog_node_t p_function_declaration(void)
    current_func = v;
    in_subroutine = true;
 
-   if (scan(tAUTOMATIC, tSTATIC))
+   if (scan(tAUTOMATIC, tSTATIC)) {
+      const bool explicit_static = peek() == tSTATIC;
       proc_automatic = p_method_lifetime();
+      if (explicit_static && class_depth == 0)
+         vlog_set_flags(v, vlog_flags(v) | VLOG_F_STATIC);
+   }
 
    int cn = 1;
    while (peek_nth(cn) == tID && peek_nth(cn + 1) == tSCOPE)
       cn += 2;
 
-   if (cn > 1 && peek_nth(cn) == tNEW)
+   if (cn > 1 && peek_nth(cn) == tNEW) {
+      if (vlog_flags(v) & VLOG_F_STATIC)
+         error_at(&state.last_loc, "class constructor cannot have a static "
+                  "lifetime");
       p_extern_constructor();
+   }
    else
       p_function_body_declaration(v);
 
@@ -21766,10 +21809,16 @@ static vlog_flags_t p_class_item_qualifiers(void)
          flags |= VLOG_F_VIRTUAL;
          break;
       case tVPURE:
+         if (flags != 0)
+            error_at(&state.tokenq[state.tokenq_tail].loc,
+                     "'pure' must come first in a list of qualifiers");
          consume(tVPURE);
          flags |= VLOG_F_PURE;
          break;
       case tEXTERN:
+         if (flags != 0)
+            error_at(&state.tokenq[state.tokenq_tail].loc,
+                     "'extern' must come first in a list of qualifiers");
          consume(tEXTERN);
          flags |= VLOG_F_EXTERN;
          break;

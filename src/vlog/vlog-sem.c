@@ -8012,6 +8012,22 @@ static void vlog_check_fork_ref_cb(vlog_node_t v, void *ctx)
    }
 }
 
+static bool vlog_method_is_virtual_in_ancestors(vlog_node_t cls, ident_t name)
+{
+   for (vlog_node_t c = cls; c != NULL; ) {
+      const int nbase = vlog_decls(c);
+      for (int i = 0; i < nbase; i++) {
+         vlog_node_t b = vlog_decl(c, i);
+         if ((vlog_kind(b) == V_FUNC_DECL || vlog_kind(b) == V_TASK_DECL)
+             && vlog_ident(b) == name
+             && (vlog_flags(b) & (VLOG_F_VIRTUAL | VLOG_F_PURE)))
+            return true;
+      }
+      c = vlog_has_ref(c) ? vlog_ref(c) : NULL;
+   }
+   return false;
+}
+
 static void vlog_check_virtual_override(vlog_node_t class, vlog_node_t d)
 {
    // A method which overrides a virtual method must have the same
@@ -8047,8 +8063,19 @@ static void vlog_check_virtual_override(vlog_node_t class, vlog_node_t d)
             return;
          }
 
-         if (!(vlog_flags(b) & (VLOG_F_VIRTUAL | VLOG_F_PURE)))
+         if (!(vlog_flags(b) & (VLOG_F_VIRTUAL | VLOG_F_PURE))
+             && !vlog_method_is_virtual_in_ancestors(c, vlog_ident(d)))
             return;
+
+         if ((vlog_flags(d) & (VLOG_F_LOCAL | VLOG_F_PROTECTED))
+             != (vlog_flags(b) & (VLOG_F_LOCAL | VLOG_F_PROTECTED))) {
+            diag_t *dg = diag_new(DIAG_ERROR, vlog_loc(d));
+            diag_printf(dg, "virtual method %pQ visibility does not match "
+                        "superclass %pQ", vlog_ident(d), vlog_ident(c));
+            diag_hint(dg, vlog_loc(b), "declared here");
+            diag_emit(dg);
+            return;
+         }
          else if (vlog_kind(b) != vlog_kind(d)) {
             diag_t *dg = diag_new(DIAG_ERROR, vlog_loc(d));
             diag_printf(dg, "%s %pQ in class %pQ cannot override %s in "
@@ -8208,6 +8235,19 @@ static void vlog_check_class_protos(vlog_node_t v)
             if (vlog_ident(d) == ident_new(builtin[j]))
                error_at(vlog_loc(d), "built-in method %pQ cannot be "
                         "overridden", vlog_ident(d));
+         }
+
+         if (vlog_ident(d) == ident_new("pre_randomize")
+             || vlog_ident(d) == ident_new("post_randomize")) {
+            const bool bad_rand_cb = (vlog_flags(v) & VLOG_F_INTERFACE)
+               || vlog_kind(d) != V_FUNC_DECL || vlog_has_type(d)
+               || vlog_ports(d) != 0
+               || (vlog_flags(d) & (VLOG_F_LOCAL | VLOG_F_PROTECTED
+                                    | VLOG_F_STATIC | VLOG_F_PURE));
+            if (bad_rand_cb)
+               error_at(vlog_loc(d), "override for %pQ must be a public "
+                        "non-static void function with no arguments",
+                        vlog_ident(d));
          }
       }
 
