@@ -274,8 +274,11 @@ static int find_lvar(lv_builder_t *b, vlog_node_t decl)
 
 static bool is_local_ref(vlog_node_t v)
 {
-   return vlog_kind(v) == V_REF && vlog_has_ref(v)
-      && (vlog_flags(vlog_ref(v)) & VLOG_F_SVA_LOCAL) != 0;
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return false;
+   vlog_node_t d = vlog_ref(v);
+   return (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_PORT_DECL)
+      && (vlog_flags(d) & VLOG_F_SVA_LOCAL) != 0;
 }
 
 static void lvar_detect_cb(vlog_node_t v, void *ctx)
