@@ -1313,7 +1313,9 @@ Number of hardware pool slots used by formal synthesis for overlapping SVA
 local-variable attempts that are unbounded or have a bounded lifetime above
 the static ring threshold.  The default is 8 and the accepted range is 2 to
 64.  The emitted pool asserts that it does not overflow; it never uses
-`$anyseq` or `$anyconst`.
+.Ql $anyseq
+or
+.Ql $anyconst .
 .\" --stats
 .It Fl \-stats
 Print statistics about instantiated design units and engine choices.

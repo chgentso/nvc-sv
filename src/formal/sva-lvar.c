@@ -72,6 +72,8 @@ typedef struct {
    bool               clk_rising;
    rtlil_sig_t        mc_edge;
    rtlil_sig_t        enable;
+   rtlil_sig_t        slot_start;
+   bool               retire_on_match;
 
    vlog_node_t        decls[MAX_LVARS];
    int                widths[MAX_LVARS];
@@ -785,6 +787,60 @@ static bool seq_is_single_match(vlog_node_t v)
    }
 }
 
+static bool seq_has_unbounded_multimatch(vlog_node_t v)
+{
+   if (v == NULL || vlog_kind(v) != V_SVA_OP)
+      return false;
+   const vlog_sva_op_t op = vlog_subkind(v);
+   const int np = vlog_params(v);
+   switch (op) {
+   case V_SVA_FIRST_MATCH:
+      return false;
+   case V_SVA_CLOCKED:
+   case V_SVA_MATCH:
+      return np > 0 && seq_has_unbounded_multimatch(vlog_param(v, 0));
+   case V_SVA_DELAY:
+      {
+         int64_t lo, hi;
+         lv_delay_bounds(v, &lo, &hi);
+         if (hi < 0)
+            return true;
+         for (int i = 0; i < np; i++)
+            if (seq_has_unbounded_multimatch(vlog_param(v, i)))
+               return true;
+         return false;
+      }
+   case V_SVA_REPEAT:
+      {
+         int64_t lo, hi;
+         lv_delay_bounds(v, &lo, &hi);
+         if (hi < 0)
+            return true;
+         return np > 0 && seq_has_unbounded_multimatch(vlog_param(v, 0));
+      }
+   case V_SVA_NONCONS:
+      return true;
+   case V_SVA_GOTO:
+      {
+         int64_t lo, hi;
+         lv_delay_bounds(v, &lo, &hi);
+         return hi < 0 || lo != hi;
+      }
+   case V_SVA_THROUGHOUT:
+      return np > 1 && seq_has_unbounded_multimatch(vlog_param(v, 1));
+   case V_SVA_AND:
+   case V_SVA_OR:
+   case V_SVA_INTERSECT:
+   case V_SVA_WITHIN:
+      for (int i = 0; i < np; i++)
+         if (seq_has_unbounded_multimatch(vlog_param(v, i)))
+            return true;
+      return false;
+   default:
+      return false;
+   }
+}
+
 static uint32_t seq_assigned_mask(lv_builder_t *b, vlog_node_t v)
 {
    if (v == NULL || vlog_kind(v) != V_SVA_OP)
@@ -952,39 +1008,75 @@ static void emit_delay_chain(lv_builder_t *b, vlog_node_t s2,
                   "sorry, SVA delay lower bound too large for formal "
                   "synthesis with local variables");
 
+      lv_vec_t zero_lv = lv_vec_zero(b);
+      if (lo == 0) {
+         lv_vec_t held_q = lv_vec_wire_q(b);
+         rtlil_sig_t pend_q = lv_wire_q(b, 1, 0);
+         rtlil_sig_t clear_pend = s_or(m, reset_en, b->slot_start);
+         rtlil_sig_t base_pend = s_and(m, s_and(m, pend_q, s_not(m, clear_pend)),
+                                       b->enable);
+         rtlil_sig_t en_stage = s_and(m, en0, b->enable);
+         rtlil_sig_t active_now = s_and(m, s_or(m, en_stage, base_pend),
+                                        b->enable);
+         lv_vec_t lv_used = lv_vec_mux(b, en_stage, lv0, held_q);
+
+         lv_seq_t r2 = synth_seq(b, s2, active_now, lv_used);
+         rtlil_sig_t any_match = c0(m);
+         for (int k = 0; k < r2.ns; k++) {
+            seq_add_stream(out, r2.s[k].match, r2.s[k].lv, r2.s[k].empty,
+                           where);
+            any_match = s_or(m, any_match, r2.s[k].match);
+         }
+         rtlil_sig_t wait_now = b->retire_on_match
+            ? s_and(m, s_and(m, active_now, b->enable), s_not(m, any_match))
+            : s_and(m, active_now, b->enable);
+         lv_vec_t held_d = lv_vec_mux(b, wait_now, lv_used, zero_lv);
+         lv_vec_ff_update(b, held_q, held_d);
+         out->alive = s_or(m, out->alive, wait_now);
+         out->alive = s_or(m, out->alive, r2.alive);
+         lv_ff_update(b, pend_q, wait_now);
+         return;
+      }
+
       rtlil_sig_t en_d[MAX_LV_UNROLL + 1];
       lv_vec_t lv_d[MAX_LV_UNROLL + 1];
       en_d[0] = en0;
       lv_d[0] = lv0;
-      for (int64_t d = 1; d <= lo; d++) {
-         en_d[d] = lv_reg(b, s_and(m, en_d[d - 1], b->enable));
-         en_d[d] = s_and(m, en_d[d], b->enable);
-         lv_d[d] = lv_vec_reg(b, lv_d[d - 1]);
+      for (int64_t d = 1; d < lo; d++) {
+         rtlil_sig_t step_en = s_and(m, en_d[d - 1], b->enable);
+         en_d[d] = lv_reg(b, step_en);
+         en_d[d] = s_and(m, s_and(m, en_d[d], b->enable),
+                         s_not(m, b->slot_start));
+         lv_d[d] = lv_vec_reg(b, lv_vec_mux(b, step_en, lv_d[d - 1], zero_lv));
       }
       for (int64_t d = 0; d < lo; d++)
          out->alive = s_or(m, out->alive, s_and(m, en_d[d], b->enable));
 
+      rtlil_sig_t en_in = s_and(m, en_d[lo - 1], b->enable);
+      lv_vec_t lv_in = lv_d[lo - 1];
       lv_vec_t held_q = lv_vec_wire_q(b);
       rtlil_sig_t pend_q = lv_wire_q(b, 1, 0);
-      rtlil_sig_t base_pend = s_and(m, pend_q, s_not(m, reset_en));
-      rtlil_sig_t en_stage = en_d[lo];
-      rtlil_sig_t active_now = s_or(m, en_stage, base_pend);
-      lv_vec_t lv_used = lv_vec_mux(b, en_stage, lv_d[lo], held_q);
-      lv_vec_t held_d = lv_vec_mux(b, en_stage, lv_d[lo], held_q);
-      lv_vec_ff_update(b, held_q, held_d);
+      rtlil_sig_t clear_pend = s_or(m, reset_en, b->slot_start);
+      rtlil_sig_t active_now = s_and(m, s_and(m, pend_q, s_not(m, clear_pend)),
+                                     b->enable);
 
-      lv_seq_t r2 = synth_seq(b, s2, active_now, lv_used);
+      lv_seq_t r2 = synth_seq(b, s2, active_now, held_q);
       rtlil_sig_t any_match = c0(m);
       for (int k = 0; k < r2.ns; k++) {
          seq_add_stream(out, r2.s[k].match, r2.s[k].lv, r2.s[k].empty,
                         where);
          any_match = s_or(m, any_match, r2.s[k].match);
       }
-      rtlil_sig_t wait_now = s_and(m, s_and(m, active_now, b->enable),
-                                   s_not(m, any_match));
+      rtlil_sig_t wait_now = b->retire_on_match
+         ? s_and(m, active_now, s_not(m, any_match))
+         : active_now;
+      rtlil_sig_t pend_d = s_or(m, en_in, wait_now);
+      lv_vec_t held_d = lv_vec_mux(b, en_in, lv_in,
+                                   lv_vec_mux(b, wait_now, held_q, zero_lv));
+      lv_vec_ff_update(b, held_q, held_d);
       out->alive = s_or(m, out->alive, wait_now);
       out->alive = s_or(m, out->alive, r2.alive);
-      lv_ff_update(b, pend_q, wait_now);
+      lv_ff_update(b, pend_q, pend_d);
       return;
    }
 
@@ -997,10 +1089,13 @@ static void emit_delay_chain(lv_builder_t *b, vlog_node_t s2,
    lv_vec_t lv_d[MAX_LV_UNROLL + 1];
    en_d[0] = en0;
    lv_d[0] = lv0;
+   lv_vec_t zero_lv = lv_vec_zero(b);
    for (int64_t d = 1; d <= hi; d++) {
-      en_d[d] = lv_reg(b, s_and(m, en_d[d - 1], b->enable));
-      en_d[d] = s_and(m, en_d[d], b->enable);
-      lv_d[d] = lv_vec_reg(b, lv_d[d - 1]);
+      rtlil_sig_t step_en = s_and(m, en_d[d - 1], b->enable);
+      en_d[d] = lv_reg(b, step_en);
+      en_d[d] = s_and(m, s_and(m, en_d[d], b->enable),
+                      s_not(m, b->slot_start));
+      lv_d[d] = lv_vec_reg(b, lv_vec_mux(b, step_en, lv_d[d - 1], zero_lv));
    }
 
    for (int64_t d = 0; d < hi; d++)
@@ -1077,7 +1172,10 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
          if (np == 2) {
             vlog_node_t s1 = vlog_param(v, 0);
             vlog_node_t s2 = vlog_param(v, 1);
+            bool saved_ret = b->retire_on_match;
+            b->retire_on_match = false;
             lv_seq_t r1 = synth_seq(b, s1, start_en, in_lv);
+            b->retire_on_match = saved_ret;
             out.alive = s_or(m, out.alive, r1.alive);
             bool single_src = seq_is_single_match(s1);
             for (int i = 0; i < r1.ns; i++) {
@@ -1125,22 +1223,30 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
             if (lo > MAX_LV_UNROLL)
                fatal_at(vlog_loc(v), "sorry, SVA repetition lower bound too "
                         "large for formal synthesis with local variables");
+            if (!seq_is_single_match(body))
+               fatal_lv(v, "unbounded SVA repetition of multi-match sequence "
+                        "with local variables");
 
+            rtlil_sig_t clear = s_or(m, start_en, b->slot_start);
             rtlil_sig_t iter_q = lv_wire_q(b, 1, 0);
-            rtlil_sig_t iter_en = s_or(m, start_en,
-                                       s_and(m, iter_q, s_not(m, start_en)));
+            rtlil_sig_t prev_iter = s_and(m, iter_q, s_not(m, clear));
+            rtlil_sig_t iter_en = s_and(m, s_or(m, start_en, prev_iter),
+                                        b->enable);
             int cw = 1;
             while ((1LL << cw) <= lo && cw < 8)
                cw++;
             rtlil_sig_t cnt_q = lo > 1 ? lv_wire_q(b, cw, 0)
                                        : c0(m);
             rtlil_sig_t base_cnt = lo > 1
-               ? s_mux(m, start_en, rtlil_sig_const(m, cw, 0), cnt_q)
+               ? s_mux(m, clear, rtlil_sig_const(m, cw, 0), cnt_q)
                : c0(m);
             lv_vec_t loop_lv_q = lv_vec_wire_q(b);
             lv_vec_t lv_body = lv_vec_mux(b, start_en, in_lv, loop_lv_q);
 
+            bool saved_ret = b->retire_on_match;
+            b->retire_on_match = false;
             lv_seq_t rb = synth_seq(b, body, iter_en, lv_body);
+            b->retire_on_match = saved_ret;
             if (rb.ns > 1)
                fatal_lv(v, "unbounded SVA repetition with branching "
                         "local-variable updates");
@@ -1162,15 +1268,18 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
                do_emit = s_and(m, bmatch, reached);
                next_cnt = s_mux(m, reached, lim, sum);
                next_cnt = s_mux(m, bmatch, next_cnt, base_cnt);
+               next_cnt = s_mux(m, b->enable, next_cnt,
+                                rtlil_sig_const(m, cw, 0));
             }
             if (rb.ns == 1)
                seq_add_stream(&out, do_emit, blv, rb.s[0].empty, v);
-            out.alive = s_or(m, out.alive, s_and(m, bmatch, b->enable));
+            rtlil_sig_t iter_next = s_and(m, bmatch, b->enable);
+            out.alive = s_or(m, out.alive, iter_next);
             out.alive = s_or(m, out.alive, rb.alive);
 
             lv_vec_t loop_d = lv_vec_mux(b, bmatch, blv, loop_lv_q);
             lv_vec_ff_update(b, loop_lv_q, loop_d);
-            lv_ff_update(b, iter_q, s_and(m, bmatch, s_not(m, do_emit)));
+            lv_ff_update(b, iter_q, iter_next);
             if (lo > 1)
                lv_ff_update(b, cnt_q, next_cnt);
             return out;
@@ -1191,8 +1300,10 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
                lv_vec_t lv_k = prev.s[i].lv;
                if (k > 1) {
                   out.alive = s_or(m, out.alive, s_and(m, en_k, b->enable));
-                  en_k = s_and(m, lv_reg(b, s_and(m, en_k, b->enable)),
-                               b->enable);
+                  en_k = s_and(m,
+                               s_and(m, lv_reg(b, s_and(m, en_k, b->enable)),
+                                     b->enable),
+                               s_not(m, b->slot_start));
                   lv_k = lv_vec_reg(b, lv_k);
                }
                lv_seq_t rk = synth_seq(b, body, en_k, lv_k);
@@ -1232,8 +1343,11 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
          uint32_t w2 = seq_assigned_mask(b, s2);
          lv_vec_t held_in = lv_vec_hold(b, start_en, in_lv);
 
+         bool saved_ret = b->retire_on_match;
+         b->retire_on_match = false;
          lv_seq_t r1 = synth_seq(b, s1, start_en, in_lv);
          lv_seq_t r2 = synth_seq(b, s2, start_en, in_lv);
+         b->retire_on_match = saved_ret;
 
          if (isect) {
             out.alive = s_and(m, r1.alive, r2.alive);
@@ -1263,14 +1377,20 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
                rtlil_wire_t *d1w = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
                rtlil_wire_set_init(d1w, c0(m));
                rtlil_sig_t d1q = rtlil_sig_from_wire(m, d1w);
-               rtlil_sig_t d1prev = s_and(m, s_mux(m, start_en, c0(m), d1q),
+               rtlil_sig_t d1prev = s_and(m,
+                                          s_mux(m, s_or(m, start_en,
+                                                        b->slot_start),
+                                                c0(m), d1q),
                                           b->enable);
                rtlil_sig_t d1 = s_or(m, d1prev, r1.s[i].match);
 
                rtlil_wire_t *d2w = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
                rtlil_wire_set_init(d2w, c0(m));
                rtlil_sig_t d2q = rtlil_sig_from_wire(m, d2w);
-               rtlil_sig_t d2prev = s_and(m, s_mux(m, start_en, c0(m), d2q),
+               rtlil_sig_t d2prev = s_and(m,
+                                          s_mux(m, s_or(m, start_en,
+                                                        b->slot_start),
+                                                c0(m), d2q),
                                           b->enable);
                rtlil_sig_t d2 = s_or(m, d2prev, r2.s[j].match);
 
@@ -1335,7 +1455,8 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
          rtlil_wire_t *tw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
          rtlil_wire_set_init(tw, c0(m));
          rtlil_sig_t tq = rtlil_sig_from_wire(m, tw);
-         rtlil_sig_t prev_ok = s_mux(m, start_en, c1(m), tq);
+         rtlil_sig_t prev_ok = s_mux(m, start_en, c1(m),
+                                     s_and(m, tq, s_not(m, b->slot_start)));
          rtlil_sig_t ok_now = s_and(m, s_and(m, prev_ok, cond), b->enable);
          if (b->multiclock) {
             rtlil_cell_t *c = rtlil_add_cell(m, "$ff", NULL);
@@ -1362,11 +1483,17 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
 
    case V_SVA_FIRST_MATCH:
       {
+         bool saved_ret = b->retire_on_match;
+         b->retire_on_match = true;
          lv_seq_t inner = synth_seq(b, vlog_param(v, 0), start_en, in_lv);
+         b->retire_on_match = saved_ret;
          rtlil_wire_t *fw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
          rtlil_wire_set_init(fw, c0(m));
          rtlil_sig_t fq = rtlil_sig_from_wire(m, fw);
-         rtlil_sig_t seen_prev = s_and(m, s_mux(m, start_en, c0(m), fq),
+         rtlil_sig_t seen_prev = s_and(m,
+                                       s_mux(m, s_or(m, start_en,
+                                                     b->slot_start),
+                                             c0(m), fq),
                                        b->enable);
          rtlil_sig_t not_seen = s_not(m, seen_prev);
 
@@ -1407,10 +1534,14 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
          if (lo < 1)
             fatal_lv(v, "goto/non-consecutive repetition with lower bound 0 "
                      "and local variables");
+         if (hi < 0 || lo != hi)
+            fatal_lv(v, "range goto/non-consecutive repetition with "
+                     "local variables");
          if (lo > MAX_LV_UNROLL)
             fatal_lv(v, "goto/non-consecutive repetition bound too large with "
                      "local variables");
 
+         rtlil_sig_t clear = s_or(m, start_en, b->slot_start);
          rtlil_sig_t act_q = lv_wire_q(b, 1, 0);
          int cw = 1;
          while ((1LL << cw) <= lo && cw < 8)
@@ -1418,14 +1549,13 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
          rtlil_sig_t cnt_q = lo > 1 ? lv_wire_q(b, cw, 0) : c0(m);
          lv_vec_t held_q = lv_vec_wire_q(b);
          lv_vec_t lv_used = lv_vec_mux(b, start_en, in_lv, held_q);
-         lv_vec_t held_d = lv_vec_mux(b, start_en, in_lv, held_q);
-         lv_vec_ff_update(b, held_q, held_d);
 
-         rtlil_sig_t active_now = s_and(m, s_or(m, start_en, act_q),
+         rtlil_sig_t prev_act = s_and(m, act_q, s_not(m, clear));
+         rtlil_sig_t active_now = s_and(m, s_or(m, start_en, prev_act),
                                         b->enable);
          rtlil_sig_t cond = synth_bool_lv(b, operand, &lv_used);
          rtlil_sig_t base_cnt = lo > 1
-            ? s_mux(m, start_en, rtlil_sig_const(m, cw, 0), cnt_q)
+            ? s_mux(m, clear, rtlil_sig_const(m, cw, 0), cnt_q)
             : c0(m);
          rtlil_sig_t reached;
          rtlil_sig_t next_cnt;
@@ -1442,12 +1572,29 @@ static lv_seq_t synth_seq(lv_builder_t *b, vlog_node_t v,
             next_cnt = s_mux(m, cond, s_mux(m, reached,
                                             rtlil_sig_const(m, cw, lo), sum),
                              base_cnt);
+            next_cnt = s_mux(m, b->enable, next_cnt,
+                             rtlil_sig_const(m, cw, 0));
          }
-         rtlil_sig_t match = s_and(m, active_now,
-                                   s_and(m, cond, reached));
-         rtlil_sig_t act_next = s_and(m, active_now, s_not(m, match));
+         rtlil_sig_t goto_match = s_and(m, active_now,
+                                        s_and(m, cond, reached));
+         rtlil_sig_t act_next = s_and(m, active_now, s_not(m, goto_match));
+         rtlil_sig_t match = goto_match;
+         rtlil_sig_t alive_here = act_next;
+         if (op == V_SVA_NONCONS) {
+            rtlil_sig_t tail_q = lv_wire_q(b, 1, 0);
+            rtlil_sig_t tail_now = s_and(m, s_and(m, tail_q, s_not(m, clear)),
+                                         b->enable);
+            rtlil_sig_t tail_match = s_and(m, tail_now, s_not(m, cond));
+            rtlil_sig_t tail_next = s_and(m, s_or(m, goto_match, tail_match),
+                                          b->enable);
+            lv_ff_update(b, tail_q, tail_next);
+            match = s_or(m, goto_match, tail_match);
+            alive_here = s_or(m, act_next, tail_next);
+         }
+         lv_vec_t held_d = lv_vec_mux(b, alive_here, lv_used, lv_vec_zero(b));
+         lv_vec_ff_update(b, held_q, held_d);
          seq_add_stream(&out, match, lv_used, false, v);
-         out.alive = s_or(m, out.alive, act_next);
+         out.alive = s_or(m, out.alive, alive_here);
          lv_ff_update(b, act_q, act_next);
          if (lo > 1)
             lv_ff_update(b, cnt_q, next_cnt);
@@ -1463,13 +1610,18 @@ static lv_prop_t synth_seq_as_prop(lv_builder_t *b, vlog_node_t v,
                                    rtlil_sig_t start_en, lv_vec_t in_lv)
 {
    rtlil_mod_t *m = b->m;
+   bool saved_ret = b->retire_on_match;
+   b->retire_on_match = true;
    lv_seq_t seq = synth_seq(b, v, start_en, in_lv);
+   b->retire_on_match = saved_ret;
 
    rtlil_wire_t *aw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
    rtlil_wire_set_init(aw, c0(m));
    rtlil_sig_t aq = rtlil_sig_from_wire(m, aw);
 
-   rtlil_sig_t active = s_and(m, s_or(m, start_en, aq), b->enable);
+   rtlil_sig_t active = s_and(m, s_or(m, start_en,
+                                      s_and(m, aq, s_not(m, b->slot_start))),
+                              b->enable);
    rtlil_sig_t any_match = c0(m);
    for (int i = 0; i < seq.ns; i++)
       any_match = s_or(m, any_match, seq.s[i].match);
@@ -1541,6 +1693,11 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          vlog_node_t ante_node = vlog_param(v, 0);
          vlog_node_t cons_node = vlog_param(v, 1);
 
+         if (seq_has_unbounded_multimatch(ante_node))
+            fatal_at(vlog_loc(ante_node),
+                     "sorry, unbounded local-variable sequence in implication "
+                     "antecedent requires first_match");
+
          lv_seq_t ante = synth_seq(b, ante_node, start_en, in_lv);
 
          rtlil_sig_t fail = c0(m);
@@ -1553,7 +1710,10 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
             lv_vec_t plv = ante.s[i].lv;
             if (!overlap) {
                delay_alive = s_or(m, delay_alive, s_and(m, pen, b->enable));
-               pen = s_and(m, lv_reg(b, s_and(m, pen, b->enable)), b->enable);
+               pen = s_and(m,
+                           s_and(m, lv_reg(b, s_and(m, pen, b->enable)),
+                                 b->enable),
+                           s_not(m, b->slot_start));
                plv = lv_vec_reg(b, plv);
             }
 
@@ -1569,12 +1729,19 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          rtlil_wire_t *actw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
          rtlil_wire_set_init(actw, c0(m));
          rtlil_sig_t actq = rtlil_sig_from_wire(m, actw);
-         rtlil_sig_t active = s_and(m, s_or(m, start_en, actq), b->enable);
+         rtlil_sig_t active = s_and(m,
+                                    s_or(m, start_en,
+                                         s_and(m, actq,
+                                               s_not(m, b->slot_start))),
+                                    b->enable);
 
          rtlil_wire_t *nvw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
          rtlil_wire_set_init(nvw, c0(m));
          rtlil_sig_t nvq = rtlil_sig_from_wire(m, nvw);
-         rtlil_sig_t nv_prev = s_and(m, s_mux(m, start_en, c0(m), nvq),
+         rtlil_sig_t nv_prev = s_and(m,
+                                     s_mux(m, s_or(m, start_en,
+                                                   b->slot_start),
+                                           c0(m), nvq),
                                      b->enable);
          rtlil_sig_t nv_seen = s_or(m, nv_prev, any_nv_now);
 
@@ -1628,6 +1795,11 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          vlog_node_t ante_node = vlog_param(v, 0);
          vlog_node_t cons_node = vlog_param(v, 1);
 
+         if (seq_has_unbounded_multimatch(ante_node))
+            fatal_at(vlog_loc(ante_node),
+                     "sorry, unbounded local-variable sequence in implication "
+                     "antecedent requires first_match");
+
          lv_seq_t ante = synth_seq(b, ante_node, start_en, in_lv);
          rtlil_sig_t any_succ = c0(m);
          rtlil_sig_t cons_alive = c0(m);
@@ -1638,7 +1810,10 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
             lv_vec_t plv = ante.s[i].lv;
             if (!overlap) {
                delay_alive = s_or(m, delay_alive, s_and(m, pen, b->enable));
-               pen = s_and(m, lv_reg(b, s_and(m, pen, b->enable)), b->enable);
+               pen = s_and(m,
+                           s_and(m, lv_reg(b, s_and(m, pen, b->enable)),
+                                 b->enable),
+                           s_not(m, b->slot_start));
                plv = lv_vec_reg(b, plv);
             }
             lv_prop_t cp = synth_prop(b, cons_node, pen, plv);
@@ -1652,7 +1827,11 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          rtlil_wire_t *actw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
          rtlil_wire_set_init(actw, c0(m));
          rtlil_sig_t actq = rtlil_sig_from_wire(m, actw);
-         rtlil_sig_t active = s_and(m, s_or(m, start_en, actq), b->enable);
+         rtlil_sig_t active = s_and(m,
+                                    s_or(m, start_en,
+                                         s_and(m, actq,
+                                               s_not(m, b->slot_start))),
+                                    b->enable);
 
          rtlil_sig_t succ_out = s_and(m, active, any_succ);
          rtlil_sig_t cont = s_and(m, active,
@@ -1733,16 +1912,17 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          rtlil_wire_set_init(w2, rtlil_sig_zero(m, 2));
          rtlil_sig_t q2 = rtlil_sig_from_wire(m, w2);
 
-         rtlil_sig_t s1_prev = s_and(m, s_mux(m, start_en, c0(m),
+         rtlil_sig_t clr = s_or(m, start_en, b->slot_start);
+         rtlil_sig_t s1_prev = s_and(m, s_mux(m, clr, c0(m),
                                               rtlil_sig_bit(m, q1, 0)),
                                      b->enable);
-         rtlil_sig_t n1_prev = s_and(m, s_mux(m, start_en, c0(m),
+         rtlil_sig_t n1_prev = s_and(m, s_mux(m, clr, c0(m),
                                               rtlil_sig_bit(m, q1, 1)),
                                      b->enable);
-         rtlil_sig_t s2_prev = s_and(m, s_mux(m, start_en, c0(m),
+         rtlil_sig_t s2_prev = s_and(m, s_mux(m, clr, c0(m),
                                               rtlil_sig_bit(m, q2, 0)),
                                      b->enable);
-         rtlil_sig_t n2_prev = s_and(m, s_mux(m, start_en, c0(m),
+         rtlil_sig_t n2_prev = s_and(m, s_mux(m, clr, c0(m),
                                               rtlil_sig_bit(m, q2, 1)),
                                      b->enable);
 
@@ -1752,9 +1932,9 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          rtlil_wire_t *fw2 = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
          rtlil_wire_set_init(fw2, c0(m));
          rtlil_sig_t fq2 = rtlil_sig_from_wire(m, fw2);
-         rtlil_sig_t f1_prev = s_and(m, s_mux(m, start_en, c0(m), fq1),
+         rtlil_sig_t f1_prev = s_and(m, s_mux(m, clr, c0(m), fq1),
                                      b->enable);
-         rtlil_sig_t f2_prev = s_and(m, s_mux(m, start_en, c0(m), fq2),
+         rtlil_sig_t f2_prev = s_and(m, s_mux(m, clr, c0(m), fq2),
                                      b->enable);
 
          rtlil_sig_t t1 = s_or(m, s1_prev, s_or(m, p1.succ_nv, p1.succ_vac));
@@ -1767,7 +1947,11 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          rtlil_wire_t *actw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
          rtlil_wire_set_init(actw, c0(m));
          rtlil_sig_t actq = rtlil_sig_from_wire(m, actw);
-         rtlil_sig_t active = s_and(m, s_or(m, start_en, actq), b->enable);
+         rtlil_sig_t active = s_and(m,
+                                    s_or(m, start_en,
+                                         s_and(m, actq,
+                                               s_not(m, b->slot_start))),
+                                    b->enable);
 
          rtlil_sig_t fail, succ, nv_any;
          nv_any = s_or(m, nv1, nv2);
@@ -1831,7 +2015,9 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          rtlil_sig_t dalive = c0(m);
          for (int64_t k = 0; k < hi; k++) {
             dalive = s_or(m, dalive, s_and(m, en, b->enable));
-            en = s_and(m, lv_reg(b, s_and(m, en, b->enable)), b->enable);
+            en = s_and(m,
+                       s_and(m, lv_reg(b, s_and(m, en, b->enable)), b->enable),
+                       s_not(m, b->slot_start));
             lv = lv_vec_reg(b, lv);
          }
          lv_prop_t p = synth_prop(b, vlog_param(v, 0), en, lv);
@@ -1865,7 +2051,11 @@ static lv_prop_t synth_prop(lv_builder_t *b, vlog_node_t v,
          rtlil_wire_t *actw = rtlil_add_wire(m, NULL, 1, RTLIL_PORT_NONE);
          rtlil_wire_set_init(actw, c0(m));
          rtlil_sig_t actq = rtlil_sig_from_wire(m, actw);
-         rtlil_sig_t active = s_and(m, s_or(m, start_en, actq), b->enable);
+         rtlil_sig_t active = s_and(m,
+                                    s_or(m, start_en,
+                                         s_and(m, actq,
+                                               s_not(m, b->slot_start))),
+                                    b->enable);
 
          rtlil_sig_t hit = s_and(m, active, acond);
          rtlil_sig_t nohit = s_not(m, hit);
@@ -1956,6 +2146,14 @@ static lv_prop_t lv_slot_seq_fn(lv_slot_ctx_t *sc, rtlil_sig_t start_en)
    };
 }
 
+static lv_prop_t lv_slot_cover_seq_fn(lv_slot_ctx_t *sc, rtlil_sig_t start_en)
+{
+   lv_prop_t p = synth_seq_as_prop(sc->b, sc->node, start_en,
+                                   lv_vec_zero(sc->b));
+   p.fail = c0(sc->b->m);
+   return p;
+}
+
 static rtlil_sig_t lv_rot_onehot(rtlil_mod_t *m, rtlil_sig_t sig, int width)
 {
    rtlil_sig_t parts[MAX_LV_SLOTS];
@@ -2016,13 +2214,16 @@ static lv_prop_t lv_pool_emit(lv_builder_t *b, lv_slot_ctx_t *sc,
             lv_ff_update(b, rq[k], rq[prev_k]);
          }
       }
+      rtlil_sig_t saved_ss = b->slot_start;
       for (int k = 0; k < K; k++) {
+         b->slot_start = slot_start[k];
          lv_prop_t p = sc->fn(sc, slot_start[k]);
          out.fail = s_or(m, out.fail, p.fail);
          out.succ_nv = s_or(m, out.succ_nv, p.succ_nv);
          out.succ_vac = s_or(m, out.succ_vac, p.succ_vac);
          out.alive = s_or(m, out.alive, p.alive);
       }
+      b->slot_start = saved_ss;
       return out;
    }
 
@@ -2046,14 +2247,17 @@ static lv_prop_t lv_pool_emit(lv_builder_t *b, lv_slot_ctx_t *sc,
       rtlil_sig_t overflow = s_and(m, start_sig, count_full);
 
       lv_prop_t p[MAX_LV_SLOTS];
+      rtlil_sig_t saved_ss = b->slot_start;
       for (int k = 0; k < M; k++) {
          rtlil_sig_t st = s_and(m, alloc_ok, rtlil_sig_bit(m, tail_q, k));
+         b->slot_start = st;
          p[k] = sc->fn(sc, st);
          out.fail = s_or(m, out.fail, p[k].fail);
          out.succ_nv = s_or(m, out.succ_nv, p[k].succ_nv);
          out.succ_vac = s_or(m, out.succ_vac, p[k].succ_vac);
          out.alive = s_or(m, out.alive, p[k].alive);
       }
+      b->slot_start = saved_ss;
 
       rtlil_sig_t alive_head = c0(m);
       rtlil_sig_t alive_tail = c0(m);
@@ -2065,16 +2269,22 @@ static lv_prop_t lv_pool_emit(lv_builder_t *b, lv_slot_ctx_t *sc,
       }
       rtlil_sig_t retire = s_and(m, count_nz, s_not(m, alive_head));
       rtlil_sig_t commit = s_and(m, alloc_ok, alive_tail);
-      rtlil_sig_t head_d = s_mux(m, retire, lv_rot_onehot(m, head_q, M),
-                                 head_q);
-      rtlil_sig_t tail_d = s_mux(m, commit, lv_rot_onehot(m, tail_q, M),
-                                 tail_q);
+      rtlil_sig_t head_next = s_mux(m, retire, lv_rot_onehot(m, head_q, M),
+                                    head_q);
+      rtlil_sig_t tail_next = s_mux(m, commit, lv_rot_onehot(m, tail_q, M),
+                                    tail_q);
       rtlil_sig_t alloc_w = rtlil_sig_resize(m, commit, cw, false);
       rtlil_sig_t retire_w = rtlil_sig_resize(m, retire, cw, false);
       rtlil_sig_t count_sum = rtlil_binop(m, "$add", count_q, alloc_w, cw,
                                           false, false);
-      rtlil_sig_t count_d = rtlil_binop(m, "$sub", count_sum, retire_w, cw,
-                                        false, false);
+      rtlil_sig_t count_next = rtlil_binop(m, "$sub", count_sum, retire_w, cw,
+                                           false, false);
+      rtlil_sig_t head_d = s_mux(m, b->enable, head_next,
+                                 rtlil_sig_const(m, M, 1));
+      rtlil_sig_t tail_d = s_mux(m, b->enable, tail_next,
+                                 rtlil_sig_const(m, M, 1));
+      rtlil_sig_t count_d = s_mux(m, b->enable, count_next,
+                                  rtlil_sig_const(m, cw, 0));
       lv_ff_update(b, head_q, head_d);
       lv_ff_update(b, tail_q, tail_d);
       lv_ff_update(b, count_q, count_d);
@@ -2096,13 +2306,16 @@ static lv_prop_t lv_pool_emit(lv_builder_t *b, lv_slot_ctx_t *sc,
    }
    rtlil_sig_t overflow = s_and(m, start_sig, s_not(m, free_seen));
    lv_prop_t p[MAX_LV_SLOTS];
+   rtlil_sig_t saved_ss = b->slot_start;
    for (int k = 0; k < M; k++) {
+      b->slot_start = alloc[k];
       p[k] = sc->fn(sc, alloc[k]);
       out.fail = s_or(m, out.fail, p[k].fail);
       out.succ_nv = s_or(m, out.succ_nv, p[k].succ_nv);
       out.succ_vac = s_or(m, out.succ_vac, p[k].succ_vac);
       out.alive = s_or(m, out.alive, p[k].alive);
    }
+   b->slot_start = saved_ss;
    for (int k = 0; k < M; k++)
       lv_ff_update(b, busy_q[k], p[k].alive);
    lv_emit_overflow_assert(b, overflow, didx);
@@ -2178,7 +2391,10 @@ static bool lv_node_fixed_delay(vlog_node_t v)
    }
 }
 
-static bool lv_node_linear(vlog_node_t v)
+// Strictly true only when every committed attempt lives for the exact same
+// constant number of cycles (no early retirement, no variable latency, no
+// simultaneous multi-slot retirement, no out-of-order retirement).
+static bool lv_cons_exact_delay(vlog_node_t v)
 {
    if (v == NULL || vlog_kind(v) != V_SVA_OP)
       return true;
@@ -2186,60 +2402,29 @@ static bool lv_node_linear(vlog_node_t v)
    const int np = vlog_params(v);
    switch (op) {
    case V_SVA_CLOCKED:
-   case V_SVA_NOT:
    case V_SVA_WEAK:
-   case V_SVA_STRONG:
-   case V_SVA_FIRST_MATCH:
-   case V_SVA_DISABLE:
-   case V_SVA_ACCEPT_ON:
-   case V_SVA_REJECT_ON:
-   case V_SVA_SYNC_ACCEPT_ON:
-   case V_SVA_SYNC_REJECT_ON:
-      return np > 0 && lv_node_linear(vlog_param(v, 0));
-   case V_SVA_MATCH:
-      return np > 0 && lv_node_linear(vlog_param(v, 0));
+   case V_SVA_NOT:
+      return np > 0 && lv_cons_exact_delay(vlog_param(v, 0));
    case V_SVA_DELAY:
-   case V_SVA_REPEAT:
-   case V_SVA_GOTO:
-   case V_SVA_NONCONS:
-   case V_SVA_THROUGHOUT:
-      for (int i = 0; i < np; i++)
-         if (!lv_node_linear(vlog_param(v, i)))
+      {
+         int64_t lo, hi;
+         lv_delay_bounds(v, &lo, &hi);
+         if (hi < 0 || lo != hi)
             return false;
-      return true;
-   case V_SVA_IMPL_OVER:
-   case V_SVA_IMPL_NON:
-   case V_SVA_FOLLOW_OVER:
-   case V_SVA_FOLLOW_NON:
-   case V_SVA_IMPLIES:
-   case V_SVA_IFF:
-      for (int i = 0; i < np; i++)
-         if (!lv_node_linear(vlog_param(v, i)))
+         return np == 1 && lv_cons_exact_delay(vlog_param(v, 0));
+      }
+   case V_SVA_NEXTTIME:
+      {
+         int64_t lo = 1, hi = 1;
+         if (vlog_has_left(v))
+            lv_delay_bounds(v, &lo, &hi);
+         if (hi < 0 || lo != hi)
             return false;
-      return true;
+         return np > 0 && lv_cons_exact_delay(vlog_param(v, 0));
+      }
    default:
       return false;
    }
-}
-
-static bool lv_node_has_bounded_range(vlog_node_t v)
-{
-   if (v == NULL || vlog_kind(v) != V_SVA_OP)
-      return false;
-   const vlog_sva_op_t op = vlog_subkind(v);
-   const int np = vlog_params(v);
-   if (op == V_SVA_DELAY || op == V_SVA_REPEAT) {
-      int64_t lo, hi;
-      lv_delay_bounds(v, &lo, &hi);
-      if (hi >= 0 && lo != hi)
-         return true;
-   }
-   if (op == V_SVA_MATCH)
-      return np > 0 && lv_node_has_bounded_range(vlog_param(v, 0));
-   for (int i = 0; i < np; i++)
-      if (lv_node_has_bounded_range(vlog_param(v, i)))
-         return true;
-   return false;
 }
 
 static bool lv_node_in_order(vlog_node_t v)
@@ -2254,47 +2439,33 @@ static bool lv_node_in_order(vlog_node_t v)
       return np > 0 && lv_node_in_order(vlog_param(v, 0));
    case V_SVA_IMPL_OVER:
    case V_SVA_IMPL_NON:
-   case V_SVA_FOLLOW_OVER:
-   case V_SVA_FOLLOW_NON:
-      if (np < 2)
-         return false;
-      if (sva_lvar_max_lifetime(vlog_param(v, 0)) < 0)
-         return false;
-      if (lv_node_has_bounded_range(vlog_param(v, 0)))
-         return false;
-      return lv_node_linear(vlog_param(v, 1))
-         && !lv_node_has_bounded_range(vlog_param(v, 1));
-   case V_SVA_REPEAT:
+      return np == 2
+         && sva_lvar_max_lifetime(vlog_param(v, 0)) == 1
+         && lv_cons_exact_delay(vlog_param(v, 1));
+   case V_SVA_DELAY:
       {
          int64_t lo, hi;
          lv_delay_bounds(v, &lo, &hi);
          if (hi < 0 || lo != hi)
             return false;
-         return np > 0 && lv_node_in_order(vlog_param(v, 0));
+         if (np == 1)
+            return lv_cons_exact_delay(vlog_param(v, 0));
+         if (np == 2)
+            return sva_lvar_max_lifetime(vlog_param(v, 0)) == 1
+               && lv_cons_exact_delay(vlog_param(v, 1));
+         return false;
       }
-   case V_SVA_NONCONS:
-      return false;
-   case V_SVA_GOTO:
-      return np > 0 && lv_node_linear(vlog_param(v, 0));
-   case V_SVA_MATCH:
-      return np > 0 && lv_node_in_order(vlog_param(v, 0));
-   case V_SVA_DELAY:
-   case V_SVA_THROUGHOUT:
-   case V_SVA_WEAK:
-   case V_SVA_STRONG:
-   case V_SVA_FIRST_MATCH:
-   case V_SVA_NOT:
-   case V_SVA_ACCEPT_ON:
-   case V_SVA_REJECT_ON:
-   case V_SVA_SYNC_ACCEPT_ON:
-   case V_SVA_SYNC_REJECT_ON:
-      if (lv_node_has_bounded_range(v))
-         return false;
-      return lv_node_linear(v);
+   case V_SVA_NEXTTIME:
+      {
+         int64_t lo = 1, hi = 1;
+         if (vlog_has_left(v))
+            lv_delay_bounds(v, &lo, &hi);
+         if (hi < 0 || lo != hi)
+            return false;
+         return np > 0 && lv_cons_exact_delay(vlog_param(v, 0));
+      }
    default:
-      if (lv_node_has_bounded_range(v))
-         return false;
-      return lv_node_linear(v);
+      return false;
    }
 }
 
@@ -2324,7 +2495,7 @@ static vlog_node_t lv_build_range_chain(lv_chain_t *c, int lo, int hi,
    return res;
 }
 
-static void lv_split_sequence(vlog_node_t body, lv_split_t *sp)
+static void lv_split_sequence(vlog_node_t body, lv_split_t *sp, bool prop_sem)
 {
    sp->core = body;
    if (body == NULL || !lv_node_has_any_local(body))
@@ -2352,6 +2523,7 @@ static void lv_split_sequence(vlog_node_t body, lv_split_t *sp)
        && !lv_node_has_any_local(vlog_param(c.comps[first], 0)))
       split_inner = true;
 
+   int core_lo = 0;
    if (first > 0 || split_inner) {
       lv_chain_t pfx = {};
       for (int i = 0; i < first; i++)
@@ -2364,13 +2536,19 @@ static void lv_split_sequence(vlog_node_t body, lv_split_t *sp)
          vlog_node_t tr = lv_make_true(c.comps[first]);
          lv_chain_append(&pfx, tr, c.bounds[first]);
       }
-      sp->prefix_seq = lv_build_chain(&pfx, 0, pfx.n - 1, body);
-      sp->has_prefix = true;
+      vlog_node_t pfx_node = lv_build_chain(&pfx, 0, pfx.n - 1, body);
       free(pfx.comps);
       free(pfx.bounds);
+      if (!prop_sem || seq_is_single_match(pfx_node)) {
+         sp->prefix_seq = pfx_node;
+         sp->has_prefix = true;
+         core_lo = first;
+      }
+      else {
+         split_inner = false;
+      }
    }
 
-   int core_lo = first;
    int core_hi = c.n - 1;
    int last_read = -1;
    for (int i = core_hi; i >= core_lo; i--) {
@@ -2388,15 +2566,19 @@ static void lv_split_sequence(vlog_node_t body, lv_split_t *sp)
          }
       }
       if (rest_free) {
-         vlog_node_t cur = lv_make_delay_un(c.bounds[last_read + 1],
-                                            c.comps[last_read + 1],
-                                            c.bounds[last_read + 1]);
-         for (int i = last_read + 2; i < c.n; i++)
-            cur = lv_make_delay_bin(c.bounds[i], cur, c.comps[i],
-                                    c.bounds[i]);
-         sp->suffix_seq = cur;
-         sp->has_suffix = true;
-         core_hi = last_read;
+         vlog_node_t cand_core = lv_build_range_chain(&c, core_lo, last_read,
+                                                      split_inner, body);
+         if (!prop_sem || seq_is_single_match(cand_core)) {
+            vlog_node_t cur = lv_make_delay_un(c.bounds[last_read + 1],
+                                               c.comps[last_read + 1],
+                                               c.bounds[last_read + 1]);
+            for (int i = last_read + 2; i < c.n; i++)
+               cur = lv_make_delay_bin(c.bounds[i], cur, c.comps[i],
+                                       c.bounds[i]);
+            sp->suffix_seq = cur;
+            sp->has_suffix = true;
+            core_hi = last_read;
+         }
       }
    }
 
@@ -2420,11 +2602,11 @@ static rtlil_sig_t lv_delay_pulse(lv_builder_t *b, rtlil_sig_t sig)
 
 static lv_prop_t lv_compile_seq(lv_builder_t *b, vlog_node_t body,
                                 rtlil_sig_t start_in, bool prop_sem,
-                                int didx)
+                                bool cover_sem, int didx)
 {
    rtlil_mod_t *m = b->m;
    lv_split_t sp = { .core = body };
-   lv_split_sequence(body, &sp);
+   lv_split_sequence(body, &sp, prop_sem);
 
    rtlil_sig_t prefix_fail = c0(m);
    rtlil_sig_t core_start = start_in;
@@ -2442,7 +2624,8 @@ static lv_prop_t lv_compile_seq(lv_builder_t *b, vlog_node_t body,
    lv_slot_ctx_t sc = {
       .b = b,
       .node = sp.core,
-      .fn = prop_sem ? lv_slot_prop_fn : lv_slot_seq_fn,
+      .fn = prop_sem ? lv_slot_prop_fn
+                     : (cover_sem ? lv_slot_cover_seq_fn : lv_slot_seq_fn),
    };
    int max_life = sva_lvar_max_lifetime(sp.core);
    lv_prop_t cp = lv_pool_emit(b, &sc, core_start, max_life,
@@ -2454,10 +2637,15 @@ static lv_prop_t lv_compile_seq(lv_builder_t *b, vlog_node_t body,
    rtlil_sig_t alive = cp.alive;
    if (sp.has_suffix) {
       synth_ctx_clear_lvars(b->ctx);
-      sva_m4_t sm = sva_emit_lvfree_seq(m, b->ctx, b->mod, sp.suffix_seq,
-                                        b->clk_expr, b->clk_rising,
-                                        cp.succ_nv, b->enable, b->multiclock,
-                                        b->mc_edge, ++lv_m4_serial);
+      sva_m4_t sm = prop_sem
+         ? sva_emit_lvfree_prop(m, b->ctx, b->mod, sp.suffix_seq,
+                                b->clk_expr, b->clk_rising,
+                                cp.succ_nv, b->enable, b->multiclock,
+                                b->mc_edge, ++lv_m4_serial)
+         : sva_emit_lvfree_seq(m, b->ctx, b->mod, sp.suffix_seq,
+                               b->clk_expr, b->clk_rising,
+                               cp.succ_nv, b->enable, b->multiclock,
+                               b->mc_edge, ++lv_m4_serial);
       match = sm.match;
       if (prop_sem)
          fail = s_or(m, fail, sm.fail);
@@ -2475,7 +2663,7 @@ static lv_prop_t lv_compile_prop_local(lv_builder_t *b, vlog_node_t body,
                                        rtlil_sig_t start_in, int didx)
 {
    if (lv_is_seq_expr(body))
-      return lv_compile_seq(b, body, start_in, true, didx);
+      return lv_compile_seq(b, body, start_in, true, false, didx);
    lv_slot_ctx_t sc = { .b = b, .node = body, .fn = lv_slot_prop_fn };
    return lv_pool_emit(b, &sc, start_in, sva_lvar_max_lifetime(body),
                        lv_node_fixed_delay(body), lv_node_in_order(body),
@@ -2489,16 +2677,38 @@ static lv_prop_t lv_compile_body(lv_builder_t *b, vlog_node_t body,
    rtlil_mod_t *m = b->m;
    if (vlog_kind(body) == V_SVA_OP) {
       const vlog_sva_op_t op = vlog_subkind(body);
-      if (op == V_SVA_IMPL_OVER || op == V_SVA_IMPL_NON
-          || op == V_SVA_FOLLOW_OVER || op == V_SVA_FOLLOW_NON) {
-         const bool overlap = op == V_SVA_IMPL_OVER
-            || op == V_SVA_FOLLOW_OVER;
+      if (op == V_SVA_CLOCKED && vlog_params(body) > 0)
+         return lv_compile_body(b, vlog_param(body, 0), start_in, dir, didx);
+      if (op == V_SVA_DISABLE && vlog_params(body) > 0) {
+         lv_vec_t zero_lv = lv_vec_zero(b);
+         vlog_node_t dexpr = strip_disable_helper(vlog_value(body));
+         rtlil_sig_t dis = dexpr != NULL ? synth_bool_lv(b, dexpr, &zero_lv)
+                                         : c0(m);
+         if (b->multiclock)
+            dis = lv_reg_global_ff(m, dis, 0);
+         rtlil_sig_t saved_en = b->enable;
+         b->enable = s_and(m, saved_en, s_not(m, dis));
+         lv_prop_t r = lv_compile_body(b, vlog_param(body, 0),
+                                       s_and(m, start_in, b->enable),
+                                       dir, didx);
+         b->enable = saved_en;
+         return r;
+      }
+      if (op == V_SVA_IMPL_OVER || op == V_SVA_IMPL_NON) {
+         const bool overlap = op == V_SVA_IMPL_OVER;
          vlog_node_t ante = vlog_param(body, 0);
          vlog_node_t cons = vlog_param(body, 1);
          bool ante_lv = lv_node_has_any_local(ante);
          bool cons_lv = lv_node_has_any_local(cons);
          if (!cons_lv && ante_lv) {
-            lv_prop_t ac = lv_compile_seq(b, ante, start_in, false, didx);
+            lv_split_t asp = { .core = ante };
+            lv_split_sequence(ante, &asp, false);
+            if (seq_has_unbounded_multimatch(asp.core))
+               fatal_at(vlog_loc(ante),
+                        "sorry, unbounded local-variable sequence in "
+                        "implication antecedent requires first_match");
+            lv_prop_t ac = lv_compile_seq(b, ante, start_in, false, false,
+                                          didx);
             rtlil_sig_t trig = ac.succ_nv;
             if (!overlap)
                trig = lv_delay_pulse(b, trig);
@@ -2531,7 +2741,11 @@ static lv_prop_t lv_compile_body(lv_builder_t *b, vlog_node_t body,
          rtlil_sig_t pool_start = start_in;
          if (ante_lv) {
             lv_split_t asp = { .core = ante };
-            lv_split_sequence(ante, &asp);
+            lv_split_sequence(ante, &asp, false);
+            if (seq_has_unbounded_multimatch(asp.core))
+               fatal_at(vlog_loc(ante),
+                        "sorry, unbounded local-variable sequence in "
+                        "implication antecedent requires first_match");
             if (asp.has_prefix) {
                synth_ctx_clear_lvars(b->ctx);
                sva_m4_t pm = sva_emit_lvfree_seq(m, b->ctx, b->mod,
@@ -2557,9 +2771,9 @@ static lv_prop_t lv_compile_body(lv_builder_t *b, vlog_node_t body,
       }
    }
    if (dir == TEMP_COVER_SEQ)
-      return lv_compile_seq(b, body, start_in, false, didx);
+      return lv_compile_seq(b, body, start_in, false, true, didx);
    if (lv_is_seq_expr(body))
-      return lv_compile_seq(b, body, start_in, true, didx);
+      return lv_compile_seq(b, body, start_in, true, false, didx);
    return lv_compile_prop_local(b, body, start_in, didx);
 }
 
@@ -2595,6 +2809,7 @@ bool sva_lvar_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod,
    }
 
    b.enable = c1(m);
+   b.slot_start = c0(m);
    if (disable != NULL) {
       rtlil_sig_t dis = synth_vlog_expr(m, disable, ctx);
       if (dis.width != 1)

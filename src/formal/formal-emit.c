@@ -374,6 +374,7 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
       fclose(out);
 
    rtlil_design_free(d);
+   discard_global_arena();
    return 0;
 }
 
@@ -547,6 +548,7 @@ int formal_emit_sv(const char *out_path, const char *top_name)
       if (close)
          fclose(out);
       rtlil_design_free(d);
+      discard_global_arena();
       return 0;
    }
 
@@ -666,5 +668,6 @@ int formal_emit_sv(const char *out_path, const char *top_name)
 
    free(ports);
    rtlil_design_free(d);
+   discard_global_arena();
    return 0;
 }

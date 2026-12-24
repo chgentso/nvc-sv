@@ -3648,6 +3648,8 @@ sva_m4_t sva_emit_lvfree_seq(rtlil_mod_t *m, synth_ctx_t *ctx,
    free(act);
    free(q);
    free(leaf);
+   free(b.leaves);
+   free(b.leaf_edge_clk);
    seq_dfa_free(d);
    return (sva_m4_t){ .match = match, .fail = fail,
                       .succ_vac = rtlil_sig_zero(m, 1), .alive = alive };
@@ -3763,6 +3765,8 @@ sva_m4_t sva_emit_lvfree_prop(rtlil_mod_t *m, synth_ctx_t *ctx,
    free(act);
    free(q);
    free(leaf);
+   free(b.leaves);
+   free(b.leaf_edge_clk);
    pa_free(p);
    return (sva_m4_t){ .match = succ_nv, .fail = fail,
                       .succ_vac = succ_vac, .alive = alive };
