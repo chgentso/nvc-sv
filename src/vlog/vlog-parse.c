@@ -17619,9 +17619,11 @@ static bool vlog_type_invalid_assoc_key(vlog_node_t t)
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
       switch (vlog_subkind(t)) {
+      case DT_REAL:
+      case DT_SHORTREAL:
+      case DT_REALTIME:
+         return true;
       case DT_ASSOC:
-         if (vlog_flags(t) & VLOG_F_WILDCARD)
-            return true;
          if (vlog_has_ref(t) && vlog_type_invalid_assoc_key(vlog_ref(t)))
             return true;
          return vlog_has_type(t) && vlog_type_invalid_assoc_key(vlog_type(t));

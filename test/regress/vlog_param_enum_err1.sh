@@ -8,6 +8,7 @@ set -x
 
 cat > ok_pe.sv <<'EOF'
 typedef struct { int a; } key_t;
+typedef struct { byte tag; int map[*]; } wild_key_t;
 
 module ok_pe;
   parameter int arr[2] = '{1, 2};
@@ -16,6 +17,7 @@ module ok_pe;
   enum logic [1:0] { E0 = 0, E3 = 3 } e;
   enum bit signed [1:0] { S_MIN = -2, S_MAX = 1 } s;
   int aa[key_t];
+  int aa_w[wild_key_t];
   initial begin
     e = E3;
     s = S_MIN;
@@ -73,6 +75,18 @@ if nvc -a bad_assoc_inline.sv > err4.out 2>&1; then
   exit 1
 fi
 grep -q "associative array index" err4.out
+
+cat > bad_assoc_real.sv <<'EOF'
+module bad_assoc_real;
+  typedef struct { real r[2][*]; } rkey_t;
+  int a[rkey_t];
+endmodule
+EOF
+if nvc -a bad_assoc_real.sv > err4b.out 2>&1; then
+  echo "FAIL: struct with real assoc key accepted"
+  exit 1
+fi
+grep -q "index of an associative array" err4b.out
 
 cat > bad_tparam_struct.sv <<'EOF'
 module sub #(parameter type T, parameter T val = 1) ();
