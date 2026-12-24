@@ -18,6 +18,7 @@
 #include "formal/sva-nfa.h"
 
 #include "diag.h"
+#include "formal/sva-lvar.h"
 #include "formal/temp-nfa.h"
 #include "ident.h"
 #include "vlog/vlog-node.h"
@@ -4271,6 +4272,32 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          vlog_node_t body = vlog_value(spec);
          vlog_node_t disable = vlog_has_left(spec)
             ? strip_disable_helper(vlog_left(spec)) : NULL;
+
+         temp_directive_t dir;
+         if (vlog_kind(v) == V_ASSUME)
+            dir = vlog_subkind(v) == V_ASSERT_RESTRICT
+               ? TEMP_RESTRICT : TEMP_ASSUME;
+         else if (vlog_kind(v) == V_COVER)
+            dir = vlog_subkind(v) == V_ASSERT_COVER_SEQ
+               ? TEMP_COVER_SEQ : TEMP_COVER;
+         else
+            dir = TEMP_ASSERT;
+
+         if (sva_lvar_needed(body)) {
+            if (nclks > 1)
+               fatal_sva(v, "multi-clock SVA with local variables");
+            b.nclks = nclks;
+            for (int c = 0; c < nclks; c++)
+               b.clks[c] = tmp_clks[c];
+            b.root_clk = 0;
+            b.multiclock = mod_multiclock;
+            if (sva_lvar_emit(m, ctx, mod, v, body, clk_expr, rising,
+                              disable, dir, emitted, mod_multiclock))
+               emitted++;
+            free(b.past);
+            continue;
+         }
+
          b.nclks = nclks;
          for (int c = 0; c < nclks; c++)
             b.clks[c] = tmp_clks[c];
@@ -4284,16 +4311,6 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          if (b.multiclock)
             map_clocks(&b, body, b.root_clk);
          b.nvals = 1 << b.nleaves;
-
-         temp_directive_t dir;
-         if (vlog_kind(v) == V_ASSUME)
-            dir = vlog_subkind(v) == V_ASSERT_RESTRICT
-               ? TEMP_RESTRICT : TEMP_ASSUME;
-         else if (vlog_kind(v) == V_COVER)
-            dir = vlog_subkind(v) == V_ASSERT_COVER_SEQ
-               ? TEMP_COVER_SEQ : TEMP_COVER;
-         else
-            dir = TEMP_ASSERT;
 
          pa_t *pa = NULL;
          seq_dfa_t *cover_dfa = NULL;

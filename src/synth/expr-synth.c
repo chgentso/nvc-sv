@@ -45,6 +45,10 @@ struct _synth_ctx {
    vlog_node_t          *genvar_decls;
    int64_t              *genvar_vals;
    int                   ngenvars, cap_genvars;
+
+   vlog_node_t          *lvar_decls;
+   rtlil_sig_t          *lvar_sigs;
+   int                   nlvars, cap_lvars;
 };
 
 synth_ctx_t *synth_ctx_new(rtlil_mod_t *m, const char *scope)
@@ -62,6 +66,8 @@ void synth_ctx_free(synth_ctx_t *ctx)
    free(ctx->scope);
    free(ctx->genvar_decls);
    free(ctx->genvar_vals);
+   free(ctx->lvar_decls);
+   free(ctx->lvar_sigs);
    free(ctx);
 }
 
@@ -135,6 +141,44 @@ bool synth_ctx_lookup_genvar(synth_ctx_t *ctx, vlog_node_t decl,
    for (int i = 0; i < ctx->ngenvars; i++) {
       if (ctx->genvar_decls[i] == decl) {
          *value = ctx->genvar_vals[i];
+         return true;
+      }
+   }
+   return false;
+}
+
+void synth_ctx_clear_lvars(synth_ctx_t *ctx)
+{
+   ctx->nlvars = 0;
+}
+
+void synth_ctx_set_lvar(synth_ctx_t *ctx, vlog_node_t decl, rtlil_sig_t sig)
+{
+   for (int i = 0; i < ctx->nlvars; i++) {
+      if (ctx->lvar_decls[i] == decl) {
+         ctx->lvar_sigs[i] = sig;
+         return;
+      }
+   }
+   if (ctx->nlvars == ctx->cap_lvars) {
+      int cap = ctx->cap_lvars ? ctx->cap_lvars * 2 : 4;
+      ctx->lvar_decls = xrealloc_array(ctx->lvar_decls, cap,
+                                       sizeof(vlog_node_t));
+      ctx->lvar_sigs = xrealloc_array(ctx->lvar_sigs, cap,
+                                      sizeof(rtlil_sig_t));
+      ctx->cap_lvars = cap;
+   }
+   ctx->lvar_decls[ctx->nlvars] = decl;
+   ctx->lvar_sigs[ctx->nlvars] = sig;
+   ctx->nlvars++;
+}
+
+bool synth_ctx_lookup_lvar(synth_ctx_t *ctx, vlog_node_t decl,
+                           rtlil_sig_t *sig)
+{
+   for (int i = 0; i < ctx->nlvars; i++) {
+      if (ctx->lvar_decls[i] == decl) {
+         *sig = ctx->lvar_sigs[i];
          return true;
       }
    }
@@ -472,6 +516,13 @@ static rtlil_sig_t sv_ref(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
                "for formal");
 
    vlog_node_t decl = vlog_ref(v);
+   if (ctx != NULL) {
+      rtlil_sig_t lv_sig;
+      if (synth_ctx_lookup_lvar(ctx, decl, &lv_sig)) {
+         bool sign = ctx_signed >= 0 ? (ctx_signed != 0) : vlog_is_signed(v);
+         return sig_extend(m, lv_sig, rw, sign);
+      }
+   }
    if (ctx != NULL && ctx->vlog_fcall != NULL && vlog_has_ident(decl)
        && ident_starts_with(vlog_ident(decl), ident_new("$sampled."))) {
       rtlil_sig_t s = ctx->vlog_fcall(ctx, v, rw, ctx_signed);

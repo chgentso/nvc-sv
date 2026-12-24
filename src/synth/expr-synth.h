@@ -43,6 +43,12 @@ void synth_ctx_add_genvar(synth_ctx_t *ctx, vlog_node_t decl, int64_t value);
 bool synth_ctx_lookup_genvar(synth_ctx_t *ctx, vlog_node_t decl,
                              int64_t *value);
 
+// SVA sequence/property local variable wire bindings
+void synth_ctx_clear_lvars(synth_ctx_t *ctx);
+void synth_ctx_set_lvar(synth_ctx_t *ctx, vlog_node_t decl, rtlil_sig_t sig);
+bool synth_ctx_lookup_lvar(synth_ctx_t *ctx, vlog_node_t decl,
+                           rtlil_sig_t *sig);
+
 synth_ctx_t *synth_ctx_new(rtlil_mod_t *m, const char *scope);
 void synth_ctx_free(synth_ctx_t *ctx);
 rtlil_mod_t *synth_ctx_module(synth_ctx_t *ctx);

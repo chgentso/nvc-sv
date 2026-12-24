@@ -16,8 +16,12 @@
 //
 
 #include "test_util.h"
+#include "formal/sva-lvar.h"
+#include "object.h"
 #include "synth/expr-synth.h"
 #include "synth/rtlil.h"
+#include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -382,6 +386,66 @@ START_TEST(test_synth_ctx_genvars)
 }
 END_TEST
 
+START_TEST(test_synth_ctx_lvars)
+{
+   rtlil_design_t *d = rtlil_design_new();
+   rtlil_mod_t *m = rtlil_add_module(d, "top");
+   synth_ctx_t *ctx = synth_ctx_new(m, NULL);
+   rtlil_wire_t *w0 = rtlil_add_wire(m, "lv0", 4, RTLIL_PORT_NONE);
+   rtlil_wire_t *w1 = rtlil_add_wire(m, "lv1", 8, RTLIL_PORT_NONE);
+   rtlil_sig_t s0 = rtlil_sig_from_wire(m, w0);
+   rtlil_sig_t s1 = rtlil_sig_from_wire(m, w1);
+   vlog_node_t d0 = (vlog_node_t)(uintptr_t)0x100;
+   vlog_node_t d1 = (vlog_node_t)(uintptr_t)0x200;
+
+   rtlil_sig_t out = { 0, NULL };
+   ck_assert(!synth_ctx_lookup_lvar(ctx, d0, &out));
+   synth_ctx_set_lvar(ctx, d0, s0);
+   synth_ctx_set_lvar(ctx, d1, s1);
+   ck_assert(synth_ctx_lookup_lvar(ctx, d0, &out) && out.width == 4);
+   ck_assert(synth_ctx_lookup_lvar(ctx, d1, &out) && out.width == 8);
+   // Override existing binding
+   synth_ctx_set_lvar(ctx, d0, s1);
+   ck_assert(synth_ctx_lookup_lvar(ctx, d0, &out) && out.width == 8);
+   synth_ctx_clear_lvars(ctx);
+   ck_assert(!synth_ctx_lookup_lvar(ctx, d0, &out));
+
+   synth_ctx_free(ctx);
+   rtlil_design_free(d);
+}
+END_TEST
+
+START_TEST(test_buchi_and_lvar_predicates)
+{
+   make_new_arena();
+   // Build small synthetic V_SVA_OP trees to unit-test sva_lvar_max_lifetime()
+   // and sva_lvar_needed().
+   vlog_node_t leaf = vlog_new(V_NUMBER);
+   vlog_set_number(leaf, number_from_int(1));
+
+   ck_assert(!sva_lvar_needed(leaf));
+   ck_assert_int_eq(sva_lvar_max_lifetime(leaf), 1);
+
+   // Bounded delay: leaf ##2 leaf -> lifetime = 3
+   vlog_node_t two = vlog_new(V_NUMBER);
+   vlog_set_number(two, number_from_int(2));
+   vlog_node_t dly = vlog_new(V_SVA_OP);
+   vlog_set_subkind(dly, V_SVA_DELAY);
+   vlog_set_left(dly, two);
+   vlog_set_right(dly, two);
+   vlog_add_param(dly, leaf);
+   vlog_add_param(dly, leaf);
+   ck_assert_int_eq(sva_lvar_max_lifetime(dly), 3);
+
+   // Match item wraps sequence -> sva_lvar_needed() = true
+   vlog_node_t m = vlog_new(V_SVA_OP);
+   vlog_set_subkind(m, V_SVA_MATCH);
+   vlog_add_param(m, dly);
+   ck_assert(sva_lvar_needed(m));
+   ck_assert_int_eq(sva_lvar_max_lifetime(m), 3);
+}
+END_TEST
+
 Suite *get_formal_synth_tests(void)
 {
    Suite *s = suite_create("formal_synth");
@@ -394,6 +458,8 @@ Suite *get_formal_synth_tests(void)
    tcase_add_test(tc_core, test_rtlil_seq_formal_cells);
    tcase_add_test(tc_core, test_rtlil_wire_accessors_and_src);
    tcase_add_test(tc_core, test_synth_ctx_genvars);
+   tcase_add_test(tc_core, test_synth_ctx_lvars);
+   tcase_add_test(tc_core, test_buchi_and_lvar_predicates);
    suite_add_tcase(s, tc_core);
 
    return s;

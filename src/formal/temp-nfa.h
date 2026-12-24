@@ -68,7 +68,6 @@ typedef enum {
 
 typedef enum {
    LV_NONE,
-   LV_FREE_START_ANYSEQ,
    LV_BOUNDED_SLOTS,
 } temp_lv_strategy_t;
 

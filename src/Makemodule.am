@@ -149,5 +149,7 @@ lib_libnvc_a_SOURCES += \
 	src/formal/psl-rtlil.c \
 	src/formal/temp-nfa.h \
 	src/formal/temp-nfa.c \
+	src/formal/sva-lvar.h \
+	src/formal/sva-lvar.c \
 	src/formal/sva-nfa.h \
 	src/formal/sva-nfa.c
