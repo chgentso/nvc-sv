@@ -2575,9 +2575,11 @@ static vlog_node_t elab_bit_slice(vlog_node_t value, unsigned from,
    case V_REF:
       {
          vlog_node_t dim = vlog_get_dim(value, 0);
-         if (!vlog_get_const(vlog_left(dim), &msb)
-             || !vlog_get_const(vlog_right(dim), &lsb))
-            return NULL;
+         if (dim != NULL) {
+            if (!vlog_get_const(vlog_left(dim), &msb)
+                || !vlog_get_const(vlog_right(dim), &lsb))
+               return NULL;
+         }
       }
       break;
    case V_PART_SELECT:
