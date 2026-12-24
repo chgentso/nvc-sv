@@ -17529,8 +17529,11 @@ static bool nettype_type_ok(vlog_node_t t)
       return false;
    case V_DATA_TYPE:
       switch (vlog_subkind(t)) {
-      case DT_STRING:
       case DT_DYNARRAY:
+         if (vlog_ranges(t) > 0 && vlog_has_type(t))
+            return nettype_type_ok(vlog_type(t));
+         return false;
+      case DT_STRING:
       case DT_QUEUE:
       case DT_ASSOC:
       case DT_MAILBOX:
@@ -17573,10 +17576,9 @@ static bool nettype_same_type(vlog_node_t a, vlog_node_t b)
    return ra == rb && (ra || vlog_size(a) == vlog_size(b));
 }
 
-static void nettype_check_resolver(vlog_node_t v, ident_t fname,
+static void nettype_check_resolver(vlog_node_t v, vlog_node_t f, ident_t fname,
                                    const loc_t *loc)
 {
-   vlog_node_t f = vlog_symtab_query(symtab, fname);
    if (f == NULL)
       return;
 
@@ -17687,8 +17689,8 @@ static vlog_node_t p_net_type_declaration(void)
       if (f != NULL && vlog_kind(f) == V_FUNC_DECL)
          vlog_set_ref(v, f);
 
-      if (!qualified)
-         nettype_check_resolver(v, fname, &state.last_loc);
+      if (!qualified || scope != NULL)
+         nettype_check_resolver(v, f, fname, &state.last_loc);
    }
 
    consume(tSEMI);
