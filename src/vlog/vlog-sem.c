@@ -7592,7 +7592,7 @@ static void vlog_check_fork_ref_cb(vlog_node_t v, void *ctx)
       if (vlog_kind(d) == V_TF_PORT_DECL && vlog_subkind(d) == V_PORT_REF
           && !(vlog_flags(d) & VLOG_F_STATIC))
          error_at(vlog_loc(v), "cannot reference non-static ref argument %pQ "
-                  "inside fork...join_any or fork...join_none", vlog_ident(d));
+                  "inside fork...join_none", vlog_ident(d));
    }
 }
 
@@ -8126,8 +8126,7 @@ void vlog_check(vlog_node_t v)
             error_at(vlog_loc(v), "a return statement is not allowed inside "
                      "a fork block");
 
-         if (vlog_subkind(v) == V_FORK_JOIN_ANY
-             || vlog_subkind(v) == V_FORK_JOIN_NONE) {
+         if (vlog_subkind(v) == V_FORK_JOIN_NONE) {
             // IEEE 1800-2017 13.5.2: non-static ref arguments may appear in
             // fork block_item_declaration initializers, not in forked stmts
             const int nstmts = vlog_stmts(v);

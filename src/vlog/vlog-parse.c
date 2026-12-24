@@ -5842,29 +5842,36 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    return v;
 }
 
-typedef struct {
-   ident_t task_id;
-   bool    local;
-} monitor_arg_ctx_t;
-
 static void check_monitor_arg_cb(vlog_node_t v, void *ctx)
 {
-   monitor_arg_ctx_t *m = ctx;
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_LOCAL_DECL:
+      case V_TF_PORT_DECL:
+         *(bool *)ctx = true;
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static void check_monitor_auto_cb(vlog_node_t v, void *ctx)
+{
+   ident_t task_id = ctx;
    if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
       vlog_node_t d = vlog_ref(v);
       switch (vlog_kind(d)) {
       case V_LOCAL_DECL:
          if (!(vlog_flags(d) & VLOG_F_STATIC))
             error_at(vlog_loc(v), "automatic variable %pQ cannot be referenced "
-                     "in %pQ", vlog_ident(d), m->task_id);
-         m->local = true;
+                     "in %pQ", vlog_ident(d), task_id);
          break;
       case V_TF_PORT_DECL:
          if (!(vlog_flags(d) & VLOG_F_STATIC)
              && (vlog_subkind(d) == V_PORT_REF || proc_automatic))
             error_at(vlog_loc(v), "automatic variable %pQ cannot be referenced "
-                     "in %pQ", vlog_ident(d), m->task_id);
-         m->local = true;
+                     "in %pQ", vlog_ident(d), task_id);
          break;
       default:
          break;
@@ -5987,9 +5994,11 @@ static vlog_node_t rewrite_monitor(vlog_node_t call)
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(call, i);
 
-      monitor_arg_ctx_t mctx = { .task_id = id, .local = false };
-      vlog_visit(p, check_monitor_arg_cb, &mctx);
-      if (!mctx.local)
+      vlog_visit(p, check_monitor_auto_cb, id);
+
+      bool local = false;
+      vlog_visit(p, check_monitor_arg_cb, &local);
+      if (!local)
          continue;
 
       if (vlog_kind(p) != V_REF) {
