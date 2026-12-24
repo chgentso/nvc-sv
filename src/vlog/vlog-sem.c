@@ -4881,19 +4881,22 @@ static void vlog_mark_port_var(vlog_node_t expr)
    }
 }
 
-static void vlog_check_alias_operand(vlog_node_t expr)
+static bool vlog_is_interconnect(vlog_node_t d);
+
+static void vlog_check_alias_operand(vlog_node_t expr, bool *has_ic,
+                                     bool *has_non_ic)
 {
    switch (vlog_kind(expr)) {
    case V_CONCAT:
       {
          const int nparams = vlog_params(expr);
          for (int i = 0; i < nparams; i++)
-            vlog_check_alias_operand(vlog_param(expr, i));
+            vlog_check_alias_operand(vlog_param(expr, i), has_ic, has_non_ic);
       }
       return;
    case V_BIT_SELECT:
    case V_PART_SELECT:
-      vlog_check_alias_operand(vlog_value(expr));
+      vlog_check_alias_operand(vlog_value(expr), has_ic, has_non_ic);
       return;
    case V_REF:
       if (vlog_has_ref(expr)) {
@@ -4916,6 +4919,12 @@ static void vlog_check_alias_operand(vlog_node_t expr)
             error_at(vlog_loc(expr),
                      "sorry, net alias of user-defined nettype %pQ is "
                      "not supported", vlog_ident(d));
+         else if (vlog_kind(d) == V_NET_DECL || vlog_kind(d) == V_PORT_DECL) {
+            if (vlog_is_interconnect(d))
+               *has_ic = true;
+            else
+               *has_non_ic = true;
+         }
       }
       return;
    default:
@@ -4924,16 +4933,25 @@ static void vlog_check_alias_operand(vlog_node_t expr)
    }
 }
 
+static bool in_net_alias = false;
+
 static void vlog_check_gate_inst(vlog_node_t v)
 {
    if (vlog_subkind(v) == V_GATE_ALIAS) {
       vlog_node_t lhs = vlog_target(v);
       vlog_node_t rhs = vlog_param(v, 0);
+      const bool prev = in_net_alias;
+      in_net_alias = true;
       vlog_check_expr(lhs);
       vlog_check_expr(rhs);
+      in_net_alias = prev;
 
-      vlog_check_alias_operand(lhs);
-      vlog_check_alias_operand(rhs);
+      bool has_ic = false, has_non_ic = false;
+      vlog_check_alias_operand(lhs, &has_ic, &has_non_ic);
+      vlog_check_alias_operand(rhs, &has_ic, &has_non_ic);
+      if (has_ic && has_non_ic)
+         error_at(vlog_loc(v), "cannot mix interconnect and regular nets in "
+                  "a net alias");
       return;
    }
 
@@ -5094,7 +5112,7 @@ static bool vlog_is_interconnect(vlog_node_t d)
 
 static type_mask_t vlog_check_ref(vlog_node_t v)
 {
-   if (v != interconnect_ok && vlog_has_ref(v)
+   if (v != interconnect_ok && !in_net_alias && vlog_has_ref(v)
        && vlog_is_interconnect(vlog_ref(v)))
       error_at(vlog_loc(v), "interconnect '%s' can only be used in a port "
                "connection", istr(vlog_ident(v)));
