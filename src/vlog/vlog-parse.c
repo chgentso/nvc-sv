@@ -16102,6 +16102,425 @@ static vlog_node_t p_cycle_delay_statement(void)
    return blk;
 }
 
+typedef struct _lpat lpat_t;
+
+typedef struct {
+   ident_t      field;
+   vlog_node_t  index;
+   vlog_node_t  lval;
+   lpat_t      *nested;
+   loc_t        loc;
+} lpat_item_t;
+
+struct _lpat {
+   vlog_node_t  type;
+   lpat_item_t *items;
+   int          nitems;
+   loc_t        loc;
+};
+
+static void lpat_free(lpat_t *pat)
+{
+   if (pat == NULL)
+      return;
+
+   for (int i = 0; i < pat->nitems; i++)
+      lpat_free(pat->items[i].nested);
+
+   free(pat->items);
+   free(pat);
+}
+
+static vlog_node_t lpat_make_ref(ident_t id, const loc_t *loc)
+{
+   vlog_node_t scope = qualify_scope;
+   const bool qunit = qualify_unit;
+   qualify_scope = NULL;
+   qualify_failed = false;
+   qualify_unit = false;
+
+   vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_ident(ref, id);
+   vlog_set_loc(ref, loc);
+
+   if (scope != NULL)
+      vlog_symtab_lookup_in(symtab, ref, scope);
+   else if (qunit) {
+      vlog_node_t d = vlog_symtab_query_unit(symtab, id);
+      if (d != NULL)
+         vlog_set_ref(ref, d);
+      else
+         vlog_symtab_lookup(symtab, ref);
+   }
+   else
+      vlog_symtab_lookup(symtab, ref);
+
+   return ref;
+}
+
+static lpat_t *p_lvalue_pattern(vlog_node_t prefix_type)
+{
+   BEGIN("lvalue assignment pattern");
+
+   consume(tTICK);
+   consume(tLBRACE);
+
+   lpat_t *pat = xcalloc(sizeof(lpat_t));
+   pat->type = prefix_type;
+
+   int cap = 0;
+   if (peek() != tRBRACE) {
+      do {
+         if (pat->nitems == cap) {
+            cap = cap == 0 ? 4 : cap * 2;
+            pat->items = xrealloc_array(pat->items, cap, sizeof(lpat_item_t));
+         }
+
+         lpat_item_t *it = &(pat->items[pat->nitems++]);
+         memset(it, 0, sizeof(*it));
+         it->loc = *CURRENT_LOC;
+
+         if (peek() == tID && peek_nth(2) == tCOLON) {
+            it->field = p_identifier();
+            it->loc = state.last_loc;
+            consume(tCOLON);
+         }
+         else if (peek() == tNUMBER && peek_nth(2) == tCOLON) {
+            it->index = p_number();
+            it->loc = state.last_loc;
+            consume(tCOLON);
+         }
+
+         if (peek() == tTICK && peek_nth(2) == tLBRACE)
+            it->nested = p_lvalue_pattern(NULL);
+         else if (peek() == tID && peek_nth(2) == tTICK
+                  && peek_nth(3) == tLBRACE) {
+            ident_t tid = p_identifier();
+            vlog_node_t ref = lpat_make_ref(tid, &state.last_loc);
+            vlog_node_t dt = NULL;
+            if (vlog_kind(ref) == V_REF && vlog_has_ref(ref)
+                && is_data_type(vlog_ref(ref)))
+               dt = vlog_uses_typeparam(vlog_ref(ref))
+                  ? vlog_ref(ref) : vlog_get_type(vlog_ref(ref));
+            else
+               error_at(vlog_loc(ref), "%pi is not a data type",
+                        vlog_ident(ref));
+            it->nested = p_lvalue_pattern(dt);
+         }
+         else
+            it->lval = p_variable_lvalue();
+      } while (optional(tCOMMA));
+   }
+
+   consume(tRBRACE);
+   pat->loc = *CURRENT_LOC;
+   return pat;
+}
+
+static vlog_node_t lpat_clone_dim(vlog_node_t r)
+{
+   vlog_node_t d = vlog_new(V_DIMENSION);
+   vlog_set_subkind(d, vlog_subkind(r));
+   vlog_set_loc(d, vlog_loc(r));
+   if (vlog_has_left(r))
+      vlog_set_left(d, clocking_copy_expr(vlog_left(r)));
+   if (vlog_has_right(r))
+      vlog_set_right(d, clocking_copy_expr(vlog_right(r)));
+   return d;
+}
+
+static int lpat_collect_unpacked(vlog_node_t expr, vlog_node_t *out, int max)
+{
+   int selected = 0;
+   while (vlog_kind(expr) == V_BIT_SELECT) {
+      selected += vlog_params(expr);
+      expr = vlog_value(expr);
+   }
+
+   vlog_node_t decl = NULL;
+   if (vlog_kind(expr) == V_REF && vlog_has_ref(expr))
+      decl = vlog_ref(expr);
+   else
+      decl = hier_member_decl(expr);
+
+   if (decl == NULL || !vlog_is_fixed_unpacked(decl))
+      return 0;
+
+   int seen = 0, count = 0;
+   const int nranges = vlog_ranges(decl);
+   for (int i = 0; i < nranges && count < max; i++) {
+      vlog_node_t r = vlog_range(decl, i);
+      if (vlog_subkind(r) == V_DIM_UNPACKED) {
+         if (seen >= selected)
+            out[count++] = r;
+         seen++;
+      }
+   }
+
+   return count;
+}
+
+static vlog_node_t lpat_bit_select(vlog_node_t base, vlog_node_t idx,
+                                   const loc_t *loc)
+{
+   vlog_node_t copy = clocking_copy_expr(base);
+   if (vlog_kind(copy) == V_BIT_SELECT) {
+      vlog_add_param(copy, idx);
+      vlog_set_loc(copy, loc);
+      return copy;
+   }
+
+   vlog_node_t elem = vlog_new(V_BIT_SELECT);
+   vlog_set_value(elem, copy);
+   vlog_add_param(elem, idx);
+   vlog_set_loc(elem, loc);
+   return elem;
+}
+
+static void lpat_emit_leaf(vlog_node_t blk, vlog_node_t lhs, vlog_node_t rhs,
+                           bool nba, vlog_node_t delay, const loc_t *loc)
+{
+   check_user_net_procedural(lhs);
+
+   vlog_node_t assign = vlog_new(nba ? V_NBASSIGN : V_BASSIGN);
+   vlog_set_target(assign, lhs);
+   vlog_set_value(assign, rhs);
+   if (nba && delay != NULL)
+      vlog_set_delay(assign, vlog_copy(delay, vlog_always_true_cb, NULL));
+   vlog_set_loc(assign, loc);
+   vlog_add_stmt(blk, assign);
+}
+
+static void lpat_emit(vlog_node_t blk, const lpat_t *pat, vlog_node_t base,
+                      vlog_node_t dt, vlog_node_t *udims, int nudims,
+                      bool nba, vlog_node_t delay)
+{
+   if (pat->type != NULL) {
+      dt = pat->type;
+      nudims = 0;
+   }
+
+   if (nudims > 0) {
+      int64_t lo = 0, hi = 0, step = 1;
+      if (vlog_range_bound(vlog_left(udims[0]), &lo)
+          && vlog_range_bound(vlog_right(udims[0]), &hi))
+         step = lo <= hi ? 1 : -1;
+
+      for (int i = 0; i < pat->nitems; i++) {
+         const lpat_item_t *it = &(pat->items[i]);
+         vlog_node_t idx = it->index;
+         if (idx == NULL && it->field != NULL)
+            idx = lpat_make_ref(it->field, &it->loc);
+         if (idx == NULL)
+            idx = foreach_number(lo + i * step, &it->loc);
+
+         vlog_node_t elem = lpat_bit_select(base, idx, &it->loc);
+
+         if (it->nested != NULL)
+            lpat_emit(blk, it->nested, elem, dt, udims + 1, nudims - 1,
+                      nba, delay);
+         else
+            lpat_emit_leaf(blk, it->lval, elem, nba, delay, &it->loc);
+      }
+      return;
+   }
+
+   vlog_node_t bt = dt != NULL ? vlog_get_type(dt) : NULL;
+   if (bt != NULL && vlog_kind(bt) == V_DATA_TYPE
+       && (vlog_subkind(bt) == DT_DYNARRAY || vlog_subkind(bt) == DT_QUEUE)
+       && vlog_has_type(bt)) {
+      int64_t lo = 0, hi = 0, step = 1;
+      if (vlog_ranges(bt) > 0
+          && vlog_range_bound(vlog_left(vlog_range(bt, 0)), &lo)
+          && vlog_range_bound(vlog_right(vlog_range(bt, 0)), &hi))
+         step = lo <= hi ? 1 : -1;
+
+      vlog_node_t edt = vlog_get_type(vlog_type(bt));
+      for (int i = 0; i < pat->nitems; i++) {
+         const lpat_item_t *it = &(pat->items[i]);
+         vlog_node_t idx = it->index;
+         if (idx == NULL && it->field != NULL)
+            idx = lpat_make_ref(it->field, &it->loc);
+         if (idx == NULL)
+            idx = foreach_number(lo + i * step, &it->loc);
+
+         vlog_node_t elem = lpat_bit_select(base, idx, &it->loc);
+
+         if (it->nested != NULL)
+            lpat_emit(blk, it->nested, elem, edt, NULL, 0, nba, delay);
+         else
+            lpat_emit_leaf(blk, it->lval, elem, nba, delay, &it->loc);
+      }
+      return;
+   }
+
+   if (bt != NULL && (vlog_kind(bt) == V_STRUCT_DECL
+                      || vlog_kind(bt) == V_UNION_DECL)) {
+      const int ndecls = vlog_decls(bt);
+      for (int i = 0; i < pat->nitems; i++) {
+         const lpat_item_t *it = &(pat->items[i]);
+         vlog_node_t m = NULL;
+         if (it->field != NULL) {
+            for (int j = 0; j < ndecls; j++) {
+               if (vlog_ident(vlog_decl(bt, j)) == it->field) {
+                  m = vlog_decl(bt, j);
+                  break;
+               }
+            }
+            if (m == NULL) {
+               error_at(&it->loc, "structure has no member %pQ", it->field);
+               continue;
+            }
+         }
+         else if (i < ndecls)
+            m = vlog_decl(bt, i);
+         else {
+            error_at(&it->loc, "too many elements in assignment pattern");
+            break;
+         }
+
+         vlog_node_t mref = vlog_new(V_MEMBER_REF);
+         vlog_set_ident(mref, vlog_ident(m));
+         vlog_set_value(mref, clocking_copy_expr(base));
+         vlog_set_ref(mref, m);
+         vlog_set_loc(mref, &it->loc);
+
+         vlog_node_t mdt = vlog_has_type(m) ? vlog_get_type(vlog_type(m)) : NULL;
+         vlog_node_t mdims[MAX_TYPEDEF_DIMS];
+         int nmdims = 0;
+         const int mr = vlog_ranges(m);
+         for (int j = 0; j < mr && nmdims < MAX_TYPEDEF_DIMS; j++) {
+            if (vlog_subkind(vlog_range(m, j)) == V_DIM_UNPACKED)
+               mdims[nmdims++] = vlog_range(m, j);
+         }
+
+         if (it->nested != NULL)
+            lpat_emit(blk, it->nested, mref, mdt, mdims, nmdims, nba, delay);
+         else
+            lpat_emit_leaf(blk, it->lval, mref, nba, delay, &it->loc);
+      }
+      return;
+   }
+
+   // Packed vector or integer atom type
+   int64_t lo = pat->nitems - 1, step = -1;
+   vlog_node_t edt = NULL;
+   if (bt != NULL && vlog_kind(bt) == V_DATA_TYPE) {
+      if (vlog_ranges(bt) > 0) {
+         vlog_node_t r = vlog_range(bt, 0);
+         int64_t l, rr;
+         if (vlog_range_bound(vlog_left(r), &l)
+             && vlog_range_bound(vlog_right(r), &rr)) {
+            lo = l;
+            step = l <= rr ? 1 : -1;
+         }
+         if (vlog_ranges(bt) > 1) {
+            edt = vlog_new(V_DATA_TYPE);
+            vlog_set_subkind(edt, vlog_subkind(bt));
+            vlog_set_loc(edt, vlog_loc(bt));
+            if (vlog_has_type(bt))
+               vlog_set_type(edt, vlog_type(bt));
+            for (int i = 1; i < vlog_ranges(bt); i++)
+               vlog_add_range(edt, vlog_range(bt, i));
+         }
+         else if (vlog_has_type(bt))
+            edt = vlog_get_type(vlog_type(bt));
+      }
+      else {
+         switch (vlog_subkind(bt)) {
+         case DT_BYTE:     lo = 7;  step = -1; break;
+         case DT_SHORTINT: lo = 15; step = -1; break;
+         case DT_INT:
+         case DT_INTEGER:  lo = 31; step = -1; break;
+         case DT_LONGINT:
+         case DT_TIME:     lo = 63; step = -1; break;
+         default:          break;
+         }
+      }
+   }
+
+   for (int i = 0; i < pat->nitems; i++) {
+      const lpat_item_t *it = &(pat->items[i]);
+      vlog_node_t idx = it->index;
+      if (idx == NULL && it->field != NULL)
+         idx = lpat_make_ref(it->field, &it->loc);
+      if (idx == NULL)
+         idx = foreach_number(lo + i * step, &it->loc);
+
+      vlog_node_t elem = lpat_bit_select(base, idx, &it->loc);
+
+      if (it->nested != NULL)
+         lpat_emit(blk, it->nested, elem, edt, NULL, 0, nba, delay);
+      else
+         lpat_emit_leaf(blk, it->lval, elem, nba, delay, &it->loc);
+   }
+}
+
+static vlog_node_t p_lvalue_pattern_assign(vlog_node_t prefix_type)
+{
+   BEGIN("lvalue assignment pattern");
+
+   lpat_t *pat = p_lvalue_pattern(prefix_type);
+
+   const bool nba = optional(tLE);
+   if (!nba)
+      consume(tEQ);
+
+   vlog_node_t delay = NULL;
+   if (scan(tHASH, tAT, tREPEAT))
+      delay = p_delay_or_event_control();
+
+   vlog_node_t rhs;
+   if (prefix_type != NULL)
+      rhs = p_expression_of_type(vlog_get_type(prefix_type));
+   else
+      rhs = p_expression();
+
+   const loc_t *loc = CURRENT_LOC;
+   vlog_node_t dt = prefix_type;
+   vlog_node_t udims[MAX_TYPEDEF_DIMS];
+   int nudims = 0;
+
+   if (dt == NULL) {
+      dt = pattern_type_of(rhs);
+      nudims = lpat_collect_unpacked(rhs, udims, MAX_TYPEDEF_DIMS);
+   }
+
+   if (dt == NULL) {
+      error_at(&pat->loc, "cannot determine type of assignment pattern");
+      lpat_free(pat);
+      vlog_node_t dummy = vlog_new(V_SEQ_BLOCK);
+      vlog_set_loc(dummy, loc);
+      return dummy;
+   }
+
+   static unsigned lpat_serial = 0;
+   vlog_node_t tmp = vlog_new(V_LOCAL_DECL);
+   vlog_set_ident(tmp, ident_sprintf("$lpat%u", lpat_serial++));
+   vlog_set_type(tmp, dt);
+   for (int i = 0; i < nudims; i++)
+      vlog_add_range(tmp, lpat_clone_dim(udims[i]));
+   vlog_set_loc(tmp, loc);
+
+   vlog_node_t blk = vlog_new(V_SEQ_BLOCK);
+   vlog_add_decl(blk, tmp);
+
+   vlog_node_t init = vlog_new(V_BASSIGN);
+   vlog_set_target(init, clocking_ref(tmp, loc));
+   vlog_set_value(init, rhs);
+   if (!nba && delay != NULL)
+      vlog_set_delay(init, delay);
+   vlog_set_loc(init, loc);
+   vlog_add_stmt(blk, init);
+
+   vlog_node_t base = clocking_ref(tmp, loc);
+   lpat_emit(blk, pat, base, dt, udims, nudims, nba, delay);
+
+   lpat_free(pat);
+   vlog_set_loc(blk, loc);
+   return blk;
+}
+
 static vlog_node_t p_statement_item(ident_t id)
 {
    // blocking_assignment ; | nonblocking_assignment ;
@@ -16185,6 +16604,23 @@ static vlog_node_t p_statement_item(ident_t id)
       case tLPAREN:
       case tATTRBEGIN:
          return p_subroutine_call_statement();
+      case tTICK:
+         if (peek_nth(3) == tLBRACE) {
+            ident_t tid = p_identifier();
+            vlog_node_t ref = lpat_make_ref(tid, &state.last_loc);
+            vlog_node_t dt = NULL;
+            if (vlog_kind(ref) == V_REF && vlog_has_ref(ref)
+                && is_data_type(vlog_ref(ref)))
+               dt = vlog_uses_typeparam(vlog_ref(ref))
+                  ? vlog_ref(ref) : vlog_get_type(vlog_ref(ref));
+            else
+               error_at(vlog_loc(ref), "%pi is not a data type",
+                        vlog_ident(ref));
+            vlog_node_t v = p_lvalue_pattern_assign(dt);
+            consume(tSEMI);
+            return v;
+         }
+         // Fall-through
       case tSEMI:
          if (peek() == tID)
             return p_subroutine_call_statement();
@@ -16254,6 +16690,19 @@ static vlog_node_t p_statement_item(ident_t id)
          else
             v = p_blocking_assignment(lhs);
 
+         consume(tSEMI);
+         return v;
+      }
+   case tTICK:
+      {
+         vlog_node_t v = p_lvalue_pattern_assign(NULL);
+         consume(tSEMI);
+         return v;
+      }
+   case tTYPE:
+      {
+         vlog_node_t dt = p_data_type();
+         vlog_node_t v = p_lvalue_pattern_assign(dt);
          consume(tSEMI);
          return v;
       }
