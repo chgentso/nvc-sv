@@ -19005,7 +19005,9 @@ static void p_type_assignments(vlog_node_t parent, bool is_param)
       vlog_symtab_put(symtab, v);
       vlog_add_decl(parent, v);
 
-      if (peek() == tCOMMA && peek_nth(2) == tID)
+      if (peek() == tCOMMA && peek_nth(2) == tID
+          && peek_nth(3) != tID && peek_nth(3) != tSCOPE
+          && peek_nth(3) != tHASH && peek_nth(3) != tLSQUARE)
          consume(tCOMMA);
       else
          break;

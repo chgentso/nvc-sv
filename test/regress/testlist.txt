@@ -4461,3 +4461,4 @@ vlog_systf_str_err1 shell
 vlog_conv_sysfn_err1 shell
 vlog_assertctl_err1 shell
 vlog_void_call_expr_err1 shell
+vlog_typeparam_comma1 verilog
