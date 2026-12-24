@@ -4780,6 +4780,19 @@ static unsigned vlog_systf_string_mask(ident_t id)
       return 0;
 }
 
+static void sva_clock_auto_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      if ((vlog_kind(d) == V_LOCAL_DECL
+           || (vlog_kind(d) == V_TF_PORT_DECL && in_function))
+          && !(vlog_flags(d) & (VLOG_F_STATIC | VLOG_F_IMPLICIT_STATIC
+                                | VLOG_F_SVA_LOCAL)))
+         error_at(vlog_loc(v), "clocking event cannot reference automatic "
+                  "variable %pQ", vlog_ident(d));
+   }
+}
+
 static type_mask_t vlog_check_systf_params(vlog_node_t v)
 {
    const unsigned str_mask = vlog_systf_string_mask(vlog_ident(v));
@@ -4787,8 +4800,10 @@ static type_mask_t vlog_check_systf_params(vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
-      if (vlog_kind(p) == V_EVENT_CONTROL)
+      if (vlog_kind(p) == V_EVENT_CONTROL) {
          vlog_check(p);
+         vlog_visit_only(p, sva_clock_auto_cb, NULL, V_REF);
+      }
       else {
          const type_mask_t amask = vlog_check_expr(p);
          mask &= amask;
@@ -5654,13 +5669,111 @@ static void vlog_check_sva_flow(vlog_node_t decl)
    sva_locals.count = 0;
 }
 
+static bool sva_can_match_empty(vlog_node_t v);
+static int sva_op_depth = 0;
+
+static void vlog_check_sva_bound_formal(vlog_node_t bound)
+{
+   if (bound == NULL || vlog_kind(bound) != V_REF || !vlog_has_ref(bound))
+      return;
+   vlog_node_t d = vlog_ref(bound);
+   if (vlog_kind(d) != V_TF_PORT_DECL || !vlog_has_type(d))
+      return;
+   vlog_node_t dt = vlog_get_type(vlog_type(d));
+   if (dt == NULL || vlog_kind(dt) != V_DATA_TYPE)
+      return;
+   switch (vlog_subkind(dt)) {
+   case DT_IMPLICIT:
+   case DT_SHORTINT:
+   case DT_INT:
+   case DT_LONGINT:
+      break;
+   default:
+      error_at(vlog_loc(bound), "typed formal argument %pQ used in a cycle "
+               "delay or sequence repetition must be shortint, int, or longint",
+               vlog_ident(d));
+      break;
+   }
+}
+
+static void vlog_check_sva_match_call(vlog_node_t stmt)
+{
+   vlog_node_t call = stmt;
+   if (vlog_kind(call) == V_VOID_CALL && vlog_has_value(call))
+      call = vlog_value(call);
+   if ((vlog_kind(call) != V_USER_FCALL && vlog_kind(call) != V_USER_TCALL)
+       || !vlog_has_ref(call))
+      return;
+
+   vlog_node_t fn = vlog_ref(call);
+   if (vlog_kind(fn) != V_FUNC_DECL && vlog_kind(fn) != V_TASK_DECL)
+      return;
+
+   const int nparams = MIN(vlog_params(call), vlog_ports(fn));
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t port = vlog_port(fn, i);
+      const unsigned pk = vlog_subkind(port);
+      if (pk != V_PORT_REF && pk != V_PORT_OUTPUT && pk != V_PORT_INOUT)
+         continue;
+      if (pk == V_PORT_REF && (vlog_flags(port) & VLOG_F_CONST))
+         continue;
+      vlog_node_t actual = vlog_param(call, i);
+      if (vlog_kind(actual) == V_REF && vlog_has_ref(actual)
+          && sva_is_tracked_local(vlog_ref(actual)))
+         error_at(vlog_loc(actual), "sequence local variable %pQ cannot be "
+                  "passed to a %s argument in a sequence match item",
+                  vlog_ident(actual),
+                  pk == V_PORT_REF ? "ref"
+                  : (pk == V_PORT_OUTPUT ? "output" : "inout"));
+   }
+}
+
 static void vlog_check_sva_op(vlog_node_t v)
 {
-   switch (vlog_subkind(v)) {
+   const vlog_sva_op_t op = vlog_subkind(v);
+   switch (op) {
    case V_SVA_DISABLE:
+      if (sva_op_depth > 0)
+         error_at(vlog_loc(v), "disable iff is only allowed at the top level "
+                  "of a property");
       if (vlog_has_value(v))
          vlog_visit(vlog_value(v), sva_abort_local_cb,
                     (void *)"a disable iff condition");
+      break;
+   case V_SVA_CLOCKED:
+      if (vlog_has_value(v) && vlog_kind(vlog_value(v)) == V_EVENT_CONTROL)
+         vlog_visit_only(vlog_value(v), sva_clock_auto_cb, NULL, V_REF);
+      break;
+   case V_SVA_STRONG:
+   case V_SVA_WEAK:
+      if (vlog_params(v) > 0 && sva_can_match_empty(vlog_param(v, 0)))
+         error_at(vlog_loc(v), "sequence in %s() must not admit an empty match",
+                  op == V_SVA_STRONG ? "strong" : "weak");
+      break;
+   case V_SVA_DELAY:
+   case V_SVA_REPEAT:
+   case V_SVA_GOTO:
+   case V_SVA_NONCONS:
+      if (vlog_has_left(v)) {
+         vlog_node_t lo_n = vlog_left(v);
+         if (vlog_kind(lo_n) == V_DOLLAR)
+            error_at(vlog_loc(lo_n), "lower bound of a sequence range cannot "
+                     "be '$'");
+         vlog_check_sva_bound_formal(lo_n);
+         int64_t lo, hi;
+         if (vlog_stable_const(lo_n, &lo)) {
+            if (lo < 0)
+               error_at(vlog_loc(lo_n), "lower bound of a sequence range "
+                        "cannot be negative");
+            else if (vlog_has_right(v) && vlog_right(v) != lo_n
+                     && vlog_kind(vlog_right(v)) != V_DOLLAR
+                     && vlog_stable_const(vlog_right(v), &hi) && lo > hi)
+               error_at(vlog_loc(lo_n), "sequence range lower bound %"PRIi64
+                        " is greater than upper bound %"PRIi64, lo, hi);
+         }
+      }
+      if (vlog_has_right(v) && vlog_right(v) != vlog_left(v))
+         vlog_check_sva_bound_formal(vlog_right(v));
       break;
    default:
       break;
@@ -5675,17 +5788,24 @@ static void vlog_check_sva_op(vlog_node_t v)
    if (vlog_has_right(v) && vlog_right(v) != vlog_left(v))
       vlog_check_expr(vlog_right(v));
 
+   const int saved_depth = sva_op_depth;
+   if (op != V_SVA_CLOCKED)
+      sva_op_depth++;
+
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
-      if (i > 0 && vlog_subkind(v) == V_SVA_MATCH) {
+      if (i > 0 && op == V_SVA_MATCH) {
          const bool saved = in_sva_expr;
          in_sva_expr = false;
          vlog_check(vlog_param(v, i));
+         vlog_check_sva_match_call(vlog_param(v, i));
          in_sva_expr = saved;
       }
       else
          vlog_check_sva_operand(vlog_param(v, i));
    }
+
+   sva_op_depth = saved_depth;
 }
 
 static void vlog_check_sva_decl(vlog_node_t v)
@@ -5926,13 +6046,19 @@ static void vlog_check_prop_spec(vlog_node_t v)
       ? vlog_target(v) : sva_first_clock(vlog_value(v), NULL);
    vlog_check_multiclock(vlog_value(v), root_clk, true, NULL);
 
-   if (vlog_has_target(v))
+   if (vlog_has_target(v)) {
       vlog_check(vlog_target(v));
+      vlog_visit_only(vlog_target(v), sva_clock_auto_cb, NULL, V_REF);
+   }
 
    if (vlog_has_left(v))
       vlog_check_expr(vlog_left(v));
 
+   const int saved_depth = sva_op_depth;
+   if (vlog_has_left(v))
+      sva_op_depth++;
    vlog_check_sva_operand(vlog_value(v));
+   sva_op_depth = saved_depth;
 }
 
 static void vlog_check_assertion(vlog_node_t v)

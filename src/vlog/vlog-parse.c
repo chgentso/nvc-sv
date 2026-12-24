@@ -242,6 +242,7 @@ static vlog_scope_t *local_scope = NULL;
 
 // Set to stop p_select before the index of the array in a foreach
 static bool foreach_array = false;
+static bool        in_clocking_block = false;
 static vlog_node_t iter_decl = NULL;     // Array locator iterator
 static vlog_node_t iter_index = NULL;    // Its index
 static ident_t     iter_index_name = NULL; // Name of iterator index method
@@ -27347,6 +27348,9 @@ static void p_assertion_item_declaration(vlog_node_t parent)
    }
 
    vlog_node_t spec = p_property_spec();
+   if (in_clocking_block && vlog_has_target(spec))
+      error_at(vlog_loc(spec), "sequences and properties declared within a "
+               "clocking block cannot specify an explicit clocking event");
    vlog_node_t body = vlog_value(spec);
 
    if (vlog_has_left(spec)) {
@@ -28266,8 +28270,12 @@ static void p_clocking_declaration(vlog_node_t parent, bool is_default)
       if (scan(tDEFAULT, tINPUT, tOUTPUT, tINOUT))
          p_clocking_item(parent, &vars, &nvars, &def_in_step, &def_in,
                          &def_out);
-      else if (scan(tPROPERTY, tSEQUENCE))
+      else if (scan(tPROPERTY, tSEQUENCE)) {
+         const bool saved_cb = in_clocking_block;
+         in_clocking_block = true;
          p_assertion_item_declaration(parent);
+         in_clocking_block = saved_cb;
+      }
       else {
          parse_error(&state.last_loc, "sorry, this item is not supported in "
                      "a clocking block");
