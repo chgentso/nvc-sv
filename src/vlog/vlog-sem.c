@@ -3356,6 +3356,54 @@ static void vlog_check_struct_decl(vlog_node_t v)
    vlog_check_packed_members(v);
 }
 
+static bool vlog_type_size_known(vlog_node_t v, int depth)
+{
+   if (v == NULL || depth > 32)
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_DATA_TYPE:
+      {
+         if (vlog_is_dynamic_type(v) || vlog_uses_typeparam(v)
+             || !vlog_known_before_elab(v))
+            return false;
+
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++) {
+            vlog_node_t r = vlog_range(v, i);
+            int64_t l, ri;
+            if (!vlog_bounds(r, &l, &ri))
+               return false;
+         }
+
+         if (vlog_has_type(v))
+            return vlog_type_size_known(vlog_type(v), depth + 1);
+
+         return true;
+      }
+   case V_TYPE_DECL:
+   case V_ENUM_DECL:
+      return vlog_has_type(v) && vlog_type_size_known(vlog_type(v), depth + 1);
+   case V_REF:
+      return vlog_has_ref(v) && vlog_type_size_known(vlog_ref(v), depth + 1);
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      if (!(vlog_flags(v) & VLOG_F_PACKED))
+         return false;
+      for (int i = 0; i < vlog_decls(v); i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (vlog_kind(d) != V_VAR_DECL)
+            continue;
+         if (!vlog_has_type(d) || vlog_ranges(d) > 0
+             || !vlog_type_size_known(vlog_type(d), depth + 1))
+            return false;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void vlog_check_union_decl(vlog_node_t v)
 {
    vlog_check_decls(v);
@@ -3383,7 +3431,7 @@ static void vlog_check_union_decl(vlog_node_t v)
                continue;
 
             vlog_node_t dt = vlog_type(d);
-            if (vlog_uses_typeparam(dt) || !vlog_known_before_elab(dt))
+            if (!vlog_type_size_known(dt, 0))
                continue;
 
             const uint64_t bits = vlog_size64(dt);

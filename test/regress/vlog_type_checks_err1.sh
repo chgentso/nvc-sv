@@ -13,7 +13,19 @@ typedef struct {
   int b;
 } fwd_s;
 
+interface param_u_if #(parameter int N = 0) ();
+  typedef struct packed {
+    logic [$clog2(N)-1:0] idx;
+    logic [16-$clog2(N)-1:0] pad;
+  } fields_t;
+  typedef union packed {
+    fields_t f;
+    logic [15:0] raw;
+  } word_t;
+endinterface
+
 module ok_types;
+  param_u_if #(4) pif();
   localparam int K = 5;
   union packed {
     logic [7:0] a;
@@ -25,7 +37,7 @@ module ok_types;
   } s;
   parameter int P = $;
   initial begin
-    if (s.x !== 6 || s.y !== 8)
+    if (s.x !== 6 || s.y !== 8 || $bits(pif.word_t) !== 16)
       $fatal(1, "mismatch");
     $display("PASSED");
   end
