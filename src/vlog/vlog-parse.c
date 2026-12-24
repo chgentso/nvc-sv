@@ -25516,7 +25516,8 @@ static vlog_node_t p_generate_block(void)
 
    vlog_node_t b = vlog_new(V_GEN_BLOCK);
 
-   if (peek() == tBEGIN || (peek() == tID && peek_nth(2) == tCOLON)) {
+   if (peek() == tBEGIN
+       || (peek() == tID && peek_nth(2) == tCOLON && peek_nth(3) == tBEGIN)) {
       ident_t label = NULL;
       if (peek() == tID) {
          vlog_set_ident(b, (label = p_identifier()));
