@@ -500,6 +500,26 @@ static bool svsim_mt_try_threshold(uint32_t n_base,
 ////////////////////////////////////////////////////////////////////////////////
 // Worker thread entry point
 
+static void svsim_mt_drain_dst_outboxes(svsim_mt_t *mt, uint32_t dst)
+{
+   rt_svsim_mgr_t *mgr = mt->mgr;
+   svsim_mt_tile_t *dt = &(mt->tiles[dst]);
+   const uint32_t n_tiles = mt->n_tiles;
+   for (uint32_t src = 0; src < n_tiles; src++) {
+      svsim_mt_outbox_t *ob = &(mt->tiles[src].outbox[dst]);
+      const uint32_t cnt = ob->count;
+      if (cnt == 0)
+         continue;
+      const svsim_mt_msg_t *items = ob->items;
+      for (uint32_t i = 0; i < cnt; i++) {
+         const svsim_mt_msg_t *msg = &(items[i]);
+         svsim_mt_rt_sched_local(mgr, dt, msg->q, msg->bits,
+                                 msg->src_now, msg->after, msg->reject);
+      }
+      ob->count = 0;
+   }
+}
+
 static void *svsim_mt_worker_entry(void *arg)
 {
    mspace_stack_limit(MSPACE_CURRENT_FRAME);
@@ -534,10 +554,22 @@ static void *svsim_mt_worker_entry(void *arg)
          continue;
       }
 
+      // Phase 1: execute tile epoch up to horizon
       if (tile->active_in_epoch) {
          const uint64_t horizon = mt->epoch_horizon;
          svsim_mt_rt_exec_tile_epoch(mt->mgr, tile, horizon);
       }
+
+      // Sense barrier before parallel per-dst outbox drain
+      if (__atomic_sub_fetch(&mt->phase1_rem, 1u, __ATOMIC_ACQ_REL) == 0u)
+         __atomic_store_n(&mt->phase1_seq, my_seq, __ATOMIC_RELEASE);
+      else {
+         while (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) != my_seq)
+            spin_wait();
+      }
+
+      // Phase 2: drain all incoming outboxes[0..T-1][tid] in canonical src order
+      svsim_mt_drain_dst_outboxes(mt, tile->tid);
 
       __atomic_sub_fetch(&mt->workers_rem, 1u, __ATOMIC_RELEASE);
    }
@@ -866,22 +898,33 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
       return NULL;
    }
 
-   // Backward-close base_bdy over any positive-delay edge with d_min < delta_cut
-   // so that no non-boundary event in [t_min, t_min + delta_cut) can ever
-   // schedule a boundary event before t_min + delta_cut.
+   // Exact shortest-path backward closure: mark base component u as boundary
+   // iff its shortest directed path delay to any original boundary component
+   // is strictly less than delta_cut. Any component with dist[u] >= delta_cut
+   // cannot reach any true boundary component within [t_min, t_min + delta_cut).
+   uint64_t *bdy_dist = xmalloc_array(n_base, sizeof(uint64_t));
+   for (uint32_t b = 0; b < n_base; b++)
+      bdy_dist[b] = base_bdy[b] ? 0u : delta_cut;
    for (;;) {
       bool changed = false;
       for (uint32_t i = 0; i < n_bedges; i++) {
-         if (bedges[i].d_min < delta_cut
-             && base_bdy[bedges[i].dst_net]
-             && !base_bdy[bedges[i].src_net]) {
-            base_bdy[bedges[i].src_net] = 1;
+         const uint64_t dv = bdy_dist[bedges[i].dst_net];
+         if (dv >= delta_cut)
+            continue;
+         const uint64_t cand = dv + bedges[i].d_min;
+         if (cand < bdy_dist[bedges[i].src_net]) {
+            bdy_dist[bedges[i].src_net] = cand;
             changed = true;
          }
       }
       if (!changed)
          break;
    }
+   for (uint32_t b = 0; b < n_base; b++) {
+      if (bdy_dist[b] < delta_cut)
+         base_bdy[b] = 1;
+   }
+   free(bdy_dist);
 
    // Step 6: Allocate svsim_mt_t and populate tile maps
    svsim_mt_t *mt = xcalloc_aligned(64, sizeof(svsim_mt_t));
@@ -1186,6 +1229,7 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
 
       mt->n_epochs++;
       did_any = true;
+      bool par_ran = false;
 
       if (n_active == 1) {
          // Single active tile in window: run directly on thread 0 (0 wakeups)
@@ -1210,11 +1254,14 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          }
       }
       else {
-         // Multi-tile parallel YAWNS epoch
+         // Multi-tile parallel YAWNS epoch + parallel per-dst outbox drain
+         par_ran = true;
          mt->n_par_epochs++;
          mt->epoch_horizon = t_horizon;
+         __atomic_store_n(&mt->phase1_rem, n_tiles, __ATOMIC_RELAXED);
          __atomic_store_n(&mt->workers_rem, n_tiles - 1u, __ATOMIC_RELAXED);
-         __atomic_add_fetch(&mt->epoch_seq, 1u, __ATOMIC_RELEASE);
+         const uint32_t cur_seq =
+            __atomic_add_fetch(&mt->epoch_seq, 1u, __ATOMIC_RELEASE);
          svsim_mt_wake_all(mt);
 
          if (mt->tiles[0].active_in_epoch) {
@@ -1222,12 +1269,21 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
             svsim_mt_rt_exec_tile_epoch(mgr, &(mt->tiles[0]), t_horizon);
          }
 
+         if (__atomic_sub_fetch(&mt->phase1_rem, 1u, __ATOMIC_ACQ_REL) == 0u)
+            __atomic_store_n(&mt->phase1_seq, cur_seq, __ATOMIC_RELEASE);
+         else {
+            while (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) != cur_seq)
+               spin_wait();
+         }
+
+         svsim_mt_drain_dst_outboxes(mt, 0u);
+
          while (__atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE) != 0u)
             spin_wait();
       }
 
       // Deterministic post-epoch reduction on thread 0:
-      // 1. Drain cross-tile outboxes in canonical ascending (src, dst) order
+      // 1. Collect per-tile stats (and drain outboxes serially for inline epochs)
       uint32_t max_serial = base_serial;
       uint32_t total_viols = 0;
       bool any_err = false;
@@ -1244,17 +1300,19 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          mt->n_cross_msgs += st->st_cross_msgs;
          svsim_mt_rt_flush_stats(mgr, st);
 
-         for (uint32_t dst = 0; dst < n_tiles; dst++) {
-            svsim_mt_outbox_t *ob = &(st->outbox[dst]);
-            if (ob->count == 0)
-               continue;
-            svsim_mt_tile_t *dt = &(mt->tiles[dst]);
-            for (uint32_t i = 0; i < ob->count; i++) {
-               const svsim_mt_msg_t *msg = &(ob->items[i]);
-               svsim_mt_rt_sched_local(mgr, dt, msg->q, msg->bits,
-                                       msg->src_now, msg->after, msg->reject);
+         if (!par_ran) {
+            for (uint32_t dst = 0; dst < n_tiles; dst++) {
+               svsim_mt_outbox_t *ob = &(st->outbox[dst]);
+               if (ob->count == 0)
+                  continue;
+               svsim_mt_tile_t *dt = &(mt->tiles[dst]);
+               for (uint32_t i = 0; i < ob->count; i++) {
+                  const svsim_mt_msg_t *msg = &(ob->items[i]);
+                  svsim_mt_rt_sched_local(mgr, dt, msg->q, msg->bits,
+                                          msg->src_now, msg->after, msg->reject);
+               }
+               ob->count = 0;
             }
-            ob->count = 0;
          }
       }
       *serial_io = max_serial + 1u;

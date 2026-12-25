@@ -361,6 +361,7 @@ typedef struct _rt_model {
    bool               preserve_mir;
    bool               leaf_stats_printed;
    bool               mt_sva_enabled;
+   bool               svsim_mt_enabled;
    uint32_t           sva_mt_skip;
    unsigned           ndeferred;
    unsigned           nsva_procs;
@@ -4931,6 +4932,7 @@ void model_reset(rt_model_t *m)
 
    m->proc_seq = 0;
    m->mt_sva_enabled = false;
+   m->svsim_mt_enabled = false;
    m->sva_mt_skip = 0;
    m->sva_batch.count = 0;
    m->sva_batch_tmp.count = 0;
@@ -4957,6 +4959,7 @@ void model_reset(rt_model_t *m)
    model_finalize_net_aliases(m, true);
 
    m->mt_sva_enabled = (opt_get_int(OPT_SIM_THREADS) > 1);
+   m->svsim_mt_enabled = m->mt_sva_enabled;
 
 #if TRACE_SIGNALS > 0
    if (__trace_on)
@@ -7722,7 +7725,8 @@ void model_run(rt_model_t *m, uint64_t stop_time)
    run_callbacks(m, START_OF_SIMULATION);
 
    while (!should_stop_now(m, stop_time)) {
-      if (unlikely(m->svsim != NULL && rt_svsim_mt_active(m, m->svsim))
+      if (unlikely(m->svsim_mt_enabled && m->svsim != NULL
+                   && rt_svsim_mt_active(m, m->svsim))
           && !m->quiet.next_is_delta
           && !m->force_stop
           && m->now > 0

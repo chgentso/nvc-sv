@@ -1179,12 +1179,13 @@ static __thread bool             svsim_tls_in_probe = false;
 
 static inline bool svsim_in_probe(const rt_svsim_mgr_t *mgr)
 {
-   return unlikely(svsim_tls_tile != NULL) ? svsim_tls_in_probe : mgr->in_probe;
+   return unlikely(mgr->mt != NULL && svsim_tls_tile != NULL)
+      ? svsim_tls_in_probe : mgr->in_probe;
 }
 
 static inline uint64_t svsim_cur_now(const rt_svsim_mgr_t *mgr)
 {
-   if (unlikely(svsim_tls_tile != NULL))
+   if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
       return svsim_tls_tile->cur_now;
    return mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
 }
@@ -1846,7 +1847,7 @@ static void svsim_unpin_net(rt_svsim_mgr_t *mgr, uint32_t g)
 static void svsim_trigger(rt_svsim_mgr_t *mgr, uint32_t group)
 {
    svsim_egroup_t *eg = &(mgr->groups[group]);
-   if (unlikely(svsim_tls_tile != NULL)) {
+   if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL)) {
       svsim_mt_tile_t *tile = svsim_tls_tile;
       const uint32_t target = tile->serial + (tile->cur_ff != SVSIM_NONE);
       if (eg->serial == target)
@@ -2592,7 +2593,7 @@ static void svsim_mark_ex_hooked(rt_svsim_mgr_t *mgr, uint32_t g,
 static inline void svsim_mark_ex(rt_svsim_mgr_t *mgr, uint32_t g,
                                  bool from_ingress, bool force_mark)
 {
-   if (unlikely(svsim_tls_tile != NULL)) {
+   if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL)) {
       if (unlikely(svsim_tls_in_probe))
          return;
       svsim_mt_mark(mgr, svsim_tls_tile, g);
@@ -2913,7 +2914,7 @@ static inline bool svsim_mark_held(rt_svsim_mgr_t *mgr, uint32_t g)
 void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local)
 {
    rt_svsim_mgr_t *mgr = ctx->mgr;
-   if (unlikely(svsim_tls_tile != NULL)) {
+   if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL)) {
       if (unlikely(svsim_tls_in_probe))
          return;
       svsim_mt_mark(mgr, svsim_tls_tile, ctx->net_ids[local]);
@@ -4518,7 +4519,7 @@ static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, 
    if ((aux & SVSIM_HAUX_STAGE_P) && !(aux & SVSIM_HAUX_STAGE_QUEUED)
        && likely(!mgr->in_reset)) {
       h->aux = (uint16_t)(aux | SVSIM_HAUX_STAGE_QUEUED);
-      if (unlikely(svsim_tls_tile != NULL))
+      if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
          APUSH(svsim_tls_tile->stage_q, g);
       else
          APUSH(mgr->stage_q, g);
@@ -4560,7 +4561,7 @@ static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, 
                if ((ph->aux & SVSIM_HAUX_STAGE_P)
                    && !(ph->aux & SVSIM_HAUX_STAGE_QUEUED)) {
                   ph->aux |= SVSIM_HAUX_STAGE_QUEUED;
-                  if (unlikely(svsim_tls_tile != NULL))
+                  if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
                      APUSH(svsim_tls_tile->stage_q, pg);
                   else
                      APUSH(mgr->stage_q, pg);
@@ -4765,7 +4766,7 @@ static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
 
    const int tr = pd_trans_lut[ov][nv];
    if (shdr->kind == RT_PD_KIND_NET) {
-      if (unlikely(svsim_tls_tile != NULL))
+      if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
          svsim_tls_tile->st_stage_net++;
       else
          mgr->n_stage_cb_net++;
@@ -4778,7 +4779,7 @@ static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
       return;
    }
 
-   if (unlikely(svsim_tls_tile != NULL))
+   if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
       svsim_tls_tile->st_stage_path++;
    else
       mgr->n_stage_cb_path++;
@@ -6571,7 +6572,7 @@ static inline void svsim_tc_note_pin(rt_svsim_mgr_t *mgr, uint32_t g,
       svsim_hotrec_t *h = &(mgr->hot[g]);
       if (!(h->aux & SVSIM_HAUX_TCHECK_Q)) {
          h->aux |= SVSIM_HAUX_TCHECK_Q;
-         if (unlikely(svsim_tls_tile != NULL))
+         if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
             APUSH(svsim_tls_tile->tc_dirty, pin_idx);
          else
             APUSH(mgr->tc_dirty, pin_idx);
@@ -20484,6 +20485,26 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
    }
 
    // 4. Hosted SDF stages (NET & PORT)
+   // High-fanout global nets (e.g. clock/reset buffers driving >= 64 INTERCONNECT
+   // stages) are treated as boundary roots: they only transition in model_cycle
+   // on thread 0 (which schedules each destination directly into its tile's
+   // delay heap with 0 outbox traffic), so their outgoing INTERCONNECT edges
+   // never fire during parallel epochs and do not constrain Delta_cut.
+   uint32_t *net_stage_out = xcalloc_array(nnets, sizeof(uint32_t));
+   for (uint32_t s = 0; s < mgr->nstages; s++) {
+      const svsim_stage_t *st = &(mgr->stages[s]);
+      if (st->p_net & SVSIM_STAGE_P_KSRC)
+         continue;
+      const uint32_t pg = st->p_net;
+      if (pg >= nnets)
+         continue;
+      const svsim_stage_shape_t *sh = &(mgr->stage_shapes[st->shape_idx]);
+      if (sh->shdr->kind == RT_PD_KIND_NET
+          && st->dst_net != SVSIM_NONE && st->dst_net < nnets
+          && st->dst_net != pg)
+         net_stage_out[pg]++;
+   }
+
    for (uint32_t s = 0; s < mgr->nstages; s++) {
       const svsim_stage_t *st = &(mgr->stages[s]);
       const svsim_stage_shape_t *sh = &(mgr->stage_shapes[st->shape_idx]);
@@ -20496,6 +20517,14 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
       const uint32_t pg = st->p_net;
       if (pg >= nnets)
          continue;
+
+      if (shdr->kind == RT_PD_KIND_NET && net_stage_out[pg] >= 256u) {
+         net_bdy[pg] = 1;
+         if (st->dst_net != SVSIM_NONE && st->dst_net < nnets)
+            net_weight[st->dst_net] += 1u;
+         continue;
+      }
+
       net_weight[pg] += 2u;
 
       if (shdr->kind == RT_PD_KIND_PORT) {
@@ -20519,6 +20548,7 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
       else if (st->dst_net != pg)
          APUSH(zedges, ((svsim_mt_zedge_t){ pg, st->dst_net }));
    }
+   free(net_stage_out);
 
    // 5. Hosted timing checks: all pins & condition nets of a check stay together
    for (uint32_t c = 0; c < mgr->n_tc_checks; c++) {

@@ -223,6 +223,9 @@ struct _svsim_mt {
    uint32_t                              stop;
    uint64_t                              epoch_horizon;
 
+   __attribute__((aligned(64))) uint32_t phase1_rem;
+   uint32_t                              phase1_seq;
+
    __attribute__((aligned(64))) uint32_t workers_rem;
 
 #if defined(__MINGW32__)
