@@ -2714,7 +2714,9 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
          }
          {
             vlog_node_t d = canonical_decl(vlog_ref(v));
-            if (hset_contains(oc->locals, d))
+            if (hset_contains(oc->locals, d)
+                || (vlog_kind(d) == V_VAR_DECL
+                    && (vlog_flags(d) & VLOG_F_SVA_LOCAL)))
                return true;
             if (!oc->in_func
                 && (is_synth_sva_decl(d)
@@ -2781,7 +2783,9 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
       if (vlog_has_ref(v)) {
          vlog_node_t raw = vlog_ref(v);
          vlog_node_t d = canonical_decl(raw);
-         if (hset_contains(oc->locals, d) || hset_contains(oc->locals, raw))
+         if (hset_contains(oc->locals, d) || hset_contains(oc->locals, raw)
+             || (vlog_kind(d) == V_VAR_DECL
+                 && (vlog_flags(d) & VLOG_F_SVA_LOCAL)))
             return true;
          const vlog_kind_t dk = vlog_kind(d);
          if (dk == V_NET_DECL || dk == V_VAR_DECL) {
