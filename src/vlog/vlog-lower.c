@@ -63175,7 +63175,6 @@ static ident_t vlog_lower_core_obs_instance(mir_context_t *mc, tree_t b,
                                         vlog_to_object(eager_svas.items[i].stmt),
                                         MIR_UNIT_PROCESS, oshape);
          vlog_lower_deferred(pmu, vlog_to_object(eager_svas.items[i].stmt));
-         mir_optimise(pmu, MIR_PASS_O1);
          mir_put_unit(mc, pmu);
       }
       ACLEAR(eager_svas);
