@@ -31,6 +31,8 @@ lib_libnvc_a_SOURCES += \
 	src/rt/crv-priv.h \
 	src/rt/sva.h \
 	src/rt/sva.c \
+	src/rt/sva-dfa.h \
+	src/rt/sva-dfa.c \
 	src/rt/crv-gen.c \
 	src/rt/crv-stats.c \
 	src/rt/fileio.c \

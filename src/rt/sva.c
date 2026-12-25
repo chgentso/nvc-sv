@@ -19,9 +19,12 @@
 #include "hash.h"
 #include "rt/model.h"
 #include "rt/sva.h"
+#include "rt/sva-dfa.h"
 #include "vlog/vlog-node.h"
 
 #include <assert.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -155,7 +158,44 @@ struct _sva {
    int32_t     cov_tag;
    uint8_t     cov_kind;
    uint64_t    quiet_vac_bits[SVA_QUIET_WORDS];
+   bool        has_dfa;
+   sva_dfa_t   dfa;
+   sva_dfa_state_t dfa_state;
 };
+
+static bool sva_dfa_enabled(void)
+{
+   static int cached = -1;
+   if (unlikely(cached < 0)) {
+      const char *env = getenv("NVC_SVA_DFA");
+      cached = (env != NULL && strcmp(env, "0") == 0) ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+static unsigned sva_stat_total = 0;
+static unsigned sva_stat_dfa = 0;
+static unsigned sva_stat_layered = 0;
+static unsigned sva_stat_nonlayered = 0;
+static bool sva_stat_registered = false;
+
+static void sva_dfa_dump_stats(void)
+{
+   fprintf(stderr,
+           "[sva-dfa] total=%u dfa=%u layered=%u nonlayered=%u fallback=%u\n",
+           sva_stat_total, sva_stat_dfa, sva_stat_layered,
+           sva_stat_nonlayered, sva_stat_total - sva_stat_dfa);
+}
+
+static void sva_dfa_stats_init(void)
+{
+   if (unlikely(!sva_stat_registered)) {
+      sva_stat_registered = true;
+      const char *env = getenv("NVC_SVA_DFA_STATS");
+      if (env != NULL && strcmp(env, "1") == 0)
+         atexit(sva_dfa_dump_stats);
+   }
+}
 
 typedef struct {
    int       ctype;
@@ -331,6 +371,8 @@ static void sva_apply_control(sva_t *s, const control_t *c)
    case SVA_CTRL_KILL:
       s->off = true;
       s->nlive = 0;
+      if (s->has_dfa)
+         sva_dfa_state_reset(&s->dfa, &s->dfa_state);
       break;
    case SVA_CTRL_PASS_ON:
       s->pass_nv = s->pass_vac = true;
@@ -442,6 +484,11 @@ static void sva_replay_controls(sva_t *s)
 
 void sva_set_label(sva_t *s, const char *label)
 {
+   if (s->has_dfa) {
+      sva_dfa_state_fini(&s->dfa_state);
+      sva_dfa_fini(&s->dfa);
+   }
+
    free(s->label);
    s->label = xstrdup(label);
    sva_replay_controls(s);
@@ -482,6 +529,8 @@ sva_t *sva_new(sva_kind_t kind, unsigned flags)
       s->dtype = SVA_DTYPE_ASSERT;
    s->has_pass = !!(flags & SVA_F_PASS);
 
+   sva_dfa_stats_init();
+   sva_stat_total++;
    sva_replay_controls(s);
    return s;
 }
@@ -520,6 +569,11 @@ void sva_free(sva_t *s)
    if (s->owner_proc != NULL && proc_sva_map != NULL
        && hash_get(proc_sva_map, s->owner_proc) == s)
       hash_delete(proc_sva_map, s->owner_proc);
+
+   if (s->has_dfa) {
+      sva_dfa_state_fini(&s->dfa_state);
+      sva_dfa_fini(&s->dfa);
+   }
 
    free(s->label);
    free(s->path);
@@ -789,6 +843,25 @@ void sva_slotw(sva_t *s, int slot, int width, const uint64_t *bits,
       s->cur_unk |= UINT64_C(1) << slot;
    else
       s->cur_unk &= ~(UINT64_C(1) << slot);
+}
+
+void sva_set_dfa(sva_t *s, const void *blob, size_t size)
+{
+   if (s == NULL || blob == NULL || size == 0 || !sva_dfa_enabled())
+      return;
+   if (s->has_dfa || s->kind == SVA_EXPECT || s->nclks > 1 || s->lmode
+       || s->nslots > 0 || s->has_callfn)
+      return;
+   if (!sva_dfa_init(&s->dfa, blob, size))
+      return;
+
+   sva_dfa_state_init(&s->dfa_state);
+   s->has_dfa = true;
+   sva_stat_dfa++;
+   if (s->dfa.flags & SVA_DFA_F_LAYERED)
+      sva_stat_layered++;
+   else
+      sva_stat_nonlayered++;
 }
 
 void sva_set_root(sva_t *s, int node)
@@ -3490,6 +3563,17 @@ unsigned sva_finish(sva_t *s)
 {
    // Attempts of strong properties which have not completed fail
 
+   if (s->has_dfa) {
+      sva_dfa_res_t res;
+      sva_dfa_finish(&s->dfa, &s->dfa_state, s->kind == SVA_ASSERT, &res);
+      s->cov_passes += res.passes;
+      s->cov_vacuous += res.vpasses;
+      s->cov_failures += res.fails;
+      s->nlive = 0;
+      sva_update_notify(s);
+      return s->fail_on ? res.fails : 0;
+   }
+
    unsigned fails = 0;
    s->tpool.n = 0;
    if (s->root >= 0 && s->kind == SVA_ASSERT) {
@@ -3671,6 +3755,56 @@ bool sva_slot_wanted(sva_t *s, int slot, uint64_t leaves)
    return (s->needed_slots >> slot) & 1;
 }
 
+static unsigned sva_tick_dfa(sva_t *s, uint64_t leaves, int disable)
+{
+   const bool can_start = !s->off;
+
+   if (unlikely(disable == 1)) {
+      s->nticks++;
+      s->cov_disabled += s->dfa_state.total_live;
+      if (can_start) {
+         s->cov_attempts++;
+         s->cov_disabled++;
+      }
+      sva_dfa_state_reset(&s->dfa, &s->dfa_state);
+      s->nlive = 0;
+      s->passes = s->vpasses = s->fails = s->nevents = 0;
+      s->idle = !s->off;
+      sva_update_notify(s);
+      return 0;
+   }
+   else if (unlikely(disable == 2)) {
+      s->cov_disabled += s->dfa_state.total_live;
+      sva_dfa_state_reset(&s->dfa, &s->dfa_state);
+      s->nlive = 0;
+   }
+
+   if (can_start)
+      s->cov_attempts++;
+
+   sva_dfa_res_t res;
+   sva_dfa_step(&s->dfa, &s->dfa_state, leaves, can_start,
+                s->kind == SVA_ASSERT, s->kind == SVA_COVER_PROPERTY, &res);
+
+   s->nticks++;
+   s->nlive = s->dfa_state.total_live > UINT_MAX
+      ? UINT_MAX : (unsigned)s->dfa_state.total_live;
+   s->passes = res.passes;
+   s->vpasses = res.vpasses;
+   s->fails = res.fails;
+   s->nevents = 0;
+
+   s->cov_passes += res.passes;
+   s->cov_vacuous += res.vpasses;
+   s->cov_failures += res.fails;
+
+   const bool vacuous_seen = res.vpasses > 0 && s->has_pass;
+   s->idle = (s->dfa_state.total_live == 0) && res.passes == 0
+      && res.fails == 0 && !vacuous_seen && !s->off;
+   sva_update_notify(s);
+   return res.fails;
+}
+
 static unsigned sva_tick_impl(sva_t *s, uint64_t leaves, int disable,
                               bool is_mc, uint32_t clkmask, int64_t time_now)
 {
@@ -3678,6 +3812,9 @@ static unsigned sva_tick_impl(sva_t *s, uint64_t leaves, int disable,
    // if it was only true at some time since the last tick
 
    assert(s->root >= 0);
+
+   if (likely(s->has_dfa && !is_mc))
+      return sva_tick_dfa(s, leaves, disable);
 
    if (is_mc && clkmask == 0 && disable == 0)
       return 0;
@@ -3981,6 +4118,40 @@ bool sva_probe_quiet(sva_t *s, uint64_t *quiet_bits, int max_leaves)
    memset(quiet_bits, 0, nwords * sizeof(uint64_t));
    memset(s->quiet_vac_bits, 0, sizeof(s->quiet_vac_bits));
 
+   const bool is_cover =
+      (s->kind == SVA_COVER_PROPERTY || s->kind == SVA_COVER_SEQUENCE);
+   bool any_quiet = false;
+
+   if (s->has_dfa) {
+      for (unsigned mask = 0; mask < nmasks; mask++) {
+         const uint16_t tr = sva_dfa_probe_start(&s->dfa, (uint64_t)mask);
+         const unsigned out = SVA_DFA_TR_OUT(tr);
+         const bool pending =
+            (out == SVA_DFA_OUT_NEXT || out == SVA_DFA_OUT_COVER_CONT);
+         const unsigned passes =
+            (out == SVA_DFA_OUT_SUCC_NV || out == SVA_DFA_OUT_COVER_CONT
+             || out == SVA_DFA_OUT_COVER_DONE) ? 1u : 0u;
+         const unsigned vpasses =
+            (out == SVA_DFA_OUT_SUCC_VAC && !is_cover) ? 1u : 0u;
+         const unsigned fails =
+            (out == SVA_DFA_OUT_FAIL && !is_cover) ? 1u : 0u;
+
+         bool quiet = (!pending && fails == 0);
+         if (quiet && is_cover && passes > 0)
+            quiet = false;
+         if (quiet && !is_cover && s->has_pass && (passes > 0 || vpasses > 0))
+            quiet = false;
+
+         if (quiet) {
+            quiet_bits[mask >> 6] |= UINT64_C(1) << (mask & 63u);
+            if (vpasses > 0)
+               s->quiet_vac_bits[mask >> 6] |= UINT64_C(1) << (mask & 63u);
+            any_quiet = true;
+         }
+      }
+      return any_quiet;
+   }
+
    // Scratch clone of the checker AST in clean idle / default control state.
    // Not registered in all_svas and armed_ptr is NULL so probing is pure.
    sva_t scratch = {
@@ -3999,10 +4170,6 @@ bool sva_probe_quiet(sva_t *s, uint64_t *quiet_bits, int max_leaves)
       .slots_t   = -1,
    };
    sva_reset_control(&scratch);
-
-   const bool is_cover =
-      (s->kind == SVA_COVER_PROPERTY || s->kind == SVA_COVER_SEQUENCE);
-   bool any_quiet = false;
 
    for (unsigned mask = 0; mask < nmasks; mask++) {
       scratch.nticks = 0;

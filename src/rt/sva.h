@@ -119,6 +119,7 @@ void sva_slotw(sva_t *s, int slot, int width, const uint64_t *bits,
 void sva_localw(sva_t *s, int local, int width);
 int sva_node(sva_t *s, int op, int a, int b, int leaf, int64_t lo, int64_t hi);
 void sva_set_root(sva_t *s, int node);
+void sva_set_dfa(sva_t *s, const void *blob, size_t size);
 bool sva_wanted(sva_t *s, int leaf);
 bool sva_slot_wanted(sva_t *s, int slot, uint64_t leaves);
 bool sva_is_mt_safe(const sva_t *s);

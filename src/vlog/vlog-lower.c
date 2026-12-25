@@ -21,6 +21,8 @@
 #include "common.h"
 #include "cov/cov-api.h"
 #include "diag.h"
+#include "formal/buchi.h"
+#include "formal/sva-automaton.h"
 #include "hash.h"
 #include "ident.h"
 #include "mir/mir-leaf.h"
@@ -36,6 +38,7 @@
 #include "rt/model.h"
 #include "rt/sparse.h"
 #include "rt/sva.h"
+#include "rt/sva-dfa.h"
 #include "lib.h"
 #include "svcore/core-ir.h"
 #include "svcore/core-rt.h"
@@ -22532,6 +22535,86 @@ static void vlog_lower_property_init(vlog_gen_t *g, vlog_node_t v)
    mir_value_t res = mir_build_fcall(g->mu, ident_new("__sv_sva_root"),
                                      t_offset, MIR_NULL_STAMP, rargs, 2);
    mir_build_consume(g->mu, res);
+
+   // Precompile eligible single-clock, LV-free, liveness-free, call-free
+   // concurrent SVA into a compact DFA transition table blob.
+   const bool dfa_subkind = (vlog_subkind(v) == V_ASSERT_CONCURRENT
+                             || vlog_subkind(v) == V_ASSERT_COVER_SEQ);
+   if (dfa_subkind && kind != SVA_EXPECT && b.nclks <= 1 && !b.local_mode
+       && b.nlocals == 0 && b.nslots == 0 && b.ncalls == 0 && b.nfcalls == 0) {
+      bool any_call = false;
+      for (int i = 0; i < b.nleaves && !any_call; i++)
+         any_call = vlog_sva_has_call(b.leaves[i]);
+
+      if (!any_call
+          && (kind == SVA_COVER_SEQUENCE || !sva_has_liveness(body))) {
+         sva_auto_ctx_t ac;
+         sva_auto_init(&ac, false);
+         sva_auto_collect_leaves(&ac, body);
+
+         uint8_t leaf_map[SVA_DFA_MAX_LEAVES] = { 0 };
+         bool map_ok = !ac.failed && ac.nleaves <= SVA_DFA_MAX_LEAVES;
+         for (int l = 0; l < ac.nleaves && map_ok; l++) {
+            int found = -1;
+            for (int k = 0; k < b.nleaves; k++) {
+               if (b.leaves[k] == ac.leaves[l]) {
+                  found = k;
+                  break;
+               }
+            }
+            if (found < 0 || found >= SVA_MAX_LEAVES)
+               map_ok = false;
+            else
+               leaf_map[l] = (uint8_t)found;
+         }
+
+         void *blob = NULL;
+         size_t blob_size = 0;
+         if (map_ok) {
+            ac.nvals = 1 << ac.nleaves;
+            if (kind == SVA_COVER_SEQUENCE) {
+               ac.cover_seq = true;
+               sva_auto_seq_t *seq = sva_auto_compile_seq(&ac, body);
+               if (seq != NULL && !ac.failed)
+                  blob = sva_dfa_build_blob_seq(seq->nstates, seq->start,
+                                                ac.nleaves, seq->succ,
+                                                seq->nxt, leaf_map,
+                                                &blob_size);
+               sva_auto_seq_free(seq);
+            }
+            else {
+               sva_auto_pa_t *pa = sva_auto_compile_prop(&ac, body, false);
+               if (pa != NULL && !ac.failed)
+                  blob = sva_dfa_build_blob_pa(pa->nstates, pa->start,
+                                               pa->nleaves, pa->out, pa->nxt,
+                                               pa->eot, leaf_map, &blob_size);
+               sva_auto_pa_free(pa);
+            }
+         }
+         sva_auto_fini(&ac);
+
+         if (blob != NULL && blob_size > 0) {
+            const size_t pad_size = MAX((blob_size + 7u) & ~(size_t)7u, 1u);
+            mir_type_t t_byte = mir_int_type(g->mu, 0, 255);
+            mir_type_t t_blob = mir_carray_type(g->mu, pad_size, t_byte);
+            mir_value_t blob_ptr = mir_build_address_of(
+               g->mu, mir_const_bytes(g->mu, t_blob, blob, blob_size));
+            free(blob);
+
+            mir_value_t dargs[] = {
+               handle,
+               blob_ptr,
+               mir_const(g->mu, t_offset, (int64_t)blob_size),
+            };
+            mir_value_t dres = mir_build_fcall(
+               g->mu, ident_new("__sv_sva_set_dfa"), t_offset,
+               MIR_NULL_STAMP, dargs, ARRAY_LEN(dargs));
+            mir_build_consume(g->mu, dres);
+         }
+         else
+            free(blob);
+      }
+   }
 }
 
 static void vlog_lower_action(vlog_gen_t *g, vlog_node_t v, int cond,

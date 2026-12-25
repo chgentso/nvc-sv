@@ -6946,6 +6946,13 @@ static void sv_sva_root(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_sva_set_dfa(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   sva_set_dfa(args[0].pointer, args[1].pointer, (size_t)args[2].integer);
+   args[0].integer = 0;
+}
+
 static bool sva_call_thunk(void *jit, int handle, void *ctx,
                            const int64_t *in, int nargs, int64_t *result)
 {
@@ -7823,6 +7830,7 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_sva_slotw", sv_sva_slotw },
    { "__sv_sva_localw", sv_sva_localw },
    { "__sv_sva_root", sv_sva_root },
+   { "__sv_sva_set_dfa", sv_sva_set_dfa },
    { "__sv_sva_tick", sv_sva_tick },
    { "__sv_sva_tick_mc", sv_sva_tick_mc },
    { "__sv_sva_defer_tick", sv_sva_defer_tick },

@@ -2173,14 +2173,22 @@ static sva_auto_pa_t *pa_delay(sva_auto_ctx_t *b, const sva_auto_pa_t *p,
       return pa_clone(p);
 
    const int nvals = b->nvals;
+   // When a delayed property (nexttime / always [lo:hi]) has not yet reached
+   // tick start+ticks at end-of-trace, sva.c treats it as weak-true without
+   // evaluating p's own eot outcome.  If p->start's eot differs from SUCC_NV,
+   // insert a dedicated unstarted-p entry state so both unstarted eot and any
+   // self-loop back to p->start remain exact.
+   const bool need_entry = (p->eot[p->start] != SVA_AUTO_OUT_SUCC_NV
+                            || p->eot_nv[p->start] == 0);
+   const int off = ticks + (need_entry ? 1 : 0);
    if (ticks > SVA_AUTO_MAX_PA_STATES
-       || ticks + p->nstates > SVA_AUTO_MAX_PA_STATES) {
+       || off + p->nstates > SVA_AUTO_MAX_PA_STATES) {
       auto_fail_limit(b, NULL,
                       "sorry, SVA property delay exceeded state limit "
                       "(1024) for formal synthesis");
       return NULL;
    }
-   const int nstates = ticks + p->nstates;
+   const int nstates = off + p->nstates;
    sva_auto_pa_t *r = pa_new(nstates, b->nleaves);
    r->start = 0;
    for (int i = 0; i < ticks; i++) {
@@ -2196,20 +2204,33 @@ static sva_auto_pa_t *pa_delay(sva_auto_ctx_t *b, const sva_auto_pa_t *p,
          else {
             r->out[idx] = SVA_AUTO_OUT_NEXT;
             r->nv[idx] = 1;
-            r->nxt[idx] = i + 1;
+            r->nxt[idx] = (i + 1 < ticks) ? (i + 1)
+               : (need_entry ? ticks : (off + p->start));
          }
       }
    }
-   for (int s = 0; s < p->nstates; s++) {
-      r->eot[s + ticks] = p->eot[s];
-      r->eot_nv[s + ticks] = p->eot_nv[s];
+   if (need_entry) {
+      r->eot[ticks] = SVA_AUTO_OUT_SUCC_NV;
+      r->eot_nv[ticks] = 1;
       for (int val = 0; val < nvals; val++) {
-         size_t src = (size_t)s * nvals + val;
-         size_t dst = (size_t)(s + ticks) * nvals + val;
+         size_t src = (size_t)p->start * nvals + val;
+         size_t dst = (size_t)ticks * nvals + val;
          r->out[dst] = p->out[src];
          r->nv[dst] = p->nv[src];
          if (p->out[src] == SVA_AUTO_OUT_NEXT)
-            r->nxt[dst] = p->nxt[src] + ticks;
+            r->nxt[dst] = p->nxt[src] + off;
+      }
+   }
+   for (int s = 0; s < p->nstates; s++) {
+      r->eot[s + off] = p->eot[s];
+      r->eot_nv[s + off] = p->eot_nv[s];
+      for (int val = 0; val < nvals; val++) {
+         size_t src = (size_t)s * nvals + val;
+         size_t dst = (size_t)(s + off) * nvals + val;
+         r->out[dst] = p->out[src];
+         r->nv[dst] = p->nv[src];
+         if (p->out[src] == SVA_AUTO_OUT_NEXT)
+            r->nxt[dst] = p->nxt[src] + off;
       }
    }
    return r;

@@ -4515,3 +4515,4 @@ formalpsllive1   shell
 formalproc1      shell
 svamulticlk4     verilog
 formallvar2      shell
+sva_dfa1         shell
