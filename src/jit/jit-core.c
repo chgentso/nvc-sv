@@ -102,6 +102,7 @@ typedef struct {
    jit_func_t *func;
    jit_tier_t *tier;
    uint8_t     prep;   // 1: compile ahead of use, 2: only if hot in an earlier run
+   uint8_t     spec;   // 1: speculative compile from pool->spec
 } jit_job_t;
 
 struct _jit_pool {
@@ -577,7 +578,7 @@ static mir_unit_t *jit_resolve_mir_unit_locked(jit_t *j, ident_t name)
    return mu;
 }
 
-static bool jit_func_stored_mir_hash(jit_func_t *f)
+bool jit_func_stored_mir_hash(jit_func_t *f)
 {
    // The digest kept with the persisted MIR of the function, if any: unlike
    // jit_func_mir_hash this never reads the unit back to hash it
@@ -604,6 +605,7 @@ static bool jit_func_stored_mir_hash(jit_func_t *f)
          if (f->object == NULL)
             f->object = pre_obj;
          f->mir_has_loci = has_loci ? 1 : 0;
+         f->mir_hash_stored = 1;
          f->mir_hash_state = 1;
       }
    }
@@ -647,6 +649,7 @@ bool jit_func_mir_hash(jit_func_t *f)
       if (f->object == NULL)
          f->object = pre_obj;
       f->mir_has_loci = has_loci ? 1 : 0;
+      f->mir_hash_stored = 1;
       f->mir_hash_state = 1;
       jit_mutex_unlock(&f->jit->mir_lock);
       return true;
@@ -871,6 +874,7 @@ void jit_fill_irbuf(jit_func_t *f)
             if (f->object == NULL)
                f->object = pre_obj;
             f->mir_has_loci = has_loci ? 1 : 0;
+            f->mir_hash_stored = 1;
             f->mir_hash_state = 1;
          }
       }
@@ -2213,6 +2217,7 @@ static void *jit_pool_worker(void *arg)
          job = (jit_job_t){
             .func = f,
             .tier = atomic_xchg(&f->next_tier, NULL),
+            .spec = 1,
          };
          if (job.tier == NULL) {
             jit_mutex_unlock(&pool->mtx);
@@ -2261,9 +2266,14 @@ static void *jit_pool_worker(void *arg)
             (*job.tier->plugin.cgen)(f->jit, f->handle, job.tier->context);
          }
       }
-      else if (!jit_is_shutdown(job.func->jit))
+      else if (!jit_is_shutdown(job.func->jit)) {
          (*job.tier->plugin.cgen)(job.func->jit, job.func->handle,
                                   job.tier->context);
+         if (!job.spec && !jit_is_shutdown(job.func->jit)
+             && job.tier->plugin.mark_hot != NULL)
+            (*job.tier->plugin.mark_hot)(job.func->jit, job.func->handle,
+                                         job.tier->context);
+      }
 
    done:
 
@@ -2530,8 +2540,6 @@ void jit_tier_up(jit_func_t *f)
       }
       f->hotness = 0;
    }
-   else if (tier->plugin.mark_hot != NULL)
-      (*tier->plugin.mark_hot)(f->jit, f->handle, tier->context);
 
    if (async) {
       jit_pool_t *pool = jit_pool_ensure(f->jit);
@@ -2541,8 +2549,11 @@ void jit_tier_up(jit_func_t *f)
       }
    }
 
-   if (!jit_is_shutdown(f->jit))
+   if (!jit_is_shutdown(f->jit)) {
       (*tier->plugin.cgen)(f->jit, f->handle, tier->context);
+      if (!jit_is_shutdown(f->jit) && tier->plugin.mark_hot != NULL)
+         (*tier->plugin.mark_hot)(f->jit, f->handle, tier->context);
+   }
 }
 
 unsigned jit_precompile(jit_t *j, const ident_t *names, unsigned count,
@@ -2559,34 +2570,47 @@ unsigned jit_precompile(jit_t *j, const ident_t *names, unsigned count,
        || !opt_get_int(OPT_JIT_CACHE) || jit_is_shutdown(j))
       return 0;
 
-   const int saved = opt_get_int(OPT_JIT_WORKERS);
-   opt_set_int(OPT_JIT_WORKERS, (int)nworkers);
-   jit_pool_t *pool = jit_pool_ensure(j);
-   opt_set_int(OPT_JIT_WORKERS, saved);
-   if (pool == NULL)
-      return 0;
-
+   unsigned local_hits = 0;
    unsigned queued = 0;
+   jit_pool_t *pool = NULL;
    for (unsigned i = 0; i < count; i++) {
       jit_func_t *f = jit_get_func(j, jit_lazy_compile(j, names[i]));
+      if (hot_only && tier->plugin.was_hot != NULL
+          && !(*tier->plugin.was_hot)(j, f->handle, tier->context))
+         continue;
+      if (tier->plugin.cached_exists != NULL
+          && (*tier->plugin.cached_exists)(j, f->handle, tier->context)) {
+         local_hits++;
+         continue;
+      }
       if (atomic_xchg(&f->next_tier, NULL) == NULL)
          continue;   // Already compiled, queued or not eligible
+      if (pool == NULL) {
+         const int saved = opt_get_int(OPT_JIT_WORKERS);
+         opt_set_int(OPT_JIT_WORKERS, (int)nworkers);
+         pool = jit_pool_ensure(j);
+         opt_set_int(OPT_JIT_WORKERS, saved);
+         if (pool == NULL)
+            break;
+      }
       jit_pool_enqueue_job(pool, (jit_job_t){
-            .func = f, .tier = tier, .prep = hot_only ? 2 : 1 });
+            .func = f, .tier = tier, .prep = 1 });
       queued++;
    }
 
-   for (;;) {
-      jit_mutex_lock(&pool->mtx);
-      const bool idle = pool->count == 0 && pool->in_flight == 0;
-      jit_mutex_unlock(&pool->mtx);
-      if (idle)
-         break;
-      usleep(1000);
+   if (pool != NULL) {
+      for (;;) {
+         jit_mutex_lock(&pool->mtx);
+         const bool idle = pool->count == 0 && pool->in_flight == 0;
+         jit_mutex_unlock(&pool->mtx);
+         if (idle)
+            break;
+         usleep(1000);
+      }
    }
 
    if (hits != NULL)
-      *hits = relaxed_load(&tier->precompile_hits);
+      *hits = local_hits + relaxed_load(&tier->precompile_hits);
    return queued;
 }
 

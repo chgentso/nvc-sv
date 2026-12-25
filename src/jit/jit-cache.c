@@ -99,7 +99,7 @@ static inline void cache_publish_release(void) { pthread_mutex_unlock(&cache_pub
 #define JIT_CACHE_STALE_SEC 3600
 
 #define JIT_HINT_MAGIC      UINT32_C(0x4e564348)   // "NVCH"
-#define JIT_HINT_VERSION    2
+#define JIT_HINT_VERSION    3
 #define JIT_HINT_MAX        (1u << 18)
 #define JIT_HINT_FILE       "hints"
 
@@ -586,11 +586,19 @@ STATIC_ASSERT(sizeof(jit_hint_hdr_t) == 16);
 
 static uint64_t hint_hash(const jit_func_t *f)
 {
-   // FNV-1a over the function name so warm cache hits can recognise hot
-   // functions before building JIT IR; zero marks an empty slot in the table
+   // FNV-1a over the function name plus the persisted MIR digest (when
+   // available) so identically named units from different designs (such as
+   // _SVCORE_ partitions) never collide in a shared cache.
    uint64_t h = UINT64_C(0xcbf29ce484222325);
    for (const char *p = istr(f->name); *p; p++)
       h = (h ^ (uint8_t)*p) * UINT64_C(0x100000001b3);
+
+   if (f->mir_hash_state == 0)
+      (void)jit_func_stored_mir_hash((jit_func_t *)f);
+   if (f->mir_hash_stored && f->mir_hash_state == 1) {
+      for (int i = 0; i < 16; i++)
+         h = (h ^ f->mir_digest[i]) * UINT64_C(0x100000001b3);
+   }
 
    return h ?: 1;
 }
@@ -1582,6 +1590,45 @@ static int cache_inflight_find(const jit_cache_t *cache,
          return (int)i;
    }
    return -1;
+}
+
+bool jit_cache_exists(jit_cache_t *cache, const jit_cache_key_t *key)
+{
+   char *dir LOCAL = cache_dup_dir(cache, true);
+   if (dir == NULL)
+      return false;
+
+   char hex[65];
+   jit_cache_hex(key, hex);
+
+   char path_buf[1024];
+   char *heap_path = NULL;
+   const size_t dlen = strlen(dir);
+   const char *path;
+   if (dlen + 72 < sizeof(path_buf)) {
+      memcpy(path_buf, dir, dlen);
+      path_buf[dlen] = '/';
+      path_buf[dlen + 1] = hex[0];
+      path_buf[dlen + 2] = hex[1];
+      path_buf[dlen + 3] = '/';
+      memcpy(path_buf + dlen + 4, hex, 64);
+      path_buf[dlen + 68] = '.';
+      path_buf[dlen + 69] = 'o';
+      path_buf[dlen + 70] = '\0';
+      path = path_buf;
+   }
+   else {
+      heap_path = xasprintf("%s/%c%c/%s.o", dir, hex[0], hex[1], hex);
+      path = heap_path;
+   }
+
+#ifdef __MINGW32__
+   const bool ok = (_access(path, 0) == 0);
+#else
+   const bool ok = (faccessat(AT_FDCWD, path, F_OK, 0) == 0);
+#endif
+   free(heap_path);
+   return ok;
 }
 
 bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,

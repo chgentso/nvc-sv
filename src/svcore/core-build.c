@@ -476,8 +476,12 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover,
 
       svcore_schedule_design(cd);
       svcore_emit_design(cd, mc);
-      if (precompile)
-         svcore_precompile_design(cd, mc);
+      if (precompile) {
+         if (opt_get_int(OPT_UNIT_TEST))
+            svcore_precompile_design(cd, mc);
+         else
+            svcore_queue_precompile_design(cd);
+      }
       // Keep schedule arenas alive under unit_test for test_svcore
       if (!opt_get_int(OPT_UNIT_TEST))
          svcore_release_sched(cd);

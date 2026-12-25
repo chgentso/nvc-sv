@@ -56,6 +56,8 @@ typedef struct {
    void (*cleanup)(void *);
    // Optional: install code from a persistent cache without compiling
    bool (*cached)(jit_t *, jit_handle_t, void *);
+   // Optional: fast existence check for a cached object without loading it
+   bool (*cached_exists)(jit_t *, jit_handle_t, void *);
    // Optional: whether the function was hot in an earlier run, and
    // remembering that it is hot in this one
    bool (*was_hot)(jit_t *, jit_handle_t, void *);

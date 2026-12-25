@@ -2392,6 +2392,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    vhpi_run_callbacks(vhpiCbEndOfElaboration);
 
    if (error_count() > 0) {
+      svcore_clear_pending_precompile();
       reheat_take_elab_deferred();
       return EXIT_FAILURE;
    }
@@ -2404,6 +2405,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       progress("lowering all code");
 
       if (error_count() > 0) {
+         svcore_clear_pending_precompile();
          reheat_take_elab_deferred();
          return EXIT_FAILURE;
       }
@@ -2442,6 +2444,15 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    argc -= next_cmd - 1;
    argv += next_cmd - 1;
+
+   if (argc <= 1) {
+      svcore_reset();
+      if (state->model != NULL) {
+         model_free(state->model);
+         state->model = NULL;
+      }
+   }
+   svcore_run_deferred_precompile(state->mir);
 
    return argc > 1 ? process_command(argc, argv, state) : EXIT_SUCCESS;
 }

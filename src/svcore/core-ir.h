@@ -883,5 +883,8 @@ void svcore_sched_free(core_sched_t *s);
 void svcore_emit_region(core_region_t *r, mir_context_t *mc);
 void svcore_emit_design(core_design_t *d, mir_context_t *mc);
 void svcore_precompile_design(core_design_t *d, mir_context_t *mc);
+void svcore_queue_precompile_design(core_design_t *d);
+void svcore_run_deferred_precompile(mir_context_t *mc);
+void svcore_clear_pending_precompile(void);
 
 #endif  // _SVCORE_CORE_IR_H

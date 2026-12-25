@@ -4201,12 +4201,20 @@ static int precompile_mode(void)
    return (eng == SV_ENGINE_CORE || eng == SV_ENGINE_AUTO) ? 1 : 0;
 }
 
-void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
-{
-   const int mode = precompile_mode();
-   if (d == NULL || mc == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
-      return;
+typedef A(ident_t) precompile_list_t;
 
+static precompile_list_t pending_precompile = AINIT;
+static int               pending_precompile_mode = 0;
+
+void svcore_clear_pending_precompile(void)
+{
+   ACLEAR(pending_precompile);
+   pending_precompile_mode = 0;
+}
+
+static void svcore_collect_precompile_units(core_design_t *d,
+                                            precompile_list_t *out)
+{
    A(precompile_unit_t) units = AINIT;
    hset_t *seen_syms = hset_new(64);
    for (unsigned i = 0; i < d->regions.count; i++) {
@@ -4245,36 +4253,85 @@ void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
       // Biggest first, so that the long units do not end up last
       qsort(units.items, units.count, sizeof(precompile_unit_t),
             precompile_cmp);
-
-      ident_t *names = xmalloc_array(units.count, sizeof(ident_t));
       for (unsigned i = 0; i < units.count; i++)
-         names[i] = units.items[i].sym;
+         APUSH(*out, units.items[i].sym);
+   }
+   ACLEAR(units);
+}
 
-      const uint64_t t0 = get_timestamp_us();
-      unsigned nworkers = MIN(8u, MAX(1u, thread_max_workers()));
-      const char *env = getenv("NVC_JIT_WORKERS");
-      if (env != NULL && *env != '\0' && atoi(env) > 0)
-         nworkers = (unsigned)atoi(env);
+static unsigned svcore_precompile_list(const ident_t *names, unsigned count,
+                                       int mode, mir_context_t *mc,
+                                       uint64_t *elapsed_us_out)
+{
+   if (count == 0 || mc == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
+      return 0;
 
-      jit_t *jit = jit_new(NULL, mc);
-      jit_register_llvm_plugin(jit);
-      unsigned hits = 0;
-      const unsigned queued =
-         jit_precompile(jit, names, units.count, nworkers, mode == 1, &hits);
-      jit_free(jit);
-      free(names);
+   const uint64_t t0 = get_timestamp_us();
+   unsigned nworkers = MIN(8u, MAX(1u, thread_max_workers()));
+   const char *env = getenv("NVC_JIT_WORKERS");
+   if (env != NULL && *env != '\0' && atoi(env) > 0)
+      nworkers = (unsigned)atoi(env);
 
-      d->precompile_us = get_timestamp_us() - t0;
-      d->precompile_units = queued;
-      if (core_stats_enabled()) {
-         printf("SVCORE-PRECOMPILE: %u units, %u queued, %u cache hits, "
-                "%u threads, %.1fms\n", units.count, queued, hits, nworkers,
-                (double)d->precompile_us / 1000.0);
-         fflush(stdout);
-      }
+   jit_t *jit = jit_new(NULL, mc);
+   jit_register_llvm_plugin(jit);
+   unsigned hits = 0;
+   const unsigned queued =
+      jit_precompile(jit, names, count, nworkers, mode == 1, &hits);
+   jit_free(jit);
+
+   const uint64_t elapsed_us = get_timestamp_us() - t0;
+   if (elapsed_us_out != NULL)
+      *elapsed_us_out = elapsed_us;
+
+   if (core_stats_enabled()) {
+      printf("SVCORE-PRECOMPILE: %u units, %u queued, %u cache hits, "
+             "%u threads, %.1fms\n", count, queued, hits, nworkers,
+             (double)elapsed_us / 1000.0);
+      fflush(stdout);
+   }
+   return queued;
+}
+
+void svcore_queue_precompile_design(core_design_t *d)
+{
+   svcore_clear_pending_precompile();
+   const int mode = precompile_mode();
+   if (d == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
+      return;
+
+   svcore_collect_precompile_units(d, &pending_precompile);
+   pending_precompile_mode = mode;
+}
+
+void svcore_run_deferred_precompile(mir_context_t *mc)
+{
+   if (pending_precompile.count == 0 || pending_precompile_mode == 0) {
+      svcore_clear_pending_precompile();
+      return;
    }
 
-   ACLEAR(units);
+   (void)svcore_precompile_list(pending_precompile.items,
+                                pending_precompile.count,
+                                pending_precompile_mode, mc, NULL);
+   svcore_clear_pending_precompile();
+}
+
+void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
+{
+   const int mode = precompile_mode();
+   if (d == NULL || mc == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
+      return;
+
+   precompile_list_t names = AINIT;
+   svcore_collect_precompile_units(d, &names);
+   if (names.count > 0) {
+      uint64_t us = 0;
+      const unsigned queued =
+         svcore_precompile_list(names.items, names.count, mode, mc, &us);
+      d->precompile_us = us;
+      d->precompile_units = queued;
+   }
+   ACLEAR(names);
 }
 
 void svcore_emit_design(core_design_t *d, mir_context_t *mc)

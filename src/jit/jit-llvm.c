@@ -5109,6 +5109,33 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
    return load_acquire(&f->entry) != jit_interp;
 }
 
+static bool jit_llvm_cached_exists(jit_t *j, jit_handle_t handle,
+                                   void *context)
+{
+   llvm_jit_state_t *state = context;
+   if (ENABLE_DWARF || jit_is_shutdown(j) || !jit_cache_enabled(state->cache))
+      return false;
+
+   jit_func_t *f = jit_get_func(j, handle);
+   if (!jit_func_mir_hash(f))
+      return false;
+
+   const bool is_island = jit_is_island_func(f);
+   jit_cache_key_t mkey;
+   jit_cache_mir_key(state->cache, is_island, f->mir_digest, &mkey);
+   if (jit_cache_exists(state->cache, &mkey))
+      return true;
+
+   if (is_island) {
+      jit_cache_key_t rkey;
+      jit_llvm_reopt_key(&mkey, &rkey);
+      if (jit_cache_exists(state->cache, &rkey))
+         return true;
+   }
+
+   return false;
+}
+
 static bool jit_llvm_was_hot(jit_t *j, jit_handle_t handle, void *context)
 {
    llvm_jit_state_t *state = context;
@@ -5463,8 +5490,9 @@ static const jit_plugin_t jit_llvm = {
    .init     = jit_llvm_init,
    .cgen     = jit_llvm_cgen,
    .cleanup  = jit_llvm_cleanup,
-   .cached   = jit_llvm_cached,
-   .was_hot  = jit_llvm_was_hot,
+   .cached        = jit_llvm_cached,
+   .cached_exists = jit_llvm_cached_exists,
+   .was_hot       = jit_llvm_was_hot,
    .mark_hot = jit_llvm_mark_hot,
 };
 

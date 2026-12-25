@@ -386,6 +386,7 @@ typedef struct _jit_func {
    unsigned        in_cold_ring : 1;
    unsigned        cache_probed : 1;   // Looked up in the code cache when cold
    unsigned        cold_queued : 1;    // Queued for a background compile
+   unsigned        mir_hash_stored : 1; // Digest came from persisted MIR header
    uint8_t         mir_hash_state;   // 0 = uncomputed, 1 = eligible, 2 = ineligible
    uint8_t         mir_digest[32];
    mir_locus_map_t *loci_map;
@@ -450,6 +451,7 @@ void jit_tier_up(jit_func_t *f);
 void jit_tier_recompile(jit_func_t *f,
                         void (*cgen)(jit_t *, jit_handle_t, void *));
 void jit_check_hint(jit_func_t *f);
+bool jit_func_stored_mir_hash(jit_func_t *f);
 bool jit_func_mir_hash(jit_func_t *f);
 bool jit_func_lookup_locus(jit_func_t *f, uint32_t node_id, object_t **out);
 bool jit_func_claim_for_cache(jit_func_t *f);

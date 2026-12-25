@@ -121,6 +121,7 @@ void jit_cache_derive_key(const jit_cache_key_t *base, const char *tag,
 
 bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,
                       void **data_out, size_t *size_out);
+bool jit_cache_exists(jit_cache_t *cache, const jit_cache_key_t *key);
 
 bool jit_cache_lookup_or_claim(jit_cache_t *cache, const jit_cache_key_t *key,
                                jit_t *jit, void **data_out, size_t *size_out,
