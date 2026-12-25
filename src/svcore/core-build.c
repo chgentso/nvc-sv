@@ -322,9 +322,23 @@ core_region_t *svcore_find_region_by_root(tree_t block)
    return hash_get(current_design->root_map, block);
 }
 
+static hset_t *reheated_region_roots = NULL;
+
+void svcore_note_region_root(tree_t block)
+{
+   if (block == NULL)
+      return;
+   if (reheated_region_roots == NULL)
+      reheated_region_roots = hset_new(64);
+   hset_insert(reheated_region_roots, block);
+}
+
 bool svcore_is_region_root(tree_t block)
 {
-   return svcore_find_region_by_root(block) != NULL;
+   if (svcore_find_region_by_root(block) != NULL)
+      return true;
+   return reheated_region_roots != NULL && block != NULL
+      && hset_contains(reheated_region_roots, block);
 }
 
 bool svcore_region_has_cutouts(tree_t block)

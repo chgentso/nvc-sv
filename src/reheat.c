@@ -846,6 +846,7 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    ctx.scope = create_scope(ctx.model, b, parent->scope);
 
    if (rt_svcore_is_root_scope(ctx.model, ctx.scope)) {
+      svcore_note_region_root(b);
       if (!rt_svcore_scope_has_cutouts(ctx.model, ctx.scope))
          return;
       ctx.in_core_cutout_walk = true;
@@ -873,7 +874,8 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
       }
    }
 
-   if (ctx.lowered != NULL && ctx.scope != NULL && tree_subkind(hier) != T_VERILOG) {
+   if (ctx.lowered != NULL && ctx.scope != NULL && tree_subkind(hier) != T_VERILOG
+       && !svcore_is_region_root(b) && !svcore_is_cutout_shell(b)) {
       tree_t unit = tree_ref(hier);
       if (unit != NULL && (is_design_unit(unit)
                            || vhdl_island_gen_block_eligible(b))) {

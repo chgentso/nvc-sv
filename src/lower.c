@@ -15586,6 +15586,8 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
    return lu;
 }
 
+static void unit_registry_materialize_mir(unit_registry_t *ur, ident_t name);
+
 lower_unit_t *lower_vhdl_svcore_shell(unit_registry_t *ur, lower_unit_t *parent,
                                       cover_data_t *cover, cover_obj_t cscope,
                                       tree_t block)
@@ -15706,6 +15708,21 @@ lower_unit_t *lower_vhdl_svcore_shell(unit_registry_t *ur, lower_unit_t *parent,
 
    emit_return(VCODE_INVALID_REG);
    lower_finished(lu);
+
+   // Eagerly materialize coexisting observer processes so they are persisted in
+   // .elab.mir and mir_contains_unit() returns true at run time.
+   for (unsigned i = 0; i < r->vhdl_obs_procs.count; i++) {
+      tree_t s = r->vhdl_obs_procs.items[i];
+      ident_t sym = ident_prefix(sym_prefix, tree_ident(s), '.');
+      if (use_mir)
+         unit_registry_materialize_mir(ur, sym);
+      else {
+         vcode_unit_t pvu = unit_registry_get(ur, sym);
+         if (pvu != NULL)
+            unit_registry_import(ur, pvu);
+      }
+   }
+
    return lu;
 }
 
@@ -17062,6 +17079,11 @@ void unit_registry_defer2(unit_registry_t *ur, ident_t name,
                           mir_lower_fn_t fn, object_t *object)
 {
    mir_defer(ur->mir, name, parent ? parent->name : NULL, kind, fn, object);
+}
+
+static void unit_registry_materialize_mir(unit_registry_t *ur, ident_t name)
+{
+   (void)mir_get_unit(ur->mir, name);
 }
 
 void unit_registry_import(unit_registry_t *ur, vcode_unit_t vu)

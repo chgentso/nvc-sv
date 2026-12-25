@@ -25,6 +25,7 @@
 #include "psl/psl-fsm.h"
 #include "psl/psl-node.h"
 #include "rt/island.h"
+#include "svcore/core-ir.h"
 #include "thread.h"
 #include "tree.h"
 #include "type.h"
@@ -6523,7 +6524,8 @@ static void collect_block_contents(vhdl_island_ctx_t *ctx, tree_t cur_blk,
             vhdl_port_alias_t stack_aliases[64];
             uint32_t n_aliases = 0;
             const bool can_inline =
-               vi_parent_worth_inlining(ctx->block)
+               !svcore_is_region_root(s) && !svcore_is_cutout_shell(s)
+               && vi_parent_worth_inlining(ctx->block)
                && (cur_blk == ctx->block || vhdl_island_can_inline_gen_block(cur_blk))
                && vi_check_child_inline(s, cur_blk, ancs, n_ancs, ctx,
                                         &ent_blk, &is_comp,

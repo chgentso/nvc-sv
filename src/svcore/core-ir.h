@@ -884,6 +884,7 @@ bool svcore_is_enabled(cover_data_t *cover);
 bool svcore_region_is_active(const core_region_t *r);
 core_region_t *svcore_find_region_by_root(tree_t block);
 bool svcore_is_region_root(tree_t block);
+void svcore_note_region_root(tree_t block);
 bool svcore_region_has_cutouts(tree_t block);
 bool svcore_is_cutout_shell(tree_t block);
 bool svcore_is_cutout_root(tree_t block);
