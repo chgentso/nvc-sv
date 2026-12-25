@@ -289,6 +289,17 @@ bool loc_path_is_protected(const char *path, uint32_t *rights_id_out)
    return false;
 }
 
+void loc_print_plain(FILE *f, const loc_t *loc)
+{
+   if (loc == NULL || loc_invalid_p(loc))
+      return;
+   const char *file = loc_file_str(loc);
+   if (file != NULL)
+      fprintf(f, "%s:%u", file, loc->first_line);
+   else
+      fprintf(f, "%u", loc->first_line);
+}
+
 const char *loc_file_str(const loc_t *loc)
 {
    if (loc->file_ref == FILE_INVALID)

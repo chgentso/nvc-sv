@@ -163,6 +163,15 @@ See GATE-LEVEL.md.
   `vpiInternalScope` and by `vpi_handle_by_name()`, and Verilog instances below it are visible, while its
   VHDL ports and signals are only visible through VHPI.
 
+## Formal synthesis
+
+- `--emit-formal-rtlil` / `--emit-formal-sv` cover a subset of SystemVerilog SVA and VHDL PSL for SymbiYosys; unsupported constructs stop with a `"sorry"` diagnostic rather than emitting an approximate monitor.
+- SVA local variables with finite bounded lifetimes up to `min(4, M)` (and fixed-delay cores up to `M`) use static K-slot duplication; general, sparse or unbounded overlapping local-variable cores use an `M`-slot pool selected by `--formal-lv-slots=M` (default 8, range 2..64) with V3 in-order circular FIFO for exact fixed-latency single-retire shapes or V1 lowest-free out-of-order slots for all general/unbounded/variable-latency shapes, and a mandatory `$assert(!lv_pool_overflow)` (never `$assume`). Overflow fails the assertion when more than `M` concurrent attempts are live. LV-free unbounded prefixes and suffixes are split into M4 automata. Unbounded local-variable sequences in implication/followed-by antecedents require `first_match` (or exact goto `[->m]`); unbounded repetition with branching local-variable updates or multi-match bodies, range/non-Boolean goto/non-consecutive repetition, and local variables combined with multi-clock `iff` or liveness still stop with a clean `"sorry"`.
+- Multi-clock PSL properties are not supported and stop with a clean `"sorry"` (multi-clock SystemVerilog SVA is supported with global `$ff` edge-pulse promotion; more than 8 distinct clocks in one property is a `"sorry"`).
+- A clocking event with `iff` is supported for safety/cover SVA monitors; it stops with a clean `"sorry"` when combined with SVA local variables or liveness properties.
+- Procedural concurrent assertions are supported in `always`/`always_ff` blocks with a single top-level event control, module-scope expressions and static `if`/`else-if`/`else`/`case`/`casez`/`casex` path conditions (including inferred clocks and default/explicit `disable iff`). Assertions in loops, forks, `wait` blocks, nested timing controls, `case ... inside`, automatic/local variables or with an explicit clock different from the inferred procedure clock stop with a clean `"sorry"` in formal synthesis (simulation warns that the assertion is not checked).
+- Formal wildcard equality (`==?`, used for `casez`/`casex` path guards) is synthesizable only when the right operand is a literal; other forms stop with a `"sorry"`.
+
 ## VHDL
 - A signal parameter of array type given by individual association of several elements inside a subprogram body, with non-static choices, with gaps in an unconstrained range, or with an unresolved `out`/`inout` actual also driven directly by the same process is not supported.
 

@@ -21,6 +21,7 @@
 #include "common.h"
 #include "cov/cov-api.h"
 #include "diag.h"
+#include "formal/formal-emit.h"
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit-cache.h"
@@ -209,6 +210,13 @@ static int scan_cmd(int start, int argc, char **argv)
    };
 
    for (int i = start; i < argc; i++) {
+      if (strncmp(argv[i], "--emit-formal-rtlil", 19) == 0
+          && (argv[i][19] == '\0' || argv[i][19] == '='))
+         return i;
+      if (strncmp(argv[i], "--emit-formal-sv", 16) == 0
+          && (argv[i][16] == '\0' || argv[i][16] == '='))
+         return i;
+
       for (size_t j = 0; j < ARRAY_LEN(commands); j++) {
          if (commands[j][1] == '-') {
             if (strcmp(argv[i], commands[j]) == 0)
@@ -468,6 +476,7 @@ enum {
    OPT_CLI_SPARSE_THRESHOLD,
    OPT_CLI_PROTECT_KEY,
    OPT_CLI_SV_STD,
+   OPT_CLI_FORMAL_LV_SLOTS,
 };
 
 static void parse_sparse_threshold_option(const char *arg)
@@ -551,6 +560,16 @@ static void parse_threads_option(const char *arg)
       fatal("invalid $bold$--threads$$ option '%s' "
             "(expected 1..%d or auto)", arg, MAX_THREADS);
    opt_set_int(OPT_SIM_THREADS, (int)val);
+}
+
+static void parse_formal_lv_slots_option(const char *arg)
+{
+   char *eptr = NULL;
+   const long val = strtol(arg, &eptr, 10);
+   if (*arg == '\0' || *eptr != '\0' || val < 2 || val > 64)
+      fatal("invalid $bold$--formal-lv-slots$$ option '%s' "
+            "(expected 2..64)", arg);
+   opt_set_int(OPT_FORMAL_LV_SLOTS, (int)val);
 }
 
 static void parse_jit_cache_option(const char *arg, bool *want_clear)
@@ -1571,6 +1590,7 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
       { "symbols",         no_argument,       0, 'Y' },
       { "fsm",             no_argument,       0, 'Z' },
       { "recover",         no_argument,       0, 'C' },
+      { "formal-lv-slots", required_argument, 0, OPT_CLI_FORMAL_LV_SLOTS },
       { 0, 0, 0, 0 }
    };
 
@@ -1588,6 +1608,9 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
       switch (c) {
       case 0:
          // Set a flag
+         break;
+      case OPT_CLI_FORMAL_LV_SLOTS:
+         parse_formal_lv_slots_option(optarg);
          break;
       case '?':
          bad_option("analysis", argv);
@@ -2003,6 +2026,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "sdf-strict",      no_argument,       0, OPT_CLI_SDF_STRICT },
       { "no-sdf",          no_argument,       0, OPT_CLI_NO_SDF },
       { "sparse-threshold", required_argument, 0, OPT_CLI_SPARSE_THRESHOLD },
+      { "formal-lv-slots", required_argument, 0, OPT_CLI_FORMAL_LV_SLOTS },
       { 0, 0, 0, 0 }
    };
 
@@ -2155,6 +2179,9 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_SPARSE_THRESHOLD:
          parse_sparse_threshold_option(optarg);
+         break;
+      case OPT_CLI_FORMAL_LV_SLOTS:
+         parse_formal_lv_slots_option(optarg);
          break;
       case 0:
          // Set a flag
@@ -4766,6 +4793,8 @@ static int process_command(int argc, char **argv, cmd_state_t *state)
       { "cover-report", no_argument, 0, 'p' },
       { "preprocess",   no_argument, 0, 'R' },
       { "scan",         no_argument, 0, 'Z' },
+      { "emit-formal-rtlil", required_argument, 0, 'F' },
+      { "emit-formal-sv", required_argument, 0, 'S' },
       { 0, 0, 0, 0 }
    };
 
@@ -4773,8 +4802,22 @@ static int process_command(int argc, char **argv, cmd_state_t *state)
    optind = 1;
 
    int index = 0;
-   const char *spec = "aerci";
+   const char *spec = "aerciF:S:";
    switch (getopt_long(MIN(argc, 2), argv, spec, long_options, &index)) {
+   case 'F':
+      {
+         const char *top = optind < argc ? argv[optind]
+            : (state->top_level != NULL ? istr(state->top_level) : NULL);
+         return formal_emit_rtlil(optarg, top) == 0
+            ? EXIT_SUCCESS : EXIT_FAILURE;
+      }
+   case 'S':
+      {
+         const char *top = optind < argc ? argv[optind]
+            : (state->top_level != NULL ? istr(state->top_level) : NULL);
+         return formal_emit_sv(optarg, top) == 0
+            ? EXIT_SUCCESS : EXIT_FAILURE;
+      }
    case 'a':
       return analyse(argc, argv, state);
    case 'e':
@@ -4879,6 +4922,7 @@ int main(int argc, char **argv)
       { "delay",         required_argument, 0, OPT_CLI_DELAY },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
       { "protect-key",   required_argument, 0, OPT_CLI_PROTECT_KEY },
+      { "formal-lv-slots", required_argument, 0, OPT_CLI_FORMAL_LV_SLOTS },
       { 0, 0, 0, 0 }
    };
 
@@ -5020,6 +5064,9 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_PROTECT_KEY:
          protect_add_key_path(optarg);
+         break;
+      case OPT_CLI_FORMAL_LV_SLOTS:
+         parse_formal_lv_slots_option(optarg);
          break;
       case '?':
          bad_option("global", argv);

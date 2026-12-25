@@ -23457,7 +23457,8 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       return;
    }
 
-   if (vlog_subkind(v) == V_ASSERT_PROCEDURAL)
+   if (vlog_subkind(v) == V_ASSERT_PROCEDURAL
+       || vlog_subkind(v) == V_ASSERT_PROCEDURAL_HOISTED)
       return;   // Checked by its own process
 
    if (vlog_subkind(v) == V_ASSERT_EXPECT) {

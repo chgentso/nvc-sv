@@ -433,9 +433,11 @@ static void disable_scope_leave(vlog_node_t scope, bool is_top,
                                 const disable_scope_t *ds)
 {
    if (default_disable_scope == scope && default_disable != NULL) {
-      for (unsigned i = ds->first_spec; i < pending_disable_specs.count; i++)
-         vlog_set_left(pending_disable_specs.items[i],
-                       clone_disable_expr(default_disable));
+      for (unsigned i = ds->first_spec; i < pending_disable_specs.count; i++) {
+         vlog_node_t spec = pending_disable_specs.items[i];
+         if (!vlog_has_left(spec))
+            vlog_set_left(spec, clone_disable_expr(default_disable));
+      }
       pending_disable_specs.count = ds->first_spec;
 
       if (inferred_disable_count > ds->first_inferred) {
@@ -15167,7 +15169,7 @@ static vlog_node_t p_procedural_concurrent_assertion(void)
    BEGIN("procedural concurrent assertion");
 
    vlog_node_t v = p_concurrent_assertion_statement(NULL);
-   if (v == NULL) {
+   if (v == NULL || vlog_subkind(v) == V_ASSERT_RESTRICT) {
       vlog_node_t empty = vlog_new(V_SEQ_BLOCK);
       vlog_set_loc(empty, CURRENT_LOC);
       return empty;
@@ -15198,40 +15200,533 @@ static vlog_node_t p_procedural_concurrent_assertion(void)
    return stub;
 }
 
-static bool find_assert_guards(vlog_node_t v, vlog_node_t target,
-                               vlog_node_t *guard)
+static vlog_node_t guard_and(vlog_node_t a, vlog_node_t b)
 {
-   // The assertion is reached through blocks and the first branch of
-   // conditional statements: the conditions are collected in guard
+   if (a == NULL)
+      return b;
+   if (b == NULL)
+      return a;
 
-   const int nstmts = vlog_stmts(v);
-   for (int i = 0; i < nstmts; i++) {
-      vlog_node_t s = vlog_stmt(v, i);
-      if (s == target)
-         return true;
-      else if (vlog_kind(s) == V_SEQ_BLOCK
-               && find_assert_guards(s, target, guard))
-         return true;
-      else if (vlog_kind(s) == V_IF && vlog_conds(s) > 0) {
-         vlog_node_t c0 = vlog_cond(s, 0);
-         if (vlog_has_value(c0) && find_assert_guards(c0, target, guard)) {
-            vlog_node_t cond = vlog_value(c0);
-            if (*guard != NULL) {
-               vlog_node_t both = vlog_new(V_BINARY);
-               vlog_set_subkind(both, V_BINARY_LOG_AND);
-               vlog_set_left(both, cond);
-               vlog_set_right(both, *guard);
-               vlog_set_loc(both, vlog_loc(cond));
-               cond = both;
-            }
+   vlog_node_t both = vlog_new(V_BINARY);
+   vlog_set_subkind(both, V_BINARY_LOG_AND);
+   vlog_set_left(both, a);
+   vlog_set_right(both, b);
+   vlog_set_loc(both, vlog_loc(a));
+   return both;
+}
 
-            *guard = cond;
+static vlog_node_t guard_or(vlog_node_t a, vlog_node_t b)
+{
+   if (a == NULL)
+      return b;
+   if (b == NULL)
+      return a;
+
+   vlog_node_t either = vlog_new(V_BINARY);
+   vlog_set_subkind(either, V_BINARY_LOG_OR);
+   vlog_set_left(either, a);
+   vlog_set_right(either, b);
+   vlog_set_loc(either, vlog_loc(a));
+   return either;
+}
+
+static vlog_node_t guard_not(vlog_node_t a)
+{
+   vlog_node_t neg = vlog_new(V_UNARY);
+   vlog_set_subkind(neg, V_UNARY_NOT);
+   vlog_set_value(neg, a);
+   vlog_set_loc(neg, vlog_loc(a));
+   return neg;
+}
+
+typedef struct {
+   hset_t *idents;
+   bool    found;
+} ident_match_t;
+
+static void check_ident_cb(vlog_node_t v, void *ctx)
+{
+   ident_match_t *m = ctx;
+   if (m->found || !vlog_has_ident(v))
+      return;
+   if (hset_contains(m->idents, vlog_ident(v)))
+      m->found = true;
+}
+
+static bool expr_uses_idents(vlog_node_t expr, hset_t *idents)
+{
+   if (expr == NULL)
+      return false;
+   ident_match_t m = { .idents = idents };
+   vlog_visit_only(expr, check_ident_cb, &m, V_REF);
+   if (!m.found)
+      vlog_visit_only(expr, check_ident_cb, &m, V_HIER_REF);
+   return m.found;
+}
+
+static bool stmt_uses_idents(vlog_node_t stmt, hset_t *idents)
+{
+   if (stmt == NULL)
+      return false;
+
+   switch (vlog_kind(stmt)) {
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      return false;   // References within assertion statements are allowed
+   case V_SEQ_BLOCK:
+   case V_GEN_BLOCK:
+   case V_FORK:
+   case V_FOR_INIT:
+      for (int i = 0; i < vlog_decls(stmt); i++) {
+         vlog_node_t d = vlog_decl(stmt, i);
+         if (vlog_has_value(d) && expr_uses_idents(vlog_value(d), idents))
             return true;
+      }
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (stmt_uses_idents(vlog_stmt(stmt, i), idents))
+            return true;
+      return false;
+   case V_CASE_ITEM:
+      for (int i = 0; i < vlog_params(stmt); i++)
+         if (expr_uses_idents(vlog_param(stmt, i), idents))
+            return true;
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (stmt_uses_idents(vlog_stmt(stmt, i), idents))
+            return true;
+      return false;
+   case V_COND:
+   case V_FOR_STEP:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (stmt_uses_idents(vlog_stmt(stmt, i), idents))
+            return true;
+      return false;
+   case V_IF:
+      for (int i = 0; i < vlog_conds(stmt); i++) {
+         vlog_node_t c = vlog_cond(stmt, i);
+         if (vlog_has_value(c) && expr_uses_idents(vlog_value(c), idents))
+            return true;
+         if (stmt_uses_idents(c, idents))
+            return true;
+      }
+      return false;
+   case V_CASE:
+      if (vlog_has_value(stmt) && expr_uses_idents(vlog_value(stmt), idents))
+         return true;
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (stmt_uses_idents(vlog_stmt(stmt, i), idents))
+            return true;
+      return false;
+   case V_FOR_LOOP:
+      if (vlog_has_left(stmt) && stmt_uses_idents(vlog_left(stmt), idents))
+         return true;
+      if (vlog_has_value(stmt) && expr_uses_idents(vlog_value(stmt), idents))
+         return true;
+      if (vlog_has_right(stmt) && stmt_uses_idents(vlog_right(stmt), idents))
+         return true;
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (stmt_uses_idents(vlog_stmt(stmt, i), idents))
+            return true;
+      return false;
+   case V_WHILE:
+   case V_REPEAT:
+   case V_DO_WHILE:
+   case V_FOREACH:
+   case V_WAIT:
+      if (vlog_has_value(stmt) && expr_uses_idents(vlog_value(stmt), idents))
+         return true;
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (stmt_uses_idents(vlog_stmt(stmt, i), idents))
+            return true;
+      return false;
+   case V_FOREVER:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (stmt_uses_idents(vlog_stmt(stmt, i), idents))
+            return true;
+      return false;
+   case V_BASSIGN:
+   case V_ASSIGN:
+   case V_NBASSIGN:
+      if (vlog_has_target(stmt) && expr_uses_idents(vlog_target(stmt), idents))
+         return true;
+      if (vlog_has_value(stmt) && expr_uses_idents(vlog_value(stmt), idents))
+         return true;
+      return false;
+   default:
+      return expr_uses_idents(stmt, idents);
+   }
+}
+
+static bool proc_has_timing_control(vlog_node_t stmt)
+{
+   if (stmt == NULL)
+      return false;
+
+   switch (vlog_kind(stmt)) {
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      return false;
+   case V_TIMING:
+   case V_DELAY_CONTROL:
+   case V_WAIT:
+      return true;
+   case V_BASSIGN:
+      return vlog_has_delay(stmt);
+   case V_SEQ_BLOCK:
+   case V_GEN_BLOCK:
+   case V_FORK:
+   case V_COND:
+   case V_CASE_ITEM:
+   case V_FOR_INIT:
+   case V_FOR_STEP:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (proc_has_timing_control(vlog_stmt(stmt, i)))
+            return true;
+      return false;
+   case V_IF:
+      for (int i = 0; i < vlog_conds(stmt); i++)
+         if (proc_has_timing_control(vlog_cond(stmt, i)))
+            return true;
+      return false;
+   case V_CASE:
+   case V_FOR_LOOP:
+   case V_WHILE:
+   case V_REPEAT:
+   case V_DO_WHILE:
+   case V_FOREVER:
+   case V_FOREACH:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         if (proc_has_timing_control(vlog_stmt(stmt, i)))
+            return true;
+      return false;
+   default:
+      return false;
+   }
+}
+
+static void collect_ref_ident_cb(vlog_node_t v, void *ctx)
+{
+   hset_t *idents = ctx;
+   if (vlog_has_ident(v))
+      hset_insert(idents, vlog_ident(v));
+}
+
+static bool event_expr_used_in_body(vlog_node_t expr, vlog_node_t timing)
+{
+   hset_t *idents = hset_new(16);
+   vlog_visit_only(expr, collect_ref_ident_cb, idents, V_REF);
+   vlog_visit_only(expr, collect_ref_ident_cb, idents, V_HIER_REF);
+
+   bool used = false;
+   if (hset_members(idents) > 0) {
+      for (int i = 0; i < vlog_stmts(timing); i++) {
+         if (stmt_uses_idents(vlog_stmt(timing, i), idents)) {
+            used = true;
+            break;
          }
       }
    }
 
-   return false;
+   hset_free(idents);
+   return used;
+}
+
+static bool event_is_clock_var(vlog_node_t val)
+{
+   if (vlog_kind(val) != V_REF || !vlog_has_ref(val))
+      return false;
+
+   vlog_node_t d = vlog_ref(val);
+   if (vlog_has_type(d)) {
+      vlog_node_t t = vlog_get_type(vlog_type(d));
+      if (t != NULL && vlog_kind(t) == V_DATA_TYPE
+          && vlog_subkind(t) == DT_EVENT)
+         return true;
+   }
+
+   return vlog_has_ident(val) && is_clocking_name(vlog_ident(val), NULL);
+}
+
+static bool event_qualifies(vlog_node_t ctrl, int idx, vlog_node_t timing)
+{
+   vlog_node_t ev = vlog_param(ctrl, idx);
+   if (vlog_kind(ev) != V_EVENT)
+      return false;
+
+   const unsigned sk = vlog_subkind(ev);
+   const bool edge = sk == V_EVENT_POSEDGE || sk == V_EVENT_NEGEDGE
+      || sk == V_EVENT_EDGE;
+   if (!edge) {
+      if (sk != V_EVENT_LEVEL || !event_is_clock_var(vlog_value(ev)))
+         return false;
+   }
+
+   // A plain edge expression is a proper subexpression of the same edge
+   // with an iff condition
+   if (!vlog_has_left(ev)) {
+      for (int j = 0; j < vlog_params(ctrl); j++) {
+         if (j == idx)
+            continue;
+         vlog_node_t other = vlog_param(ctrl, j);
+         if (vlog_kind(other) != V_EVENT || !vlog_has_left(other)
+             || vlog_subkind(other) != sk)
+            continue;
+         vlog_node_t a = vlog_value(ev), b = vlog_value(other);
+         if (vlog_kind(a) == V_REF && vlog_kind(b) == V_REF
+             && vlog_has_ident(a) && vlog_has_ident(b)
+             && vlog_ident(a) == vlog_ident(b))
+            return false;
+      }
+   }
+
+   // The expression must not be referenced elsewhere in the procedure body
+   // except in clocking events or assertion statements (IEEE 1800 16.14.6)
+   return !event_expr_used_in_body(vlog_value(ev), timing);
+}
+
+static vlog_node_t infer_procedural_clock(vlog_node_t timing)
+{
+   if (timing == NULL || vlog_kind(timing) != V_TIMING
+       || !vlog_has_value(timing))
+      return NULL;
+
+   vlog_node_t ctrl = vlog_value(timing);
+   if (vlog_kind(ctrl) != V_EVENT_CONTROL || vlog_params(ctrl) == 0)
+      return NULL;
+
+   for (int i = 0; i < vlog_stmts(timing); i++)
+      if (proc_has_timing_control(vlog_stmt(timing, i)))
+         return NULL;
+
+   int found = -1, nfound = 0;
+   for (int i = 0; i < vlog_params(ctrl); i++) {
+      if (event_qualifies(ctrl, i, timing)) {
+         found = i;
+         nfound++;
+      }
+   }
+
+   if (nfound != 1)
+      return NULL;
+
+   if (vlog_params(ctrl) == 1)
+      return ctrl;
+
+   vlog_node_t selected = vlog_new(V_EVENT_CONTROL);
+   vlog_set_loc(selected, vlog_loc(ctrl));
+   vlog_add_param(selected, vlog_param(ctrl, found));
+   return selected;
+}
+
+typedef enum {
+   GUARD_NOT_FOUND,
+   GUARD_FOUND,
+   GUARD_UNSUPPORTED,
+} guard_result_t;
+
+static guard_result_t find_assert_guards(vlog_node_t v, vlog_node_t target,
+                                         vlog_node_t *guard);
+
+static guard_result_t find_assert_guards_stmts(vlog_node_t v,
+                                               vlog_node_t target,
+                                               vlog_node_t *guard)
+{
+   for (int i = 0; i < vlog_stmts(v); i++) {
+      guard_result_t r = find_assert_guards(vlog_stmt(v, i), target, guard);
+      if (r != GUARD_NOT_FOUND)
+         return r;
+   }
+   return GUARD_NOT_FOUND;
+}
+
+static vlog_node_t case_match_expr(vlog_node_t case_node, vlog_node_t item)
+{
+   if (vlog_subkind(case_node) == V_CASE_INSIDE)
+      return NULL;
+
+   vlog_node_t sel = vlog_value(case_node);
+   vlog_node_t match = NULL;
+   const int nparams = vlog_params(item);
+   for (int j = 0; j < nparams; j++) {
+      vlog_node_t p = vlog_param(item, j);
+      if (vlog_kind(p) == V_INSIDE_RANGE)
+         return NULL;
+
+      if (vlog_subkind(case_node) == V_CASE_Z && vlog_kind(p) == V_NUMBER) {
+         // casez only treats z/? as wildcards, whereas ==? also treats x as
+         // a wildcard (IEEE 1800-2017 12.5.1 vs 11.4.6).
+         number_t n = vlog_number(p);
+         const unsigned nw = number_width(n);
+         for (unsigned b = 0; b < nw; b++) {
+            if (number_bit(n, b) == LOGIC_X)
+               return NULL;
+         }
+      }
+
+      vlog_node_t cmp = vlog_new(V_BINARY);
+      vlog_set_subkind(cmp, vlog_subkind(case_node) == V_CASE_NORMAL
+                       ? V_BINARY_CASE_EQ : V_BINARY_WILD_EQ);
+      vlog_set_left(cmp, sel);
+      vlog_set_right(cmp, p);
+      vlog_set_loc(cmp, vlog_loc(p));
+      match = guard_or(match, cmp);
+   }
+
+   return match;
+}
+
+static vlog_node_t case_item_guard(vlog_node_t case_node, int idx, bool *ok)
+{
+   vlog_node_t item = vlog_stmt(case_node, idx);
+   const int nparams = vlog_params(item);
+
+   if (nparams == 0) {
+      // Default item: taken when no non-default item matches
+      vlog_node_t prior = NULL;
+      for (int i = 0; i < vlog_stmts(case_node); i++) {
+         vlog_node_t other = vlog_stmt(case_node, i);
+         if (vlog_kind(other) != V_CASE_ITEM || vlog_params(other) == 0)
+            continue;
+         vlog_node_t m = case_match_expr(case_node, other);
+         if (m == NULL) {
+            *ok = false;
+            return NULL;
+         }
+         prior = guard_or(prior, m);
+      }
+      *ok = true;
+      return prior != NULL ? guard_not(prior) : NULL;
+   }
+
+   vlog_node_t match = case_match_expr(case_node, item);
+   if (match == NULL) {
+      *ok = false;
+      return NULL;
+   }
+
+   vlog_node_t prior = NULL;
+   for (int i = 0; i < idx; i++) {
+      vlog_node_t other = vlog_stmt(case_node, i);
+      if (vlog_kind(other) != V_CASE_ITEM || vlog_params(other) == 0)
+         continue;
+      vlog_node_t m = case_match_expr(case_node, other);
+      if (m == NULL) {
+         *ok = false;
+         return NULL;
+      }
+      prior = guard_or(prior, m);
+   }
+
+   *ok = true;
+   if (prior == NULL)
+      return match;
+   return guard_and(match, guard_not(prior));
+}
+
+static guard_result_t find_assert_guards(vlog_node_t v, vlog_node_t target,
+                                         vlog_node_t *guard)
+{
+   // Collect the path conditions of blocks, conditional statements and
+   // case items leading to the target assertion.  Loops, forks and nested
+   // timing controls are dynamic contexts that cannot be represented by a
+   // static guard.
+
+   if (v == target)
+      return GUARD_FOUND;
+
+   switch (vlog_kind(v)) {
+   case V_SEQ_BLOCK:
+   case V_GEN_BLOCK:
+      return find_assert_guards_stmts(v, target, guard);
+   case V_COND:
+   case V_CASE_ITEM:
+      return find_assert_guards_stmts(v, target, guard);
+   case V_IF:
+      for (int i = 0; i < vlog_conds(v); i++) {
+         vlog_node_t c = vlog_cond(v, i);
+         vlog_node_t branch = NULL;
+         if (i == 0) {
+            if (!vlog_has_value(c)) {
+               vlog_node_t tmp = NULL;
+               return find_assert_guards_stmts(c, target, &tmp)
+                  == GUARD_NOT_FOUND ? GUARD_NOT_FOUND : GUARD_UNSUPPORTED;
+            }
+            branch = vlog_value(c);
+         }
+         else {
+            vlog_node_t negs = NULL;
+            for (int j = 0; j < i; j++) {
+               vlog_node_t cj = vlog_cond(v, j);
+               if (!vlog_has_value(cj))
+                  break;
+               negs = guard_and(negs, guard_not(vlog_value(cj)));
+            }
+            if (vlog_has_value(c))
+               branch = guard_and(negs, vlog_value(c));
+            else
+               branch = negs;
+         }
+
+         vlog_node_t saved = *guard;
+         *guard = guard_and(branch, *guard);
+         guard_result_t r = find_assert_guards_stmts(c, target, guard);
+         if (r != GUARD_NOT_FOUND)
+            return r;
+         *guard = saved;
+      }
+      return GUARD_NOT_FOUND;
+   case V_CASE:
+      {
+         if (vlog_subkind(v) == V_CASE_INSIDE) {
+            for (int i = 0; i < vlog_stmts(v); i++) {
+               vlog_node_t tmp = NULL;
+               if (find_assert_guards(vlog_stmt(v, i), target, &tmp)
+                   != GUARD_NOT_FOUND)
+                  return GUARD_UNSUPPORTED;
+            }
+            return GUARD_NOT_FOUND;
+         }
+
+         for (int i = 0; i < vlog_stmts(v); i++) {
+            vlog_node_t item = vlog_stmt(v, i);
+            if (vlog_kind(item) != V_CASE_ITEM)
+               continue;
+            vlog_node_t inner = NULL;
+            guard_result_t r = find_assert_guards_stmts(item, target, &inner);
+            if (r == GUARD_NOT_FOUND)
+               continue;
+            if (r == GUARD_UNSUPPORTED)
+               return GUARD_UNSUPPORTED;
+
+            bool ok = true;
+            vlog_node_t branch = case_item_guard(v, i, &ok);
+            if (!ok)
+               return GUARD_UNSUPPORTED;
+
+            vlog_node_t combined = guard_and(branch, inner);
+            *guard = guard_and(combined, *guard);
+            return GUARD_FOUND;
+         }
+         return GUARD_NOT_FOUND;
+      }
+   case V_FOR_LOOP:
+   case V_WHILE:
+   case V_REPEAT:
+   case V_FOREVER:
+   case V_DO_WHILE:
+   case V_FOREACH:
+   case V_FORK:
+   case V_WAIT:
+   case V_TIMING:
+      {
+         vlog_node_t tmp = NULL;
+         guard_result_t r = find_assert_guards_stmts(v, target, &tmp);
+         return r == GUARD_NOT_FOUND ? GUARD_NOT_FOUND : GUARD_UNSUPPORTED;
+      }
+   default:
+      return GUARD_NOT_FOUND;
+   }
 }
 
 static void check_module_scope_cb(vlog_node_t v, void *ctx)
@@ -15245,6 +15740,9 @@ static void check_module_scope_cb(vlog_node_t v, void *ctx)
    if (vlog_kind(d) != V_VAR_DECL)
       return;
 
+   if (vlog_flags(d) & VLOG_F_SVA_LOCAL)
+      return;   // Local variables of a named property or sequence
+
    const int ndecls = vlog_decls(current_module);
    for (int i = 0; i < ndecls; i++) {
       if (vlog_decl(current_module, i) == d)
@@ -15256,27 +15754,62 @@ static void check_module_scope_cb(vlog_node_t v, void *ctx)
 
 static void hoist_procedural_assertions(vlog_node_t always, int first)
 {
+   if (proc_asserts.count == first)
+      return;
+
    vlog_node_t timing = NULL;
    if (vlog_stmts(always) == 1 && vlog_kind(vlog_stmt(always, 0)) == V_TIMING
        && vlog_kind(vlog_value(vlog_stmt(always, 0))) == V_EVENT_CONTROL)
       timing = vlog_stmt(always, 0);
+
+   bool static_timing = timing != NULL;
+   if (static_timing) {
+      for (int i = 0; i < vlog_stmts(timing); i++) {
+         if (proc_has_timing_control(vlog_stmt(timing, i))) {
+            static_timing = false;
+            break;
+         }
+      }
+   }
+
+   vlog_node_t inferred = timing != NULL ? infer_procedural_clock(timing) : NULL;
 
    for (int i = first; i < proc_asserts.count; i += 2) {
       vlog_node_t v = proc_asserts.items[i];
       vlog_node_t stub = proc_asserts.items[i + 1];
       vlog_node_t spec = vlog_value(v);
 
+      const bool had_target = vlog_has_target(spec);
+      const bool default_target = had_target
+         && vlog_target(spec) == default_clock;
+      const bool explicit_target = had_target && !default_target;
+
+      vlog_node_t clk = NULL;
+      if (explicit_target) {
+         if (inferred != NULL
+             && vlog_sva_clock_eq(vlog_target(spec), inferred))
+            clk = vlog_target(spec);
+      }
+      else if (inferred != NULL)
+         clk = inferred;
+
       bool module_scope = true;
       vlog_visit_only(v, check_module_scope_cb, &module_scope, V_REF);
 
       vlog_node_t guard = NULL;
-      bool top = module_scope && timing != NULL
-         && !vlog_has_target(spec) && find_assert_guards(timing, stub, &guard);
-      if (top && guard != NULL)
-         vlog_visit_only(guard, check_module_scope_cb, &top, V_REF);
+      guard_result_t found = GUARD_NOT_FOUND;
+      if (module_scope && static_timing && clk != NULL)
+         found = find_assert_guards_stmts(timing, stub, &guard);
 
-      if (top) {
-         vlog_set_target(spec, vlog_value(timing));
+      if (found == GUARD_FOUND && guard != NULL)
+         vlog_visit_only(guard, check_module_scope_cb, &module_scope, V_REF);
+
+      if (found == GUARD_FOUND && module_scope) {
+         if (!explicit_target && inferred != NULL)
+            vlog_set_target(spec, inferred);
+
+         if (!vlog_has_left(spec) && default_disable != NULL)
+            vlog_set_left(spec, clone_disable_expr(default_disable));
 
          if (guard != NULL) {
             // Attempted only when the procedure reaches the statement
@@ -15287,6 +15820,8 @@ static void hoist_procedural_assertions(vlog_node_t always, int first)
             vlog_set_loc(gated, vlog_loc(v));
             vlog_set_value(spec, gated);
          }
+
+         vlog_set_subkind(stub, V_ASSERT_PROCEDURAL_HOISTED);
 
          vlog_node_t p = p_assertion_process(v);
          if (p != NULL)
@@ -26924,7 +27459,7 @@ static vlog_node_t p_concurrent_assertion_statement(ident_t label)
    case tASSERT: kind = V_ASSERT; break;
    case tASSUME: kind = V_ASSUME; break;
    case tCOVER:  kind = V_COVER; break;
-   default:      kind = V_ASSERT; is_restrict = true; break;
+   default:      kind = V_ASSUME; is_restrict = true; break;
    }
    const bool cover_seq = kind == V_COVER && peek() == tSEQUENCE;
 
@@ -26937,7 +27472,8 @@ static vlog_node_t p_concurrent_assertion_statement(ident_t label)
 
    vlog_node_t v = vlog_new(kind);
    vlog_set_ident(v, label);
-   vlog_set_subkind(v, cover_seq ? V_ASSERT_COVER_SEQ : V_ASSERT_CONCURRENT);
+   vlog_set_subkind(v, is_restrict ? V_ASSERT_RESTRICT
+                    : (cover_seq ? V_ASSERT_COVER_SEQ : V_ASSERT_CONCURRENT));
 
    vlog_node_t spec = p_property_spec();
    sva_apply_defaults(spec);
@@ -26947,7 +27483,8 @@ static vlog_node_t p_concurrent_assertion_statement(ident_t label)
 
    if (is_restrict) {
       consume(tSEMI);
-      return NULL;
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
    }
 
    if (kind == V_COVER) {
@@ -27223,7 +27760,11 @@ static vlog_node_t p_assertion_item(void)
 
    if (peek_nth(2) == tPROPERTY || peek_nth(2) == tSEQUENCE) {
       vlog_node_t v = p_concurrent_assertion_statement(label);
-      return v != NULL ? p_assertion_process(v) : NULL;
+      if (v == NULL)
+         return NULL;
+      if (vlog_subkind(v) == V_ASSERT_RESTRICT)
+         return v;   // Formal-only constraint; no simulation process
+      return p_assertion_process(v);
    }
 
    if (peek_nth(2) != tHASH && peek_nth(2) != tFINAL)

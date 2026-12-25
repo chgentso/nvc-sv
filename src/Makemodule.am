@@ -137,3 +137,21 @@ src/gitsha.h: $(GIT_DIR_PATH)/logs/HEAD
 endif
 
 EXTRA_DIST += src/symbols.txt
+
+lib_libnvc_a_SOURCES += \
+	src/synth/rtlil.h \
+	src/synth/rtlil.c \
+	src/synth/expr-synth.h \
+	src/synth/expr-synth.c \
+	src/formal/formal-emit.h \
+	src/formal/formal-emit.c \
+	src/formal/psl-rtlil.h \
+	src/formal/psl-rtlil.c \
+	src/formal/temp-nfa.h \
+	src/formal/temp-nfa.c \
+	src/formal/buchi.h \
+	src/formal/buchi.c \
+	src/formal/sva-lvar.h \
+	src/formal/sva-lvar.c \
+	src/formal/sva-nfa.h \
+	src/formal/sva-nfa.c

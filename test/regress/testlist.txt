@@ -1959,6 +1959,7 @@ svapre1         verilog
 svapre2         verilog
 svastrong       verilog
 svaabort1       verilog
+svaabort2       verilog
 vlog_error_exit verilog,gold,fail
 svfinal1        verilog
 svfinal2        verilog,gold,fail
@@ -4506,3 +4507,11 @@ vlog_lookup_hier_err1 shell
 vlog_sva_checks_err1 shell
 vlog_class_pkg_vis1 shell
 vlog_wildcard_gen1 verilog
+formalgen1       shell
+formalmc1        shell
+formallvar1      shell
+formallive1      shell
+formalpsllive1   shell
+formalproc1      shell
+svamulticlk4     verilog
+formallvar2      shell

@@ -564,7 +564,10 @@ static void vlog_dump_prop_spec(vlog_node_t v)
 static void vlog_dump_assertion(vlog_node_t v, int indent)
 {
    switch (vlog_kind(v)) {
-   case V_ASSUME: print_syntax("#assume "); break;
+   case V_ASSUME:
+      print_syntax(vlog_subkind(v) == V_ASSERT_RESTRICT
+                   ? "#restrict " : "#assume ");
+      break;
    case V_COVER:  print_syntax("#cover "); break;
    default:       print_syntax("#assert "); break;
    }

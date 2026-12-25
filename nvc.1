@@ -1341,6 +1341,15 @@ designs, such as a gate-level netlist or a CPU with tens of thousands of nets,
 can be faster; it is worth trying both.  With
 .Ev NVC_SVSIM_STATS=1
 during elaboration each choice is printed with its reason.
+.\" --formal-lv-slots
+.It Fl \-formal-lv-slots= Ns Ar M
+Number of hardware pool slots used by formal synthesis for overlapping SVA
+local-variable attempts that are unbounded or have a bounded lifetime above
+the static ring threshold.  The default is 8 and the accepted range is 2 to
+64.  The emitted pool asserts that it does not overflow; it never uses
+.Ql $anyseq
+or
+.Ql $anyconst .
 .\" --stats
 .It Fl \-stats
 Print statistics about instantiated design units and engine choices.
