@@ -104,14 +104,11 @@ static char *loc_attr(const loc_t *loc)
 {
    if (loc == NULL || loc_invalid_p(loc))
       return NULL;
-   char *buf = NULL;
-   size_t len = 0;
-   FILE *f = open_memstream(&buf, &len);
-   if (f == NULL)
-      return NULL;
-   loc_print_plain(f, loc);
-   fclose(f);
-   return buf;
+   const char *file = loc_file_str(loc);
+   if (file != NULL)
+      return xasprintf("%s:%u", file, loc->first_line);
+   else
+      return xasprintf("%u", loc->first_line);
 }
 
 static rtlil_sig_t const_sig(rtlil_mod_t *m, bool one)
