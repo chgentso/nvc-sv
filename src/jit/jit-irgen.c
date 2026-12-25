@@ -2608,7 +2608,7 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
       // as the key of an associative array
       assert(mir_is(g->mu, arg, MIR_TYPE_CONTEXT)
              || mir_is(g->mu, arg, MIR_TYPE_OFFSET));
-      j_mov(g, g->map[n.id], irgen_get_value(g, arg));
+      irgen_lea(g, g->map[n.id], irgen_get_value(g, arg));
    }
    else if (result_kind == MIR_TYPE_OFFSET
             && (mir_is(g->mu, arg, MIR_TYPE_CONTEXT)

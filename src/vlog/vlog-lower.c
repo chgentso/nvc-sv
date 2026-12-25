@@ -25392,12 +25392,11 @@ static bool vlog_assoc_key_is_aggregate(vlog_node_t kt)
 
 static bool vlog_assoc_key_is_wide(vlog_node_t kt)
 {
-   if (kt == NULL || vlog_assoc_key_is_aggregate(kt))
+   if (kt == NULL || vlog_assoc_key_is_aggregate(kt)
+       || vlog_assoc_key_is_handle(kt))
       return false;
 
    switch (vlog_kind(kt)) {
-   case V_CLASS_DECL:
-      return false;
    case V_DATA_TYPE:
       if (vlog_subkind(kt) == DT_STRING)
          return false;
@@ -26431,7 +26430,7 @@ static mir_value_t vlog_assoc_element(vlog_gen_t *g, mir_value_t slot,
 static bool vlog_assoc_key_four_state(vlog_gen_t *g, vlog_node_t kt)
 {
    if (kt == NULL || vlog_assoc_key_is_string(kt)
-       || vlog_assoc_key_is_aggregate(kt) || vlog_kind(kt) == V_CLASS_DECL
+       || vlog_assoc_key_is_aggregate(kt) || vlog_assoc_key_is_handle(kt)
        || vlog_assoc_key_is_wide(kt))
       return false;
 
@@ -26796,8 +26795,7 @@ static mir_value_t vlog_lower_assoc_method(vlog_gen_t *g, vlog_node_t v)
             g->mu, mir_build_record_ref(g->mu, entry, 0));
          if (is_string || vlog_assoc_key_is_aggregate(vlog_assoc_key(aty)))
             vlog_assign_variable(g, arg, found_key, NULL);
-         else if (vlog_assoc_key(aty) != NULL
-                  && vlog_kind(vlog_assoc_key(aty)) == V_CLASS_DECL) {
+         else if (vlog_assoc_key_is_handle(vlog_assoc_key(aty))) {
             vlog_node_t kt = vlog_assoc_key(aty);
             vlog_assign_variable(
                g, arg, mir_build_cast(g->mu, vlog_type_info(g, kt)->type,
@@ -37723,7 +37721,7 @@ static void vlog_crv_foreach_assoc_objects_level(vlog_gen_t *g, vlog_node_t v,
    mir_value_t kv;
    if (is_string || vlog_assoc_key_is_aggregate(kt))
       kv = found_key;
-   else if (vlog_kind(kt) == V_CLASS_DECL)
+   else if (vlog_assoc_key_is_handle(kt))
       kv = mir_build_cast(g->mu, kti->type, found_key);
    else if (vlog_assoc_key_is_wide(kt))
       kv = vlog_lower_cast(g, kti->type, found_key);
@@ -45058,7 +45056,7 @@ static void vlog_lower_foreach_level(vlog_gen_t *g, vlog_node_t v,
       mir_value_t kv;
       if (is_string || vlog_assoc_key_is_aggregate(kt))
          kv = found_key;
-      else if (vlog_kind(kt) == V_CLASS_DECL)
+      else if (vlog_assoc_key_is_handle(kt))
          kv = mir_build_cast(g->mu, kti->type, found_key);
       else if (vlog_assoc_key_is_wide(kt))
          kv = vlog_lower_cast(g, kti->type, found_key);

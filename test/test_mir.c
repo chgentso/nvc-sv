@@ -1129,6 +1129,18 @@ START_TEST(test_cast1)
    mir_value_t cmp1 = mir_build_cmp(mu, MIR_CMP_LT, cast1, zero);
    mir_assert_const_eq(mu, cmp1, 0);
 
+   mir_type_t t_acc = mir_access_type(mu, t_int32);
+   mir_value_t p2 = mir_add_param(mu, t_acc, MIR_NULL_STAMP, ident_new("p2"));
+   mir_value_t cast2 = mir_build_cast(mu, t_offset, p2);
+   mir_value_t cast3 = mir_build_cast(mu, t_acc, cast2);
+   mir_build_consume(mu, cast3);
+
+   mir_type_t t_ctx = mir_context_type(mu, ident_new("ctx"));
+   mir_value_t p3 = mir_add_param(mu, t_ctx, MIR_NULL_STAMP, ident_new("p3"));
+   mir_value_t cast4 = mir_build_cast(mu, t_offset, p3);
+   mir_value_t cast5 = mir_build_cast(mu, t_ctx, cast4);
+   mir_build_consume(mu, cast5);
+
    mir_build_return(mu, MIR_NULL_VALUE);
 
    mir_unit_free(mu);
