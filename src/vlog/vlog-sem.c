@@ -2873,8 +2873,8 @@ static void vlog_check_var_decl(vlog_node_t v)
       vlog_check_pattern_target(v, vlog_value(v));
    }
    else if ((vlog_flags(v) & VLOG_F_CONST)
-            && !((vlog_flags(v) & VLOG_F_PROPERTY)
-                 && !(vlog_flags(v) & VLOG_F_STATIC))
+            && (vlog_flags(v) & VLOG_F_PROPERTY)
+            && (vlog_flags(v) & VLOG_F_STATIC)
             && !(vlog_flags(v) & VLOG_F_EXTERN)) {
       error_at(vlog_loc(v), "constant variable %pQ must have an initializer",
                vlog_ident(v));
