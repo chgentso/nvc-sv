@@ -176,7 +176,9 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
       ? (uint32_t)opt_get_int(OPT_SV_ENGINE)
       : (uint32_t)SV_ENGINE_ISLANDS;
    fp->two_state       = (uint32_t)opt_get_int(OPT_TWO_STATE);
-   fp->sim_threads_gt1 = (opt_get_int(OPT_SIM_THREADS) > 1) ? 1u : 0u;
+   // Lowering for svcore, svsim, and VHDL islands is thread-count agnostic so
+   // .elab.mir is reusable across --threads=1..N.
+   fp->sim_threads_gt1 = 0u;
    fp->design_precision = top != NULL ? tree_ival(top) : vlog_design_precision();
    fp->svsim_merge     = env_truthy("NVC_SVSIM_MERGE", true) ? 1 : 0;
    fp->svsim_census    = MAX(0, env_int("NVC_SVSIM_CENSUS", 0));

@@ -262,8 +262,7 @@ bool svcore_is_enabled(cover_data_t *cover)
       && opt_get_int(OPT_ISLAND_FAST)
       && cover == NULL
       && !opt_get_int(OPT_DEBUG_STMTS)
-      && !access_is_full(NULL)
-      && opt_get_int(OPT_SIM_THREADS) <= 1;
+      && !access_is_full(NULL);
 }
 
 bool svcore_region_is_active(const core_region_t *r)

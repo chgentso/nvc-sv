@@ -288,8 +288,6 @@ svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts)
       return SVSIM_FB_DEBUG_STMTS;
    else if (cover_counts)
       return SVSIM_FB_COVER;
-   else if (opt_get_int(OPT_SIM_THREADS) > 1)
-      return SVSIM_FB_THREADS;
    else if (svsim_run_fallback)
       return SVSIM_FB_RUN_OPTION;
    else
@@ -312,8 +310,6 @@ bool vlog_svsim_link_enabled(void)
    else if (opt_get_int(OPT_DEBUG_STMTS))
       return false;
    else if (relaxed_load(&svsim_last_cover))
-      return false;
-   else if (opt_get_int(OPT_SIM_THREADS) > 1)
       return false;
    else
       return !svsim_run_fallback;
