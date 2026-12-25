@@ -5401,6 +5401,12 @@ static void vlog_check_sys_tcall(vlog_node_t v)
                is_inst = true;
             else if (vlog_kind(p) == V_HIER_REF)
                is_inst = true;
+            else if (vlog_kind(p) == V_STRING) {
+               number_t n = vlog_number(p);
+               is_inst = (number_width(n) == 0
+                          || (number_width(n) == 8 && number_is_defined(n)
+                              && number_byte(n, 0) == 0));
+            }
             else if (vlog_kind(p) == V_REF && vlog_has_ref(p)) {
                vlog_kind_t dk = vlog_kind(vlog_ref(p));
                is_inst = (dk == V_MODULE || dk == V_MOD_INST
