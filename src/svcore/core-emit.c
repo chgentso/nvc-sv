@@ -104,7 +104,7 @@ typedef struct {
    mir_block_t          bail_block;
    mir_value_t          any_out_b;     // Accumulated OR of written b words (_4s)
    mir_value_t          any_chg;       // Accumulated XOR of old vs new written words
-   mir_value_t          any_b_chg;     // Accumulated XOR of old_b vs new_b (_4s)
+   mir_value_t          any_b_chg;     // Accumulated (~old_b & new_b) (_4s 0->1 X-taint)
    uint32_t             n_chg_groups;  // 0 = scalar any_chg, 1..32 = per-group mask
    mir_value_t          chg_grp[CORE_MAX_CHG_GROUPS];
 
@@ -720,7 +720,7 @@ static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
          if (ec->track_changed) {
             mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
             mir_value_t xb = u64_xor(ec, old_b, ev->b[w]);
-            ec->any_b_chg = u64_or(ec, ec->any_b_chg, xb);
+            ec->any_b_chg = u64_or(ec, ec->any_b_chg, u64_and(ec, xb, ev->b[w]));
             if (ec->n_chg_groups > 0) {
                const uint32_t g = ec->s->slot_chg_grp[slot + w];
                if (g < ec->n_chg_groups) {
@@ -3569,7 +3569,7 @@ static void emit_latch_step(emit_ctx_t *ec, core_latch_step_t *ls, bool is_4s)
             mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
             mir_value_t new_b = u64_sel(ec, en_true, dv.b[w], old_b);
             mir_value_t xb = u64_xor(ec, old_b, new_b);
-            ec->any_b_chg = u64_or(ec, ec->any_b_chg, xb);
+            ec->any_b_chg = u64_or(ec, ec->any_b_chg, u64_and(ec, xb, new_b));
             ec->any_chg = u64_or(ec, ec->any_chg, xb);
             wd = u64_or(ec, wd, xb);
             store_word(ec, ec->p_state_b, slot + w, new_b);
