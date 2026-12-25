@@ -159,6 +159,9 @@ void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now);
 
 // Time zero (model.c reset_scope/reset loop)
 void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr);
+void rt_svsim_adopt_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr);
+void rt_svsim_eval_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                           uint64_t now, uint32_t iter);
 void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr);
 bool rt_svsim_eval_reset(rt_model_t *m, rt_svsim_mgr_t *mgr, bool first,
                          bool *progress);

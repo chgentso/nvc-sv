@@ -114,4 +114,22 @@ void x_tcheck_stage_finish(void *stage);
 bool x_tcheck_initial_bit(const sig_shared_t *ss, uint32_t offset,
                           bool is_vhdl);
 
+// Hosted timing-check bridge (model.c <-> svsim-rt.c)
+uint32_t model_tcheck_stage_count(const rt_model_t *m);
+void model_tcheck_stage_info(const rt_model_t *m, uint32_t idx,
+                             const rt_tcheck_shape_hdr_t **shdr,
+                             const rt_tcheck_entry_desc_t **entries,
+                             const rt_tcheck_sig_desc_t **sdescs);
+void model_tcheck_stage_sig_info(const rt_model_t *m, uint32_t idx,
+                                 uint32_t sidx, rt_signal_t **sig,
+                                 uint32_t *offset, uint32_t *count);
+bool model_tcheck_stage_check_info(const rt_model_t *m, uint32_t idx,
+                                   uint32_t cidx, int64_t *lim0, int64_t *lim1,
+                                   int64_t *dly0, int64_t *dly1,
+                                   uint16_t *ev0, uint16_t *ev1);
+void model_tcheck_stage_attach_kernel(rt_model_t *m, uint32_t idx);
+void model_tcheck_report_violation(rt_model_t *m, uint32_t stage_idx,
+                                   uint32_t check_idx, int64_t stamp,
+                                   int64_t limit);
+
 #endif  // _RT_TCHECKSTAGE_H

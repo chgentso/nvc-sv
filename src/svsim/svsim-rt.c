@@ -22,6 +22,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "object.h"
+#include "option.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -31,6 +32,7 @@
 #include "mir/mir-persist.h"
 #include "rt/island.h"
 #include "rt/sva.h"
+#include "rt/tcheckstage.h"
 #include "svsim/svsim-census.h"
 #include "svsim/svsim-plan.h"
 #include "svsim/svsim-rt.h"
@@ -193,6 +195,8 @@ typedef struct {
 #define SVSIM_HAUX_STAGE_DST    (1u << 5)  // Destination net of a hosted stage
 #define SVSIM_HAUX_STAGE_QUEUED (1u << 6)  // Queued in mgr->stage_q
 #define SVSIM_HAUX_REPLAY_IN    (1u << 7)  // Tracked for M3 replay / staged FF
+#define SVSIM_HAUX_TCHECK       (1u << 8)  // Watched by >= 1 hosted timing check
+#define SVSIM_HAUX_TCHECK_Q     (1u << 9)  // Queued in mgr->tc_dirty this step
 
 // Hot 64-byte net record (1 cache line per global net): holds everything
 // touched on scalar mark, edge test, slink push, forward, and publish-enqueue
@@ -217,8 +221,8 @@ typedef struct {
    uint8_t  written;       // 53:     non-zero if any cone writes this net
    uint8_t  slink_in;      // 54:     SVSIM_SLINK_IN_* / COVERED / SVSRC
    uint8_t  slink_out;     // 55:     SVSIM_SLINK_OUT_*
-   uint8_t  aux;           // 56:     SVSIM_HAUX_*
-   uint8_t  pad[3];        // 57..59: reserved for Option D
+   uint16_t aux;           // 56..57: SVSIM_HAUX_*
+   uint8_t  pad[2];        // 58..59: reserved for Option D
    uint32_t reserved;      // 60..63: reserved for Option D
 } svsim_hotrec_t;
 
@@ -1153,6 +1157,16 @@ struct _rt_svsim_mgr {
    u32_list_t               kstage_replay_q; // Dirty non-hosted/kernel-stage replays
    uint64_t                 n_replays;
    uint64_t                 n_ff_staged_hits;
+
+   // Hosted SDF timing checks (rt_tcheck_stage_t)
+   uint32_t                 n_tc_pins;
+   uint32_t                 n_tc_checks;
+   uint32_t                *tc_net_pin;      // [nnets] pin idx or SVSIM_NONE
+   struct _svsim_tc_pin    *tc_pins;         // [n_tc_pins]
+   struct _svsim_tc_check  *tc_checks;       // [n_tc_checks]
+   struct _svsim_tc_target *tc_targets;      // Flat target list for pins
+   uint32_t                *tc_sig_nets;     // Flat stage-sig -> global net map
+   u32_list_t               tc_dirty;        // Dirty pin indices for end-of-step
 };
 
 static svsim_census_t *census_new(void);
@@ -1177,6 +1191,10 @@ static void svsim_stages_free(rt_svsim_mgr_t *mgr);
 static bool svsim_kernel_observed(const rt_signal_t *sig);
 static bool svsim_is_sequdp_out(const rt_svsim_mgr_t *mgr, uint32_t g);
 static void svsim_stages_reset(rt_svsim_mgr_t *mgr);
+static void svsim_tchecks_reset(rt_svsim_mgr_t *mgr);
+static void svsim_tchecks_free(rt_svsim_mgr_t *mgr);
+static void svsim_need_marks(rt_svsim_mgr_t *mgr, uint32_t g);
+static void svsim_watch_input(rt_model_t *m, rt_svsim_mgr_t *mgr, uint32_t g);
 static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now);
 static __attribute__((noinline, cold))
 bool svsim_flush_stages_loop(rt_svsim_mgr_t *mgr, bool finishing);
@@ -2299,7 +2317,7 @@ static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
          if (mgr->nccones > 0)
             svsim_mark_ccone_in(mgr, g);
          if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
-                                | SVSIM_HAUX_REPLAY_IN)))
+                                | SVSIM_HAUX_REPLAY_IN | SVSIM_HAUX_TCHECK)))
             svsim_mark_stage_net(mgr, g);
       }
       return;
@@ -2337,7 +2355,7 @@ static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
       if (mgr->nccones > 0)
          svsim_mark_ccone_in(mgr, g);
       if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
-                             | SVSIM_HAUX_REPLAY_IN)))
+                             | SVSIM_HAUX_REPLAY_IN | SVSIM_HAUX_TCHECK)))
          svsim_mark_stage_net(mgr, g);
    }
 }
@@ -4330,6 +4348,9 @@ static inline uint8_t svsim_stage_read_bit0(rt_svsim_mgr_t *mgr,
    return (uint8_t)((b << 1) | a);
 }
 
+static inline void svsim_tc_note_pin(rt_svsim_mgr_t *mgr, uint32_t g,
+                                     uint32_t pin_idx, uint8_t cur);
+
 static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    if (unlikely(!mgr->stages_inited))
@@ -4359,8 +4380,13 @@ static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, 
    }
    if ((aux & SVSIM_HAUX_STAGE_P) && !(aux & SVSIM_HAUX_STAGE_QUEUED)
        && likely(!mgr->in_reset)) {
-      h->aux = aux | SVSIM_HAUX_STAGE_QUEUED;
+      h->aux = (uint16_t)(aux | SVSIM_HAUX_STAGE_QUEUED);
       APUSH(mgr->stage_q, g);
+   }
+   if (unlikely(aux & SVSIM_HAUX_TCHECK)) {
+      const uint32_t pin_idx = mgr->tc_net_pin[g];
+      const uint8_t cur = svsim_stage_read_bit0(mgr, g);
+      svsim_tc_note_pin(mgr, g, pin_idx, cur);
    }
    if (unlikely(aux & SVSIM_HAUX_REPLAY_IN)) {
       const uint32_t slot = mgr->replay_in_slot[g];
@@ -6031,6 +6057,7 @@ static void svsim_stages_reset(rt_svsim_mgr_t *mgr)
    }
    svsim_replays_reset(mgr);
    if (mgr->nstages == 0) {
+      svsim_tchecks_reset(mgr);
       mgr->stages_inited = true;
       return;
    }
@@ -6194,6 +6221,7 @@ static void svsim_stages_reset(rt_svsim_mgr_t *mgr)
    }
 
    mgr->stage_q.count = 0;
+   svsim_tchecks_reset(mgr);
    mgr->stages_inited = true;
 }
 
@@ -6234,6 +6262,7 @@ static void svsim_stages_free(rt_svsim_mgr_t *mgr)
    free(mgr->ff_staged);
    free(mgr->ff_staged_lo);
    ACLEAR(mgr->kstage_replay_q);
+   svsim_tchecks_free(mgr);
 }
 
 void rt_svsim_stage_stats(const rt_svsim_mgr_t *mgr,
@@ -6255,6 +6284,793 @@ void rt_svsim_stage_stats(const rt_svsim_mgr_t *mgr,
    if (tx_after0   != NULL) *tx_after0   = mgr->n_dly_after0;
    if (tx_deep     != NULL) *tx_deep     = mgr->n_dly_deep;
    if (max_depth   != NULL) *max_depth   = mgr->dly_max_depth;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Hosted SDF timing checks (rt_tcheck_stage_t) in svsim
+
+typedef struct _svsim_tc_target {
+   uint32_t check_id;
+   uint8_t  mode;        // 0=general, 1..7=fast modes (matches model.c)
+   uint8_t  pad[3];
+} svsim_tc_target_t;
+
+typedef struct _svsim_tc_pin {
+   uint32_t   net;
+   uint32_t   pos_lo, pos_hi;
+   uint32_t   neg_lo, neg_hi;
+   uint32_t   lvl_lo, lvl_hi;
+   uint8_t    cur_val;
+   uint8_t    old_val;
+   uint8_t    inline_ref_ok;
+   uint8_t    edge_filter;   // 1=pos only, 2=neg only, 0=mixed
+   uint8_t    ref_have;
+   uint8_t    pad[3];
+   int64_t    ref_stamp;
+   uint64_t   last_event;
+   u32_list_t armed;         // Check indices with active data stamp1
+} svsim_tc_pin_t;
+
+typedef struct _svsim_tc_check {
+   const rt_tcheck_entry_desc_t *ed;
+   uint32_t stage_idx;
+   uint32_t check_idx;
+   uint32_t pin0;
+   uint32_t pin1;
+   uint32_t sig_map_off;
+   uint32_t last_eval_iter;
+   int64_t  lim0;
+   int64_t  lim1;
+   int64_t  dly0;
+   int64_t  dly1;
+   int64_t  stamp0;
+   int64_t  stamp1;
+   int64_t  last_eval_now;
+   uint8_t  have0;
+   uint8_t  have1;
+   uint8_t  armed;
+   uint8_t  use_ref_pin;
+   uint8_t  pad[4];
+} svsim_tc_check_t;
+
+static inline void svsim_tc_note_pin(rt_svsim_mgr_t *mgr, uint32_t g,
+                                     uint32_t pin_idx, uint8_t cur)
+{
+   if (pin_idx == SVSIM_NONE)
+      return;
+   svsim_tc_pin_t *pin = &(mgr->tc_pins[pin_idx]);
+   if (unlikely(mgr->in_reset)) {
+      pin->cur_val = cur;
+      pin->old_val = cur;
+      return;
+   }
+   if (cur != pin->cur_val) {
+      pin->old_val = pin->cur_val;
+      pin->cur_val = cur;
+      svsim_hotrec_t *h = &(mgr->hot[g]);
+      if (!(h->aux & SVSIM_HAUX_TCHECK_Q)) {
+         h->aux |= SVSIM_HAUX_TCHECK_Q;
+         APUSH(mgr->tc_dirty, pin_idx);
+      }
+   }
+}
+
+static inline bool svsim_tc_match_edge(bool posedge, uint8_t old,
+                                       uint8_t cur, uint64_t now)
+{
+   if (unlikely(now == 0 && old >= 2))
+      return false;
+   return pd_match_edge(posedge, old, cur);
+}
+
+static inline bool svsim_tc_event_occurred(const rt_svsim_mgr_t *mgr,
+                                           uint32_t pin_idx, uint8_t edge,
+                                           uint64_t now)
+{
+   const svsim_tc_pin_t *pin = &(mgr->tc_pins[pin_idx]);
+   if (pin->last_event != now)
+      return false;
+   if (edge == RT_TC_EDGE_LEVEL)
+      return now > 0 || pin->old_val < 2;
+   switch (edge) {
+   case RT_TC_EDGE_POSEDGE:
+      return svsim_tc_match_edge(true, pin->old_val, pin->cur_val, now);
+   case RT_TC_EDGE_NEGEDGE:
+      return svsim_tc_match_edge(false, pin->old_val, pin->cur_val, now);
+   default:
+      return svsim_tc_match_edge(true, pin->old_val, pin->cur_val, now)
+         || svsim_tc_match_edge(false, pin->old_val, pin->cur_val, now);
+   }
+}
+
+static inline bool svsim_tc_eval_cond(rt_svsim_mgr_t *mgr,
+                                      uint32_t sig_off,
+                                      const rt_tcheck_cond_t *c)
+{
+   switch (c->kind) {
+   case RT_TC_COND_NONE:
+      return true;
+   case RT_TC_COND_FALSE:
+      return false;
+   case RT_TC_COND_BIT_MASK: {
+      const uint32_t g = mgr->tc_sig_nets[sig_off + c->sigs[0]];
+      const uint8_t v = svsim_stage_read_bit0(mgr, g);
+      return ((c->masks[0] >> v) & 1u) != 0;
+   }
+   case RT_TC_COND_AND:
+      for (uint8_t i = 0; i < c->nargs; i++) {
+         const uint32_t g = mgr->tc_sig_nets[sig_off + c->sigs[i]];
+         const uint8_t v = svsim_stage_read_bit0(mgr, g);
+         if (((c->masks[i] >> v) & 1u) == 0)
+            return false;
+      }
+      return true;
+   case RT_TC_COND_OR:
+      for (uint8_t i = 0; i < c->nargs; i++) {
+         const uint32_t g = mgr->tc_sig_nets[sig_off + c->sigs[i]];
+         const uint8_t v = svsim_stage_read_bit0(mgr, g);
+         if (((c->masks[i] >> v) & 1u) != 0)
+            return true;
+      }
+      return false;
+   case RT_TC_COND_EQ_SIG: {
+      const uint8_t va = svsim_stage_read_bit0(
+         mgr, mgr->tc_sig_nets[sig_off + c->sigs[0]]);
+      const uint8_t vb = svsim_stage_read_bit0(
+         mgr, mgr->tc_sig_nets[sig_off + c->sigs[1]]);
+      switch (c->nargs) {
+      case RT_TC_EQ_LOG:  return va <= 1 && vb <= 1 && va == vb;
+      case RT_TC_EQ_CASE: return va == vb;
+      case RT_TC_NE_LOG:  return va <= 1 && vb <= 1 && va != vb;
+      case RT_TC_NE_CASE: return va != vb;
+      default:            return false;
+      }
+   }
+   default:
+      should_not_reach_here();
+   }
+}
+
+static inline void svsim_tc_sync_ref(rt_svsim_mgr_t *mgr, svsim_tc_check_t *ck)
+{
+   if (ck->use_ref_pin) {
+      const svsim_tc_pin_t *rp = &(mgr->tc_pins[ck->pin0]);
+      if (rp->ref_have && (!ck->have0 || rp->ref_stamp > ck->stamp0)) {
+         ck->stamp0 = rp->ref_stamp;
+         ck->have0  = 1;
+      }
+   }
+}
+
+static inline void svsim_tc_arm_data(rt_svsim_mgr_t *mgr, svsim_tc_check_t *ck,
+                                     uint32_t check_id)
+{
+   if (ck->use_ref_pin && !ck->armed) {
+      svsim_tc_pin_t *rp = &(mgr->tc_pins[ck->pin0]);
+      if (rp->inline_ref_ok) {
+         ck->armed = 1;
+         APUSH(rp->armed, check_id);
+      }
+   }
+}
+
+static void svsim_tc_eval_one(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                              uint32_t check_id, uint64_t now, uint32_t iter)
+{
+   svsim_tc_check_t *ck = &(mgr->tc_checks[check_id]);
+   if (ck->last_eval_now == (int64_t)now && ck->last_eval_iter == iter)
+      return;
+   ck->last_eval_now  = (int64_t)now;
+   ck->last_eval_iter = iter;
+
+   const rt_tcheck_entry_desc_t *ed = ck->ed;
+   const int64_t inow = (int64_t)now;
+
+   if (likely(ed->kind == V_TCHECK_SETUPHOLD || ed->kind == V_TCHECK_RECREM)) {
+      svsim_tc_sync_ref(mgr, ck);
+      const bool ref_now = svsim_tc_event_occurred(mgr, ck->pin0, ed->ev0_edge, now)
+         && svsim_tc_eval_cond(mgr, ck->sig_map_off, &(ed->ev0_cond));
+      const bool data_now = svsim_tc_event_occurred(mgr, ck->pin1, ed->ev1_edge, now)
+         && svsim_tc_eval_cond(mgr, ck->sig_map_off, &(ed->ev1_cond));
+      if (!ref_now && !data_now)
+         return;
+
+      const bool ts = svsim_tc_eval_cond(mgr, ck->sig_map_off, &(ed->ts_cond));
+      const bool tc = svsim_tc_eval_cond(mgr, ck->sig_map_off, &(ed->tc_cond));
+      const bool check_ok = (ref_now && data_now) ? (ts && tc) : tc;
+
+      const int64_t old_ref  = ck->stamp0;
+      const int64_t old_data = ck->stamp1;
+      const int64_t ref_time  = ref_now ? inow : old_ref;
+      const int64_t data_time = data_now ? inow : old_data;
+      const bool have_ref  = ref_now || ck->have0;
+      const bool have_data = data_now || ck->have1;
+
+      if (check_ok && have_ref && have_data) {
+         const int64_t setup = ck->lim0;
+         const int64_t hold  = ck->lim1;
+         const int64_t shift = ck->dly1 - ck->dly0;
+         const int64_t diff  = data_time - ref_time - shift;
+         const int64_t lo    = -setup;
+         const bool lo_ok = (setup != 0) ? (diff > lo) : (diff >= lo);
+         if (unlikely(lo_ok && diff < hold)) {
+            const int64_t stamp_disp = ref_now ? data_time : ref_time;
+            const int64_t limit_disp = (diff < 0) ? setup - shift
+               : hold + shift;
+            model_tcheck_report_violation(m, ck->stage_idx, ck->check_idx,
+                                          stamp_disp, limit_disp);
+         }
+      }
+
+      if (ref_now && ts) {
+         ck->stamp0 = inow;
+         ck->have0  = 1;
+      }
+      if (data_now && ts) {
+         ck->stamp1 = inow;
+         ck->have1  = 1;
+         svsim_tc_arm_data(mgr, ck, check_id);
+      }
+      return;
+   }
+
+   const bool stamp_cond = svsim_tc_event_occurred(mgr, ck->pin0, ed->ev0_edge, now)
+      && svsim_tc_eval_cond(mgr, ck->sig_map_off, &(ed->ev0_cond));
+   const bool check_cond = svsim_tc_event_occurred(mgr, ck->pin1, ed->ev1_edge, now)
+      && svsim_tc_eval_cond(mgr, ck->sig_map_off, &(ed->ev1_cond));
+
+   if (check_cond) {
+      const int64_t limit = ck->lim0;
+      switch (ed->kind) {
+      case V_TCHECK_SKEW: {
+         const int64_t stamp = stamp_cond ? inow : ck->stamp0;
+         const bool stamped = ck->have0 || stamp_cond;
+         if (unlikely(stamped && (inow - stamp) > limit))
+            model_tcheck_report_violation(m, ck->stage_idx, ck->check_idx,
+                                          stamp, limit);
+         break;
+      }
+      case V_TCHECK_WIDTH:
+      case V_TCHECK_PERIOD: {
+         if (ck->have0) {
+            const int64_t diff = inow - ck->stamp0;
+            bool viol = diff < limit;
+            if (ed->kind == V_TCHECK_WIDTH)
+               viol = viol && (diff > ck->lim1);
+            if (unlikely(viol))
+               model_tcheck_report_violation(m, ck->stage_idx, ck->check_idx,
+                                             ck->stamp0, limit);
+         }
+         break;
+      }
+      default: {
+         const bool fail_simul = (ed->kind == V_TCHECK_HOLD
+                                  || ed->kind == V_TCHECK_RECOVERY);
+         const int64_t stamp = ck->stamp0;
+         bool ok = !ck->have0 || (inow - stamp) >= limit;
+         int64_t stamp_disp = stamp;
+         if (fail_simul) {
+            if (stamp_cond && limit > 0)
+               ok = false;
+            if (stamp_cond)
+               stamp_disp = inow;
+         }
+         if (unlikely(!ok))
+            model_tcheck_report_violation(m, ck->stage_idx, ck->check_idx,
+                                          stamp_disp, limit);
+         break;
+      }
+      }
+   }
+
+   if (stamp_cond) {
+      ck->stamp0 = inow;
+      ck->have0  = 1;
+   }
+}
+
+static inline void svsim_tc_eval_target(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                                        uint32_t check_id, uint8_t mode,
+                                        uint64_t now, uint32_t iter)
+{
+   if (likely(mode != 0)) {
+      svsim_tc_check_t *ck = &(mgr->tc_checks[check_id]);
+      const int64_t inow = (int64_t)now;
+      if (mode <= 2) {
+         const uint32_t other_pin = (mode == 1) ? ck->pin1 : ck->pin0;
+         if (likely(mgr->tc_pins[other_pin].last_event != now)) {
+            if (mode == 1) {
+               if (ck->have1) {
+                  const int64_t diff  = ck->stamp1 - inow;
+                  const int64_t setup = ck->lim0;
+                  const bool lo_ok = (setup != 0)
+                     ? (diff > -setup) : (diff >= -setup);
+                  if (unlikely(lo_ok && diff < ck->lim1))
+                     model_tcheck_report_violation(
+                        m, ck->stage_idx, ck->check_idx,
+                        ck->stamp1, (diff < 0) ? setup : ck->lim1);
+               }
+               ck->stamp0 = inow;
+               ck->have0  = 1;
+            }
+            else {
+               svsim_tc_sync_ref(mgr, ck);
+               if (ck->have0) {
+                  const int64_t diff  = inow - ck->stamp0;
+                  const int64_t setup = ck->lim0;
+                  const bool lo_ok = (setup != 0)
+                     ? (diff > -setup) : (diff >= -setup);
+                  if (unlikely(lo_ok && diff < ck->lim1))
+                     model_tcheck_report_violation(
+                        m, ck->stage_idx, ck->check_idx,
+                        ck->stamp0, (diff < 0) ? setup : ck->lim1);
+               }
+               ck->stamp1 = inow;
+               ck->have1  = 1;
+               svsim_tc_arm_data(mgr, ck, check_id);
+            }
+            return;
+         }
+      }
+      else if (mode == 4) {
+         if (likely(mgr->tc_pins[ck->pin1].last_event != now)) {
+            ck->stamp0 = inow;
+            ck->have0  = 1;
+            return;
+         }
+      }
+      else if (mode == 5) {
+         if (likely(mgr->tc_pins[ck->pin0].last_event != now)) {
+            if (ck->have0 && unlikely((inow - ck->stamp0) < ck->lim0))
+               model_tcheck_report_violation(m, ck->stage_idx, ck->check_idx,
+                                             ck->stamp0, ck->lim0);
+            return;
+         }
+      }
+      else if (mode == 6) {
+         ck->stamp0 = inow;
+         ck->have0  = 1;
+         return;
+      }
+      else if (mode == 7) {
+         if (ck->have0) {
+            const int64_t diff = inow - ck->stamp0;
+            if (unlikely(diff < ck->lim0 && diff > ck->lim1))
+               model_tcheck_report_violation(m, ck->stage_idx, ck->check_idx,
+                                             ck->stamp0, ck->lim0);
+         }
+         return;
+      }
+   }
+   svsim_tc_eval_one(m, mgr, check_id, now, iter);
+}
+
+void rt_svsim_eval_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                           uint64_t now, uint32_t iter)
+{
+   const uint32_t ndirty = mgr->tc_dirty.count;
+   if (likely(ndirty == 0))
+      return;
+
+   const uint32_t *dirty = mgr->tc_dirty.items;
+   for (uint32_t i = 0; i < ndirty; i++) {
+      svsim_tc_pin_t *pin = &(mgr->tc_pins[dirty[i]]);
+      mgr->hot[pin->net].aux &= (uint16_t)~SVSIM_HAUX_TCHECK_Q;
+      pin->last_event = now;
+   }
+
+   for (uint32_t i = 0; i < ndirty; i++) {
+      svsim_tc_pin_t *pin = &(mgr->tc_pins[dirty[i]]);
+      const uint8_t old = pin->old_val;
+      const uint8_t cur = pin->cur_val;
+
+      if (pin->inline_ref_ok) {
+         const bool pos = (pin->edge_filter == 1);
+         if (!svsim_tc_match_edge(pos, old, cur, now))
+            continue;
+         const int64_t inow = (int64_t)now;
+         uint32_t j = 0;
+         while (j < pin->armed.count) {
+            const uint32_t cid = pin->armed.items[j];
+            svsim_tc_eval_target(m, mgr, cid, 1u, now, iter);
+            svsim_tc_check_t *ck = &(mgr->tc_checks[cid]);
+            if ((__int128)ck->stamp1 + (__int128)ck->lim0 < (__int128)inow) {
+               ck->armed = 0;
+               pin->armed.items[j] = pin->armed.items[--pin->armed.count];
+            }
+            else
+               j++;
+         }
+         pin->ref_stamp = inow;
+         pin->ref_have  = 1;
+         continue;
+      }
+
+      if (pin->lvl_lo < pin->lvl_hi && (now > 0 || old < 2)) {
+         for (uint32_t t = pin->lvl_lo; t < pin->lvl_hi; t++)
+            svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
+                                 mgr->tc_targets[t].mode, now, iter);
+      }
+      if (pin->pos_lo < pin->pos_hi
+          && svsim_tc_match_edge(true, old, cur, now)) {
+         for (uint32_t t = pin->pos_lo; t < pin->pos_hi; t++)
+            svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
+                                 mgr->tc_targets[t].mode, now, iter);
+      }
+      if (pin->neg_lo < pin->neg_hi
+          && svsim_tc_match_edge(false, old, cur, now)) {
+         for (uint32_t t = pin->neg_lo; t < pin->neg_hi; t++)
+            svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
+                                 mgr->tc_targets[t].mode, now, iter);
+      }
+   }
+
+   mgr->tc_dirty.count = 0;
+}
+
+static void svsim_tchecks_reset(rt_svsim_mgr_t *mgr)
+{
+   for (uint32_t p = 0; p < mgr->n_tc_pins; p++) {
+      svsim_tc_pin_t *pin = &(mgr->tc_pins[p]);
+      const uint8_t v = svsim_stage_read_bit0(mgr, pin->net);
+      pin->cur_val    = v;
+      pin->old_val    = v;
+      pin->ref_have   = 0;
+      pin->ref_stamp  = 0;
+      pin->last_event = TIME_HIGH;
+      pin->armed.count = 0;
+      mgr->hot[pin->net].aux &= (uint16_t)~SVSIM_HAUX_TCHECK_Q;
+   }
+   for (uint32_t c = 0; c < mgr->n_tc_checks; c++) {
+      svsim_tc_check_t *ck = &(mgr->tc_checks[c]);
+      ck->stamp0        = 0;
+      ck->stamp1        = 0;
+      ck->last_eval_now = -1;
+      ck->last_eval_iter = 0;
+      ck->have0         = 0;
+      ck->have1         = 0;
+      ck->armed         = 0;
+   }
+   mgr->tc_dirty.count = 0;
+}
+
+static void svsim_tchecks_free(rt_svsim_mgr_t *mgr)
+{
+   if (mgr->tc_pins != NULL) {
+      for (uint32_t p = 0; p < mgr->n_tc_pins; p++)
+         ACLEAR(mgr->tc_pins[p].armed);
+      free(mgr->tc_pins);
+      mgr->tc_pins = NULL;
+   }
+   free(mgr->tc_net_pin);   mgr->tc_net_pin = NULL;
+   free(mgr->tc_checks);    mgr->tc_checks = NULL;
+   free(mgr->tc_targets);   mgr->tc_targets = NULL;
+   free(mgr->tc_sig_nets);  mgr->tc_sig_nets = NULL;
+   ACLEAR(mgr->tc_dirty);
+   mgr->n_tc_pins = 0;
+   mgr->n_tc_checks = 0;
+}
+
+static bool svsim_tc_sig_eligible(const rt_svsim_mgr_t *mgr,
+                                  const rt_model_t *m, uint32_t stage_idx,
+                                  uint32_t sidx,
+                                  const rt_tcheck_sig_desc_t *sdescs,
+                                  uint32_t *g_out)
+{
+   if (sdescs[sidx].is_vhdl)
+      return false;
+   rt_signal_t *sig = NULL;
+   uint32_t off = 0, cnt = 0;
+   model_tcheck_stage_sig_info(m, stage_idx, sidx, &sig, &off, &cnt);
+   if (sig == NULL || cnt != 1
+       || (sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC)))
+      return false;
+   const uint32_t g = svsim_find_exact_net(mgr, sig, off, 1);
+   if (g == SVSIM_NONE
+       || (mgr->hot[g].flags & (SVSIM_NET_TWO_STATE | SVSIM_NET_MEM)))
+      return false;
+   if (g_out != NULL)
+      *g_out = g;
+   return true;
+}
+
+static bool svsim_tc_cond_eligible(const rt_svsim_mgr_t *mgr,
+                                   const rt_model_t *m, uint32_t stage_idx,
+                                   const rt_tcheck_cond_t *c,
+                                   const rt_tcheck_sig_desc_t *sdescs)
+{
+   const int nsig = (c->kind == RT_TC_COND_BIT_MASK) ? 1
+      : (c->kind == RT_TC_COND_EQ_SIG) ? 2
+      : (c->kind == RT_TC_COND_AND || c->kind == RT_TC_COND_OR) ? c->nargs : 0;
+   for (int j = 0; j < nsig; j++) {
+      if (!svsim_tc_sig_eligible(mgr, m, stage_idx, c->sigs[j], sdescs, NULL))
+         return false;
+   }
+   return true;
+}
+
+void rt_svsim_adopt_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr)
+{
+   if (mgr == NULL || m == NULL)
+      return;
+
+   const uint32_t total = model_tcheck_stage_count(m);
+   if (total == 0)
+      return;
+
+   if (!mgr->pre_finished && !mgr->finished) {
+      svsim_finish(mgr);
+      mgr->pre_finished = true;
+   }
+
+   const char *no_env = getenv("NVC_SVSIM_NO_TCHECK_ADOPT");
+   const bool disabled = !mgr->stage_on
+      || opt_get_int(OPT_STRICT_TIMING_CHECKS)
+      || (no_env != NULL && *no_env != '\0' && strcmp(no_env, "0") != 0);
+   if (disabled) {
+      for (uint32_t i = 0; i < total; i++)
+         model_tcheck_stage_attach_kernel(m, i);
+      return;
+   }
+
+   uint8_t *qual = xcalloc(total);
+   uint32_t nhosted = 0;
+   uint32_t total_checks = 0;
+   uint32_t total_sig_map = 0;
+
+   for (uint32_t i = 0; i < total; i++) {
+      const rt_tcheck_shape_hdr_t *shdr = NULL;
+      const rt_tcheck_entry_desc_t *entries = NULL;
+      const rt_tcheck_sig_desc_t *sdescs = NULL;
+      model_tcheck_stage_info(m, i, &shdr, &entries, &sdescs);
+
+      bool ok = true;
+      uint32_t nact = 0;
+      for (uint32_t c = 0; c < shdr->nchecks; c++) {
+         uint16_t ev0 = 0, ev1 = 0;
+         if (!model_tcheck_stage_check_info(m, i, c, NULL, NULL, NULL, NULL,
+                                            &ev0, &ev1))
+            continue;
+         nact++;
+         const rt_tcheck_entry_desc_t *ed = &(entries[c]);
+         if (!svsim_tc_sig_eligible(mgr, m, i, ev0, sdescs, NULL)
+             || !svsim_tc_sig_eligible(mgr, m, i, ev1, sdescs, NULL)
+             || !svsim_tc_cond_eligible(mgr, m, i, &(ed->ev0_cond), sdescs)
+             || !svsim_tc_cond_eligible(mgr, m, i, &(ed->ev1_cond), sdescs)
+             || !svsim_tc_cond_eligible(mgr, m, i, &(ed->ts_cond), sdescs)
+             || !svsim_tc_cond_eligible(mgr, m, i, &(ed->tc_cond), sdescs)) {
+            ok = false;
+            break;
+         }
+      }
+
+      if (ok && nact > 0) {
+         qual[i] = 1;
+         nhosted++;
+         total_checks += nact;
+         total_sig_map += shdr->nsigs;
+      }
+      else
+         model_tcheck_stage_attach_kernel(m, i);
+   }
+
+   if (nhosted == 0) {
+      free(qual);
+      return;
+   }
+
+   mgr->tc_net_pin = xmalloc_array(MAX(mgr->nnets, 1u), sizeof(uint32_t));
+   for (uint32_t g = 0; g < mgr->nnets; g++)
+      mgr->tc_net_pin[g] = SVSIM_NONE;
+
+   A(svsim_tc_pin_t) pins = AINIT;
+   mgr->tc_checks = xcalloc_array(total_checks, sizeof(svsim_tc_check_t));
+   mgr->tc_sig_nets = total_sig_map > 0
+      ? xmalloc_array(total_sig_map, sizeof(uint32_t)) : NULL;
+
+   typedef struct {
+      uint32_t pin;
+      uint32_t check_id;
+      uint8_t  bucket;   // 0=lvl, 1=pos, 2=neg
+      uint8_t  mode;
+   } tc_tmp_tgt_t;
+   A(tc_tmp_tgt_t) tmp_tgts = AINIT;
+
+   uint32_t ck_idx = 0;
+   uint32_t sig_off = 0;
+
+   for (uint32_t i = 0; i < total; i++) {
+      if (!qual[i])
+         continue;
+
+      const rt_tcheck_shape_hdr_t *shdr = NULL;
+      const rt_tcheck_entry_desc_t *entries = NULL;
+      const rt_tcheck_sig_desc_t *sdescs = NULL;
+      model_tcheck_stage_info(m, i, &shdr, &entries, &sdescs);
+
+      const uint32_t my_sig_off = sig_off;
+      for (uint32_t s = 0; s < shdr->nsigs; s++) {
+         uint32_t g = SVSIM_NONE;
+         if (svsim_tc_sig_eligible(mgr, m, i, s, sdescs, &g)) {
+            mgr->tc_sig_nets[my_sig_off + s] = g;
+            // Keep condition-read nets live and watched if undriven inputs
+            mgr->hot[g].aux |= SVSIM_HAUX_TCHECK;
+            if (!mgr->hot[g].written
+                && !(mgr->hot[g].slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP))
+                && !(mgr->hot[g].aux & SVSIM_HAUX_STAGE_DST)) {
+               mgr->hot[g].flags |= SVSIM_NET_INPUT;
+               if (mgr->nets[g].watch == NULL && mgr->nets[g].sig != NULL)
+                  svsim_watch_input(m, mgr, g);
+            }
+         }
+         else
+            mgr->tc_sig_nets[my_sig_off + s] = SVSIM_NONE;
+      }
+      sig_off += shdr->nsigs;
+
+      for (uint32_t c = 0; c < shdr->nchecks; c++) {
+         int64_t lim0 = 0, lim1 = 0, dly0 = 0, dly1 = 0;
+         uint16_t ev0 = 0, ev1 = 0;
+         if (!model_tcheck_stage_check_info(m, i, c, &lim0, &lim1, &dly0, &dly1,
+                                            &ev0, &ev1))
+            continue;
+
+         const rt_tcheck_entry_desc_t *ed = &(entries[c]);
+         const uint32_t g0 = mgr->tc_sig_nets[my_sig_off + ev0];
+         const uint32_t g1 = mgr->tc_sig_nets[my_sig_off + ev1];
+         assert(g0 != SVSIM_NONE && g1 != SVSIM_NONE);
+
+         uint32_t p0 = mgr->tc_net_pin[g0];
+         if (p0 == SVSIM_NONE) {
+            p0 = pins.count;
+            mgr->tc_net_pin[g0] = p0;
+            svsim_tc_pin_t np = {
+               .net           = g0,
+               .inline_ref_ok = 1,
+               .last_event    = TIME_HIGH,
+            };
+            APUSH(pins, np);
+            mgr->hot[g0].flags |= SVSIM_NET_CC_IN;
+            mgr->hot[g0].aux   |= SVSIM_HAUX_TCHECK;
+            svsim_need_marks(mgr, g0);
+         }
+
+         uint32_t p1 = mgr->tc_net_pin[g1];
+         if (p1 == SVSIM_NONE) {
+            p1 = pins.count;
+            mgr->tc_net_pin[g1] = p1;
+            svsim_tc_pin_t np = {
+               .net           = g1,
+               .inline_ref_ok = 1,
+               .last_event    = TIME_HIGH,
+            };
+            APUSH(pins, np);
+            mgr->hot[g1].flags |= SVSIM_NET_CC_IN;
+            mgr->hot[g1].aux   |= SVSIM_HAUX_TCHECK;
+            svsim_need_marks(mgr, g1);
+         }
+
+         const bool no_cond =
+            ed->ev0_cond.kind == RT_TC_COND_NONE
+            && ed->ev1_cond.kind == RT_TC_COND_NONE
+            && ed->ts_cond.kind == RT_TC_COND_NONE
+            && ed->tc_cond.kind == RT_TC_COND_NONE;
+         const bool delayed = dly0 != 0 || dly1 != 0;
+
+         uint8_t mode0 = 0, mode1 = 0;
+         if (no_cond && !delayed) {
+            if ((ed->kind == V_TCHECK_SETUPHOLD || ed->kind == V_TCHECK_RECREM)
+                && ev0 != ev1) {
+               mode0 = 1u;
+               mode1 = 2u;
+            }
+            else if ((ed->kind == V_TCHECK_HOLD || ed->kind == V_TCHECK_RECOVERY)
+                     && ev0 != ev1)
+               mode0 = 4u;
+            else if ((ed->kind == V_TCHECK_SETUP || ed->kind == V_TCHECK_REMOVAL)
+                     && ev0 != ev1)
+               mode1 = 5u;
+            else if (ed->kind == V_TCHECK_WIDTH
+                     && (ed->ev0_edge == RT_TC_EDGE_POSEDGE
+                         || ed->ev0_edge == RT_TC_EDGE_NEGEDGE)) {
+               mode0 = 6u;
+               mode1 = 7u;
+            }
+         }
+
+         const uint32_t cid = ck_idx++;
+         mgr->tc_checks[cid] = (svsim_tc_check_t){
+            .ed            = ed,
+            .stage_idx     = i,
+            .check_idx     = c,
+            .pin0          = p0,
+            .pin1          = p1,
+            .sig_map_off   = my_sig_off,
+            .lim0          = lim0,
+            .lim1          = lim1,
+            .dly0          = dly0,
+            .dly1          = dly1,
+            .last_eval_now = -1,
+            .use_ref_pin   = (mode0 == 1u) ? 1u : 0u,
+         };
+
+#define ADD_TGT(p_, edge_, m_) do {                                        \
+            if ((m_) != 1u) pins.items[(p_)].inline_ref_ok = 0;            \
+            switch (edge_) {                                               \
+            case RT_TC_EDGE_LEVEL:                                         \
+               APUSH(tmp_tgts, ((tc_tmp_tgt_t){ (p_), cid, 0, (m_) }));    \
+               break;                                                      \
+            case RT_TC_EDGE_POSEDGE:                                       \
+               APUSH(tmp_tgts, ((tc_tmp_tgt_t){ (p_), cid, 1, (m_) }));    \
+               break;                                                      \
+            case RT_TC_EDGE_NEGEDGE:                                       \
+               APUSH(tmp_tgts, ((tc_tmp_tgt_t){ (p_), cid, 2, (m_) }));    \
+               break;                                                      \
+            case RT_TC_EDGE_EDGE:                                          \
+               APUSH(tmp_tgts, ((tc_tmp_tgt_t){ (p_), cid, 1, (m_) }));    \
+               APUSH(tmp_tgts, ((tc_tmp_tgt_t){ (p_), cid, 2, (m_) }));    \
+               break;                                                      \
+            }                                                              \
+         } while (0)
+
+         ADD_TGT(p0, ed->ev0_edge, mode0);
+         if (ev1 != ev0 || ed->ev1_edge != ed->ev0_edge)
+            ADD_TGT(p1, ed->ev1_edge, mode1);
+#undef ADD_TGT
+      }
+   }
+
+   free(qual);
+
+   mgr->n_tc_pins   = pins.count;
+   mgr->tc_pins     = pins.items;
+   mgr->n_tc_checks = ck_idx;
+
+   // Build flat CSR target arrays per pin (lvl, pos, neg)
+   uint32_t *cnts = xcalloc_array(MAX(mgr->n_tc_pins, 1u) * 3u, sizeof(uint32_t));
+   for (uint32_t t = 0; t < tmp_tgts.count; t++)
+      cnts[tmp_tgts.items[t].pin * 3u + tmp_tgts.items[t].bucket]++;
+
+   uint32_t off = 0;
+   for (uint32_t p = 0; p < mgr->n_tc_pins; p++) {
+      svsim_tc_pin_t *pin = &(mgr->tc_pins[p]);
+      const uint32_t nl = cnts[p * 3u + 0];
+      const uint32_t np = cnts[p * 3u + 1];
+      const uint32_t nn = cnts[p * 3u + 2];
+      pin->lvl_lo = off; off += nl; pin->lvl_hi = off;
+      pin->pos_lo = off; off += np; pin->pos_hi = off;
+      pin->neg_lo = off; off += nn; pin->neg_hi = off;
+      if (nl == 0 && nn == 0 && np > 0)
+         pin->edge_filter = 1;
+      else if (nl == 0 && np == 0 && nn > 0)
+         pin->edge_filter = 2;
+      else {
+         pin->edge_filter = 0;
+         pin->inline_ref_ok = 0;
+      }
+   }
+
+   mgr->tc_targets = off > 0
+      ? xmalloc_array(off, sizeof(svsim_tc_target_t)) : NULL;
+   memset(cnts, 0, MAX(mgr->n_tc_pins, 1u) * 3u * sizeof(uint32_t));
+   for (uint32_t t = 0; t < tmp_tgts.count; t++) {
+      const tc_tmp_tgt_t *tt = &(tmp_tgts.items[t]);
+      const svsim_tc_pin_t *pin = &(mgr->tc_pins[tt->pin]);
+      const uint32_t base = (tt->bucket == 0) ? pin->lvl_lo
+         : (tt->bucket == 1) ? pin->pos_lo : pin->neg_lo;
+      const uint32_t pos = base + cnts[tt->pin * 3u + tt->bucket]++;
+      mgr->tc_targets[pos] = (svsim_tc_target_t){
+         .check_id = tt->check_id,
+         .mode     = tt->mode,
+      };
+   }
+
+   free(cnts);
+   ACLEAR(tmp_tgts);
+
+   if (mgr->s0_stats != NULL)
+      fprintf(stderr, "SVSIM-RT: tchecks total=%u hosted=%u pins=%u checks=%u\n",
+              total, nhosted, mgr->n_tc_pins, mgr->n_tc_checks);
 }
 
 static bool svsim_commit_mem_elem(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t elem)
@@ -14479,7 +15295,8 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
    for (uint32_t g = 0; g < nnets; g++) {
       if ((mgr->hot[g].flags & seen) || named[g]
           || (mgr->hot[g].aux
-              & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC | SVSIM_HAUX_STAGE_DST)))
+              & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC | SVSIM_HAUX_STAGE_DST
+                 | SVSIM_HAUX_TCHECK)))
          MAKE_LIVE(g);
    }
 
@@ -14931,7 +15748,8 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
          continue;
       if (hd->flags & loud)
          continue;
-      if (hd->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC | SVSIM_HAUX_STAGE_DST))
+      if (hd->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
+                     | SVSIM_HAUX_STAGE_DST | SVSIM_HAUX_TCHECK))
          continue;
       if (hd->eg_hi <= hd->eg_lo)
          continue;
@@ -16803,7 +17621,8 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    if (mgr->nccones > 0 || mgr->n_sampled_copies > 0)
       svsim_reset_ccones(m, mgr);
 
-   if (mgr->nstages > 0 || mgr->nreplays > 0 || mgr->n_ff_staged > 0)
+   if (mgr->nstages > 0 || mgr->nreplays > 0 || mgr->n_ff_staged > 0
+       || mgr->n_tc_checks > 0)
       svsim_stages_reset(mgr);
 }
 
@@ -16977,7 +17796,8 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
                h->flags |= SVSIM_NET_QUEUED;
                APUSH(mgr->pubq, g);
             }
-            if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC)))
+            if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
+                                   | SVSIM_HAUX_TCHECK)))
                svsim_mark_stage_net(mgr, g);
          }
       }

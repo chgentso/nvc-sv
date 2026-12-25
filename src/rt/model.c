@@ -4935,6 +4935,11 @@ void model_reset(rt_model_t *m)
    m->sva_batch.count = 0;
    m->sva_batch_tmp.count = 0;
    m->ccone_verify_active.count = 0;
+   if (unlikely(m->svsim == NULL && m->tcheck_stages.count > 0)) {
+      for (uint32_t i = 0; i < m->tcheck_stages.count; i++)
+         model_tcheck_stage_attach_kernel(m, i);
+   }
+
    reset_scope(m, m->root);
 
    // An always_comb or always_latch procedure runs once at time zero after
@@ -5000,8 +5005,12 @@ void model_reset(rt_model_t *m)
       calculate_effective_value(m, n);
    }
 
-   if (unlikely(m->svsim != NULL && m->path_stages.count > 0))
+   if (unlikely(m->svsim != NULL
+                && (m->path_stages.count > 0 || m->tcheck_stages.count > 0))) {
       rt_svsim_adopt_stages(m, m->svsim);
+      if (m->tcheck_stages.count > 0)
+         rt_svsim_adopt_tchecks(m, m->svsim);
+   }
 
    path_stage_reset_all(m, false);
 
@@ -7596,6 +7605,8 @@ static void model_cycle_body(rt_model_t *m)
 
       // Run all postponed processes and event callbacks
       (void)mtp_enter(MTP_TASKQ);
+      if (unlikely(m->svsim != NULL))
+         rt_svsim_eval_tchecks(m, m->svsim, m->now, m->iteration);
       deferq_run_procs(m, &m->postponedq);
       deferq_run_procs(m, &m->latepostq);
       (void)mtp_enter(MTP_OTHER);
@@ -18912,6 +18923,7 @@ struct _rt_tcheck_stage {
    rt_tcheck_state_t            *states;
    uint8_t                      *need;     // Signals some active check uses
    bool                          any_active;
+   bool                          attached;
 };
 
 typedef struct {
@@ -19708,9 +19720,6 @@ void x_tcheck_stage_add_sig(void *stage, uint32_t idx, sig_shared_t *sig,
 
    rt_model_t *m = get_model();
    rt_signal_t *s = container_of(sig, rt_signal_t, shared);
-   if (unlikely((sig->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND))
-      rt_island_on_observer_attached(m, s);
-   sig->flags &= ~SIG_F_FAST_DIRECT;
 
    const bool packed = !!(sig->flags & SIG_F_PACKED);
    const uint32_t eff_cnt = packed ? (count > 0 ? 1u : 0u) : count;
@@ -19733,18 +19742,82 @@ void x_tcheck_stage_set_locus(void *stage, uint32_t idx, object_t *where)
    st->states[idx].where = where;
 }
 
-void x_tcheck_stage_finish(void *stage)
+uint32_t model_tcheck_stage_count(const rt_model_t *m)
 {
-   rt_tcheck_stage_t *st = stage;
-   if (!st->any_active) {
-      free(st->sigs);
-      free(st->states);
-      free(st->need);
-      free(st);
-      return;
-   }
+   return m != NULL ? m->tcheck_stages.count : 0;
+}
 
-   rt_model_t *m = get_model();
+void model_tcheck_stage_info(const rt_model_t *m, uint32_t idx,
+                             const rt_tcheck_shape_hdr_t **shdr,
+                             const rt_tcheck_entry_desc_t **entries,
+                             const rt_tcheck_sig_desc_t **sdescs)
+{
+   assert(idx < m->tcheck_stages.count);
+   const rt_tcheck_stage_t *st = m->tcheck_stages.items[idx];
+   if (shdr != NULL) *shdr = st->shdr;
+   if (entries != NULL) *entries = st->entries;
+   if (sdescs != NULL) *sdescs = st->sdescs;
+}
+
+void model_tcheck_stage_sig_info(const rt_model_t *m, uint32_t idx,
+                                 uint32_t sidx, rt_signal_t **sig,
+                                 uint32_t *offset, uint32_t *count)
+{
+   assert(idx < m->tcheck_stages.count);
+   const rt_tcheck_stage_t *st = m->tcheck_stages.items[idx];
+   assert(sidx < st->shdr->nsigs);
+   const rt_tcheck_sig_t *s = &(st->sigs[sidx]);
+   if (sig != NULL) *sig = s->sig;
+   if (offset != NULL) *offset = s->offset;
+   if (count != NULL) *count = s->count;
+}
+
+bool model_tcheck_stage_check_info(const rt_model_t *m, uint32_t idx,
+                                   uint32_t cidx, int64_t *lim0, int64_t *lim1,
+                                   int64_t *dly0, int64_t *dly1,
+                                   uint16_t *ev0, uint16_t *ev1)
+{
+   assert(idx < m->tcheck_stages.count);
+   const rt_tcheck_stage_t *st = m->tcheck_stages.items[idx];
+   assert(cidx < st->shdr->nchecks);
+   const rt_tcheck_state_t *cs = &(st->states[cidx]);
+   if (lim0 != NULL) *lim0 = cs->lim0;
+   if (lim1 != NULL) *lim1 = cs->lim1;
+   if (dly0 != NULL) *dly0 = cs->dly0;
+   if (dly1 != NULL) *dly1 = cs->dly1;
+   if (ev0 != NULL) *ev0 = cs->ev0;
+   if (ev1 != NULL) *ev1 = cs->ev1;
+   return cs->active != 0;
+}
+
+void model_tcheck_report_violation(rt_model_t *m, uint32_t stage_idx,
+                                   uint32_t check_idx, int64_t stamp,
+                                   int64_t limit)
+{
+   assert(stage_idx < m->tcheck_stages.count);
+   const rt_tcheck_stage_t *st = m->tcheck_stages.items[stage_idx];
+   assert(check_idx < st->shdr->nchecks);
+   tcheck_report_violation(m, st, &(st->entries[check_idx]),
+                           &(st->states[check_idx]), stamp, limit);
+}
+
+void model_tcheck_stage_attach_kernel(rt_model_t *m, uint32_t idx)
+{
+   assert(idx < m->tcheck_stages.count);
+   rt_tcheck_stage_t *st = m->tcheck_stages.items[idx];
+   if (st->attached || !st->any_active)
+      return;
+   st->attached = true;
+
+   for (uint32_t s = 0; s < st->shdr->nsigs; s++) {
+      if (!st->need[s] || st->sigs[s].sig == NULL)
+         continue;
+      rt_signal_t *sig = st->sigs[s].sig;
+      if (unlikely((sig->shared.flags & (SIG_F_ISLAND | SIG_F_OBSERVED))
+                   == SIG_F_ISLAND))
+         rt_island_on_observer_attached(m, sig);
+      sig->shared.flags &= ~SIG_F_FAST_DIRECT;
+   }
 
    for (uint32_t i = 0; i < st->shdr->nchecks; i++) {
       if (!st->states[i].active)
@@ -19808,7 +19881,20 @@ void x_tcheck_stage_finish(void *stage)
          tcheck_hub_add_target(h1, ed->ev1_edge, st, i, mode1, other1);
       }
    }
+}
 
+void x_tcheck_stage_finish(void *stage)
+{
+   rt_tcheck_stage_t *st = stage;
+   if (!st->any_active) {
+      free(st->sigs);
+      free(st->states);
+      free(st->need);
+      free(st);
+      return;
+   }
+
+   rt_model_t *m = get_model();
    APUSH(m->tcheck_stages, st);
 }
 
