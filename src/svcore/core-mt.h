@@ -26,10 +26,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SVCORE_MT_MAX_THREADS   16u
-#define SVCORE_MT_MAX_TASKS     64u   // Fits in a single uint64_t DAG mask
-#define SVCORE_MT_SPIN_ITERS    1200  // ~4-6 us spin before futex park
-#define SVCORE_MT_MIN_NBA_NS    16000 // Adaptive ST bypass threshold (16 us)
+#define SVCORE_MT_MAX_THREADS        16u
+#define SVCORE_MT_MAX_TASKS          64u   // Fits in a single uint64_t DAG mask
+#define SVCORE_MT_SPIN_ITERS         320   // ~1-1.5 us spin before futex park
+#define SVCORE_MT_BARRIER_SPIN_ITERS 256   // Bounded spin before sched_yield
+#define SVCORE_MT_MIN_NBA_NS         16000 // Adaptive ST bypass threshold (16 us)
 
 typedef struct _core_rt_region core_rt_region_t;
 typedef struct _rt_svcore_mgr  rt_svcore_mgr_t;
@@ -188,6 +189,7 @@ struct _svcore_mt_pool {
    __attribute__((aligned(64))) uint32_t epoch_seq;     // Monotonic wakeup seq
    uint32_t                              parked_count;  // Atomic sleeping workers
    uint32_t                              stop;          // Atomic shutdown flag
+   uint32_t                              active_threads; // Participating threads this epoch
    svcore_epoch_kind_t                   epoch_kind;
    svcore_mt_reg_t                      *active_mt_reg;
    bool                                  epoch_f4;

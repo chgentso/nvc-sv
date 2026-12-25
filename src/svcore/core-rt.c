@@ -4414,7 +4414,8 @@ static void sample_triggered_clks(core_rt_region_t *reg)
             mt->presample_misses += n_mt_miss;
             if (n_mt_miss >= 16u) {
                svcore_mt_run_active_sample(mt_pool, mt, mt_miss_buf, n_mt_miss, f4);
-               for (uint32_t ti2 = 0; ti2 < mt_pool->nthreads; ti2++) {
+               const uint32_t active_t = MIN(mt_pool->nthreads, mt->n_tiles);
+               for (uint32_t ti2 = 0; ti2 < active_t; ti2++) {
                   reg->st_ff_2s    += mt_pool->workers[ti2].st_ff_2s;
                   reg->st_ff_4s    += mt_pool->workers[ti2].st_ff_4s;
                   reg->st_ff_bails += mt_pool->workers[ti2].st_ff_bails;
@@ -4518,7 +4519,8 @@ static void sample_triggered_clks(core_rt_region_t *reg)
             mt->presample_misses += n_mt_miss;
             if (n_mt_miss >= 16u) {
                svcore_mt_run_active_sample(mt_pool, mt, miss_buf, n_mt_miss, f4);
-               for (uint32_t ti2 = 0; ti2 < mt_pool->nthreads; ti2++) {
+               const uint32_t active_t = MIN(mt_pool->nthreads, mt->n_tiles);
+               for (uint32_t ti2 = 0; ti2 < active_t; ti2++) {
                   reg->st_ff_2s    += mt_pool->workers[ti2].st_ff_2s;
                   reg->st_ff_4s    += mt_pool->workers[ti2].st_ff_4s;
                   reg->st_ff_bails += mt_pool->workers[ti2].st_ff_bails;
@@ -8387,9 +8389,15 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       if (unlikely(reg->mt != NULL && svcore_mt_should_run(reg->mt)
                    && reg->pending_arsts.count == 0
                    && reg->pending_arst_xp.count == 0)) {
-         if (unlikely(mgr->mt_pool == NULL))
+         if (unlikely(mgr->mt_pool == NULL)) {
+            uint32_t max_tiles = reg->mt->n_tiles;
+            for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+               if (mgr->regions.items[ri]->mt != NULL)
+                  max_tiles = MAX(max_tiles, mgr->regions.items[ri]->mt->n_tiles);
+            }
             mgr->mt_pool = svcore_mt_pool_new(mgr, rt_island_model_jit(m),
-                                              (uint32_t)opt_get_int(OPT_SIM_THREADS));
+                                              max_tiles);
+         }
          // 1. Commit pending memory write banks in canonical order on thread 0
          //    so multi-port SRAM writes are 100% deterministic.
          for (unsigned pi = 0; pi < reg->pending_mw_banks.count; pi++) {
@@ -9473,7 +9481,7 @@ void svcore_rt_mt_sample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
 void svcore_rt_mt_reduce_epoch(core_rt_region_t *reg, svcore_mt_reg_t *mt,
                                svcore_mt_pool_t *pool, bool wdirty)
 {
-   const uint32_t T = pool->nthreads;
+   const uint32_t T = MIN(pool->nthreads, mt->n_tiles);
    const uint32_t smw = mt->smw;
    const uint32_t fmw = mt->ff_mask_words;
 

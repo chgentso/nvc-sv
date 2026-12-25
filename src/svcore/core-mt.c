@@ -39,7 +39,7 @@
 
 static inline void svcore_spin_backoff(uint32_t *spins)
 {
-   if (likely(++(*spins) < 2048u)) {
+   if (likely(++(*spins) < SVCORE_MT_BARRIER_SPIN_ITERS)) {
       spin_wait();
    }
    else {
@@ -217,12 +217,17 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
                                      uint32_t nthreads,
                                      const svcore_mt_graph_in_t *g)
 {
-   const uint32_t T = MIN(nthreads, SVCORE_MT_MAX_THREADS);
-   if (T <= 1u || (g->n_steps < 32u && g->n_ff_banks < 16u))
-      return NULL;
-
    const uint32_t S = g->n_steps;
    const uint32_t B = g->n_ff_banks;
+   if (nthreads <= 1u || (S < 32u && B < 16u))
+      return NULL;
+
+   // Auto-cap active tiles to useful parallelism so smaller regions do not
+   // over-subscribe workers (e.g. 4 tiles on ~200-step CPUs even at --threads=8).
+   const uint32_t useful = MAX(2u, MAX(S / 48u, B / 96u));
+   const uint32_t T = MIN(MIN(nthreads, SVCORE_MT_MAX_THREADS), useful);
+   if (T <= 1u)
+      return NULL;
 
    svcore_mt_reg_t *mt = xcalloc(sizeof(svcore_mt_reg_t));
    mt->reg               = reg;
@@ -852,7 +857,7 @@ static void worker_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_worker_t *w)
    svcore_mt_reg_t *mt = pool->active_mt_reg;
    core_rt_region_t *reg = mt->reg;
    const uint32_t tid = w->tid;
-   const uint32_t T   = pool->nthreads;
+   const uint32_t T   = pool->active_threads;
    const bool f4      = pool->epoch_f4;
    const bool wdirty  = pool->epoch_wdirty;
    const svcore_mt_tile_t *tile = &(mt->tiles[tid]);
@@ -953,7 +958,7 @@ static void worker_run_active_sample(svcore_mt_pool_t *pool, svcore_mt_worker_t 
    const uint32_t n = pool->n_sample_banks;
    const uint32_t *banks = pool->sample_banks;
    const bool f4 = pool->epoch_f4;
-   const uint32_t T = pool->nthreads;
+   const uint32_t T = pool->active_threads;
    const uint32_t tid = w->tid;
 
    w->st_ff_2s    = 0;
@@ -1025,11 +1030,12 @@ static void svcore_worker_guarded_loop(void *arg)
          my_seq = seq;
       }
 
-      tlab_reset(w->tlab);
-      worker_exec_epoch(pool, w);
-      tlab_reset(w->tlab);
-
-      __atomic_sub_fetch(&pool->workers_done, 1u, __ATOMIC_ACQ_REL);
+      if (w->tid < pool->active_threads) {
+         tlab_reset(w->tlab);
+         worker_exec_epoch(pool, w);
+         tlab_reset(w->tlab);
+         __atomic_sub_fetch(&pool->workers_done, 1u, __ATOMIC_ACQ_REL);
+      }
    }
 }
 
@@ -1105,9 +1111,10 @@ void svcore_mt_pool_free(svcore_mt_pool_t *pool)
    free(pool);
 }
 
-static void pool_dispatch_and_wait(svcore_mt_pool_t *pool)
+static void pool_dispatch_and_wait(svcore_mt_pool_t *pool, uint32_t active_threads)
 {
-   __atomic_store_n(&pool->workers_done, pool->nthreads, __ATOMIC_RELEASE);
+   pool->active_threads = active_threads;
+   __atomic_store_n(&pool->workers_done, active_threads, __ATOMIC_RELEASE);
    const uint32_t next_seq =
       __atomic_load_n(&pool->epoch_seq, __ATOMIC_RELAXED) + 1u;
    __atomic_store_n(&pool->epoch_seq, next_seq, __ATOMIC_SEQ_CST);
@@ -1166,8 +1173,9 @@ bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
 
    mt->epoch_count++;
 
+   const uint32_t active_t = MIN(pool->nthreads, mt->n_tiles);
    const uint32_t nsw = svcore_rt_mt_state_words(mt->reg);
-   for (uint32_t i = 0; i < pool->nthreads; i++)
+   for (uint32_t i = 0; i < active_t; i++)
       worker_ensure_caps(&(pool->workers[i]), mt, wdirty, nsw);
 
    // Reset per-task atomic indegree counters
@@ -1184,19 +1192,19 @@ bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
    pool->epoch_wdirty       = wdirty;
    pool->epoch_do_presample = allow_presample && mt->presample_enabled && !f4;
 
-   __atomic_store_n(&pool->phase1_rem, pool->nthreads, __ATOMIC_RELAXED);
+   __atomic_store_n(&pool->phase1_rem, active_t, __ATOMIC_RELAXED);
    __atomic_store_n(&pool->phase1_go, 0u, __ATOMIC_RELAXED);
-   __atomic_store_n(&pool->phase2_rem, pool->nthreads, __ATOMIC_RELAXED);
+   __atomic_store_n(&pool->phase2_rem, active_t, __ATOMIC_RELAXED);
    __atomic_store_n(&pool->phase2_go, 0u, __ATOMIC_RELAXED);
    __atomic_store_n(&pool->ready_mask, mt->all_root_mask, __ATOMIC_RELAXED);
    __atomic_store_n(&pool->tasks_rem, mt->n_tasks, __ATOMIC_RELAXED);
 
-   pool_dispatch_and_wait(pool);
+   pool_dispatch_and_wait(pool, active_t);
    mt->mt_epochs++;
 
    // Deterministic reduction on thread 0
    bool any_st = false, any_step = false;
-   for (uint32_t i = 0; i < pool->nthreads; i++) {
+   for (uint32_t i = 0; i < active_t; i++) {
       any_st   |= pool->workers[i].any_state_changed;
       any_step |= pool->workers[i].any_step_changed;
       mt->total_steals += pool->workers[i].st_steals;
@@ -1230,5 +1238,6 @@ void svcore_mt_run_active_sample(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
    pool->epoch_do_presample = false;
    __atomic_store_n(&pool->sample_next, 0u, __ATOMIC_RELAXED);
 
-   pool_dispatch_and_wait(pool);
+   const uint32_t active_t = MIN(pool->nthreads, mt->n_tiles);
+   pool_dispatch_and_wait(pool, active_t);
 }
