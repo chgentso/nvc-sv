@@ -365,3 +365,24 @@ void crv_stats_write(void)
    write_sites();
    crv_stats_reset();
 }
+
+bool crv_stats_get_summary(uint64_t *calls, uint64_t *fails,
+                           uint64_t *solve_us)
+{
+   SCOPED_LOCK(stats_lock);
+
+   if (nsites == 0)
+      return false;
+
+   uint64_t tot_calls = 0, tot_fails = 0, tot_solve_ns = 0;
+   for (unsigned i = 0; i < nsites; i++) {
+      tot_calls += site_list[i]->calls;
+      tot_fails += site_list[i]->fail;
+      tot_solve_ns += site_list[i]->solve_ns;
+   }
+
+   if (calls != NULL)    *calls    = tot_calls;
+   if (fails != NULL)    *fails    = tot_fails;
+   if (solve_us != NULL) *solve_us = tot_solve_ns / 1000;
+   return true;
+}

@@ -423,3 +423,17 @@ void mtp_report(rt_scope_t *root)
            st.nshared, st.nprot, st.nfile, st.nclean);
    fclose(j);
 }
+
+bool mtp_get_summary(uint64_t *steps, uint64_t *deltas, uint64_t *events,
+                     uint64_t *procs, double *wall_s)
+{
+   if (!mtp.enabled || n_cycles == 0)
+      return false;
+
+   if (steps != NULL)  *steps  = n_steps;
+   if (deltas != NULL) *deltas = n_deltas;
+   if (events != NULL) *events = mtp.events;
+   if (procs != NULL)  *procs  = tot_procs;
+   if (wall_s != NULL) *wall_s = wall_ns / 1e9;
+   return true;
+}

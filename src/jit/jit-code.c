@@ -19,10 +19,14 @@
 #include "util.h"
 #include "cpustate.h"
 #include "debug.h"
+#include "diag.h"
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit-priv.h"
+#include "rt/prof.h"
 #include "svsim/svsim.h"
+#include "tree.h"
+#include "vlog/vlog-node.h"
 #include "option.h"
 #include "printf.h"
 #include "thread.h"
@@ -197,6 +201,7 @@ typedef struct {
 
 typedef struct _code_cache {
    nvc_lock_t   lock;
+   code_cache_t *next_cache;
    code_page_t *pages;
    code_span_t *spans;
    code_span_t *freelist[MAX_THREADS];
@@ -212,6 +217,99 @@ typedef struct _code_cache {
    size_t       used;
 #endif
 } code_cache_t;
+
+static nvc_lock_t    all_caches_lock;
+static code_cache_t *all_caches = NULL;
+
+static prof_kind_t classify_jit_name(const char *name, jit_func_t *f,
+                                     const char **file_out, unsigned *line_out)
+{
+   *file_out = NULL;
+   *line_out = 0;
+
+   const loc_t *loc = NULL;
+   prof_kind_t kind = PROF_KIND_RUNTIME;
+   bool have_obj_kind = false;
+
+   if (f != NULL && f->object != NULL) {
+      tree_t t = tree_from_object(f->object);
+      if (t != NULL) {
+         loc = tree_loc(t);
+         const tree_kind_t tk = tree_kind(t);
+         if (tk == T_VERILOG)
+            kind = PROF_KIND_SV;
+         else if (tk == T_PSL_DIRECT || tk == T_PSL_DECL)
+            kind = PROF_KIND_SVA;
+         else
+            kind = PROF_KIND_VHDL;
+         have_obj_kind = true;
+      }
+      else {
+         vlog_node_t v = vlog_from_object(f->object);
+         if (v != NULL) {
+            loc = vlog_loc(v);
+            kind = (vlog_kind(v) == V_ASSERT) ? PROF_KIND_SVA : PROF_KIND_SV;
+            have_obj_kind = true;
+         }
+      }
+   }
+
+   if (loc != NULL && !loc_invalid_p(loc)) {
+      *file_out = loc_file_str(loc);
+      *line_out = loc->first_line;
+   }
+
+   if (f != NULL && f->is_svcore)
+      return PROF_KIND_SVCORE;
+
+   if (name != NULL) {
+      if (strstr(name, ".$svsim_core_") != NULL)
+         return PROF_KIND_SVCORE;
+      if (strstr(name, ".$svsim_") != NULL)
+         return PROF_KIND_SVSIM;
+      if (strstr(name, ".$island_") != NULL
+          || strstr(name, ".$vhdl_island_") != NULL)
+         return PROF_KIND_ISLAND;
+      if (strstr(name, ".$sva_") != NULL || strstr(name, "$sva") != NULL)
+         return PROF_KIND_SVA;
+   }
+
+   if (have_obj_kind)
+      return kind;
+
+   if (name != NULL && strchr(name, '.') != NULL)
+      return PROF_KIND_VHDL;
+
+   return PROF_KIND_RUNTIME;
+}
+
+static void code_prof_register(code_span_t *span, jit_func_t *f)
+{
+   if (span == NULL || span->size == 0 || span->name == NULL)
+      return;
+
+   const char *name = istr(span->name);
+   const char *file = NULL;
+   unsigned line = 0;
+   const prof_kind_t kind = classify_jit_name(name, f, &file, &line);
+
+   rt_prof_register_code((uintptr_t)span->base,
+                         (uintptr_t)(span->base + span->size),
+                         name, file, line, kind);
+}
+
+void code_cache_prof_register_all(void)
+{
+   SCOPED_LOCK(all_caches_lock);
+
+   for (code_cache_t *c = all_caches; c != NULL; c = c->next_cache) {
+      SCOPED_LOCK(c->lock);
+      for (code_span_t *s = c->spans; s != NULL; s = s->next) {
+         if (s->name != NULL && s->size > 0)
+            code_prof_register(s, NULL);
+      }
+   }
+}
 
 static void code_disassemble(code_span_t *span, uintptr_t mark,
                              struct cpu_state *cpu);
@@ -321,6 +419,12 @@ code_cache_t *code_cache_new(void)
    {
       SCOPED_LOCK(code->lock);
       code_page_new(code, CODE_PAGE_SIZE);
+   }
+
+   {
+      SCOPED_LOCK(all_caches_lock);
+      code->next_cache = all_caches;
+      all_caches = code;
    }
 
 #ifdef HAVE_CAPSTONE
@@ -444,6 +548,16 @@ void code_cache_free(code_cache_t *code)
 #endif
 
       shash_free(code->symbols);
+   }
+
+   {
+      SCOPED_LOCK(all_caches_lock);
+      for (code_cache_t **p = &all_caches; *p != NULL; p = &(*p)->next_cache) {
+         if (*p == code) {
+            *p = code->next_cache;
+            break;
+         }
+      }
    }
 
    free(code);
@@ -783,6 +897,10 @@ void code_blob_finalise(code_blob_t *blob, jit_entry_fn_t *entry)
    store_release(entry, (jit_entry_fn_t)span->entry);
 
    DEBUG_ONLY(relaxed_add(&code->used, span_size));
+
+   if (unlikely(rt_prof_active()))
+      code_prof_register(span, blob->func);
+
    free(blob);
 
    if (opt_get_int(OPT_PERF_MAP))

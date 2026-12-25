@@ -101,5 +101,7 @@ void mtp_stop(void);                // Leaving it
 void mtp_cycle_begin(void);
 void mtp_cycle_end(bool is_delta);
 void mtp_report(rt_scope_t *root);
+bool mtp_get_summary(uint64_t *steps, uint64_t *deltas, uint64_t *events,
+                     uint64_t *procs, double *wall_s);
 
 #endif   // _RT_MTPROF_H
