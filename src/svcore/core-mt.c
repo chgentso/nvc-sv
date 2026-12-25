@@ -1074,6 +1074,8 @@ void svcore_mt_pool_free(svcore_mt_pool_t *pool)
    for (uint32_t i = 1u; i < pool->nthreads; i++) {
       if (pool->workers[i].thread != NULL)
          thread_join(pool->workers[i].thread);
+      if (pool->workers[i].tlab != NULL)
+         tlab_release(pool->jit, pool->workers[i].tlab);
    }
 
    for (uint32_t i = 0; i < pool->nthreads; i++) {
