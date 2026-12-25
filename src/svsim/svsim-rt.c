@@ -525,6 +525,7 @@ typedef struct {
    uint8_t      armed;          // Target of sva_set_notify
    uint8_t      pre_armed;      // Snapshot of armed before kernel tick (verify)
    uint8_t      has_quiet;      // quiet_bits valid
+   uint8_t      use_dfa;        // sva_has_dfa(cc->sva) cached at bind time
    uint8_t      sticky_disable; // Async disable_in_engine triggered since last tick
    uint8_t      bound;          // proc/sva/quiet/notify bound
    uint8_t      last_quiet;     // Previous eval was quiet & inputs clean
@@ -9111,6 +9112,7 @@ static void svsim_bind_ccone(rt_svsim_mgr_t *mgr, svsim_ccone_rt_t *cc)
    cc->sva = cc->proc != NULL ? sva_for_proc(cc->proc) : NULL;
    if (cc->sva != NULL) {
       cc->bound = 1;
+      cc->use_dfa = sva_has_dfa(cc->sva) ? 1 : 0;
       cc->has_quiet = sva_probe_quiet(cc->sva, cc->quiet_bits,
                                       SVA_QUIET_MAX_LEAVES) ? 1 : 0;
       if (mgr->ccone_own || mgr->checker_verify)
@@ -9344,15 +9346,24 @@ static bool svsim_eval_ccones_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
       cc->park_outcome = SVA_Q_NONE;
 
       mgr->n_ccone_ticks++;
-      (void)sva_tick(cc->sva, leaf_mask, disable_now);
+      if (likely(cc->use_dfa)) {
+         if (unlikely(sva_dfa_tick_engine(cc->sva, leaf_mask, disable_now))
+             && cc->proc != NULL) {
+            mgr->n_ccone_wakes++;
+            APUSH(mgr->ccone_wakes, cc->proc);
+         }
+      }
+      else {
+         (void)sva_tick(cc->sva, leaf_mask, disable_now);
 
-      const unsigned fails = sva_result(cc->sva, SVA_RESULT_FAIL_ACTIONS);
-      const unsigned passes = need_pass
-         ? sva_result(cc->sva, SVA_RESULT_PASS_ACTIONS) : 0;
-      const unsigned events = sva_nevents(cc->sva);
-      if (fails + passes + events > 0 && cc->proc != NULL) {
-         mgr->n_ccone_wakes++;
-         APUSH(mgr->ccone_wakes, cc->proc);
+         const unsigned fails = sva_result(cc->sva, SVA_RESULT_FAIL_ACTIONS);
+         const unsigned passes = need_pass
+            ? sva_result(cc->sva, SVA_RESULT_PASS_ACTIONS) : 0;
+         const unsigned events = sva_nevents(cc->sva);
+         if (fails + passes + events > 0 && cc->proc != NULL) {
+            mgr->n_ccone_wakes++;
+            APUSH(mgr->ccone_wakes, cc->proc);
+         }
       }
    }
 

@@ -12421,6 +12421,7 @@ static void island_reset_ccones(rt_island_mgr_t *mgr)
          cc->verify_armed_valid = false;
          cc->proc = rt_engine_get_proc(m, isl->inst_ctx, cc->proc_id);
          cc->sva = sva_for_proc(cc->proc);
+         cc->use_dfa = sva_has_dfa(cc->sva);
          if (cc->sva != NULL) {
             if (!cc->quiet_probed) {
                cc->has_quiet = sva_probe_quiet(cc->sva, cc->quiet_bits,
@@ -14361,7 +14362,8 @@ static void island_pool_work(rt_island_pool_t *pool, tlab_t *tlab)
             break;
          case ISLAND_TASK_EVAL_SVA: {
             rt_sva_batch_item_t *it = items[i];
-            (void)sva_tick(it->sva, it->leaves, it->disable);
+            if (!it->already_ticked)
+               (void)sva_tick(it->sva, it->leaves, it->disable);
             break;
          }
          case ISLAND_TASK_NONE:
@@ -14504,8 +14506,10 @@ uint32_t rt_island_eval_sva_batch(jit_t *jit, rt_model_t *m,
 
    const int nthreads = opt_get_int(OPT_SIM_THREADS);
    if (nthreads <= 1) {
-      for (uint32_t i = 0; i < count; i++)
-         (void)sva_tick(items[i].sva, items[i].leaves, items[i].disable);
+      for (uint32_t i = 0; i < count; i++) {
+         if (!items[i].already_ticked)
+            (void)sva_tick(items[i].sva, items[i].leaves, items[i].disable);
+      }
       return 0;
    }
 
@@ -14516,8 +14520,10 @@ uint32_t rt_island_eval_sva_batch(jit_t *jit, rt_model_t *m,
    }
 
    if (count < RT_SVA_MT_THRESHOLD) {
-      for (uint32_t i = 0; i < count; i++)
-         (void)sva_tick(items[i].sva, items[i].leaves, items[i].disable);
+      for (uint32_t i = 0; i < count; i++) {
+         if (!items[i].already_ticked)
+            (void)sva_tick(items[i].sva, items[i].leaves, items[i].disable);
+      }
       if (!mgr->mt_gate_sva.use_mt) {
          mgr->mt_gate_sva.probes_done++;
          if (mgr->mt_gate_sva.probes_done >= 8)
@@ -14530,8 +14536,10 @@ uint32_t rt_island_eval_sva_batch(jit_t *jit, rt_model_t *m,
    const bool try_mt = island_mt_gate_should_run(&mgr->mt_gate_sva, &do_probe);
    if (!try_mt) {
       const uint64_t t0 = do_probe ? get_timestamp_ns() : 0;
-      for (uint32_t i = 0; i < count; i++)
-         (void)sva_tick(items[i].sva, items[i].leaves, items[i].disable);
+      for (uint32_t i = 0; i < count; i++) {
+         if (!items[i].already_ticked)
+            (void)sva_tick(items[i].sva, items[i].leaves, items[i].disable);
+      }
       if (do_probe) {
          const uint64_t dt = get_timestamp_ns() - t0;
          mgr->mt_gate_sva.use_mt = (dt >= RT_SVA_MT_MIN_BATCH_NS);
@@ -17458,6 +17466,7 @@ static bool island_eval_ccones_inner(jit_t *jit, rt_model_t *m,
          if (unlikely(cc->sva == NULL)) {
             cc->proc = rt_engine_get_proc(m, isl->inst_ctx, cc->proc_id);
             cc->sva = sva_for_proc(cc->proc);
+            cc->use_dfa = sva_has_dfa(cc->sva);
             if (cc->sva != NULL) {
                if (!cc->quiet_probed) {
                   cc->has_quiet = sva_probe_quiet(cc->sva, cc->quiet_bits,
@@ -17568,9 +17577,17 @@ static bool island_eval_ccones_inner(jit_t *jit, rt_model_t *m,
             continue;
          }
 
-         if (likely(cc->sva != NULL && cc->proc != NULL))
-            rt_model_push_sva_batch(m, cc->sva, leaf_mask, disable_val,
-                                    cc->proc, true);
+         if (likely(cc->sva != NULL && cc->proc != NULL)) {
+            if (likely(cc->use_dfa)) {
+               if (unlikely(sva_dfa_tick_engine(cc->sva, leaf_mask,
+                                                disable_val)))
+                  rt_model_push_sva_wake(m, cc->sva, cc->proc);
+            }
+            else {
+               rt_model_push_sva_batch(m, cc->sva, leaf_mask, disable_val,
+                                       cc->proc, true);
+            }
+         }
       }
    }
 

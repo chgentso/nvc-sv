@@ -6996,11 +6996,25 @@ void rt_model_push_sva_batch(rt_model_t *m, sva_t *sva, uint64_t leaves,
                              int disable, rt_proc_t *proc, bool engine_owned)
 {
    rt_sva_batch_item_t item = {
-      .sva          = sva,
-      .leaves       = leaves,
-      .disable      = disable,
-      .proc         = proc,
-      .engine_owned = engine_owned,
+      .sva            = sva,
+      .leaves         = leaves,
+      .disable        = disable,
+      .proc           = proc,
+      .engine_owned   = engine_owned,
+      .already_ticked = false,
+   };
+   APUSH(m->sva_batch, item);
+}
+
+void rt_model_push_sva_wake(rt_model_t *m, sva_t *sva, rt_proc_t *proc)
+{
+   rt_sva_batch_item_t item = {
+      .sva            = sva,
+      .leaves         = 0,
+      .disable        = 0,
+      .proc           = proc,
+      .engine_owned   = true,
+      .already_ticked = true,
    };
    APUSH(m->sva_batch, item);
 }

@@ -169,6 +169,7 @@ typedef struct _rt_island_ccone {
    uint8_t             sticky_disable;    // Async disable latched between ticks
    bool                quiet_probed;
    bool                has_quiet;
+   bool                use_dfa;
    bool                dis_probed;
    bool                verify_flag_seen;  // NVC_CHECKER_VERIFY=1 pre-clear snap
    bool                verify_armed_valid;
@@ -759,6 +760,7 @@ typedef struct {
    int        disable;
    rt_proc_t *proc;
    bool       engine_owned;
+   bool       already_ticked;
 } rt_sva_batch_item_t;
 
 rt_island_mgr_t *rt_island_mgr_new(rt_model_t *m);
@@ -953,6 +955,7 @@ void rt_checker_verify_kernel_hit(rt_model_t *m, void *scope_ctx,
 void rt_checker_verify_step_end(rt_model_t *m);
 void rt_model_push_sva_batch(rt_model_t *m, sva_t *sva, uint64_t leaves,
                              int disable, rt_proc_t *proc, bool engine_owned);
+void rt_model_push_sva_wake(rt_model_t *m, sva_t *sva, rt_proc_t *proc);
 void rt_checker_verify_ccone_engine(rt_model_t *m, const sva_t *sva,
                                     rt_proc_t *proc, uint64_t leaves,
                                     uint64_t unk, int disable, uint8_t armed,

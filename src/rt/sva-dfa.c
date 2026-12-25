@@ -260,17 +260,6 @@ void sva_dfa_state_fini(sva_dfa_state_t *st)
    memset(st, 0, sizeof(*st));
 }
 
-static inline unsigned dfa_leaf_val(const sva_dfa_t *dfa, uint64_t leaves)
-{
-   if (likely(dfa->flags & SVA_DFA_F_IDENTITY))
-      return (unsigned)(leaves & ((1u << dfa->nleaves) - 1u));
-
-   unsigned val = 0;
-   for (unsigned i = 0; i < dfa->nleaves; i++)
-      val |= (unsigned)(((leaves >> dfa->leaf_map[i]) & 1u) << i);
-   return val;
-}
-
 static inline void dfa_ensure_counts(const sva_dfa_t *dfa, sva_dfa_state_t *st)
 {
    if (unlikely(st->counts == NULL)) {
@@ -283,58 +272,18 @@ void sva_dfa_step(const sva_dfa_t *dfa, sva_dfa_state_t *st, uint64_t leaves,
                   bool can_start, bool is_assert, bool is_cover_prop,
                   sva_dfa_res_t *res)
 {
-   const unsigned val = dfa_leaf_val(dfa, leaves);
+   // Hottest path: single-word layered DAG (<= 64 states, multiplicity <= 1).
+   if (likely((dfa->flags & SVA_DFA_F_LAYERED) && dfa->nwords == 1)) {
+      sva_dfa_step_layered64(dfa, st, leaves, can_start, is_assert,
+                             is_cover_prop, res);
+      return;
+   }
+
+   const unsigned val = sva_dfa_leaf_val(dfa, leaves);
    const uint16_t *trans = dfa->trans;
    const unsigned nvals = dfa->nvals;
 
    unsigned passes = 0, vpasses = 0, fails = 0;
-
-   // Hottest path: single-word layered DAG (<= 64 states, multiplicity <= 1).
-   if (likely((dfa->flags & SVA_DFA_F_LAYERED) && dfa->nwords == 1)) {
-      uint64_t cur = st->active[0];
-      if (can_start)
-         cur |= UINT64_C(1) << dfa->start;
-
-      uint64_t next = 0;
-      while (cur != 0) {
-         const unsigned s = (unsigned)__builtin_ctzll(cur);
-         cur &= cur - 1;
-         const uint16_t tr = trans[(size_t)s * nvals + val];
-         switch (SVA_DFA_TR_OUT(tr)) {
-         case SVA_DFA_OUT_NEXT:
-            next |= UINT64_C(1) << SVA_DFA_TR_NXT(tr);
-            break;
-         case SVA_DFA_OUT_SUCC_NV:
-            passes++;
-            break;
-         case SVA_DFA_OUT_SUCC_VAC:
-            if (!is_cover_prop)
-               vpasses++;
-            break;
-         case SVA_DFA_OUT_FAIL:
-            if (is_assert)
-               fails++;
-            break;
-         case SVA_DFA_OUT_COVER_CONT:
-            passes++;
-            next |= UINT64_C(1) << SVA_DFA_TR_NXT(tr);
-            break;
-         case SVA_DFA_OUT_COVER_DONE:
-            passes++;
-            break;
-         case SVA_DFA_OUT_DEAD:
-         default:
-            break;
-         }
-      }
-
-      st->active[0] = next;
-      st->total_live = (uint64_t)__builtin_popcountll(next);
-      res->passes = passes;
-      res->vpasses = vpasses;
-      res->fails = fails;
-      return;
-   }
 
    const unsigned nwords = dfa->nwords;
 
@@ -559,6 +508,6 @@ void sva_dfa_finish(const sva_dfa_t *dfa, sva_dfa_state_t *st,
 
 uint16_t sva_dfa_probe_start(const sva_dfa_t *dfa, uint64_t leaves)
 {
-   const unsigned val = dfa_leaf_val(dfa, leaves);
+   const unsigned val = sva_dfa_leaf_val(dfa, leaves);
    return dfa->trans[(size_t)dfa->start * dfa->nvals + val];
 }

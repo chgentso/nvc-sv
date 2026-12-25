@@ -487,6 +487,7 @@ void sva_set_label(sva_t *s, const char *label)
    if (s->has_dfa) {
       sva_dfa_state_fini(&s->dfa_state);
       sva_dfa_fini(&s->dfa);
+      s->has_dfa = false;
    }
 
    free(s->label);
@@ -573,6 +574,7 @@ void sva_free(sva_t *s)
    if (s->has_dfa) {
       sva_dfa_state_fini(&s->dfa_state);
       sva_dfa_fini(&s->dfa);
+      s->has_dfa = false;
    }
 
    free(s->label);
@@ -3755,7 +3757,13 @@ bool sva_slot_wanted(sva_t *s, int slot, uint64_t leaves)
    return (s->needed_slots >> slot) & 1;
 }
 
-static unsigned sva_tick_dfa(sva_t *s, uint64_t leaves, int disable)
+bool sva_has_dfa(const sva_t *s)
+{
+   return s != NULL && s->has_dfa;
+}
+
+static inline void sva_tick_dfa_core(sva_t *s, uint64_t leaves, int disable,
+                                     sva_dfa_res_t *res)
 {
    const bool can_start = !s->off;
 
@@ -3771,7 +3779,8 @@ static unsigned sva_tick_dfa(sva_t *s, uint64_t leaves, int disable)
       s->passes = s->vpasses = s->fails = s->nevents = 0;
       s->idle = !s->off;
       sva_update_notify(s);
-      return 0;
+      res->passes = res->vpasses = res->fails = 0;
+      return;
    }
    else if (unlikely(disable == 2)) {
       s->cov_disabled += s->dfa_state.total_live;
@@ -3782,27 +3791,50 @@ static unsigned sva_tick_dfa(sva_t *s, uint64_t leaves, int disable)
    if (can_start)
       s->cov_attempts++;
 
-   sva_dfa_res_t res;
-   sva_dfa_step(&s->dfa, &s->dfa_state, leaves, can_start,
-                s->kind == SVA_ASSERT, s->kind == SVA_COVER_PROPERTY, &res);
+   if (likely((s->dfa.flags & SVA_DFA_F_LAYERED) && s->dfa.nwords == 1))
+      sva_dfa_step_layered64(&s->dfa, &s->dfa_state, leaves, can_start,
+                             s->kind == SVA_ASSERT,
+                             s->kind == SVA_COVER_PROPERTY, res);
+   else
+      sva_dfa_step(&s->dfa, &s->dfa_state, leaves, can_start,
+                   s->kind == SVA_ASSERT, s->kind == SVA_COVER_PROPERTY, res);
 
    s->nticks++;
    s->nlive = s->dfa_state.total_live > UINT_MAX
       ? UINT_MAX : (unsigned)s->dfa_state.total_live;
-   s->passes = res.passes;
-   s->vpasses = res.vpasses;
-   s->fails = res.fails;
+   s->passes = res->passes;
+   s->vpasses = res->vpasses;
+   s->fails = res->fails;
    s->nevents = 0;
 
-   s->cov_passes += res.passes;
-   s->cov_vacuous += res.vpasses;
-   s->cov_failures += res.fails;
+   s->cov_passes += res->passes;
+   s->cov_vacuous += res->vpasses;
+   s->cov_failures += res->fails;
 
-   const bool vacuous_seen = res.vpasses > 0 && s->has_pass;
-   s->idle = (s->dfa_state.total_live == 0) && res.passes == 0
-      && res.fails == 0 && !vacuous_seen && !s->off;
+   const bool vacuous_seen = res->vpasses > 0 && s->has_pass;
+   s->idle = (s->dfa_state.total_live == 0) && res->passes == 0
+      && res->fails == 0 && !vacuous_seen && !s->off;
    sva_update_notify(s);
+}
+
+static unsigned sva_tick_dfa(sva_t *s, uint64_t leaves, int disable)
+{
+   sva_dfa_res_t res;
+   sva_tick_dfa_core(s, leaves, disable, &res);
    return res.fails;
+}
+
+bool sva_dfa_tick_engine(sva_t *s, uint64_t leaves, int disable)
+{
+   sva_dfa_res_t res;
+   sva_tick_dfa_core(s, leaves, disable, &res);
+   if (unlikely(s->fail_on && res.fails != 0))
+      return true;
+   if (unlikely(s->has_pass
+                && ((s->pass_nv && res.passes != 0)
+                    || (s->pass_vac && res.vpasses != 0))))
+      return true;
+   return false;
 }
 
 static unsigned sva_tick_impl(sva_t *s, uint64_t leaves, int disable,

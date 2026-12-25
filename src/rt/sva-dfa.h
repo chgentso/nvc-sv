@@ -129,4 +129,72 @@ void sva_dfa_finish(const sva_dfa_t *dfa, sva_dfa_state_t *st,
 // Inspect single-tick transition from start state for quiet-mask probing.
 uint16_t sva_dfa_probe_start(const sva_dfa_t *dfa, uint64_t leaves);
 
+static inline unsigned sva_dfa_leaf_val(const sva_dfa_t *dfa, uint64_t leaves)
+{
+   if (__builtin_expect((dfa->flags & SVA_DFA_F_IDENTITY) != 0, 1))
+      return (unsigned)(leaves & ((1u << dfa->nleaves) - 1u));
+
+   unsigned val = 0;
+   for (unsigned i = 0; i < dfa->nleaves; i++)
+      val |= (unsigned)(((leaves >> dfa->leaf_map[i]) & 1u) << i);
+   return val;
+}
+
+// Ultra-tight inline fast path for <= 64-state layered-DAG DFAs (no counts[]).
+static inline void sva_dfa_step_layered64(const sva_dfa_t *dfa,
+                                          sva_dfa_state_t *st,
+                                          uint64_t leaves, bool can_start,
+                                          bool is_assert, bool is_cover_prop,
+                                          sva_dfa_res_t *res)
+{
+   const unsigned val = sva_dfa_leaf_val(dfa, leaves);
+   const uint16_t *trans = dfa->trans;
+   const unsigned nvals = dfa->nvals;
+
+   uint64_t cur = st->active[0];
+   if (can_start)
+      cur |= UINT64_C(1) << dfa->start;
+
+   uint64_t next = 0;
+   unsigned passes = 0, vpasses = 0, fails = 0;
+
+   while (cur != 0) {
+      const unsigned s = (unsigned)__builtin_ctzll(cur);
+      cur &= cur - 1;
+      const uint16_t tr = trans[(size_t)s * nvals + val];
+      switch (SVA_DFA_TR_OUT(tr)) {
+      case SVA_DFA_OUT_NEXT:
+         next |= UINT64_C(1) << SVA_DFA_TR_NXT(tr);
+         break;
+      case SVA_DFA_OUT_SUCC_NV:
+         passes++;
+         break;
+      case SVA_DFA_OUT_SUCC_VAC:
+         if (!is_cover_prop)
+            vpasses++;
+         break;
+      case SVA_DFA_OUT_FAIL:
+         if (is_assert)
+            fails++;
+         break;
+      case SVA_DFA_OUT_COVER_CONT:
+         passes++;
+         next |= UINT64_C(1) << SVA_DFA_TR_NXT(tr);
+         break;
+      case SVA_DFA_OUT_COVER_DONE:
+         passes++;
+         break;
+      case SVA_DFA_OUT_DEAD:
+      default:
+         break;
+      }
+   }
+
+   st->active[0] = next;
+   st->total_live = (uint64_t)__builtin_popcountll(next);
+   res->passes = passes;
+   res->vpasses = vpasses;
+   res->fails = fails;
+}
+
 #endif  // _RT_SVA_DFA_H
