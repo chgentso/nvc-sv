@@ -40,6 +40,7 @@ typedef enum {
    CORE_NET_PROC_COMB     = (1u << 11),
    CORE_NET_DIRECT_SLICE  = (1u << 12), // Synthetic $astar_sl_* or direct port-slice alias
    CORE_NET_PORT_COPY     = (1u << 13), // Whole net fed by an output port of a cutout
+   CORE_NET_SVA_HIST      = (1u << 14), // Synthetic $past/$rose/... history output net
 } core_net_flags_t;
 
 typedef enum {
@@ -223,6 +224,31 @@ typedef struct {
 } core_viol_t;
 
 typedef struct {
+   uint32_t    sva_idx;     // Owning index in r->svas
+   uint8_t     depth;       // 1..64
+   uint32_t    width;       // Bit width of arg (<= 64)
+   int32_t     arg_v;       // Expression vertex for sampled arg
+   int32_t     gate_v;      // Optional 1-bit 2s gate vertex, or -1
+   int32_t     out_nid;     // Synthetic CORE_NET_SVA_HIST net id
+} core_sva_hist_t;
+
+typedef struct {
+   tree_t      block;       // Owning block (T_BLOCK)
+   vlog_node_t stmt;        // V_ALWAYS assertion process
+   int32_t     clk_net;     // Clock net id in r->nets
+   uint32_t    clk_bit;     // Bit offset in clk_net
+   core_edge_t clk_edge;    // CORE_EDGE_POS / CORE_EDGE_NEG
+   uint8_t     clk_t0;      // core_clk_t0_t flags
+   uint8_t     nleaves;     // 1..SVA_DFA_MAX_LEAVES
+   int32_t     leaf_mask_v; // nleaves-bit 2s vertex: bit k = leaf_k truth
+   int32_t     dis_v;       // 1-bit 2s vertex for live disable iff, or -1
+   bool        has_disable;
+   bool        is_cover;
+   bool        is_assume;
+   bool        has_pass;
+} core_sva_t;
+
+typedef struct {
    int32_t     vert_id;
    const char *reason;
    vlog_node_t node;
@@ -340,6 +366,7 @@ typedef struct {
    ident_t          parent_obs_unit; // Parent $core_obs unit if is_gen, else NULL
    bool             is_gen;
    A(vlog_node_t)   stmts;       // Coexisting read-only observer processes
+   A(uint32_t)      sva_indices; // Parallel to stmts: r->svas idx or UINT32_MAX
    A(vlog_node_t)   sva_decls;   // Synthetic SVA helper vars declared in block
    A(vlog_node_t)   funcs;       // Pure local V_FUNC_DECLs called by observers
    A(uint32_t)      mat_indices; // Indices into r->mat_nets owned by this block
@@ -361,6 +388,8 @@ typedef struct {
    A(core_latch_t)  latches;
    A(core_memwr_t)  memwrs;
    A(core_viol_t)   viols;
+   A(core_sva_t)    svas;
+   A(core_sva_hist_t) sva_hists;
    A(core_opaque_t) opaques;
    A(int32_t)       inputs;
    A(int32_t)       outputs;
@@ -604,6 +633,38 @@ typedef struct {
    uint32_t        flags;
 } core_sched_astar_t;
 
+typedef struct {
+   uint32_t sva_idx;
+   uint8_t  depth;
+   uint32_t width;
+   uint32_t out_slot;
+   uint32_t out_x_bit;
+   uint32_t arg_slot;       // CORE_NO_SLOT if arg is constant
+   uint64_t arg_const_a;
+   uint64_t arg_const_b;
+   bool     arg_is_const;
+   uint32_t gate_slot;      // CORE_NO_SLOT if ungated or constant
+   bool     has_gate;
+   bool     gate_is_const;
+   bool     gate_const1;
+   uint32_t dirty_steps_off;
+} core_sched_sva_hist_t;
+
+typedef struct {
+   uint32_t clk_dom_id;
+   uint8_t  nleaves;
+   uint32_t leaf_slot;      // CORE_NO_SLOT if leaf_mask is constant
+   uint64_t leaf_const_mask;
+   bool     leaf_is_const;
+   uint32_t dis_slot;       // CORE_NO_SLOT if no disable or constant
+   bool     has_disable;
+   bool     dis_is_const;
+   bool     dis_const1;
+   bool     is_cover;
+   bool     is_assume;
+   bool     has_pass;
+} core_sched_sva_t;
+
 typedef struct _core_sched {
    bool                  failed;
    const char           *fail_reason;
@@ -662,6 +723,8 @@ typedef struct _core_sched {
    A(core_arst_bank_t)   arst_banks;
    A(core_sched_astar_t) astars;
    A(core_sched_viol_t)  viols;
+   A(core_sched_sva_t)   svas;
+   A(core_sched_sva_hist_t) sva_hists;
 
    uint32_t              n_live_verts;
    uint32_t              n_ssa_verts;
@@ -802,6 +865,8 @@ bool svcore_is_cutout_root(tree_t block);
 const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out);
 const core_obs_block_t *svcore_find_obs_block(tree_t block,
                                               core_region_t **reg_out);
+void svcore_register_obs_sva(ident_t proc_sym, uint32_t sva_idx);
+uint32_t svcore_lookup_obs_sva(ident_t proc_sym);
 void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover,
                            bool precompile);
 

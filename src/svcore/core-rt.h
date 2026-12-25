@@ -80,6 +80,7 @@ void x_svcore_get_passthrough(void *reg_ptr, uint32_t idx,
                               sig_shared_t **ss_out, int32_t *off_out);
 void x_svcore_get_mat(void *reg_ptr, uint32_t idx,
                       sig_shared_t **ss_out, int32_t *off_out);
+void x_svcore_bind_sva(void *reg_ptr, uint32_t sva_idx, void *sva_ptr);
 
 // Scope & hierarchical reference queries (reheat.c, ename.c)
 bool rt_svcore_is_active_model(rt_model_t *m);
@@ -104,8 +105,10 @@ bool rt_svcore_has_dirty(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_has_pending(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_has_commits(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_has_viols(const rt_svcore_mgr_t *mgr);
+bool rt_svcore_has_sva_pend(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_eval(rt_model_t *m, rt_svcore_mgr_t *mgr, svcore_slot_t slot);
 bool rt_svcore_commit(rt_model_t *m, rt_svcore_mgr_t *mgr);
+void rt_svcore_eval_svas(rt_model_t *m, rt_svcore_mgr_t *mgr);
 void rt_svcore_check_violations(rt_model_t *m, rt_svcore_mgr_t *mgr);
 
 #endif  // _SVCORE_CORE_RT_H

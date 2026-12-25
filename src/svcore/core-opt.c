@@ -67,7 +67,7 @@ static inline bool net_is_state_boundary(const core_net_t *net)
 {
    return net->is_mem
       || (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH
-                        | CORE_NET_ASTAR_UNFIRED)) != 0;
+                        | CORE_NET_ASTAR_UNFIRED | CORE_NET_SVA_HIST)) != 0;
 }
 
 static inline bool net_is_pure_comb(const core_net_t *net)
@@ -927,6 +927,18 @@ static void opt_canonicalize_nets(core_region_t *r)
          r->nets.items[vl->rst_net].flags |= CORE_NET_ASYNC_RST;
       }
    }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      core_sva_t *sv = &(r->svas.items[i]);
+      if (sv->clk_net >= 0) {
+         opt_resolve_signal_bit(r, &sv->clk_net, &sv->clk_bit);
+         r->nets.items[sv->clk_net].flags |= CORE_NET_CLOCK;
+      }
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      if (sh->out_nid >= 0)
+         sh->out_nid = core_net_find(r, sh->out_nid);
+   }
    for (unsigned i = 0; i < r->verts.count; i++) {
       core_vert_t *v = &(r->verts.items[i]);
       if ((v->op == CORE_OP_NET_RD || v->op == CORE_OP_MEM_RD) && v->a >= 0)
@@ -1236,6 +1248,16 @@ static void opt_compute_topo_and_sccs(opt_ctx_t *oc, i32_list_t *topo_out)
       if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
       if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
       if (vl->sel_v >= 0)      APUSH(work, vl->sel_v);
+   }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      const core_sva_t *sv = &(r->svas.items[i]);
+      if (sv->leaf_mask_v >= 0) APUSH(work, sv->leaf_mask_v);
+      if (sv->dis_v >= 0)       APUSH(work, sv->dis_v);
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      const core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      if (sh->arg_v >= 0)  APUSH(work, sh->arg_v);
+      if (sh->gate_v >= 0) APUSH(work, sh->gate_v);
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)
@@ -3665,6 +3687,17 @@ static void opt_apply_replacements(opt_ctx_t *oc)
       r->viols.items[v_keep++] = vl;
    }
    r->viols.count = v_keep;
+
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      core_sva_t *sv = &(r->svas.items[i]);
+      if (sv->leaf_mask_v >= 0) sv->leaf_mask_v = opt_resolve(oc, sv->leaf_mask_v);
+      if (sv->dis_v >= 0)       sv->dis_v = opt_resolve(oc, sv->dis_v);
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      if (sh->arg_v >= 0)  sh->arg_v = opt_resolve(oc, sh->arg_v);
+      if (sh->gate_v >= 0) sh->gate_v = opt_resolve(oc, sh->gate_v);
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3715,6 +3748,16 @@ static void opt_dce_and_compact(core_region_t *r)
       if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
       if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
       if (vl->sel_v >= 0)      APUSH(work, vl->sel_v);
+   }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      const core_sva_t *sv = &(r->svas.items[i]);
+      if (sv->leaf_mask_v >= 0) APUSH(work, sv->leaf_mask_v);
+      if (sv->dis_v >= 0)       APUSH(work, sv->dis_v);
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      const core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      if (sh->arg_v >= 0)  APUSH(work, sh->arg_v);
+      if (sh->gate_v >= 0) APUSH(work, sh->gate_v);
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)
@@ -3910,6 +3953,16 @@ static void opt_dce_and_compact(core_region_t *r)
       if (vl->cond_v >= 0)     vl->cond_v = remap[vl->cond_v];
       if (vl->rst_cond_v >= 0) vl->rst_cond_v = remap[vl->rst_cond_v];
       if (vl->sel_v >= 0)      vl->sel_v = remap[vl->sel_v];
+   }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      core_sva_t *sv = &(r->svas.items[i]);
+      if (sv->leaf_mask_v >= 0) sv->leaf_mask_v = remap[sv->leaf_mask_v];
+      if (sv->dis_v >= 0)       sv->dis_v = remap[sv->dis_v];
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      if (sh->arg_v >= 0)  sh->arg_v = remap[sh->arg_v];
+      if (sh->gate_v >= 0) sh->gate_v = remap[sh->gate_v];
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)

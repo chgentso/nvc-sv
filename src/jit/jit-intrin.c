@@ -5398,6 +5398,14 @@ static void svcore_bind(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void svcore_bind_sva(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   x_svcore_bind_sva(args[0].pointer, (uint32_t)args[1].integer,
+                     args[2].pointer);
+   args[0].integer = 0;
+}
+
 static void svcore_find_region(jit_func_t *func, jit_anchor_t *caller,
                                jit_scalar_t *args, tlab_t *tlab)
 {
@@ -8378,7 +8386,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       svsim_chunk_i = NULL, svsim_touch_i = NULL, svsim_glitch_i = NULL,
       svsim_delay_i = NULL, svsim_link_i = NULL, svsim_link_const_i = NULL,
       svsim_nba_delay_i = NULL,
-      svcore_register_i = NULL, svcore_bind_i = NULL,
+      svcore_register_i = NULL, svcore_bind_i = NULL, svcore_bind_sva_i = NULL,
       svcore_find_region_i = NULL, svcore_register_shell_i = NULL,
       svcore_get_passthrough_i = NULL, svcore_get_mat_i = NULL,
       path_stage_new_i = NULL, path_stage_add_src_i = NULL,
@@ -8460,6 +8468,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svsim_link_const_i = ident_new("__svsim_link_const");
          svcore_register_i        = ident_new("__svcore_register");
          svcore_bind_i            = ident_new("__svcore_bind");
+         svcore_bind_sva_i        = ident_new("__svcore_bind_sva");
          svcore_find_region_i     = ident_new("__svcore_find_region");
          svcore_register_shell_i  = ident_new("__svcore_register_shell");
          svcore_get_passthrough_i = ident_new("__svcore_get_passthrough");
@@ -8557,6 +8566,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svcore_register;
    else if (name == svcore_bind_i)
       return svcore_bind;
+   else if (name == svcore_bind_sva_i)
+      return svcore_bind_sva;
    else if (name == svcore_find_region_i)
       return svcore_find_region;
    else if (name == svcore_register_shell_i)

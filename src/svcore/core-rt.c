@@ -26,6 +26,7 @@
 #include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "rt/sva.h"
 #include "rt/wave.h"
 #include "svcore/core-ir.h"
 #include "svcore/core-rt.h"
@@ -44,7 +45,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  22u
+#define CORE_DESC_VERSION  23u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -118,6 +119,8 @@ typedef struct {
    uint32_t n_astars;
    uint32_t n_astar_sens;
    uint32_t n_viols;
+   uint32_t n_svas;
+   uint32_t n_sva_hists;
    uint32_t n_u32_pool;
    uint32_t n_u64_pool;
    uint32_t strtab_bytes;
@@ -359,6 +362,47 @@ typedef struct {
    uint32_t sens_count;
 } core_desc_viol_t;
 
+typedef enum {
+   CORE_SVA_F_LEAF_CONST = (1u << 0),
+   CORE_SVA_F_HAS_DIS    = (1u << 1),
+   CORE_SVA_F_DIS_CONST  = (1u << 2),
+   CORE_SVA_F_DIS_CONST1 = (1u << 3),
+   CORE_SVA_F_IS_COVER   = (1u << 4),
+   CORE_SVA_F_IS_ASSUME  = (1u << 5),
+   CORE_SVA_F_HAS_PASS   = (1u << 6),
+} core_desc_sva_flags_t;
+
+typedef struct {
+   uint32_t clk_dom_id;
+   uint32_t flags;
+   uint32_t leaf_slot;
+   uint32_t dis_slot;
+   uint64_t leaf_const_mask;
+   uint32_t nleaves;
+   uint32_t pad;
+} core_desc_sva_t;
+
+typedef enum {
+   CORE_SVA_HF_ARG_CONST   = (1u << 0),
+   CORE_SVA_HF_HAS_GATE    = (1u << 1),
+   CORE_SVA_HF_GATE_CONST  = (1u << 2),
+   CORE_SVA_HF_GATE_CONST1 = (1u << 3),
+} core_desc_sva_hist_flags_t;
+
+typedef struct {
+   uint32_t          sva_idx;
+   uint32_t          flags;
+   uint32_t          depth;
+   uint32_t          width;
+   uint32_t          out_slot;
+   uint32_t          out_x_bit;
+   uint32_t          arg_slot;
+   uint32_t          gate_slot;
+   uint64_t          arg_const_a;
+   uint64_t          arg_const_b;
+   core_desc_smask_t dirty_steps;
+} core_desc_sva_hist_t;
+
 typedef struct {
    uint32_t in_idx;
    uint32_t block_str;
@@ -389,6 +433,8 @@ typedef struct {
    const core_desc_astar_t      *astars;
    const core_desc_astar_sens_t *astar_sens;
    const core_desc_viol_t       *viols;
+   const core_desc_sva_t        *svas;
+   const core_desc_sva_hist_t   *sva_hists;
    const uint32_t               *u32_pool;
    const uint64_t               *u64_pool;
    const char                   *strtab;
@@ -667,6 +713,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    A(core_desc_astar_t) astars = AINIT;
    A(core_desc_astar_sens_t) astar_sens = AINIT;
    A(core_desc_viol_t) viols = AINIT;
+   A(core_desc_sva_t) svas = AINIT;
+   A(core_desc_sva_hist_t) sva_hists = AINIT;
    A(uint32_t) u32_pool = AINIT;
    u64_list_t u64_pool = AINIT;
 
@@ -1503,6 +1551,52 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    }
    ACLEAR(tmp_ranges);
 
+   for (unsigned i = 0; i < s->svas.count; i++) {
+      const core_sched_sva_t *sv = &(s->svas.items[i]);
+      uint32_t sflags = 0;
+      if (sv->leaf_is_const) sflags |= CORE_SVA_F_LEAF_CONST;
+      if (sv->has_disable)   sflags |= CORE_SVA_F_HAS_DIS;
+      if (sv->dis_is_const)  sflags |= CORE_SVA_F_DIS_CONST;
+      if (sv->dis_const1)    sflags |= CORE_SVA_F_DIS_CONST1;
+      if (sv->is_cover)      sflags |= CORE_SVA_F_IS_COVER;
+      if (sv->is_assume)     sflags |= CORE_SVA_F_IS_ASSUME;
+      if (sv->has_pass)      sflags |= CORE_SVA_F_HAS_PASS;
+      core_desc_sva_t ds = {
+         .clk_dom_id      = sv->clk_dom_id,
+         .flags           = sflags,
+         .leaf_slot       = sv->leaf_slot,
+         .dis_slot        = sv->dis_slot,
+         .leaf_const_mask = sv->leaf_const_mask,
+         .nleaves         = sv->nleaves,
+      };
+      APUSH(svas, ds);
+   }
+
+   for (unsigned i = 0; i < s->sva_hists.count; i++) {
+      const core_sched_sva_hist_t *sh = &(s->sva_hists.items[i]);
+      uint32_t hflags = 0;
+      if (sh->arg_is_const)  hflags |= CORE_SVA_HF_ARG_CONST;
+      if (sh->has_gate)      hflags |= CORE_SVA_HF_HAS_GATE;
+      if (sh->gate_is_const) hflags |= CORE_SVA_HF_GATE_CONST;
+      if (sh->gate_const1)   hflags |= CORE_SVA_HF_GATE_CONST1;
+      const uint64_t *dm = (smw > 0 && sh->dirty_steps_off != UINT32_MAX)
+         ? (s->smask_pool.items + sh->dirty_steps_off) : NULL;
+      core_desc_sva_hist_t dh = {
+         .sva_idx     = sh->sva_idx,
+         .flags       = hflags,
+         .depth       = sh->depth,
+         .width       = sh->width,
+         .out_slot    = sh->out_slot,
+         .out_x_bit   = sh->out_x_bit,
+         .arg_slot    = sh->arg_slot,
+         .gate_slot   = sh->gate_slot,
+         .arg_const_a = sh->arg_const_a,
+         .arg_const_b = sh->arg_const_b,
+         .dirty_steps = pack_smask(&u64_pool, dm, smw),
+      };
+      APUSH(sva_hists, dh);
+   }
+
    // Compute total aligned size
    size_t total = align8(sizeof(core_desc_hdr_t));
    total += align8(inputs.count       * sizeof(core_desc_io_t));
@@ -1527,6 +1621,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    total += align8(astars.count       * sizeof(core_desc_astar_t));
    total += align8(astar_sens.count   * sizeof(core_desc_astar_sens_t));
    total += align8(viols.count        * sizeof(core_desc_viol_t));
+   total += align8(svas.count         * sizeof(core_desc_sva_t));
+   total += align8(sva_hists.count    * sizeof(core_desc_sva_hist_t));
    total += align8(u32_pool.count     * sizeof(uint32_t));
    total += align8(u64_pool.count     * sizeof(uint64_t));
    total += align8(sb.strtab.count);
@@ -1562,6 +1658,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .n_astars       = astars.count,
       .n_astar_sens   = astar_sens.count,
       .n_viols        = viols.count,
+      .n_svas         = svas.count,
+      .n_sva_hists    = sva_hists.count,
       .n_u32_pool     = u32_pool.count,
       .n_u64_pool     = u64_pool.count,
       .strtab_bytes   = sb.strtab.count,
@@ -1604,6 +1702,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    APPEND_SEC(astars.items,       astars.count       * sizeof(core_desc_astar_t));
    APPEND_SEC(astar_sens.items,   astar_sens.count   * sizeof(core_desc_astar_sens_t));
    APPEND_SEC(viols.items,        viols.count        * sizeof(core_desc_viol_t));
+   APPEND_SEC(svas.items,         svas.count         * sizeof(core_desc_sva_t));
+   APPEND_SEC(sva_hists.items,    sva_hists.count    * sizeof(core_desc_sva_hist_t));
    APPEND_SEC(u32_pool.items,     u32_pool.count     * sizeof(uint32_t));
    APPEND_SEC(u64_pool.items,     u64_pool.count     * sizeof(uint64_t));
    APPEND_SEC(sb.strtab.items,    sb.strtab.count);
@@ -1632,6 +1732,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    ACLEAR(astars);
    ACLEAR(astar_sens);
    ACLEAR(viols);
+   ACLEAR(svas);
+   ACLEAR(sva_hists);
    ACLEAR(u32_pool);
    ACLEAR(u64_pool);
    ACLEAR(sb.strtab);
@@ -1683,6 +1785,8 @@ static bool core_desc_parse(const void *blob, size_t size, core_desc_view_t *v)
    TAKE_SEC(astars,       h->n_astars,       core_desc_astar_t);
    TAKE_SEC(astar_sens,   h->n_astar_sens,   core_desc_astar_sens_t);
    TAKE_SEC(viols,        h->n_viols,        core_desc_viol_t);
+   TAKE_SEC(svas,         h->n_svas,         core_desc_sva_t);
+   TAKE_SEC(sva_hists,    h->n_sva_hists,    core_desc_sva_hist_t);
    TAKE_SEC(u32_pool,     h->n_u32_pool,     uint32_t);
    TAKE_SEC(u64_pool,     h->n_u64_pool,     uint64_t);
    TAKE_SEC(strtab,       h->strtab_bytes,   char);
@@ -1961,6 +2065,32 @@ struct _core_rt_region {
    uint8_t          *comb_viol_saw_zero;
    uint64_t         *comb_viol_hash;
    uint8_t          *seq_viol_hit;
+   bool              has_svas;
+   bool              has_sva_dis;
+   bool              in_sva_pend_q;
+   uint64_t          sva_shadow_time;
+   sva_t           **sva_objs;
+   rt_proc_t       **sva_procs;
+   uint8_t          *sva_use_dfa;
+   uint8_t          *sva_armed;
+   uint8_t          *sva_has_quiet;
+   uint64_t         (*sva_quiet_bits)[SVA_QUIET_WORDS];
+   uint8_t          *sva_sticky_dis;
+   uint64_t         *sva_preponed_mask;
+   uint32_t         *sva_hist_off;
+   uint32_t         *sva_hist_cnt;
+   uint32_t         *sva_hist_pool;
+   uint32_t         *sva_hbuf_off;
+   uint64_t         *sva_hbuf_a;
+   uint64_t         *sva_hbuf_b;
+   uint64_t         *sva_preponed_ha;
+   uint64_t         *sva_preponed_hb;
+   uint8_t          *sva_preponed_hgate;
+   uint32_t         *cd_sva_off;
+   uint32_t         *cd_sva_cnt;
+   uint32_t         *cd_sva_pool;
+   uint8_t          *sva_clk_pending;
+   A(uint32_t)       sva_pend_clks;
    bool              dirty;
    bool              force_4s;
    bool              two_state_mode;
@@ -1996,6 +2126,8 @@ struct _rt_svcore_mgr {
    A(core_rt_region_t *) trig_regs;
    A(core_rt_region_t *) commit_regs;
    A(core_rt_region_t *) viol_regs;
+   A(core_rt_region_t *) sva_pend_regs;
+   A(rt_proc_t *)        sva_wakes;
    hset_t               *root_scopes;
    hset_t               *cutout_root_scopes;
    hset_t               *shell_scopes;
@@ -2007,6 +2139,7 @@ struct _rt_svcore_mgr {
    bool                  any_trigs;
    bool                  any_commits;
    bool                  any_viol_pending;
+   bool                  any_sva_pending;
    bool                  in_reset;
    bool                  stats_printed;
    bool                  force_4s;
@@ -4088,6 +4221,96 @@ static inline void sample_one_mw_bank(core_rt_region_t *reg, uint32_t mbid, bool
    }
 }
 
+static inline void mgr_enqueue_sva_pend(core_rt_region_t *reg)
+{
+   if (!reg->in_sva_pend_q) {
+      reg->in_sva_pend_q = true;
+      APUSH(reg->mgr->sva_pend_regs, reg);
+      reg->mgr->any_sva_pending = true;
+   }
+}
+
+static inline uint64_t core_sva_read_leaf_mask(const core_rt_region_t *reg,
+                                               uint32_t si)
+{
+   const core_desc_sva_t *ds = &(reg->d.svas[si]);
+   const uint64_t mask = ds->nleaves >= 64 ? UINT64_MAX
+      : ((UINT64_C(1) << ds->nleaves) - 1u);
+   if (ds->flags & CORE_SVA_F_LEAF_CONST)
+      return ds->leaf_const_mask & mask;
+   if (ds->leaf_slot == CORE_NO_SLOT)
+      return 0;
+   return (reg->state_a[ds->leaf_slot] & ~reg->state_b[ds->leaf_slot]) & mask;
+}
+
+static inline bool core_sva_read_live_dis(const core_rt_region_t *reg,
+                                          uint32_t si)
+{
+   const core_desc_sva_t *ds = &(reg->d.svas[si]);
+   if (!(ds->flags & CORE_SVA_F_HAS_DIS))
+      return false;
+   if (ds->flags & CORE_SVA_F_DIS_CONST)
+      return (ds->flags & CORE_SVA_F_DIS_CONST1) != 0;
+   if (ds->dis_slot == CORE_NO_SLOT)
+      return false;
+   return ((reg->state_a[ds->dis_slot] & ~reg->state_b[ds->dis_slot]) & 1u) != 0;
+}
+
+static void core_sva_snapshot_preponed(rt_model_t *m, core_rt_region_t *reg)
+{
+   const uint64_t now = m != NULL ? (uint64_t)model_now(m, NULL) : 0;
+   if (now == reg->sva_shadow_time)
+      return;
+   reg->sva_shadow_time = now;
+
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+   for (uint32_t si = 0; si < h->n_svas; si++)
+      reg->sva_preponed_mask[si] = core_sva_read_leaf_mask(reg, si);
+
+   for (uint32_t hi = 0; hi < h->n_sva_hists; hi++) {
+      const core_desc_sva_hist_t *dh = &(d->sva_hists[hi]);
+      const uint64_t wm = width_mask64(dh->width);
+      uint64_t ha = 0, hb = 0;
+      if (dh->flags & CORE_SVA_HF_ARG_CONST) {
+         ha = dh->arg_const_a & wm;
+         hb = dh->arg_const_b & wm;
+      }
+      else if (dh->arg_slot != CORE_NO_SLOT) {
+         ha = reg->state_a[dh->arg_slot] & wm;
+         hb = reg->state_b[dh->arg_slot] & wm;
+      }
+      if (reg->two_state_mode) {
+         ha &= ~hb;
+         hb = 0;
+      }
+      reg->sva_preponed_ha[hi] = ha;
+      reg->sva_preponed_hb[hi] = hb;
+
+      uint8_t gate = 1;
+      if (dh->flags & CORE_SVA_HF_HAS_GATE) {
+         if (dh->flags & CORE_SVA_HF_GATE_CONST)
+            gate = (dh->flags & CORE_SVA_HF_GATE_CONST1) ? 1 : 0;
+         else if (dh->gate_slot != CORE_NO_SLOT)
+            gate = ((reg->state_a[dh->gate_slot] & ~reg->state_b[dh->gate_slot]) & 1u) ? 1 : 0;
+         else
+            gate = 0;
+      }
+      reg->sva_preponed_hgate[hi] = gate;
+   }
+}
+
+static void core_sva_check_disables(core_rt_region_t *reg)
+{
+   const uint32_t ns = reg->d.hdr->n_svas;
+   for (uint32_t si = 0; si < ns; si++) {
+      if (reg->sva_sticky_dis[si])
+         continue;
+      if (core_sva_read_live_dis(reg, si))
+         reg->sva_sticky_dis[si] = 1;
+   }
+}
+
 static void sample_triggered_clks(core_rt_region_t *reg)
 {
    if (reg->triggered_clks.count == 0 && reg->triggered_arst_x.count == 0)
@@ -4101,6 +4324,14 @@ static void sample_triggered_clks(core_rt_region_t *reg)
    for (unsigned ti = 0; ti < reg->triggered_clks.count; ti++) {
       const uint32_t i = reg->triggered_clks.items[ti];
       reg->clk_triggered[i] = 0;
+
+      if (unlikely(reg->has_svas && reg->cd_sva_cnt[i] > 0)) {
+         if (!reg->sva_clk_pending[i]) {
+            reg->sva_clk_pending[i] = 1;
+            APUSH(reg->sva_pend_clks, i);
+            mgr_enqueue_sva_pend(reg);
+         }
+      }
 
       if (unlikely(reg->has_seq_viols)) {
          const uint32_t nv = d->hdr->n_viols;
@@ -5558,6 +5789,78 @@ void *x_svcore_register(const void *desc_blob, size_t size)
       }
    }
 
+   if (h->n_svas > 0) {
+      reg->has_svas = true;
+      reg->sva_shadow_time = UINT64_MAX;
+      reg->sva_objs          = xcalloc_array(h->n_svas, sizeof(sva_t *));
+      reg->sva_procs         = xcalloc_array(h->n_svas, sizeof(rt_proc_t *));
+      reg->sva_use_dfa       = xcalloc_array(h->n_svas, 1);
+      reg->sva_armed         = xcalloc_array(h->n_svas, 1);
+      reg->sva_has_quiet     = xcalloc_array(h->n_svas, 1);
+      reg->sva_quiet_bits    = xcalloc_array(h->n_svas,
+                                             sizeof(*reg->sva_quiet_bits));
+      reg->sva_sticky_dis    = xcalloc_array(h->n_svas, 1);
+      reg->sva_preponed_mask = xcalloc_array(h->n_svas, sizeof(uint64_t));
+      reg->cd_sva_off        = xcalloc_array(MAX(1u, h->n_clk_domains),
+                                             sizeof(uint32_t));
+      reg->cd_sva_cnt        = xcalloc_array(MAX(1u, h->n_clk_domains),
+                                             sizeof(uint32_t));
+      reg->cd_sva_pool       = xcalloc_array(h->n_svas, sizeof(uint32_t));
+      reg->sva_clk_pending   = xcalloc_array(MAX(1u, h->n_clk_domains), 1);
+
+      for (uint32_t si = 0; si < h->n_svas; si++) {
+         const core_desc_sva_t *ds = &(reg->d.svas[si]);
+         if (ds->flags & CORE_SVA_F_HAS_DIS)
+            reg->has_sva_dis = true;
+         if (ds->clk_dom_id < h->n_clk_domains)
+            reg->cd_sva_cnt[ds->clk_dom_id]++;
+      }
+      uint32_t cur_off = 0;
+      for (uint32_t d = 0; d < h->n_clk_domains; d++) {
+         reg->cd_sva_off[d] = cur_off;
+         cur_off += reg->cd_sva_cnt[d];
+         reg->cd_sva_cnt[d] = 0;
+      }
+      for (uint32_t si = 0; si < h->n_svas; si++) {
+         const uint32_t cd = reg->d.svas[si].clk_dom_id;
+         if (cd < h->n_clk_domains)
+            reg->cd_sva_pool[reg->cd_sva_off[cd] + reg->cd_sva_cnt[cd]++] = si;
+      }
+
+      if (h->n_sva_hists > 0) {
+         reg->sva_hist_off       = xcalloc_array(h->n_svas, sizeof(uint32_t));
+         reg->sva_hist_cnt       = xcalloc_array(h->n_svas, sizeof(uint32_t));
+         reg->sva_hist_pool      = xcalloc_array(h->n_sva_hists, sizeof(uint32_t));
+         reg->sva_hbuf_off       = xcalloc_array(h->n_sva_hists, sizeof(uint32_t));
+         reg->sva_preponed_ha    = xcalloc_array(h->n_sva_hists, sizeof(uint64_t));
+         reg->sva_preponed_hb    = xcalloc_array(h->n_sva_hists, sizeof(uint64_t));
+         reg->sva_preponed_hgate = xcalloc_array(h->n_sva_hists, 1);
+
+         uint32_t tot_depth = 0;
+         for (uint32_t hi = 0; hi < h->n_sva_hists; hi++) {
+            const core_desc_sva_hist_t *dh = &(reg->d.sva_hists[hi]);
+            reg->sva_hbuf_off[hi] = tot_depth;
+            tot_depth += MAX(1u, dh->depth);
+            if (dh->sva_idx < h->n_svas)
+               reg->sva_hist_cnt[dh->sva_idx]++;
+         }
+         reg->sva_hbuf_a = xcalloc_array(MAX(1u, tot_depth), sizeof(uint64_t));
+         reg->sva_hbuf_b = xcalloc_array(MAX(1u, tot_depth), sizeof(uint64_t));
+
+         uint32_t hoff = 0;
+         for (uint32_t si = 0; si < h->n_svas; si++) {
+            reg->sva_hist_off[si] = hoff;
+            hoff += reg->sva_hist_cnt[si];
+            reg->sva_hist_cnt[si] = 0;
+         }
+         for (uint32_t hi = 0; hi < h->n_sva_hists; hi++) {
+            const uint32_t si = reg->d.sva_hists[hi].sva_idx;
+            if (si < h->n_svas)
+               reg->sva_hist_pool[reg->sva_hist_off[si] + reg->sva_hist_cnt[si]++] = hi;
+         }
+      }
+   }
+
    // Precompute output-producer fast-skip masks
    for (uint32_t i = 0; i < h->n_outputs; i++) {
       const core_desc_io_t *io = &(reg->d.outputs[i]);
@@ -6093,6 +6396,22 @@ void x_svcore_get_mat(void *reg_ptr, uint32_t idx,
    *off_out = reg->mat_refs[idx].offset;
 }
 
+void x_svcore_bind_sva(void *reg_ptr, uint32_t sva_idx, void *sva_ptr)
+{
+   core_rt_region_t *reg = reg_ptr;
+   assert(reg != NULL);
+   assert(sva_idx < reg->d.hdr->n_svas);
+   sva_t *sva = sva_ptr;
+   reg->sva_objs[sva_idx] = sva;
+   reg->sva_procs[sva_idx] = get_active_proc();
+   if (sva != NULL) {
+      reg->sva_use_dfa[sva_idx] = sva_has_dfa(sva) ? 1 : 0;
+      reg->sva_has_quiet[sva_idx] = sva_probe_quiet(
+         sva, reg->sva_quiet_bits[sva_idx], SVA_QUIET_MAX_LEAVES) ? 1 : 0;
+      sva_set_notify(sva, &(reg->sva_armed[sva_idx]));
+   }
+}
+
 bool rt_svcore_is_active_model(rt_model_t *m)
 {
    if (m == NULL)
@@ -6577,7 +6896,8 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             continue;
          if (io->cons_ff_count != 0 || io->cons_mw_count != 0)
             continue;
-         if (reg->in_feeds_out[i] || reg->has_always_out || reg->has_seq_viols)
+         if (reg->in_feeds_out[i] || reg->has_always_out
+             || reg->has_seq_viols || reg->has_svas)
             continue;
          for (unsigned k = 0; k < reg->prim_clk_doms.count; k++) {
             const uint32_t di = reg->prim_clk_doms.items[k];
@@ -6588,16 +6908,26 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          reg->in_clk_dom_cnt[i] = reg->in_clk_dom_pool.count - reg->in_clk_dom_off[i];
          reg->in_pure_clk[i] = 1;
       }
+      if (reg->has_svas) {
+         memset(reg->sva_sticky_dis, 0, h->n_svas);
+         memset(reg->sva_clk_pending, 0, MAX(1u, h->n_clk_domains));
+         reg->sva_pend_clks.count = 0;
+         reg->in_sva_pend_q = false;
+         reg->sva_shadow_time = UINT64_MAX;
+      }
    }
 
    mgr->dirty_regs.count = 0;
    mgr->trig_regs.count = 0;
    mgr->commit_regs.count = 0;
    mgr->viol_regs.count = 0;
+   mgr->sva_pend_regs.count = 0;
+   mgr->sva_wakes.count = 0;
    mgr->any_dirty = false;
    mgr->any_trigs = false;
    mgr->any_commits = false;
    mgr->any_viol_pending = false;
+   mgr->any_sva_pending = false;
 }
 
 static bool slot_differs_from_init(const core_rt_region_t *reg, uint32_t sn_idx)
@@ -6781,6 +7111,71 @@ typedef struct {
    bool *progress;
 } core_reset_arg_t;
 
+static void core_sva_init_hist_preinput(core_rt_region_t *reg)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+
+   // Before primary inputs are ingested from the parent scope, seed 4-state
+   // input slots to X (matching the reset-time value of $sampled.<port> in
+   // the kernel before $postponed_a runs) and evaluate comb steps so any
+   // combinational $past(expr) sees the exact pre-input reset state.
+   if (!reg->two_state_mode) {
+      for (uint32_t i = 0; i < h->n_inputs; i++) {
+         const core_desc_io_t *io = &(d->inputs[i]);
+         if (io->slot == CORE_NO_SLOT || (io->flags & CORE_IO_TWO_STATE) != 0)
+            continue;
+         uint64_t *sa = reg->state_a + io->slot;
+         uint64_t *sb = reg->state_b + io->slot;
+         for (uint32_t w = 0; w < io->nwords; w++) {
+            const uint64_t wm = word_mask(io->width, w);
+            sa[w] = wm;
+            sb[w] = wm;
+         }
+         update_input_xbit(reg, i, true);
+      }
+   }
+
+   eval_region_steps(reg, !reg->two_state_mode, true);
+
+   for (uint32_t hi = 0; hi < h->n_sva_hists; hi++) {
+      const core_desc_sva_hist_t *dh = &(d->sva_hists[hi]);
+      const uint64_t wm = width_mask64(dh->width);
+      uint64_t ha = 0, hb = 0;
+      if (dh->flags & CORE_SVA_HF_ARG_CONST) {
+         ha = dh->arg_const_a & wm;
+         hb = dh->arg_const_b & wm;
+      }
+      else if (dh->arg_slot != CORE_NO_SLOT) {
+         ha = reg->state_a[dh->arg_slot] & wm;
+         hb = reg->state_b[dh->arg_slot] & wm;
+      }
+      if (reg->two_state_mode) {
+         ha &= ~hb;
+         hb = 0;
+      }
+
+      const uint32_t off = reg->sva_hbuf_off[hi];
+      const uint32_t dep = MAX(1u, dh->depth);
+      for (uint32_t k = 0; k < dep; k++) {
+         reg->sva_hbuf_a[off + k] = ha;
+         reg->sva_hbuf_b[off + k] = hb;
+      }
+
+      if (dh->out_slot != CORE_NO_SLOT) {
+         reg->state_a[dh->out_slot] = ha;
+         reg->state_b[dh->out_slot] = hb;
+         if (dh->out_x_bit != CORE_NO_SLOT) {
+            reg_xbit_put(reg, dh->out_x_bit, hb != 0);
+            bump_xbit_b_epoch(reg, dh->out_x_bit);
+         }
+      }
+   }
+
+   if (h->step_gating_ok && reg->smw > 0)
+      core_smask_set_all(reg->dirty_steps, reg->smw, h->n_steps);
+}
+
 static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 {
    core_reset_arg_t *ra = arg;
@@ -6789,6 +7184,9 @@ static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg
    for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
       core_rt_region_t *reg = mgr->regions.items[ri];
       const core_desc_hdr_t *h = reg->d.hdr;
+
+      if (ra->first && reg->has_svas && h->n_sva_hists > 0)
+         core_sva_init_hist_preinput(reg);
 
       bool in_changed = false;
       for (uint32_t i = 0; i < h->n_inputs; i++) {
@@ -6974,6 +7372,11 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
       reg->deriv_arst_ff_chg = false;
       reg->in_dirty_q = false;
       reg->dirty = false;
+
+      if (reg->has_svas) {
+         reg->sva_shadow_time = UINT64_MAX;
+         core_sva_snapshot_preponed(mgr->model, reg);
+      }
    }
    mgr->dirty_regs.count = 0;
    mgr->any_dirty = false;
@@ -7002,6 +7405,133 @@ bool rt_svcore_has_commits(const rt_svcore_mgr_t *mgr)
 bool rt_svcore_has_viols(const rt_svcore_mgr_t *mgr)
 {
    return mgr != NULL && mgr->any_viol_pending;
+}
+
+bool rt_svcore_has_sva_pend(const rt_svcore_mgr_t *mgr)
+{
+   return mgr != NULL && mgr->any_sva_pending;
+}
+
+static bool core_eval_svas_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
+{
+   (void)arg;
+   const unsigned n = mgr->sva_pend_regs.count;
+   for (unsigned ri = 0; ri < n; ri++) {
+      core_rt_region_t *reg = mgr->sva_pend_regs.items[ri];
+      reg->in_sva_pend_q = false;
+      if (reg->sva_pend_clks.count == 0)
+         continue;
+
+      const core_desc_view_t *d = &(reg->d);
+      const core_desc_hdr_t *h = d->hdr;
+      core_sva_snapshot_preponed(m, reg);
+
+      bool hist_dirtied = false;
+
+      for (unsigned ci = 0; ci < reg->sva_pend_clks.count; ci++) {
+         const uint32_t cd = reg->sva_pend_clks.items[ci];
+         reg->sva_clk_pending[cd] = 0;
+         const uint32_t lo = reg->cd_sva_off[cd];
+         const uint32_t hi = lo + reg->cd_sva_cnt[cd];
+         for (uint32_t k = lo; k < hi; k++) {
+            const uint32_t si = reg->cd_sva_pool[k];
+            const uint64_t leaf_mask = reg->sva_preponed_mask[si];
+
+            int disable_val = 0;
+            if (d->svas[si].flags & CORE_SVA_F_HAS_DIS) {
+               const bool live_dis = core_sva_read_live_dis(reg, si);
+               const uint8_t sticky = reg->sva_sticky_dis[si];
+               reg->sva_sticky_dis[si] = 0;
+               disable_val = live_dis ? 1 : (sticky ? 2 : 0);
+            }
+
+            // Shift any $past/$rose/$fell/$stable/$changed history slots
+            if (reg->sva_hist_cnt != NULL && reg->sva_hist_cnt[si] > 0) {
+               const uint32_t hlo = reg->sva_hist_off[si];
+               const uint32_t hhi = hlo + reg->sva_hist_cnt[si];
+               for (uint32_t hk = hlo; hk < hhi; hk++) {
+                  const uint32_t hid = reg->sva_hist_pool[hk];
+                  if (!reg->sva_preponed_hgate[hid])
+                     continue;
+                  const core_desc_sva_hist_t *dh = &(d->sva_hists[hid]);
+                  const uint32_t dep = MAX(1u, dh->depth);
+                  const uint32_t boff = reg->sva_hbuf_off[hid];
+                  for (uint32_t j = dep - 1u; j > 0; j--) {
+                     reg->sva_hbuf_a[boff + j] = reg->sva_hbuf_a[boff + j - 1u];
+                     reg->sva_hbuf_b[boff + j] = reg->sva_hbuf_b[boff + j - 1u];
+                  }
+                  reg->sva_hbuf_a[boff] = reg->sva_preponed_ha[hid];
+                  reg->sva_hbuf_b[boff] = reg->sva_preponed_hb[hid];
+
+                  const uint64_t new_a = reg->sva_hbuf_a[boff + dep - 1u];
+                  const uint64_t new_b = reg->sva_hbuf_b[boff + dep - 1u];
+                  if (dh->out_slot != CORE_NO_SLOT
+                      && (reg->state_a[dh->out_slot] != new_a
+                          || reg->state_b[dh->out_slot] != new_b)) {
+                     const bool b_chg = (reg->state_b[dh->out_slot] != new_b);
+                     reg->state_a[dh->out_slot] = new_a;
+                     reg->state_b[dh->out_slot] = new_b;
+                     if (b_chg && dh->out_x_bit != CORE_NO_SLOT) {
+                        reg_xbit_put(reg, dh->out_x_bit, new_b != 0);
+                        bump_xbit_b_epoch(reg, dh->out_x_bit);
+                     }
+                     if (h->step_gating_ok && dh->dirty_steps.n_w > 0)
+                        desc_smask_or(reg->dirty_steps, d->u64_pool,
+                                      dh->dirty_steps);
+                     hist_dirtied = true;
+                  }
+               }
+            }
+
+            sva_t *sva = reg->sva_objs[si];
+            if (unlikely(sva == NULL))
+               continue;
+
+            const bool quiet_hit = (reg->sva_has_quiet[si]
+               && leaf_mask < (UINT64_C(1) << SVA_QUIET_MAX_LEAVES)
+               && ((reg->sva_quiet_bits[si][leaf_mask >> 6]
+                    >> (leaf_mask & 63u)) & 1u));
+            if (reg->sva_armed[si] == 0
+                && (disable_val == 1 || quiet_hit)) {
+               sva_account_outcome(
+                  sva, sva_quiet_outcome(sva, leaf_mask, disable_val), 1);
+               continue;
+            }
+
+            bool need_action = false;
+            if (likely(reg->sva_use_dfa[si]))
+               need_action = sva_dfa_tick_engine(sva, leaf_mask, disable_val);
+            else {
+               (void)sva_tick(sva, leaf_mask, disable_val);
+               need_action = sva_has_action(sva);
+            }
+
+            if (unlikely(need_action) && reg->sva_procs[si] != NULL)
+               APUSH(mgr->sva_wakes, reg->sva_procs[si]);
+         }
+      }
+      reg->sva_pend_clks.count = 0;
+
+      if (hist_dirtied)
+         (void)eval_region_steps(reg, false, !h->step_gating_ok);
+   }
+   mgr->sva_pend_regs.count = 0;
+   mgr->any_sva_pending = false;
+   return true;
+}
+
+void rt_svcore_eval_svas(rt_model_t *m, rt_svcore_mgr_t *mgr)
+{
+   if (mgr == NULL || !mgr->any_sva_pending)
+      return;
+
+   mgr->sva_wakes.count = 0;
+   (void)core_run_guarded(m, mgr, core_eval_svas_inner, NULL);
+   if (mgr->sva_wakes.count > 0) {
+      model_svsim_wake_sva_procs(m, mgr->sva_wakes.items,
+                                 mgr->sva_wakes.count);
+      mgr->sva_wakes.count = 0;
+   }
 }
 
 void rt_svcore_check_violations(rt_model_t *m, rt_svcore_mgr_t *mgr)
@@ -7122,6 +7652,9 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             }
          }
 
+         if (unlikely(reg->has_svas))
+            core_sva_snapshot_preponed(m, reg);
+
          const bool in_chg = ingest_dirty_inputs(reg);
          if (in_chg) {
             reg->st_active_steps++;
@@ -7151,6 +7684,8 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             }
             if (unlikely(reg->has_comb_viols))
                note_comb_viols_eval(reg);
+            if (unlikely(reg->has_sva_dis))
+               core_sva_check_disables(reg);
             if (ran_steps) {
                if (reg->deriv_clk_doms.count > 0
                    && (reg->deriv_clk_always || reg->deriv_clk_step_chg))
@@ -7690,6 +8225,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 
       const core_desc_view_t *d = &(reg->d);
       const core_desc_hdr_t *h = d->hdr;
+      if (unlikely(reg->has_svas))
+         core_sva_snapshot_preponed(m, reg);
       reg->st_nba_steps++;
       reg->n_pending_commits = 0;
       bool any_state_changed = unlikely(reg->wdirty_bmap != NULL)
@@ -7865,6 +8402,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       if (any_state_changed || ran_steps) {
          if (unlikely(reg->has_comb_viols))
             note_comb_viols_eval(reg);
+         if (unlikely(reg->has_sva_dis))
+            core_sva_check_disables(reg);
          // 5. Check derived clocks & derived async resets driven by committed FFs
          if (reg->deriv_clk_doms.count > 0
              && (reg->deriv_clk_always || reg->deriv_clk_ff_chg
@@ -8199,6 +8738,28 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->comb_viol_saw_zero);
       free(reg->comb_viol_hash);
       free(reg->seq_viol_hit);
+      free(reg->sva_objs);
+      free(reg->sva_procs);
+      free(reg->sva_use_dfa);
+      free(reg->sva_armed);
+      free(reg->sva_has_quiet);
+      free(reg->sva_quiet_bits);
+      free(reg->sva_sticky_dis);
+      free(reg->sva_preponed_mask);
+      free(reg->sva_hist_off);
+      free(reg->sva_hist_cnt);
+      free(reg->sva_hist_pool);
+      free(reg->sva_hbuf_off);
+      free(reg->sva_hbuf_a);
+      free(reg->sva_hbuf_b);
+      free(reg->sva_preponed_ha);
+      free(reg->sva_preponed_hb);
+      free(reg->sva_preponed_hgate);
+      free(reg->cd_sva_off);
+      free(reg->cd_sva_cnt);
+      free(reg->cd_sva_pool);
+      free(reg->sva_clk_pending);
+      ACLEAR(reg->sva_pend_clks);
       free(reg->ff_bank_dirty);
       free(reg->ff_bank_pending);
       ACLEAR(reg->pending_ff_banks);
@@ -8268,6 +8829,8 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
    ACLEAR(mgr->trig_regs);
    ACLEAR(mgr->commit_regs);
    ACLEAR(mgr->viol_regs);
+   ACLEAR(mgr->sva_pend_regs);
+   ACLEAR(mgr->sva_wakes);
    if (mgr->root_scopes != NULL) hset_free(mgr->root_scopes);
    if (mgr->cutout_root_scopes != NULL) hset_free(mgr->cutout_root_scopes);
    if (mgr->shell_scopes != NULL) hset_free(mgr->shell_scopes);

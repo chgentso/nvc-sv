@@ -199,6 +199,8 @@ typedef struct {
    mir_value_t    sva_steady;
    mir_value_t    sva_eng_owned;         // Persistent bool: C-cone owned by engine
    mir_block_t    sva_eng_wake;          // Engine wait resume -> prop chk_bb
+   bool           sva_core_owned;        // Concurrent SVA owned by svcore
+   uint32_t       sva_core_idx;          // Index in core_region_t.svas[]
    mir_value_t    always_eng_owned;      // Persistent bool: helper owned by engine
    hash_t        *ccone_sampled_map;     // $sampled.x decl -> orig decl x
    mir_value_t    ccone_hist_state;      // Arena buffer for C-cone history slots
@@ -22487,14 +22489,16 @@ static void vlog_lower_property_init(vlog_gen_t *g, vlog_node_t v)
 
    const int root = vlog_sva_top(&b, body);
 
-   for (int i = 0; i < b.nleaves; i++)
-      vlog_sva_prepare_past(g, b.leaves[i]);
+   if (!g->sva_core_owned) {
+      for (int i = 0; i < b.nleaves; i++)
+         vlog_sva_prepare_past(g, b.leaves[i]);
 
-   for (int i = 0; i < b.nslots; i++)
-      vlog_sva_prepare_past(g, b.slots[i]);
+      for (int i = 0; i < b.nslots; i++)
+         vlog_sva_prepare_past(g, b.slots[i]);
 
-   if (vlog_has_left(spec))
-      vlog_sva_prepare_past(g, vlog_left(spec));
+      if (vlog_has_left(spec))
+         vlog_sva_prepare_past(g, vlog_left(spec));
+   }
 
    vlog_sva_prepare_actions(g, v);
 
@@ -22614,6 +22618,25 @@ static void vlog_lower_property_init(vlog_gen_t *g, vlog_node_t v)
          else
             free(blob);
       }
+   }
+
+   if (g->sva_core_owned) {
+      int hops = 0;
+      mir_value_t rvar = mir_search_object(g->mu, ident_new("$svcore_reg"),
+                                           &hops);
+      assert(!mir_is_null(rvar));
+      mir_value_t rptr = hops > 0
+         ? mir_build_var_upref(g->mu, hops, rvar.id) : rvar;
+      mir_value_t reg_val = mir_build_load(g->mu, rptr);
+      mir_value_t bargs[] = {
+         reg_val,
+         mir_const(g->mu, t_offset, (int64_t)g->sva_core_idx),
+         handle,
+      };
+      mir_value_t bres = mir_build_fcall(g->mu, ident_new("__svcore_bind_sva"),
+                                         t_offset, MIR_NULL_STAMP,
+                                         bargs, ARRAY_LEN(bargs));
+      mir_build_consume(g->mu, bres);
    }
 }
 
@@ -23289,7 +23312,12 @@ static void vlog_lower_property(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_build_consume(g->mu, flushing);
 
    mir_value_t zero_flag = mir_const(g->mu, t_offset, 0);
-   if (!mir_is_null(g->sva_eng_owned)) {
+   if (g->sva_core_owned) {
+      mir_build_cond(g->mu,
+                     mir_build_cmp(g->mu, MIR_CMP_EQ, flushing, zero_flag),
+                     tail_bb, flush_bb);
+   }
+   else if (!mir_is_null(g->sva_eng_owned)) {
       mir_block_t eng_chk_bb = mir_add_block(g->mu);
       mir_build_cond(g->mu,
                      mir_build_cmp(g->mu, MIR_CMP_EQ, flushing, zero_flag),
@@ -23318,38 +23346,44 @@ static void vlog_lower_property(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    mir_build_jump(g->mu, done_bb);
 
-   mir_set_cursor(g->mu, tick_bb, MIR_APPEND);
-
-   {
-      // Evaluate kernel concurrent assertions in the Observed region so a
-      // reset/disable settling in a later delta of the same time step
-      // suppresses the attempt and all assertions share the same Reactive
-      // wake iteration in declaration order (IEEE 1800-2017 16.5.1 / 16.12).
-      mir_value_t oy = mir_build_fcall(
-         g->mu, ident_new("__sv_sva_observed_yield"), t_offset,
-         MIR_NULL_STAMP, NULL, 0);
-      mir_block_t obs_wait_bb = mir_add_block(g->mu);
-      mir_block_t obs_resume_bb = mir_add_block(g->mu);
-      mir_block_t obs_cont_bb = mir_add_block(g->mu);
-      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, oy, zero_flag),
-                     obs_cont_bb, obs_wait_bb);
-      mir_set_cursor(g->mu, obs_wait_bb, MIR_APPEND);
-      mir_build_wait(g->mu, obs_resume_bb);
-      mir_set_cursor(g->mu, obs_resume_bb, MIR_APPEND);
-      mir_value_t oback = mir_build_fcall(
-         g->mu, ident_new("__sv_sva_observed_yield"), t_offset,
-         MIR_NULL_STAMP, NULL, 0);
-      mir_build_consume(g->mu, oback);
-      mir_build_jump(g->mu, obs_cont_bb);
-      mir_set_cursor(g->mu, obs_cont_bb, MIR_APPEND);
-   }
-
    sva_build_t b = { .g = g };
-   mir_value_t samp_fails, samp_passes;
-   vlog_lower_sva_sample(g, v, &b, &samp_fails, &samp_passes, NULL, true);
-   mir_build_consume(g->mu, samp_fails);
-   mir_build_consume(g->mu, samp_passes);
-   mir_build_jump(g->mu, tail_bb);
+   if (!g->sva_core_owned) {
+      mir_set_cursor(g->mu, tick_bb, MIR_APPEND);
+
+      {
+         // Evaluate kernel concurrent assertions in the Observed region so a
+         // reset/disable settling in a later delta of the same time step
+         // suppresses the attempt and all assertions share the same Reactive
+         // wake iteration in declaration order (IEEE 1800-2017 16.5.1 / 16.12).
+         mir_value_t oy = mir_build_fcall(
+            g->mu, ident_new("__sv_sva_observed_yield"), t_offset,
+            MIR_NULL_STAMP, NULL, 0);
+         mir_block_t obs_wait_bb = mir_add_block(g->mu);
+         mir_block_t obs_resume_bb = mir_add_block(g->mu);
+         mir_block_t obs_cont_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, oy, zero_flag),
+                        obs_cont_bb, obs_wait_bb);
+         mir_set_cursor(g->mu, obs_wait_bb, MIR_APPEND);
+         mir_build_wait(g->mu, obs_resume_bb);
+         mir_set_cursor(g->mu, obs_resume_bb, MIR_APPEND);
+         mir_value_t oback = mir_build_fcall(
+            g->mu, ident_new("__sv_sva_observed_yield"), t_offset,
+            MIR_NULL_STAMP, NULL, 0);
+         mir_build_consume(g->mu, oback);
+         mir_build_jump(g->mu, obs_cont_bb);
+         mir_set_cursor(g->mu, obs_cont_bb, MIR_APPEND);
+      }
+
+      mir_value_t samp_fails, samp_passes;
+      vlog_lower_sva_sample(g, v, &b, &samp_fails, &samp_passes, NULL, true);
+      mir_build_consume(g->mu, samp_fails);
+      mir_build_consume(g->mu, samp_passes);
+      mir_build_jump(g->mu, tail_bb);
+   }
+   else {
+      mir_set_cursor(g->mu, tick_bb, MIR_APPEND);
+      mir_build_jump(g->mu, tail_bb);
+   }
 
    // Action tail: shared by normal deferred ticks and engine-pushed batch ticks
    mir_set_cursor(g->mu, tail_bb, MIR_APPEND);
@@ -46202,7 +46236,19 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    mir_value_t comb_rep_owned = MIR_NULL_VALUE;
    g->sva_eng_owned = MIR_NULL_VALUE;
    g->sva_eng_wake = MIR_NULL_BLOCK;
+   g->sva_core_owned = false;
+   g->sva_core_idx = UINT32_MAX;
    g->always_eng_owned = MIR_NULL_VALUE;
+
+   const uint32_t core_sva_idx =
+      (mir_get_parent(g->mu) != NULL && vlog_has_ident(v))
+      ? svcore_lookup_obs_sva(ident_prefix(mir_get_parent(g->mu),
+                                           vlog_ident(v), '.'))
+      : UINT32_MAX;
+   if (core_sva_idx != UINT32_MAX) {
+      g->sva_core_owned = true;
+      g->sva_core_idx = core_sva_idx;
+   }
 
    int eng_hops = 0;
    ident_t parent = mir_get_parent(g->mu);
@@ -46314,7 +46360,15 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    else {
       const bool is_sva_proc = vlog_assertion_clock(v) != NULL;
       mir_value_t owned_flag = MIR_NULL_VALUE;
-      if (eng_proc_id != 0) {
+      if (g->sva_core_owned) {
+         owned_flag = mir_const(g->mu, mir_bool_type(g->mu), 1);
+         mir_value_t var = mir_add_var(g->mu, mir_bool_type(g->mu),
+                                       MIR_NULL_STAMP,
+                                       ident_uniq("core_owned"), 0);
+         mir_build_store(g->mu, var, owned_flag);
+         g->sva_eng_owned = var;
+      }
+      else if (eng_proc_id != 0) {
          owned_flag = vlog_emit_engine_owned_check(g, eng_proc_id, eng_hops);
          mir_value_t var = mir_add_var(g->mu, mir_bool_type(g->mu),
                                        MIR_NULL_STAMP,
@@ -46334,7 +46388,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
          // Cache the event control trigger once on reset to avoid
          // regenerating it on each invocation; skip when engine-owned.
          vlog_node_t ctrl = vlog_value(s0);
-         if (vlog_kind(ctrl) == V_EVENT_CONTROL && !vlog_is_event_wait(ctrl)
+         if (!g->sva_core_owned
+             && vlog_kind(ctrl) == V_EVENT_CONTROL && !vlog_is_event_wait(ctrl)
              && !vlog_is_polled_control(ctrl)) {
             if (!mir_is_null(owned_flag)) {
                mir_block_t trig_bb = mir_add_block(g->mu);
@@ -46444,6 +46499,19 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       else
          vlog_lower_stmts(g, v, &gs);
    }
+   else if (g->sva_core_owned) {
+      // Concurrent SVA owned by svcore: wait with zero kernel sensitivities
+      // until woken by rt_svcore_eval_svas or end-of-sim sva_flush.
+      mir_block_t eng_wait_bb = mir_add_block(g->mu);
+      mir_block_t eng_wake_bb = mir_add_block(g->mu);
+      mir_build_jump(g->mu, eng_wait_bb);
+      mir_set_cursor(g->mu, eng_wait_bb, MIR_APPEND);
+      mir_build_wait(g->mu, eng_wake_bb);
+      g->sva_eng_wake = eng_wake_bb;
+      mir_block_t dead_bb = mir_add_block(g->mu);
+      mir_set_cursor(g->mu, dead_bb, MIR_APPEND);
+      vlog_lower_property(g, vlog_stmt(vlog_stmt(v, 0), 0), &gs);
+   }
    else if (g->sva_clk != NULL && !mir_is_null(g->sva_eng_owned)) {
       // Engine-owned C-cone directive: wait with zero kernel sensitivities
       // until woken by model_flush_sva_batch or end-of-sim sva_flush.
@@ -46463,7 +46531,7 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    else
       vlog_lower_stmts(g, v, &gs);
 
-   if (g->sva_clk != NULL && g->sva_stmt != NULL
+   if (!g->sva_core_owned && g->sva_clk != NULL && g->sva_stmt != NULL
        && !mir_block_finished(g->mu, MIR_NULL_BLOCK))
       vlog_sva_sleep(g, g->sva_stmt, g->sva_chk);
 
@@ -46475,6 +46543,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    g->sva_stmt = NULL;
    g->sva_eng_owned = MIR_NULL_VALUE;
    g->sva_eng_wake = MIR_NULL_BLOCK;
+   g->sva_core_owned = false;
+   g->sva_core_idx = UINT32_MAX;
    g->always_eng_owned = MIR_NULL_VALUE;
    g->static_ctrl = NULL;
 
@@ -62958,6 +63028,10 @@ static ident_t vlog_lower_core_obs_instance(mir_context_t *mc, tree_t b,
 
    mir_value_t reg_p = mir_add_param(imu, t_ptr, MIR_NULL_STAMP,
                                      ident_new("$reg"));
+   mir_value_t reg_var = mir_add_var(imu, t_ptr, MIR_NULL_STAMP,
+                                     ident_new("$svcore_reg"), 0);
+   mir_build_store(imu, reg_var, reg_p);
+   mir_put_object(imu, ident_new("$svcore_reg"), reg_var);
 
    const int vlog_ndecls = vlog_decls(body);
    if (vlog_kind(body) == V_INST_BODY && (vlog_flags(body) & VLOG_F_GEN_SHARED)) {
@@ -63042,6 +63116,12 @@ static ident_t vlog_lower_core_obs_instance(mir_context_t *mc, tree_t b,
                    vlog_lower_func_decl, vlog_to_object(f));
    }
 
+   typedef struct {
+      ident_t     sym;
+      vlog_node_t stmt;
+   } core_eager_sva_t;
+   A(core_eager_sva_t) eager_svas = AINIT;
+
    if (obs->stmts.count > 0) {
       mir_value_t self = mir_build_context_upref(imu, 0);
       hset_t *obs_set = hset_new(MAX(8u, obs->stmts.count * 2));
@@ -63057,8 +63137,24 @@ static ident_t vlog_lower_core_obs_instance(mir_context_t *mc, tree_t b,
          if (!hset_contains(obs_set, s))
             continue;
          ident_t sym = ident_prefix(inst_name, vlog_ident(s), '.');
-         mir_defer(mc, sym, inst_name, MIR_UNIT_PROCESS,
-                   vlog_lower_deferred, vlog_to_object(s));
+         uint32_t core_sva_idx = UINT32_MAX;
+         for (unsigned k = 0; k < obs->stmts.count; k++) {
+            if (obs->stmts.items[k] == s
+                && k < obs->sva_indices.count
+                && obs->sva_indices.items[k] != UINT32_MAX) {
+               core_sva_idx = obs->sva_indices.items[k];
+               svcore_register_obs_sva(sym, core_sva_idx);
+               break;
+            }
+         }
+         if (core_sva_idx != UINT32_MAX) {
+            core_eager_sva_t es = { .sym = sym, .stmt = s };
+            APUSH(eager_svas, es);
+         }
+         else {
+            mir_defer(mc, sym, inst_name, MIR_UNIT_PROCESS,
+                      vlog_lower_deferred, vlog_to_object(s));
+         }
          mir_value_t cargs[] = { self };
          mir_value_t closure = mir_build_closure(imu, sym, t_offset, cargs, 1);
          mir_value_t locus = mir_build_debug_locus(imu, tree_to_object(wrap));
@@ -63071,6 +63167,19 @@ static ident_t vlog_lower_core_obs_instance(mir_context_t *mc, tree_t b,
    vlog_lower_cleanup(&og);
    mir_optimise(imu, MIR_PASS_O1);
    mir_put_unit(mc, imu);
+
+   if (eager_svas.count > 0) {
+      mir_shape_t *oshape = mir_get_shape(mc, inst_name);
+      for (unsigned i = 0; i < eager_svas.count; i++) {
+         mir_unit_t *pmu = mir_unit_new(mc, eager_svas.items[i].sym,
+                                        vlog_to_object(eager_svas.items[i].stmt),
+                                        MIR_UNIT_PROCESS, oshape);
+         vlog_lower_deferred(pmu, vlog_to_object(eager_svas.items[i].stmt));
+         mir_optimise(pmu, MIR_PASS_O1);
+         mir_put_unit(mc, pmu);
+      }
+      ACLEAR(eager_svas);
+   }
    return inst_name;
 }
 

@@ -178,6 +178,8 @@ void svcore_sched_free(core_sched_t *s)
    for (unsigned i = 0; i < s->viols.count; i++)
       ACLEAR(s->viols.items[i].sens_slots);
    ACLEAR(s->viols);
+   ACLEAR(s->svas);
+   ACLEAR(s->sva_hists);
    free(s->net_is_astar_sens);
 
    free(s);
@@ -187,7 +189,7 @@ static inline bool net_is_state_boundary(const core_net_t *net)
 {
    return net->is_mem
       || (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH
-                        | CORE_NET_ASTAR_UNFIRED)) != 0;
+                        | CORE_NET_ASTAR_UNFIRED | CORE_NET_SVA_HIST)) != 0;
 }
 
 static inline bool net_is_pure_comb(const core_net_t *net)
@@ -557,6 +559,18 @@ static void canonicalize_region_nets(core_region_t *r)
          resolve_signal_bit(r, &vl->rst_net, &vl->rst_bit);
          r->nets.items[vl->rst_net].flags |= CORE_NET_ASYNC_RST;
       }
+   }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      core_sva_t *sv = &(r->svas.items[i]);
+      if (sv->clk_net >= 0) {
+         resolve_signal_bit(r, &sv->clk_net, &sv->clk_bit);
+         r->nets.items[sv->clk_net].flags |= CORE_NET_CLOCK;
+      }
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      if (sh->out_nid >= 0)
+         sh->out_nid = core_net_find(r, sh->out_nid);
    }
    for (unsigned i = 0; i < r->verts.count; i++) {
       core_vert_t *v = &(r->verts.items[i]);
@@ -1218,6 +1232,16 @@ bool svcore_schedule_region(core_region_t *r)
       if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
       if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
       if (vl->sel_v >= 0)      APUSH(work, vl->sel_v);
+   }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      const core_sva_t *sv = &(r->svas.items[i]);
+      if (sv->leaf_mask_v >= 0) APUSH(work, sv->leaf_mask_v);
+      if (sv->dis_v >= 0)       APUSH(work, sv->dis_v);
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      const core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      if (sh->arg_v >= 0)  APUSH(work, sh->arg_v);
+      if (sh->gate_v >= 0) APUSH(work, sh->gate_v);
    }
 
    i32_list_t deps = AINIT;
@@ -2314,6 +2338,33 @@ bool svcore_schedule_region(core_region_t *r)
       }
    }
 
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      const core_sva_t *sv = &(r->svas.items[i]);
+      if (sv->clk_net < 0)
+         continue;
+      int32_t dom_id = -1;
+      for (unsigned d = 0; d < s->clk_domains.count; d++) {
+         const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+         if (cd->clk_net == sv->clk_net && cd->clk_bit == sv->clk_bit
+             && cd->clk_edge == sv->clk_edge && cd->clk_t0 == sv->clk_t0) {
+            dom_id = (int32_t)d;
+            break;
+         }
+      }
+      if (dom_id < 0) {
+         dom_id = (int32_t)s->clk_domains.count;
+         core_clk_domain_t cd = {
+            .id         = (uint32_t)dom_id,
+            .clk_net    = sv->clk_net,
+            .clk_bit    = sv->clk_bit,
+            .clk_edge   = sv->clk_edge,
+            .clk_t0     = sv->clk_t0,
+            .is_derived = !(r->nets.items[sv->clk_net].flags & CORE_NET_INPUT),
+         };
+         APUSH(s->clk_domains, cd);
+      }
+   }
+
    // Chunk FFs and memwrs per clock domain into JIT-IR-budgeted banks
    for (unsigned d = 0; d < s->clk_domains.count; d++) {
       core_clk_domain_t *cd = &(s->clk_domains.items[d]);
@@ -2591,7 +2642,7 @@ bool svcore_schedule_region(core_region_t *r)
       const bool need =
          ((net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
                          | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
-                         | CORE_NET_ASTAR_UNFIRED)) != 0)
+                         | CORE_NET_ASTAR_UNFIRED | CORE_NET_SVA_HIST)) != 0)
          || s->net_in_scc[nid] != 0
          || s->net_is_astar_sens[nid] != 0
          || (net->driver_v < 0 && net->rd_vert >= 0 && live[net->rd_vert]);
@@ -2761,6 +2812,28 @@ bool svcore_schedule_region(core_region_t *r)
             need_vslot[rv] = 1;
       }
    }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      const core_sva_t *sv = &(r->svas.items[i]);
+      const int32_t sinks[2] = { sv->leaf_mask_v, sv->dis_v };
+      for (int k = 0; k < 2; k++) {
+         const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
+         if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
+             && r->verts.items[rv].op != CORE_OP_NET_RD
+             && r->verts.items[rv].op != CORE_OP_LATCH)
+            need_vslot[rv] = 1;
+      }
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      const core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      const int32_t sinks[2] = { sh->arg_v, sh->gate_v };
+      for (int k = 0; k < 2; k++) {
+         const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
+         if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
+             && r->verts.items[rv].op != CORE_OP_NET_RD
+             && r->verts.items[rv].op != CORE_OP_LATCH)
+            need_vslot[rv] = 1;
+      }
+   }
 
    // Allocate state slots for each partition's out_nets and cross-partition/sink
    // vertices contiguously in schedule order (maximises cache-line & slot-range locality).
@@ -2869,6 +2942,7 @@ bool svcore_schedule_region(core_region_t *r)
    int32_t *comb_part_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
    int32_t *in_head_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
    int32_t *astar_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   int32_t *sva_hist_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
    int32_t *in_next_same LOCAL = xmalloc_array(MAX(1u, r->inputs.count),
                                                sizeof(int32_t));
    for (uint32_t i = 0; i < nnets; i++) {
@@ -2878,11 +2952,29 @@ bool svcore_schedule_region(core_region_t *r)
       comb_part_of_net[i] = -1;
       in_head_of_net[i] = -1;
       astar_of_net[i] = -1;
+      sva_hist_of_net[i] = -1;
    }
    for (unsigned ai = 0; ai < s->astars.count; ai++) {
       core_sched_astar_t *sa = &(s->astars.items[ai]);
       sa->unfired_slot = s->net_slot[sa->unfired_nid];
       astar_of_net[sa->unfired_nid] = (int32_t)ai;
+   }
+   for (unsigned hi = 0; hi < r->sva_hists.count; hi++) {
+      const core_sva_hist_t *sh = &(r->sva_hists.items[hi]);
+      core_sched_sva_hist_t ssh = {
+         .sva_idx         = sh->sva_idx,
+         .depth           = sh->depth,
+         .width           = sh->width,
+         .out_slot        = sh->out_nid >= 0 ? s->net_slot[sh->out_nid] : CORE_NO_SLOT,
+         .out_x_bit       = CORE_NO_SLOT,
+         .arg_slot        = CORE_NO_SLOT,
+         .gate_slot       = CORE_NO_SLOT,
+         .has_gate        = (sh->gate_v >= 0),
+         .dirty_steps_off = sched_alloc_smask(s),
+      };
+      APUSH(s->sva_hists, ssh);
+      if (sh->out_nid >= 0)
+         sva_hist_of_net[sh->out_nid] = (int32_t)hi;
    }
    for (unsigned i = 0; i < r->inputs.count; i++) {
       const int32_t nid = r->inputs.items[i];
@@ -2994,6 +3086,8 @@ bool svcore_schedule_region(core_region_t *r)
          core_smask_set(s->in_dirty_steps + (size_t)_ii * smw, (cstep), smw); \
       if (astar_of_net[_nid] >= 0) \
          core_smask_set(s->smask_pool.items + s->astars.items[astar_of_net[_nid]].dirty_steps_off, (cstep), smw); \
+      if (sva_hist_of_net[_nid] >= 0 && s->sva_hists.items[sva_hist_of_net[_nid]].dirty_steps_off != UINT32_MAX) \
+         core_smask_set(s->smask_pool.items + s->sva_hists.items[sva_hist_of_net[_nid]].dirty_steps_off, (cstep), smw); \
       if (ff_bank_of_net[_nid] >= 0) { \
          core_smask_set(s->smask_pool.items + s->ff_banks.items[ff_bank_of_net[_nid]].dirty_steps_off, (cstep), smw); \
          if (ff_id_of_net[_nid] >= 0) \
@@ -3619,6 +3713,25 @@ bool svcore_schedule_region(core_region_t *r)
          s->net_x_bit[cp->out_nets.items[i]] = cp->x_bit;
    }
 
+   // SVA history output nets (1 x_bit each if <= 32, else bucket into 32 bits)
+   if (r->sva_hists.count <= 32) {
+      for (unsigned i = 0; i < r->sva_hists.count; i++) {
+         const int32_t nid = r->sva_hists.items[i].out_nid;
+         if (nid >= 0 && s->net_slot[nid] != CORE_NO_SLOT)
+            s->net_x_bit[nid] = alloc_x_bit(s);
+      }
+   }
+   else {
+      uint32_t hbits[32];
+      for (unsigned k = 0; k < 32; k++)
+         hbits[k] = alloc_x_bit(s);
+      for (unsigned i = 0; i < r->sva_hists.count; i++) {
+         const int32_t nid = r->sva_hists.items[i].out_nid;
+         if (nid >= 0 && s->net_slot[nid] != CORE_NO_SLOT)
+            s->net_x_bit[nid] = hbits[i & 31u];
+      }
+   }
+
    // Remaining undriven slotted nets -> undriven_x_bit
    for (uint32_t nid = 0; nid < nnets; nid++) {
       if (s->net_slot[nid] != CORE_NO_SLOT && s->net_x_bit[nid] == CORE_NO_SLOT)
@@ -3876,6 +3989,105 @@ bool svcore_schedule_region(core_region_t *r)
          }
          APUSH(s->viols, sv);
       }
+   }
+
+   // Finalize scheduled SVA history records (slots & x_bits)
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      const core_sva_hist_t *sh = &(r->sva_hists.items[i]);
+      core_sched_sva_hist_t *ssh = &(s->sva_hists.items[i]);
+      ssh->out_slot = sh->out_nid >= 0 ? s->net_slot[sh->out_nid] : CORE_NO_SLOT;
+      ssh->out_x_bit = (sh->out_nid >= 0 && s->net_x_bit[sh->out_nid] != CORE_NO_SLOT)
+         ? s->net_x_bit[sh->out_nid] : s->undriven_x_bit;
+
+      const int32_t arv = resolve_comb_vert(r, s, sh->arg_v);
+      if (arv >= 0) {
+         const core_vert_t *av = &(r->verts.items[arv]);
+         if (av->op == CORE_OP_CONST) {
+            ssh->arg_is_const = true;
+            ssh->arg_const_a = av->const_nwords > 0 ? r->const_a.items[av->const_off] : 0;
+            ssh->arg_const_b = av->const_nwords > 0 ? r->const_b.items[av->const_off] : 0;
+         }
+         else if (av->op == CORE_OP_NET_RD && av->a >= 0)
+            ssh->arg_slot = s->net_slot[av->a];
+         else
+            ssh->arg_slot = s->vert_slot[arv];
+      }
+
+      if (sh->gate_v >= 0) {
+         const int32_t grv = resolve_comb_vert(r, s, sh->gate_v);
+         if (grv >= 0) {
+            const core_vert_t *gv = &(r->verts.items[grv]);
+            if (gv->op == CORE_OP_CONST) {
+               const uint64_t ca = gv->const_nwords > 0 ? r->const_a.items[gv->const_off] : 0;
+               const uint64_t cb = gv->const_nwords > 0 ? r->const_b.items[gv->const_off] : 0;
+               ssh->gate_is_const = true;
+               ssh->gate_const1 = ((ca & ~cb) & 1u) != 0;
+            }
+            else if (gv->op == CORE_OP_NET_RD && gv->a >= 0)
+               ssh->gate_slot = s->net_slot[gv->a];
+            else
+               ssh->gate_slot = s->vert_slot[grv];
+         }
+      }
+   }
+
+   // Build scheduled SVA records (leaf_slot, dis_slot, clk_dom_id)
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      const core_sva_t *sv = &(r->svas.items[i]);
+      core_sched_sva_t ssv = {
+         .clk_dom_id  = UINT32_MAX,
+         .nleaves     = sv->nleaves,
+         .leaf_slot   = CORE_NO_SLOT,
+         .dis_slot    = CORE_NO_SLOT,
+         .has_disable = sv->has_disable,
+         .is_cover    = sv->is_cover,
+         .is_assume   = sv->is_assume,
+         .has_pass    = sv->has_pass,
+      };
+
+      const int32_t lrv = resolve_comb_vert(r, s, sv->leaf_mask_v);
+      if (lrv >= 0) {
+         const core_vert_t *lv = &(r->verts.items[lrv]);
+         if (lv->op == CORE_OP_CONST) {
+            const uint64_t ca = lv->const_nwords > 0 ? r->const_a.items[lv->const_off] : 0;
+            const uint64_t cb = lv->const_nwords > 0 ? r->const_b.items[lv->const_off] : 0;
+            ssv.leaf_is_const = true;
+            ssv.leaf_const_mask = ca & ~cb;
+         }
+         else if (lv->op == CORE_OP_NET_RD && lv->a >= 0)
+            ssv.leaf_slot = s->net_slot[lv->a];
+         else
+            ssv.leaf_slot = s->vert_slot[lrv];
+      }
+
+      if (sv->has_disable && sv->dis_v >= 0) {
+         const int32_t drv = resolve_comb_vert(r, s, sv->dis_v);
+         if (drv >= 0) {
+            const core_vert_t *dv = &(r->verts.items[drv]);
+            if (dv->op == CORE_OP_CONST) {
+               const uint64_t ca = dv->const_nwords > 0 ? r->const_a.items[dv->const_off] : 0;
+               const uint64_t cb = dv->const_nwords > 0 ? r->const_b.items[dv->const_off] : 0;
+               ssv.dis_is_const = true;
+               ssv.dis_const1 = ((ca & ~cb) & 1u) != 0;
+            }
+            else if (dv->op == CORE_OP_NET_RD && dv->a >= 0)
+               ssv.dis_slot = s->net_slot[dv->a];
+            else
+               ssv.dis_slot = s->vert_slot[drv];
+         }
+      }
+
+      if (sv->clk_net >= 0) {
+         for (unsigned d = 0; d < s->clk_domains.count; d++) {
+            const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+            if (cd->clk_net == sv->clk_net && cd->clk_bit == sv->clk_bit
+                && cd->clk_edge == sv->clk_edge && cd->clk_t0 == sv->clk_t0) {
+               ssv.clk_dom_id = d;
+               break;
+            }
+         }
+      }
+      APUSH(s->svas, ssv);
    }
 
    s->sched_us = get_timestamp_us() - t0;

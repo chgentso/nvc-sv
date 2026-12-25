@@ -7553,6 +7553,10 @@ static void model_cycle_body(rt_model_t *m)
        && rt_svsim_has_ccone_pend(m->svsim))
       rt_svsim_eval_ccones(m, m->svsim);
 
+   if (!m->force_stop && !m->quiet.next_is_delta && m->svcore != NULL
+       && rt_svcore_has_sva_pend(m->svcore))
+      rt_svcore_eval_svas(m, m->svcore);
+
    if (!m->quiet.next_is_delta && unlikely(m->reactiveq.count > 0)) {
       // Program processes run once nothing else is scheduled in the time
       // step, in the order they began waiting, and may then schedule more

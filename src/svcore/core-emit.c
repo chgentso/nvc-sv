@@ -774,7 +774,7 @@ static inline bool net_is_pure_comb(const core_net_t *net)
 {
    return !net->is_mem
       && (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH
-                        | CORE_NET_ASTAR_UNFIRED)) == 0
+                        | CORE_NET_ASTAR_UNFIRED | CORE_NET_SVA_HIST)) == 0
       && net->driver_v >= 0;
 }
 
