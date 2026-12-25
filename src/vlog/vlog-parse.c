@@ -36236,7 +36236,8 @@ static vlog_node_t p_description(void)
          for (int i = 0; i < vlog_decls(v); i++) {
             const vlog_kind_t dk = vlog_kind(vlog_decl(v, i));
             if (dk == V_CLASS_DECL || dk == V_IMPORT_DECL
-                || dk == V_VAR_DECL || dk == V_NET_DECL) {
+                || dk == V_VAR_DECL || dk == V_NET_DECL
+                || dk == V_PARAM_DECL || dk == V_LOCALPARAM) {
                APUSH(file_namespaces, vlog_ident(v));
                break;
             }

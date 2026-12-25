@@ -4453,13 +4453,6 @@ static void elab_warn_vhdl_paths(vlog_node_t mod, vlog_node_t body)
    }
 }
 
-typedef struct {
-   vlog_node_t  target;
-   const loc_t *wloc;
-   bool         check_order;
-   bool         found;
-} find_import_ref_t;
-
 static bool elab_loc_after(const loc_t *a, const loc_t *b)
 {
    return a->file_ref == b->file_ref
@@ -4470,10 +4463,9 @@ static bool elab_loc_after(const loc_t *a, const loc_t *b)
 
 static void elab_find_ref_decl_cb(vlog_node_t v, void *ctx)
 {
-   find_import_ref_t *c = ctx;
-   if (!c->found && vlog_has_ref(v) && vlog_ref(v) == c->target
-       && (!c->check_order || !elab_loc_after(vlog_loc(v), c->wloc)))
-      c->found = true;
+   vlog_node_t *target = ctx;
+   if (*target != NULL && vlog_has_ref(v) && vlog_ref(v) == *target)
+      *target = NULL;
 }
 
 static vlog_node_t elab_wildcard_imported(vlog_node_t parent, ident_t port_name,
@@ -4508,14 +4500,9 @@ static vlog_node_t elab_wildcard_imported(vlog_node_t parent, ident_t port_name,
 
       // Wildcard-imported item is only visible to .* if already imported by
       // another reference in the scope (IEEE 1800-2017 23.3.2.4, 26.3)
-      find_import_ref_t fctx = {
-         .target      = d,
-         .wloc        = wloc,
-         .check_order = check_order,
-         .found       = false,
-      };
-      vlog_visit_only(parent, elab_find_ref_decl_cb, &fctx, V_REF);
-      if (fctx.found)
+      vlog_node_t probe = d;
+      vlog_visit_only(parent, elab_find_ref_decl_cb, &probe, V_REF);
+      if (probe == NULL)
          return d;
    }
    return NULL;
@@ -4704,6 +4691,20 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
          }
 
          if (value == NULL) {
+            const bool check_order =
+               !(vlog_flags(wildcard) & VLOG_F_BIND_WILDCARD);
+            vlog_node_t d = elab_wildcard_imported(parent, port_name,
+                                                   allow_param, check_order,
+                                                   wloc);
+            if (d != NULL) {
+               value = vlog_new(V_REF);
+               vlog_set_ident(value, port_name);
+               vlog_set_ref(value, d);
+               vlog_set_loc(value, wloc);
+            }
+         }
+
+         if (value == NULL) {
             // Also search visible compilation-unit ($unit) namespaces
             const int nstmts = vlog_stmts(parent);
             for (int j = 0; j < nstmts && value == NULL; j++) {
@@ -4747,20 +4748,6 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                      break;
                   }
                }
-            }
-         }
-
-         if (value == NULL) {
-            const bool check_order =
-               !(vlog_flags(wildcard) & VLOG_F_BIND_WILDCARD);
-            vlog_node_t d = elab_wildcard_imported(parent, port_name,
-                                                   allow_param, check_order,
-                                                   wloc);
-            if (d != NULL) {
-               value = vlog_new(V_REF);
-               vlog_set_ident(value, port_name);
-               vlog_set_ref(value, d);
-               vlog_set_loc(value, wloc);
             }
          }
 
