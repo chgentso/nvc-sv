@@ -6590,6 +6590,7 @@ void x_svcore_bind(void *reg_ptr, uint32_t kind, uint32_t idx,
       reg->out_refs[idx].shared = ss;
       reg->out_refs[idx].offset = offset;
       if (ss != NULL) {
+         sig->shared.flags |= SIG_F_EXT_READ;
          const char *nm = desc_str(&(reg->d), reg->d.outputs[idx].name_str);
          if (nm[0] != '\0' && shash_get(reg->mgr->mat_map, nm) == NULL)
             shash_put(reg->mgr->mat_map, nm, &(reg->out_refs[idx]));
