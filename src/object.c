@@ -634,7 +634,8 @@ static void object_one_time_init(void)
 
          // Increment this each time an incompatible change is made to
          // the on-disk format not expressed in the object items table
-         const uint32_t format_fudge = 47;
+         // (48: VLOG_F_LOCAL, VLOG_F_PROTECTED, VLOG_F_SV_STD_MASK)
+         const uint32_t format_fudge = 48;
 
          format_digest += format_fudge * UINT32_C(2654435761);
 

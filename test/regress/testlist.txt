@@ -4504,3 +4504,4 @@ vlog_elab_task_err1 shell
 vlog_specify_udp_err1 shell
 vlog_lookup_hier_err1 shell
 vlog_sva_checks_err1 shell
+vlog_class_pkg_vis1 shell
