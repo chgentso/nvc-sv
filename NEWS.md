@@ -4,7 +4,7 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
-## Unreleased
+## nvc-sv 0.30.3 - 2026-12-25
 - Library format changed: reanalyse libraries compiled with an earlier version (OSVVM, VUnit, UVVM, UVM, vendor libraries).  SystemVerilog units now persist class member visibility (`local`/`protected`) and `--sv-std` revision flags; libraries analysed by 0.30.2 now report the usual "should be reanalysed" error instead of failing with spurious visibility diagnostics on parameterized class specialization (`vlog_class_pkg_vis1`).
 - SystemVerilog: add `--sv-std={2005,2009,2012,2017,2023}` (also accepting `1800-YYYY`, default `2023`) as a global or `-a` analysis option, syncing default `.sv`/`.svh` keywords when `--keywords` is omitted, gating revision-specific syntax (IEEE 1800-2023 `union soft`, class `:final`, method `:initial`/`:extends`/`:final`, type parameter restrictions, array `map()`, plus 1800-2012/2009 constructs), and stamping each analysed unit so mixed-standard units coexist in a single library with per-unit `always_comb` unpacked-array/memory sensitivity (`svstd1`).
 - SystemVerilog: allow instance-array bit-slicing of packed struct, packed union, and enum ports (`vlog_inst_array_packed1`), defer constant folding of enum members with parameter-dependent values (`vlog_enum_param_dim1`), and guard `vlog_symtab_display_scope()` on unnamed scopes such as `for` loops and constraint `foreach` blocks (`vlog_inline_enum_scope1`).
