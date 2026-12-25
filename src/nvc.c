@@ -4530,7 +4530,7 @@ static void usage(void)
              "(default on; override with NVC_ISLAND_SPEC=0)" },
            { "--sparse-threshold=BITS",
              "Store qualifying SystemVerilog unpacked arrays of at least BITS "
-             "bits sparsely (default 64M; 0 to disable; override with "
+             "bits sparsely (default 16M; 0 to disable; override with "
              "NVC_SPARSE_THRESHOLD)" },
            { "--stats", "Print statistics about instantiated design units" },
            { "-V, --verbose", "Print resource usage at each step" },
@@ -4576,7 +4576,7 @@ static void usage(void)
            { "--shuffle", "Run processes in random order" },
            { "--sparse-threshold=BITS",
              "Store qualifying SystemVerilog unpacked arrays of at least BITS "
-             "bits sparsely (default 64M; 0 to disable; override with "
+             "bits sparsely (default 16M; 0 to disable; override with "
              "NVC_SPARSE_THRESHOLD)" },
            { "--stats", "Print time and memory usage at end of run" },
            { "--stop-delta=N", "Stop after N delta cycles (default 10000)" },

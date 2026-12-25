@@ -34,6 +34,8 @@
 #include <string.h>
 #include <strings.h>
 
+#define SPARSE_MIN_ARRAY_BITS (1ULL << 19)   // 512 Kbit per-array floor
+
 typedef struct {
    vlog_node_t  decl;
    vlog_node_t  body;
@@ -57,6 +59,7 @@ struct _vlog_sparse_plan {
    A(vlog_node_t)      pkgs;       // Unique reachable V_PACKAGE / V_NAMESPACE
    A(tree_t)           blocks;     // Elaborated Verilog T_BLOCKs (for V_PORT_MAP)
    hset_t             *seen_bodies;
+   hash_t             *body_inst_counts; // vlog_node_t body -> instance count
    hset_t             *seen_pkgs;
    hset_t             *seen_collect_pkgs;
    hset_t             *seen_discover;
@@ -398,7 +401,8 @@ static void check_elem_type_eligibility(sparse_cand_t *cand)
 // Pass 1: collect unique bodies and candidate declarations
 
 static void try_add_cand(vlog_sparse_plan_t *p, vlog_node_t scope,
-                         vlog_node_t d, bool is_iface, bool is_pkg)
+                         vlog_node_t d, bool is_iface, bool is_pkg,
+                         uint64_t inst_count)
 {
    if (vlog_kind(d) != V_VAR_DECL)
       return;
@@ -441,7 +445,11 @@ static void try_add_cand(vlog_sparse_plan_t *p, vlog_node_t scope,
 
    const uint64_t total_bits = sat_mul_u64(count, eff_bits);
    const uint64_t scalar_total = sat_mul_u64(count, elem_bits);
-   if (total_bits < p->threshold && scalar_total <= (uint64_t)INT32_MAX)
+   const bool meets_threshold =
+      total_bits >= p->threshold
+      || (inst_count > 1 && total_bits >= SPARSE_MIN_ARRAY_BITS
+          && sat_mul_u64(total_bits, inst_count) >= p->threshold);
+   if (!meets_threshold && scalar_total <= (uint64_t)INT32_MAX)
       return;
 
    sparse_cand_t *cand = xcalloc(sizeof(sparse_cand_t));
@@ -462,7 +470,8 @@ static void try_add_cand(vlog_sparse_plan_t *p, vlog_node_t scope,
       APUSH(p->iface_cands, cand);
 }
 
-static void collect_body_cands(vlog_sparse_plan_t *p, vlog_node_t body)
+static void collect_body_cands(vlog_sparse_plan_t *p, vlog_node_t body,
+                               uint64_t inst_count)
 {
    const int nports = vlog_ports(body);
    for (int i = 0; i < nports; i++) {
@@ -477,7 +486,7 @@ static void collect_body_cands(vlog_sparse_plan_t *p, vlog_node_t body)
    const bool is_iface = !!(vlog_flags(body) & VLOG_F_INTERFACE);
    const int ndecls = vlog_decls(body);
    for (int i = 0; i < ndecls; i++)
-      try_add_cand(p, body, vlog_decl(body, i), is_iface, false);
+      try_add_cand(p, body, vlog_decl(body, i), is_iface, false, inst_count);
 }
 
 static vlog_node_t find_scope_by_name(vlog_sparse_plan_t *p, ident_t name)
@@ -580,7 +589,7 @@ static void discover_pkg_scope(vlog_sparse_plan_t *p, vlog_node_t scope)
 
    const int ndecls = vlog_decls(scope);
    for (int i = 0; i < ndecls; i++)
-      try_add_cand(p, scope, vlog_decl(scope, i), false, true);
+      try_add_cand(p, scope, vlog_decl(scope, i), false, true, 1);
 
    vlog_visit(scope, discover_pkg_cb, p);
 }
@@ -598,11 +607,12 @@ static void collect_blocks(vlog_sparse_plan_t *p, tree_t b)
        && tree_kind(tree_ref(hier)) == T_VERILOG) {
       APUSH(p->blocks, b);
       vlog_node_t body = tree_vlog(tree_ref(hier));
-      if (!hset_contains(p->seen_bodies, body)) {
+      uintptr_t cnt = (uintptr_t)hash_get(p->body_inst_counts, body);
+      if (cnt == 0) {
          hset_insert(p->seen_bodies, body);
          APUSH(p->bodies, body);
-         collect_body_cands(p, body);
       }
+      hash_put(p->body_inst_counts, body, (void *)(cnt + 1));
    }
 
    const int nstmts = tree_stmts(b);
@@ -1845,6 +1855,7 @@ vlog_sparse_plan_t *vlog_sparse_plan_build(tree_t top)
    p->pkg_cands         = hash_new(16);
    p->ns_scopes         = hash_new(16);
    p->seen_bodies       = hset_new(64);
+   p->body_inst_counts  = hash_new(64);
    p->seen_pkgs         = hset_new(16);
    p->seen_collect_pkgs = hset_new(16);
    p->seen_discover     = hset_new(32);
@@ -1869,6 +1880,13 @@ vlog_sparse_plan_t *vlog_sparse_plan_build(tree_t top)
    const int ntops = tree_stmts(top);
    for (int i = 0; i < ntops; i++)
       collect_blocks(p, tree_stmt(top, i));
+
+   for (unsigned i = 0; i < p->bodies.count; i++) {
+      vlog_node_t body = p->bodies.items[i];
+      const uint64_t inst_count =
+         (uint64_t)(uintptr_t)hash_get(p->body_inst_counts, body);
+      collect_body_cands(p, body, inst_count > 0 ? inst_count : 1);
+   }
 
    for (unsigned i = 0; i < p->bodies.count; i++)
       vlog_visit(p->bodies.items[i], discover_pkg_cb, p);
@@ -1960,6 +1978,7 @@ void vlog_sparse_plan_free(vlog_sparse_plan_t *p)
    hash_free(p->pkg_cands);
    hash_free(p->ns_scopes);
    hset_free(p->seen_bodies);
+   hash_free(p->body_inst_counts);
    hset_free(p->seen_pkgs);
    hset_free(p->seen_collect_pkgs);
    hset_free(p->seen_discover);

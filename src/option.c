@@ -271,7 +271,7 @@ static size_t get_sparse_threshold_env(void)
 {
    const char *env = getenv("NVC_SPARSE_THRESHOLD");
    if (env == NULL || *env == '\0')
-      return (size_t)1 << 26;   // 64 Mbit default
+      return (size_t)1 << 24;   // 16 Mbit default
 
    if (*env == '-')
       fatal("invalid value '%s' for NVC_SPARSE_THRESHOLD "
