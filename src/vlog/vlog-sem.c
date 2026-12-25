@@ -7994,6 +7994,7 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
             || id == ident_new("$realtobits")
             || id == ident_new("$shortrealtobits")) {
       const bool allow_real = id == ident_new("$rtoi")
+         || id == ident_new("$itor")
          || id == ident_new("$realtobits")
          || id == ident_new("$shortrealtobits");
       const bool ret_real = id == ident_new("$itor")
