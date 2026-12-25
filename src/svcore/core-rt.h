@@ -102,6 +102,7 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr);
 
 // Delta-cycle hooks (model.c)
 bool rt_svcore_has_dirty(const rt_svcore_mgr_t *mgr);
+bool rt_svcore_has_update_dirty(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_has_pending(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_has_commits(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_has_viols(const rt_svcore_mgr_t *mgr);

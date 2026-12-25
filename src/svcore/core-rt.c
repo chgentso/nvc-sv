@@ -46,7 +46,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  23u
+#define CORE_DESC_VERSION  24u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -55,18 +55,23 @@ typedef struct {
 } core_desc_smask_t;
 
 typedef enum {
-   CORE_DOM_DERIVED   = (1u << 0),
-   CORE_DOM_COMB_INIT = (1u << 1),
-   CORE_DOM_TWO_STATE = (1u << 2),
-   CORE_DOM_INIT_INV  = (1u << 3),   // COMB_INIT through an inversion
+   CORE_DOM_DERIVED     = (1u << 0),
+   CORE_DOM_COMB_INIT   = (1u << 1),
+   CORE_DOM_TWO_STATE   = (1u << 2),
+   CORE_DOM_INIT_INV    = (1u << 3),   // COMB_INIT through an inversion
+   CORE_DOM_VHDL_RISING = (1u << 4),   // IEEE 1164 rising_edge / falling_edge
+   CORE_DOM_VHDL_EVENT1 = (1u << 5),   // clk'event and clk='1' (or '0')
 } core_desc_dom_flags_t;
 
 typedef enum {
-   CORE_IO_TWO_STATE = (1u << 0),
-   CORE_IO_CLOCK     = (1u << 1),
-   CORE_IO_ASYNC_RST = (1u << 2),
-   CORE_IO_WRITABLE  = (1u << 3),
-   CORE_IO_WR_PROC   = (1u << 4),
+   CORE_IO_TWO_STATE  = (1u << 0),
+   CORE_IO_CLOCK      = (1u << 1),
+   CORE_IO_ASYNC_RST  = (1u << 2),
+   CORE_IO_WRITABLE   = (1u << 3),
+   CORE_IO_WR_PROC    = (1u << 4),
+   CORE_IO_VHDL_SCHED = (1u << 5),   // Publish via next-delta sched_island_publish
+   CORE_IO_INIT_STD_U = (1u << 6),   // Uninitialized std_logic ('U' at t=0)
+   CORE_IO_SCALAR_INT = (1u << 7),   // Scalar integer/enum rt_signal_t
 } core_desc_io_flags_t;
 
 typedef enum {
@@ -76,6 +81,7 @@ typedef enum {
    CORE_MAT_WRITABLE   = (1u << 3),
    CORE_MAT_MEM_DOWN   = (1u << 4),
    CORE_MAT_DUMP_ONLY  = (1u << 5),   // Only a waveform dump reads the net
+   CORE_MAT_SCALAR_INT = (1u << 7),   // Scalar integer/enum rt_signal_t
 } core_desc_mat_flags_t;
 
 typedef enum {
@@ -84,6 +90,7 @@ typedef enum {
    CORE_INIT_ZERO  = 2,
    CORE_INIT_CONST = 3,
    CORE_INIT_NET_X = 4,   // Guard sensitivity: a net with a driver
+   CORE_INIT_STD_U = 5,   // Uninitialized VHDL std_logic ('U' -> a=0, b=1)
 } core_desc_init_kind_t;
 
 typedef struct {
@@ -132,6 +139,7 @@ typedef struct {
    uint32_t n_passthroughs;
    uint32_t has_cutouts;
    uint32_t n_ext_inputs;
+   uint32_t flags;   // core_reg_flags_t (CORE_REG_VHDL)
 } core_desc_hdr_t;
 
 typedef struct {
@@ -753,6 +761,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       if (net->is_two_state) fl |= CORE_IO_TWO_STATE;
       if (net->flags & CORE_NET_CLOCK) fl |= CORE_IO_CLOCK;
       if (net->flags & CORE_NET_ASYNC_RST) fl |= CORE_IO_ASYNC_RST;
+      if (net->flags & CORE_NET_SCALAR_INT) fl |= CORE_IO_SCALAR_INT;
+      if (net->flags & CORE_NET_INIT_STD_U) fl |= CORE_IO_INIT_STD_U;
       if (wr_in_to_out[i] != CORE_NO_SLOT) {
          fl |= CORE_IO_WRITABLE;
          if (wr_in_proc[i])
@@ -795,6 +805,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       const core_net_t *net = &(r->nets.items[nid]);
       uint32_t fl = wr_out_flags[i];
       if (net->is_two_state) fl |= CORE_IO_TWO_STATE;
+      if (r->flags & CORE_REG_VHDL) fl |= CORE_IO_VHDL_SCHED;
+      if (net->flags & CORE_NET_SCALAR_INT) fl |= CORE_IO_SCALAR_INT;
+      if (net->flags & CORE_NET_INIT_STD_U) fl |= CORE_IO_INIT_STD_U;
       core_desc_io_t io = {
          .slot      = s->net_slot[nid],
          .width     = net->width,
@@ -814,7 +827,11 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       tree_t hier = tree_decl(m->block, 0);
       assert(tree_kind(hier) == T_HIER);
       const uint32_t blk_s = strtab_add(&sb, istr(tree_ident(hier)));
-      const uint32_t dec_s = strtab_add(&sb, istr(vlog_ident(m->decl)));
+      const char *dname = (m->decl != NULL)
+         ? istr(vlog_ident(m->decl))
+         : (i < r->vhdl_mat_binds.count && r->vhdl_mat_binds.items[i].decl != NULL
+            ? istr(tree_ident(r->vhdl_mat_binds.items[i].decl)) : "");
+      const uint32_t dec_s = strtab_add(&sb, dname);
 
       int32_t cur_nid = m->raw_nid;
       while (r->nets.items[cur_nid].alias_to >= 0)
@@ -823,6 +840,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
 
       uint32_t fl = 0;
       if (net->is_two_state) fl |= CORE_MAT_TWO_STATE;
+      if (net->flags & CORE_NET_SCALAR_INT) fl |= CORE_MAT_SCALAR_INT;
       if (wr_mat_flag[i]
           || ((net->flags & CORE_NET_WRITABLE) && !(net->flags & CORE_NET_INPUT)))
          fl |= CORE_MAT_WRITABLE;
@@ -942,6 +960,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       }
       else if (net->is_two_state) {
          kind = CORE_INIT_ZERO;
+      }
+      else if (net->flags & CORE_NET_INIT_STD_U) {
+         kind = CORE_INIT_STD_U;
       }
       else if (is_undriven && net->decl != NULL
                && vlog_kind(net->decl) == V_NET_DECL) {
@@ -1303,6 +1324,10 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          if (cnet->is_two_state)
             dflags |= CORE_DOM_TWO_STATE;
       }
+      if (cd->clk_t0 & CORE_CLK_VHDL_RISING)
+         dflags |= CORE_DOM_VHDL_RISING;
+      if (cd->clk_t0 & CORE_CLK_VHDL_EVENT1)
+         dflags |= CORE_DOM_VHDL_EVENT1;
       core_desc_clk_dom_t dc = {
          .clk_slot      = s->net_slot[cd->clk_net],
          .clk_bit       = cd->clk_bit,
@@ -1672,6 +1697,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .has_cutouts    = (r->cutouts.count > 0 || r->cutout_shells.count > 0)
                            ? 1u : 0u,
       .n_ext_inputs   = ext_inputs.count,
+      .flags          = r->flags,
    };
 
    size_t off = 0;
@@ -2260,12 +2286,29 @@ static inline uint8_t read_state_bit4(const core_rt_region_t *reg,
    return (uint8_t)((bv << 1) | a);
 }
 
-// IEEE 1800 Table 9-2 edge detection:
-// 0 = '0', 1 = '1', 2 = 'Z', 3 = 'X'
-static inline bool is_clk_edge(uint8_t old_v, uint8_t cur_v, core_edge_t edge)
+// IEEE 1800 Table 9-2 / IEEE 1164 edge detection:
+// 0 = '0', 1 = '1', 2 = 'Z' (or 'U' for CORE_REG_VHDL), 3 = 'X'
+static inline bool is_clk_edge(uint8_t old_v, uint8_t cur_v, core_edge_t edge,
+                               uint32_t dom_flags)
 {
    if (old_v == cur_v)
       return false;
+   if (dom_flags & CORE_DOM_VHDL_RISING) {
+      // Exact IEEE 1164 rising_edge / falling_edge: 'U'->'1' is FALSE
+      if (edge == CORE_EDGE_POS)
+         return old_v == 0 && cur_v == 1;
+      if (edge == CORE_EDGE_NEG)
+         return old_v == 1 && cur_v == 0;
+      return false;
+   }
+   if (dom_flags & CORE_DOM_VHDL_EVENT1) {
+      // Legacy VHDL clk'event and clk='1' (or '0'): 'U'->'1' is TRUE
+      if (edge == CORE_EDGE_POS)
+         return cur_v == 1 && old_v != 1;
+      if (edge == CORE_EDGE_NEG)
+         return cur_v == 0 && old_v != 0;
+      return false;
+   }
    if (edge == CORE_EDGE_POS)
       return (old_v == 0 && cur_v != 0) || (cur_v == 1 && old_v != 1);
    if (edge == CORE_EDGE_NEG)
@@ -2491,15 +2534,30 @@ static inline uint64_t get_packed_bits(const uint64_t *src, uint32_t nw,
    return v & width_mask64(count);
 }
 
-static void read_signal_to_ab(const rt_signal_t *sig, int32_t sig_off,
-                              uint32_t width, uint32_t nwords, bool two_state,
-                              uint64_t *dst_a, uint64_t *dst_b)
+static void read_signal_to_ab_ex(const rt_signal_t *sig, int32_t sig_off,
+                                 uint32_t width, uint32_t nwords,
+                                 bool two_state, bool is_vhdl,
+                                 bool is_scalar_int,
+                                 uint64_t *dst_a, uint64_t *dst_b)
 {
    memset(dst_a, 0, nwords * sizeof(uint64_t));
    memset(dst_b, 0, nwords * sizeof(uint64_t));
 
    if (sig == NULL)
       return;
+
+   if (unlikely(is_scalar_int)) {
+      const uint32_t sz = sig->shared.size;
+      const uint8_t *src = sig->shared.data + (size_t)sig_off * sz;
+      uint64_t v = 0;
+      if (sz == 1)      v = *(const uint8_t *)src;
+      else if (sz == 2) { uint16_t t; memcpy(&t, src, 2); v = t; }
+      else if (sz == 4) { uint32_t t; memcpy(&t, src, 4); v = t; }
+      else if (sz == 8) { memcpy(&v, src, 8); }
+      dst_a[0] = v & word_mask(width, 0);
+      dst_b[0] = 0;
+      return;
+   }
 
    if (sig->shared.flags & SIG_F_PACKED) {
       const uint32_t sig_w = sig->bit_width;
@@ -2540,7 +2598,9 @@ static void read_signal_to_ab(const rt_signal_t *sig, int32_t sig_off,
    }
 
    // Byte-per-bit, MSB-first
-   static const uint8_t std_map[9] = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
+   static const uint8_t std_map_sv[9]   = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
+   static const uint8_t std_map_vhdl[9] = { 2, 3, 0, 1, 3, 3, 0, 1, 3 };
+   const uint8_t *std_map = is_vhdl ? std_map_vhdl : std_map_sv;
    const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
    const uint8_t *src = sig->shared.data + sig_off;
 
@@ -2583,6 +2643,15 @@ static void read_signal_to_ab(const rt_signal_t *sig, int32_t sig_off,
    }
 }
 
+static inline void read_signal_to_ab(const rt_signal_t *sig, int32_t sig_off,
+                                     uint32_t width, uint32_t nwords,
+                                     bool two_state,
+                                     uint64_t *dst_a, uint64_t *dst_b)
+{
+   read_signal_to_ab_ex(sig, sig_off, width, nwords, two_state, false, false,
+                        dst_a, dst_b);
+}
+
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 static inline uint64_t scatter_byte_msb(uint8_t v)
 {
@@ -2594,9 +2663,11 @@ static inline uint64_t scatter_byte_msb(uint8_t v)
 #endif
 
 static inline void encode_u64_msb(uint64_t aw, uint64_t bw, uint32_t width,
-                                  bool is_std, uint8_t *dst)
+                                  bool is_std, bool is_vhdl, uint8_t *dst)
 {
-   static const uint8_t to_std[4] = { 2, 3, 4, 1 };
+   static const uint8_t to_std_sv[4]   = { 2, 3, 4, 1 };
+   static const uint8_t to_std_vhdl[4] = { 2, 3, 0, 1 };
+   const uint8_t *to_std = is_vhdl ? to_std_vhdl : to_std_sv;
    if (likely(!is_std)) {
       uint32_t rem = width;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -2633,22 +2704,49 @@ static inline void encode_u64_msb(uint64_t aw, uint64_t bw, uint32_t width,
 
 static void encode_ab_to_bytes(const uint64_t *a, const uint64_t *b,
                                uint32_t width, uint32_t nwords,
-                               bool two_state, bool is_std, uint8_t *dst)
+                               bool two_state, bool is_std, bool is_vhdl,
+                               uint8_t *dst)
 {
    for (uint32_t w = nwords; w-- > 0; ) {
       const uint32_t bits = (w == nwords - 1u) ? ((width - 1u) % 64u) + 1u : 64u;
-      encode_u64_msb(a[w], two_state ? 0 : b[w], bits, is_std, dst);
+      encode_u64_msb(a[w], two_state ? 0 : b[w], bits, is_std, is_vhdl, dst);
       dst += bits;
    }
 }
 
-static bool publish_ab_to_signal(rt_model_t *m, rt_signal_t *sig,
-                                 int32_t sig_off, const uint64_t *a,
-                                 const uint64_t *b, uint32_t width,
-                                 uint32_t nwords, bool two_state)
+static bool publish_ab_to_signal_ex(rt_model_t *m, rt_signal_t *sig,
+                                    int32_t sig_off, const uint64_t *a,
+                                    const uint64_t *b, uint32_t width,
+                                    uint32_t nwords, bool two_state,
+                                    bool is_vhdl, bool vhdl_sched,
+                                    bool is_scalar_int, bool in_reset)
 {
    if (sig == NULL)
       return false;
+
+   if (unlikely(is_scalar_int)) {
+      const uint32_t sz = sig->shared.size;
+      uint8_t buf[8];
+      const uint64_t v = a[0] & word_mask(width, 0);
+      if (sz == 1)      buf[0] = (uint8_t)v;
+      else if (sz == 2) { uint16_t t = (uint16_t)v; memcpy(buf, &t, 2); }
+      else if (sz == 4) { uint32_t t = (uint32_t)v; memcpy(buf, &t, 4); }
+      else if (sz == 8) { memcpy(buf, &v, 8); }
+      const bool diff = memcmp(sig->shared.data + (size_t)sig_off * sz,
+                               buf, sz) != 0;
+      if (vhdl_sched && model_can_create_delta(m)) {
+         if (diff || !in_reset) {
+            sched_island_publish(m, sig, buf, sig_off, 1);
+            return true;
+         }
+         return false;
+      }
+      if (diff) {
+         deposit_signal(m, sig, buf, sig_off, 1);
+         return true;
+      }
+      return false;
+   }
 
    if (sig->shared.flags & SIG_F_PACKED) {
       const uint32_t sig_w = sig->bit_width;
@@ -2689,10 +2787,17 @@ static bool publish_ab_to_signal(rt_model_t *m, rt_signal_t *sig,
    const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
    uint8_t sbuf[256];
    uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
-   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, bytes);
+   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, is_vhdl, bytes);
 
    bool deposited = false;
-   if (memcmp(sig->shared.data + sig_off, bytes, width) != 0) {
+   const bool diff = memcmp(sig->shared.data + sig_off, bytes, width) != 0;
+   if (vhdl_sched && model_can_create_delta(m)) {
+      if (diff || !in_reset) {
+         sched_island_publish(m, sig, bytes, sig_off, width);
+         deposited = true;
+      }
+   }
+   else if (diff) {
       deposit_signal(m, sig, bytes, sig_off, width);
       deposited = true;
    }
@@ -2700,6 +2805,15 @@ static bool publish_ab_to_signal(rt_model_t *m, rt_signal_t *sig,
    if (bytes != sbuf)
       free(bytes);
    return deposited;
+}
+
+static inline bool publish_ab_to_signal(rt_model_t *m, rt_signal_t *sig,
+                                        int32_t sig_off, const uint64_t *a,
+                                        const uint64_t *b, uint32_t width,
+                                        uint32_t nwords, bool two_state)
+{
+   return publish_ab_to_signal_ex(m, sig, sig_off, a, b, width, nwords,
+                                  two_state, false, false, false, false);
 }
 
 static bool publish_ab_to_writable_signal(rt_model_t *m, rt_signal_t *sig,
@@ -2720,7 +2834,7 @@ static bool publish_ab_to_writable_signal(rt_model_t *m, rt_signal_t *sig,
    const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
    uint8_t sbuf[256];
    uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
-   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, bytes);
+   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, false, bytes);
 
    const bool pub = rt_svcore_publish_writable_signal(
       m, sig, sig_off, a, b, bytes, width, nwords, two_state, is_proc_var,
@@ -3090,7 +3204,10 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          tb = heap + nw;
       }
 
-      read_signal_to_ab(sb->sig, sb->offset, io->width, nw, ts, ta, tb);
+      const bool is_vhdl = (reg->d.hdr->flags & CORE_REG_VHDL) != 0;
+      const bool is_sint = (io->flags & CORE_IO_SCALAR_INT) != 0;
+      read_signal_to_ab_ex(sb->sig, sb->offset, io->width, nw, ts,
+                           is_vhdl, is_sint, ta, tb);
 
       uint64_t any_b = 0;
       for (uint32_t w = 0; w < nw; w++) {
@@ -4070,7 +4187,8 @@ static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
             const uint8_t old = reg->prev_clk[i];
             if (cur != old) {
                reg->prev_clk[i] = cur;
-               if (is_clk_edge(old, cur, (core_edge_t)cd->clk_edge)) {
+               if (is_clk_edge(old, cur, (core_edge_t)cd->clk_edge,
+                               cd->is_derived)) {
                   if (!reg->clk_triggered[i]) {
                      reg->clk_triggered[i] = 1;
                      APUSH(reg->triggered_clks, i);
@@ -4094,7 +4212,8 @@ static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
       const uint8_t old = reg->prev_clk[i];
       if (cur != old) {
          reg->prev_clk[i] = cur;
-         if (is_clk_edge(old, cur, (core_edge_t)cd->clk_edge)) {
+         if (is_clk_edge(old, cur, (core_edge_t)cd->clk_edge,
+                         cd->is_derived)) {
             if (!reg->clk_triggered[i]) {
                reg->clk_triggered[i] = 1;
                APUSH(reg->triggered_clks, i);
@@ -4134,7 +4253,8 @@ static bool check_arst_domains(core_rt_region_t *reg, bool want_derived)
             }
             any = true;
          }
-         else if (is_arst_x_edge(old, cur, (core_edge_t)ad->rst_edge)) {
+         else if (!(d->hdr->flags & CORE_REG_VHDL)
+                  && is_arst_x_edge(old, cur, (core_edge_t)ad->rst_edge)) {
             if (!reg->arst_x_triggered[i]) {
                reg->arst_x_triggered[i] = 1;
                APUSH(reg->triggered_arst_x, i);
@@ -4749,11 +4869,16 @@ static inline bool publish_one_output(rt_model_t *m, core_rt_region_t *reg,
    else {
       if (io->nwords == 1 && pub_shadow_same(reg, i, io->slot, io->width, ts))
          return false;
-      pub = publish_ab_to_signal(m, reg->out_sigs[i].sig,
-                                 reg->out_sigs[i].offset,
-                                 reg->state_a + io->slot,
-                                 reg->state_b + io->slot,
-                                 io->width, io->nwords, ts);
+      const bool is_vhdl = (d->hdr->flags & CORE_REG_VHDL) != 0;
+      const bool vhdl_sched = (io->flags & CORE_IO_VHDL_SCHED) != 0;
+      const bool is_sint = (io->flags & CORE_IO_SCALAR_INT) != 0;
+      pub = publish_ab_to_signal_ex(m, reg->out_sigs[i].sig,
+                                    reg->out_sigs[i].offset,
+                                    reg->state_a + io->slot,
+                                    reg->state_b + io->slot,
+                                    io->width, io->nwords, ts,
+                                    is_vhdl, vhdl_sched, is_sint,
+                                    reg->mgr->in_reset);
    }
    if (pub) {
       if (unlikely(reg->mgr->in_reset)
@@ -4799,10 +4924,15 @@ static inline bool publish_one_mat(rt_model_t *m, core_rt_region_t *reg,
          wave_direct_queue(reg->mat_direct[i]);
          return false;
       }
-      if (publish_ab_to_signal(m, sig, base_off,
-                               reg->state_a + dm->slot,
-                               reg->state_b + dm->slot,
-                               dm->width, dm->nwords, ts)) {
+      const bool is_vhdl = (d->hdr->flags & CORE_REG_VHDL) != 0;
+      const bool vhdl_sched = is_vhdl;
+      const bool is_sint = (dm->flags & CORE_MAT_SCALAR_INT) != 0;
+      if (publish_ab_to_signal_ex(m, sig, base_off,
+                                  reg->state_a + dm->slot,
+                                  reg->state_b + dm->slot,
+                                  dm->width, dm->nwords, ts,
+                                  is_vhdl, vhdl_sched, is_sint,
+                                  reg->mgr->in_reset)) {
          if (unlikely(reg->mgr->in_reset)
              && dm->prod_kind != CORE_PROD_FF
              && dm->prod_kind != CORE_PROD_MEM)
@@ -5458,7 +5588,7 @@ static void sync_ab_silent(rt_signal_t *sig, int32_t sig_off,
    const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
    uint8_t sbuf[256];
    uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
-   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, bytes);
+   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, false, bytes);
    memcpy(sig->shared.data + sig_off, bytes, width);
    memcpy(sig->shared.data + sig->shared.size + sig_off, bytes, width);
    if (bytes != sbuf)
@@ -6758,6 +6888,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
                sb[w] = two_state ? 0 : wm;
                break;
             case CORE_INIT_Z:
+            case CORE_INIT_STD_U:
                sa[w] = 0;
                sb[w] = two_state ? 0 : wm;
                break;
@@ -7163,6 +7294,7 @@ static bool slot_differs_from_init(const core_rt_region_t *reg, uint32_t sn_idx)
          eb = ts ? 0 : wm;
          break;
       case CORE_INIT_Z:
+      case CORE_INIT_STD_U:
          ea = 0;
          eb = ts ? 0 : wm;
          break;
@@ -7446,7 +7578,8 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
             }
          }
          if (has_init_edge
-             && is_clk_edge(init_v, cur, (core_edge_t)cd->clk_edge)) {
+             && is_clk_edge(init_v, cur, (core_edge_t)cd->clk_edge,
+                            cd->is_derived)) {
             if (!reg->clk_triggered[i]) {
                reg->clk_triggered[i] = 1;
                APUSH(reg->triggered_clks, i);
@@ -7537,6 +7670,18 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
 bool rt_svcore_has_dirty(const rt_svcore_mgr_t *mgr)
 {
    return mgr != NULL && mgr->any_dirty;
+}
+
+bool rt_svcore_has_update_dirty(const rt_svcore_mgr_t *mgr)
+{
+   if (mgr == NULL || !mgr->any_dirty)
+      return false;
+   for (unsigned i = 0; i < mgr->dirty_regs.count; i++) {
+      const core_rt_region_t *reg = mgr->dirty_regs.items[i];
+      if ((reg->d.hdr->flags & CORE_REG_VHDL) == 0)
+         return true;
+   }
+   return false;
 }
 
 bool rt_svcore_has_pending(const rt_svcore_mgr_t *mgr)
@@ -7748,6 +7893,7 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
    // Phase A: settle all dirty regions (including core->core cascades such as
    // clock generators feeding downstream core regions).
    for (unsigned pass = 0; pass < 16 && mgr->dirty_regs.count > 0; pass++) {
+      bool any_eval = false;
       const unsigned n = mgr->dirty_regs.count;
       core_rt_region_t *sbuf[32];
       core_rt_region_t **batch = n <= 32 ? sbuf
@@ -7761,7 +7907,16 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          if (!reg->dirty)
             continue;
 
+         // CORE_REG_VHDL skips pre-procq SVCORE_SLOT_UPDATE so external VHDL
+         // processes in procq observe delta-k old values of DUT outputs.
+         if (slot == SVCORE_SLOT_UPDATE
+             && (reg->d.hdr->flags & CORE_REG_VHDL) != 0) {
+            mgr_enqueue_dirty(reg);
+            continue;
+         }
+
          reg->dirty = false;
+         any_eval = true;
 
          // Fast-skip idle region woken solely by a pure 1-bit clock toggle
          if (reg->dirty_ins.count == 1
@@ -7775,7 +7930,17 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                reg->in_dirty[idx] = 0;
                const core_desc_io_t *io = &(reg->d.inputs[idx]);
                const core_sig_bind_t *sb = &(reg->in_sigs[idx]);
-               const uint8_t v = sb->sig->shared.data[sb->offset] & 3u;
+               uint8_t raw = sb->sig->shared.data[sb->offset];
+               uint8_t v;
+               if (sb->sig->shared.flags & SIG_F_STD_LOGIC) {
+                  static const uint8_t std_map_sv[9]   = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
+                  static const uint8_t std_map_vhdl[9] = { 2, 3, 0, 1, 3, 3, 0, 1, 3 };
+                  const uint8_t *sm = (reg->d.hdr->flags & CORE_REG_VHDL)
+                     ? std_map_vhdl : std_map_sv;
+                  v = raw < 9 ? sm[raw] : 3;
+               }
+               else
+                  v = raw & 3u;
                uint64_t av = v & 1u;
                uint64_t bv = (v >> 1) & 1u;
                if (reg->two_state_mode || (io->flags & CORE_IO_TWO_STATE) != 0) {
@@ -7849,6 +8014,8 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 
       if (batch != sbuf)
          free(batch);
+      if (!any_eval)
+         break;
    }
 
    mgr->any_dirty = (mgr->dirty_regs.count > 0);

@@ -48,6 +48,7 @@
 #include "vlog/vlog-util.h"
 #include "vhdl/vhdl-island.h"
 #include "vhdl/vhdl-island-lower.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "vhdl/vhdl-phase.h"
 
 #include <assert.h>
@@ -831,8 +832,15 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    else {
       cover_obj_t scope = reheat_cover_scope(ctx.cover, ctx.dotted);
 
-      ctx.lowered = lower_instance(ctx.registry, parent->lowered, ctx.cover,
-                                   scope, b);
+      if (svcore_is_region_root(b))
+         ctx.lowered = lower_vhdl_svcore_shell(ctx.registry, parent->lowered,
+                                               ctx.cover, scope, b);
+      else if (mir_contains_unit(ctx.mir, vhdl_core_reg_helper_sym(ctx.dotted))
+               && mir_contains_unit(ctx.mir, ctx.dotted))
+         ctx.lowered = NULL;   // Persisted VHDL svcore region root in .elab.mir
+      else
+         ctx.lowered = lower_instance(ctx.registry, parent->lowered, ctx.cover,
+                                      scope, b);
    }
 
    ctx.scope = create_scope(ctx.model, b, parent->scope);

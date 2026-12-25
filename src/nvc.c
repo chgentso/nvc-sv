@@ -462,6 +462,7 @@ enum {
    OPT_CLI_THREADS,
    OPT_CLI_REPORT_ORDER,
    OPT_CLI_SV_ENGINE,
+   OPT_CLI_VHDL_ENGINE,
    OPT_CLI_ACCESS,
    OPT_CLI_ACCESS_FILE,
    OPT_CLI_ACCESS_REPORT,
@@ -513,6 +514,21 @@ static void parse_sv_engine_option(const char *arg)
    else
       fatal("invalid $bold$--sv-engine$$ option '%s' "
             "(expected islands, fast, auto, or core)", arg);
+}
+
+static void parse_vhdl_engine_option(const char *arg)
+{
+   if (strcasecmp(arg, "auto") == 0)
+      opt_set_int(OPT_VHDL_ENGINE, VHDL_ENGINE_AUTO);
+   else if (strcasecmp(arg, "core") == 0)
+      opt_set_int(OPT_VHDL_ENGINE, VHDL_ENGINE_CORE);
+   else if (strcasecmp(arg, "islands") == 0)
+      opt_set_int(OPT_VHDL_ENGINE, VHDL_ENGINE_ISLANDS);
+   else if (strcasecmp(arg, "off") == 0)
+      opt_set_int(OPT_VHDL_ENGINE, VHDL_ENGINE_OFF);
+   else
+      fatal("invalid $bold$--vhdl-engine$$ option '%s' "
+            "(expected auto, core, islands, or off)", arg);
 }
 
 static void parse_two_state_option(const char *arg)
@@ -2011,6 +2027,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "jit-cache-dir",   required_argument, 0, OPT_CLI_JIT_CACHE_DIR },
       { "rtl-islands",     optional_argument, 0, OPT_CLI_RTL_ISLANDS },
       { "sv-engine",       required_argument, 0, OPT_CLI_SV_ENGINE },
+      { "vhdl-engine",     required_argument, 0, OPT_CLI_VHDL_ENGINE },
       { "dump-islands",    no_argument,       0, OPT_CLI_DUMP_ISLANDS },
       { "2state",          optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",    no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
@@ -2130,6 +2147,9 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_SV_ENGINE:
          parse_sv_engine_option(optarg);
+         break;
+      case OPT_CLI_VHDL_ENGINE:
+         parse_vhdl_engine_option(optarg);
          break;
       case OPT_CLI_TWO_STATE:
          parse_two_state_option(optarg);
@@ -2335,7 +2355,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       return EXIT_FAILURE;
    }
 
-   if (elab_vhdl_top_has_vlog()) {
+   if (elab_vhdl_top_has_vlog() || elab_vhdl_top_uses_core()) {
       model_free(state->model);
       if (jit_free(state->jit)) {
          unit_registry_free(state->registry);
@@ -2371,6 +2391,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO;
    meta.sv_core = meta.rtl_islands == RTL_ISLANDS_HIER
       && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE;
+   meta.vhdl_engine = (uint8_t)opt_get_int(OPT_VHDL_ENGINE);
    if (meta.sv_auto) {
       // Chosen at the end of elab() from the analyses the elaboration
       // made, and kept in the design so that a run does not choose again
@@ -2953,6 +2974,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       opt_set_int(OPT_SV_ENGINE, meta->sv_core ? SV_ENGINE_CORE
                   : meta->sv_auto ? SV_ENGINE_AUTO : SV_ENGINE_ISLANDS);
    }
+   if (meta->vhdl_engine != 0)
+      opt_set_int(OPT_VHDL_ENGINE, meta->vhdl_engine);
    // --sv-engine=auto: the engines chosen when the design was elaborated
    if (meta->sv_auto && meta->sv_auto_kept)
       svsim_auto_restore(top);
@@ -4912,6 +4935,7 @@ int main(int argc, char **argv)
       { "jit-cache-dir", required_argument, 0, OPT_CLI_JIT_CACHE_DIR },
       { "rtl-islands",   optional_argument, 0, OPT_CLI_RTL_ISLANDS },
       { "sv-engine",     required_argument, 0, OPT_CLI_SV_ENGINE },
+      { "vhdl-engine",   required_argument, 0, OPT_CLI_VHDL_ENGINE },
       { "dump-islands",  no_argument,       0, OPT_CLI_DUMP_ISLANDS },
       { "2state",        optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",  no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
@@ -5023,6 +5047,9 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_SV_ENGINE:
          parse_sv_engine_option(optarg);
+         break;
+      case OPT_CLI_VHDL_ENGINE:
+         parse_vhdl_engine_option(optarg);
          break;
       case OPT_CLI_TWO_STATE:
          parse_two_state_option(optarg);

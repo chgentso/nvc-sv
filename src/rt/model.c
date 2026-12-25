@@ -28,6 +28,7 @@
 #include "jit/jit.h"
 #include "lib.h"
 #include "mir/mir-leaf.h"
+#include "mir/mir-unit.h"
 #include "mir/mir-persist.h"
 #include "option.h"
 #include "protect.h"
@@ -4839,6 +4840,11 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
                m->has_fused = true;
                break;
             }
+            if ((rt_svcore_is_root_scope(m, s) || rt_svcore_is_shell_scope(m, s))
+                && !mir_contains_unit(jit_get_mir(m->jit), sym)) {
+               m->has_fused = true;
+               break;
+            }
 
             rt_proc_t *p = xcalloc(sizeof(rt_proc_t));
             p->where     = t;
@@ -7114,7 +7120,7 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
       rt_svsim_set_update_loop(m->svsim, false);
    }
 
-   if (unlikely(m->svcore != NULL && rt_svcore_has_dirty(m->svcore))) {
+   if (unlikely(m->svcore != NULL && rt_svcore_has_update_dirty(m->svcore))) {
       for (unsigned pass = 0; pass < 16; pass++) {
          if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_UPDATE)) {
             m->force_stop = true;
@@ -7135,7 +7141,7 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
             if (m->reschedq.count > 0)
                run_resched_procs(m);
          }
-         if (!rt_svcore_has_dirty(m->svcore))
+         if (!rt_svcore_has_update_dirty(m->svcore))
             break;
       }
    }

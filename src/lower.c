@@ -39,6 +39,9 @@
 #include "vhdl/vhdl-lower.h"
 #include "vhdl/vhdl-island.h"
 #include "vhdl/vhdl-island-lower.h"
+#include "vhdl/vhdl-core-lower.h"
+#include "svcore/core-ir.h"
+#include "svcore/core-rt.h"
 #include "vhdl/vhdl-util.h"
 #include "vhdl/vhdl-phase.h"
 
@@ -15579,6 +15582,129 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
 
    emit_return(VCODE_INVALID_REG);
 
+   lower_finished(lu);
+   return lu;
+}
+
+lower_unit_t *lower_vhdl_svcore_shell(unit_registry_t *ur, lower_unit_t *parent,
+                                      cover_data_t *cover, cover_obj_t cscope,
+                                      tree_t block)
+{
+   assert(tree_kind(block) == T_BLOCK);
+
+   core_region_t *r = svcore_find_region_by_root(block);
+   if (r == NULL || (r->flags & CORE_REG_VHDL) == 0)
+      return lower_instance(ur, parent, cover, cscope, block);
+
+   vcode_select_unit(parent ? parent->vunit : NULL);
+
+   ident_t prefix = parent ? parent->name : lib_name(lib_work());
+   ident_t label = tree_ident(block);
+   ident_t name = ident_prefix(prefix, label, '.');
+
+   vcode_unit_t vu = emit_instance(name, tree_to_object(block),
+                                   parent ? parent->vunit : NULL);
+
+   tree_t hier = tree_decl(block, 0);
+   assert(tree_kind(hier) == T_HIER);
+
+   tree_t unit = tree_ref(hier), primary = NULL;
+   if (is_design_unit(unit))
+      primary = primary_unit_of(unit);
+   else if (tree_kind(unit) == T_COMPONENT)
+      primary = unit;
+
+   lower_unit_t *lu = lower_unit_new(ur, parent, vu, cover, block);
+   unit_registry_put(ur, lu);
+   lu->cscope = cscope;
+
+   gen_stack_t gs = {
+      .cscope = cscope,
+   };
+
+   if (is_design_unit(unit))
+      lower_dependencies(lu, unit);
+
+   lu->force_scan = lower_force_scan(ur, parent, unit);
+
+   lower_generics(lu, block, primary);
+   lower_ports(lu, block, primary, &gs);
+   if (r->vhdl_mat_binds.count > 0 || r->vhdl_obs_procs.count > 0)
+      lower_decls(lu, block, &gs);
+
+   vcode_type_t voffset = vtype_offset();
+   vcode_type_t vptr = vtype_pointer(vtype_int(0, 255));
+   ident_t reg_sym = vhdl_core_reg_helper_sym(r->root_name);
+   vcode_reg_t reg = emit_fcall(reg_sym, vptr, VCODE_INVALID_STAMP, NULL, 0);
+
+   ident_t bind_fn = ident_new("__svcore_bind");
+
+   for (unsigned i = 0; i < r->vhdl_in_binds.count; i++) {
+      const core_vhdl_bind_t *b = &(r->vhdl_in_binds.items[i]);
+      if (b->decl == NULL)
+         continue;
+      vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl, b->field_path,
+                                                  b->path_len);
+      if (b->bit_off > 0)
+         sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+      vcode_reg_t args[4] = {
+         reg,
+         emit_const(voffset, SVCORE_BIND_INPUT),
+         emit_const(voffset, (int64_t)i),
+         sig,
+      };
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
+   }
+
+   for (unsigned i = 0; i < r->vhdl_out_binds.count; i++) {
+      const core_vhdl_bind_t *b = &(r->vhdl_out_binds.items[i]);
+      if (b->decl == NULL)
+         continue;
+      vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl, b->field_path,
+                                                  b->path_len);
+      if (b->bit_off > 0)
+         sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+      vcode_reg_t args[4] = {
+         reg,
+         emit_const(voffset, SVCORE_BIND_OUTPUT),
+         emit_const(voffset, (int64_t)i),
+         sig,
+      };
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
+   }
+
+   for (unsigned i = 0; i < r->vhdl_mat_binds.count; i++) {
+      const core_vhdl_bind_t *b = &(r->vhdl_mat_binds.items[i]);
+      if (b->decl == NULL || b->owner_block != block)
+         continue;
+      vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl, b->field_path,
+                                                  b->path_len);
+      if (b->bit_off > 0)
+         sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+      vcode_reg_t args[4] = {
+         reg,
+         emit_const(voffset, SVCORE_BIND_MAT),
+         emit_const(voffset, (int64_t)i),
+         sig,
+      };
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
+   }
+
+   // Lower coexisting read-only observer processes owned by this root block
+   const bool use_mir = opt_get_int(OPT_LOWER_MIR);
+   ident_t sym_prefix = tree_ident2(hier);
+   for (unsigned i = 0; i < r->vhdl_obs_procs.count; i++) {
+      tree_t s = r->vhdl_obs_procs.items[i];
+      ident_t sym = ident_prefix(sym_prefix, tree_ident(s), '.');
+      if (use_mir)
+         unit_registry_defer2(ur, sym, lu, MIR_UNIT_PROCESS,
+                              vhdl_lower_deferred, tree_to_object(s));
+      else
+         unit_registry_defer(ur, sym, lu, emit_process, lower_process,
+                             cover, tree_to_object(s));
+   }
+
+   emit_return(VCODE_INVALID_REG);
    lower_finished(lu);
    return lu;
 }

@@ -144,6 +144,7 @@ typedef struct {
 
 typedef struct {
    unsigned vlog_scopes;   // Verilog module and interface instances
+   unsigned vhdl_procs;    // Elaborated VHDL processes
    unsigned gen_scopes;    // Verilog generate blocks
    unsigned gen_bodies;    // Distinct generate block bodies lowered
    unsigned for_copy;      // For-generate loops lowered once per iteration
@@ -268,10 +269,16 @@ static void elab_pop_scope(elab_ctx_t *ctx);
 static generic_list_t *generic_override = NULL;
 static bool elab_sv_only_mode = false;
 static bool elab_vhdl_vlog = false;
+static bool elab_vhdl_core = false;
 
 bool elab_vhdl_top_has_vlog(void)
 {
    return elab_vhdl_vlog;
+}
+
+bool elab_vhdl_top_uses_core(void)
+{
+   return elab_vhdl_core;
 }
 
 static lib_t elab_find_lib(ident_t name, const elab_ctx_t *ctx)
@@ -11718,8 +11725,11 @@ static void elab_architecture(tree_t inst, tree_t arch, const elab_ctx_t *ctx)
    if (elab_new_errors(&new_ctx) == 0) {
       elab_vhdl_sub_blocks(ei->block, &new_ctx);
       const bool ok = (elab_new_errors(&new_ctx) == 0);
-      elab_flush_gen_islands(&gen_islands, &new_ctx, ok);
-      if (ok)
+      const bool skip_islands = (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_CORE
+         && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
+         && !opt_get_int(OPT_DEBUG_STMTS));
+      elab_flush_gen_islands(&gen_islands, &new_ctx, ok && !skip_islands);
+      if (ok && !skip_islands)
          elab_vhdl_islands(b, &new_ctx);
    }
    else
@@ -12817,8 +12827,11 @@ static void elab_vhdl_processes(tree_t t, const elab_ctx_t *ctx)
 
       switch (tree_kind(s)) {
       case T_PROCESS:
-         if (!elab_process_has_sigassoc(s))
+         if (!elab_process_has_sigassoc(s)) {
             tree_add_stmt(ctx->out, s);
+            if (ctx->stats != NULL)
+               ctx->stats->vhdl_procs++;
+         }
          break;
       case T_PSL_DIRECT:
          tree_add_stmt(ctx->out, s);
@@ -17336,7 +17349,17 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    for (generic_list_t *it = generic_override; it != NULL; it = it->next)
       warnf("generic value for %pI not used", it->name);
 
-   if (!has_vlog_root) {
+   const int vhdl_eng = opt_get_int(OPT_VHDL_ENGINE);
+   const bool want_vhdl_core = !has_vlog_root
+      && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
+      && opt_get_int(OPT_ISLAND_FAST)
+      && cover == NULL
+      && !opt_get_int(OPT_DEBUG_STMTS)
+      && !access_is_full(NULL)
+      && ((vhdl_eng == VHDL_ENGINE_CORE && stats.vhdl_procs > 0)
+          || (vhdl_eng == VHDL_ENGINE_AUTO && stats.vhdl_procs >= 64));
+
+   if (!has_vlog_root && !want_vhdl_core) {
       ident_t b0_name = tree_ident(tree_stmt(e, 0));
       ident_t vu_name = ident_prefix(lib_name(ctx.library), b0_name, '.');
       unit_registry_flush(ur, vu_name);
@@ -17364,7 +17387,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       reheat_sv_auto(e, true);
 
    // --sv-engine=core: flatten eligible Verilog subtrees into word-level DFG
-   if (!reheat_skip_elab_lower())
+   if (!reheat_skip_elab_lower() && !want_vhdl_core)
       svcore_prepare_design(e, mc, cover, true);
 
    if (elab_sparse != NULL && !sparse_owned_by_mc) {
@@ -17396,6 +17419,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    }
 
    elab_vhdl_vlog = (stats.vlog_scopes > 0 || stats.gen_bodies > 0);
+   elab_vhdl_core = want_vhdl_core;
    freeze_global_arena();
    return e;
 }

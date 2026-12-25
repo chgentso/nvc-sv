@@ -71,6 +71,7 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
 
 // Whether the last VHDL-top elaboration contains Verilog/genvar scopes
 bool elab_vhdl_top_has_vlog(void);
+bool elab_vhdl_top_uses_core(void);
 
 // Dump out a VHDL representation of the given unit
 void dump(tree_t top);

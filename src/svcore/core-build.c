@@ -28,6 +28,7 @@
 #include "rt/sva.h"
 #include "rt/sva-dfa.h"
 #include "svcore/core-ir.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "svsim/svsim.h"
 #include "svsim/svsim-plan.h"
 #include "tree.h"
@@ -166,6 +167,10 @@ static void core_region_free(core_region_t *r)
       ACLEAR(r->obs_blocks.items[i].mat_indices);
    }
    ACLEAR(r->obs_blocks);
+   ACLEAR(r->vhdl_in_binds);
+   ACLEAR(r->vhdl_out_binds);
+   ACLEAR(r->vhdl_mat_binds);
+   ACLEAR(r->vhdl_obs_procs);
    free(r);
 }
 
@@ -256,6 +261,8 @@ void svcore_reset(void)
 
 bool svcore_is_enabled(cover_data_t *cover)
 {
+   if (vhdl_core_is_enabled(cover))
+      return true;
    const int engine = opt_get_int(OPT_SV_ENGINE);
    return (engine == SV_ENGINE_CORE || engine == SV_ENGINE_AUTO)
       && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
@@ -455,7 +462,7 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover,
          for (unsigned i = 0; i < cd->regions.count; i++) {
             core_region_t *r = cd->regions.items[i];
             const char *why = NULL;
-            if (!core_auto_post_opt_ok(r, &why)) {
+            if ((r->flags & CORE_REG_VHDL) == 0 && !core_auto_post_opt_ok(r, &why)) {
                if (dump)
                   printf("SVCORE-AUTO: reject %s (%s: post_verts=%u)\n",
                          istr(r->root_name), why, r->opt.post_verts);
@@ -475,6 +482,11 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover,
 
       svcore_schedule_design(cd);
       svcore_emit_design(cd, mc);
+      for (unsigned i = 0; i < cd->regions.count; i++) {
+         core_region_t *r = cd->regions.items[i];
+         if ((r->flags & CORE_REG_VHDL) != 0 && svcore_region_is_active(r))
+            vhdl_core_emit_reg_helper(r, mc);
+      }
       if (precompile)
          svcore_precompile_design(cd, mc);
       // Keep schedule arenas alive under unit_test for test_svcore
@@ -14758,9 +14770,23 @@ core_design_t *svcore_build_regions(tree_t top)
    core_design_t *design = NULL;
    blk_list_t region_roots = AINIT;
 
-   // Pure VHDL designs have no Verilog blocks: skip all core analysis
-   if (idx.n_vlog_blocks == 0)
+   // Pure VHDL designs have no Verilog blocks: skip Verilog core analysis
+   const int sv_eng = opt_get_int(OPT_SV_ENGINE);
+   const bool sv_on = (sv_eng == SV_ENGINE_CORE || sv_eng == SV_ENGINE_AUTO);
+   if (idx.n_vlog_blocks == 0 || !sv_on) {
+      if (vhdl_core_is_enabled(NULL)) {
+         vhdl_core_build_regions(top, &design);
+         if (design != NULL && design->regions.count > 0) {
+            design->build_us = get_timestamp_us() - t0;
+            current_design = design;
+         }
+         else if (design != NULL) {
+            core_design_free(design);
+            design = NULL;
+         }
+      }
       goto cleanup;
+   }
 
    // Scan all V_HIER_REF reads and writes
    scan_all_hrefs(&idx);
@@ -14915,6 +14941,9 @@ core_design_t *svcore_build_regions(tree_t top)
       r->id = (int32_t)design->regions.count;
       APUSH(design->regions, r);
    }
+
+   if (vhdl_core_is_enabled(NULL))
+      vhdl_core_build_regions(top, &design);
 
    if (is_auto && design->regions.count == 0) {
       core_design_free(design);
