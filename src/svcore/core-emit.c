@@ -3136,8 +3136,10 @@ static ident_t shape_dedup_lookup_or_insert(shape_dedup_t *sd, uint8_t kind,
 
 static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes)
 {
-   if (ec->census)
+   if (ec->census) {
+      mir_optimise(mu, MIR_PASS_O0);
       census_note(ec, nnodes);
+   }
    if (ec->norm) {
       mir_unit_discard(mu);
       if (ec->rank_n > 0) {
@@ -3165,12 +3167,17 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
             ec->shared_units++;
          }
          else {
-            mir_unit_set_precomputed_hash(mu, digest, has_loci);
+            if (!ec->census)
+               mir_optimise(mu, MIR_PASS_O0);
+            if (mir_unit_cache_hash_loci(mu, digest, NULL, NULL, &has_loci))
+               mir_unit_set_precomputed_hash(mu, digest, has_loci);
             mir_put_unit(ec->mc, mu);
             ec->emitted_units++;
          }
       }
       else {
+         if (!ec->census)
+            mir_optimise(mu, MIR_PASS_O0);
          mir_put_unit(ec->mc, mu);
          ec->emitted_units++;
       }
@@ -3189,6 +3196,8 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
       ec->smap_off_dom.count = 0;
    }
    else {
+      if (!ec->census)
+         mir_optimise(mu, MIR_PASS_O0);
       mir_put_unit(ec->mc, mu);
       ec->emitted_units++;
    }
@@ -3252,8 +3261,6 @@ static uint32_t finish_unit(emit_ctx_t *ec)
       }
    }
 
-   mir_optimise(mu, MIR_PASS_O0);
-
    uint32_t nnodes = 0;
    const unsigned nb = mir_count_blocks(mu);
    for (unsigned b = 0; b < nb; b++)
@@ -3274,8 +3281,6 @@ static uint32_t finish_mw_unit(emit_ctx_t *ec, mir_value_t en_mask)
       mir_set_cursor(mu, ec->bail_block, MIR_APPEND);
       mir_build_return(mu, mir_const(mu, ec->t_offset, 1));
    }
-
-   mir_optimise(mu, MIR_PASS_O0);
 
    uint32_t nnodes = 0;
    const unsigned nb = mir_count_blocks(mu);

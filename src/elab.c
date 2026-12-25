@@ -148,6 +148,8 @@ typedef struct {
    unsigned gen_bodies;    // Distinct generate block bodies lowered
    unsigned for_copy;      // For-generate loops lowered once per iteration
    unsigned for_shared;    // For-generate loops lowered once
+   unsigned missing_port_warns;
+   unsigned missing_port_suppressed;
 } elab_stats_t;
 
 typedef struct {
@@ -4881,11 +4883,19 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
             continue;
          }
 
-         diag_t *d = diag_new(DIAG_WARN, vlog_loc(inst));
-         diag_printf(d, "missing port connection for %pQ", port_name);
-         diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
-         diag_hint(d, vlog_loc(inst), "instance %pQ", vlog_ident(inst));
-         diag_emit(d);
+         if (opt_get_int(OPT_VERBOSE) || ctx->stats == NULL
+             || ctx->stats->missing_port_warns < 16) {
+            if (ctx->stats != NULL)
+               ctx->stats->missing_port_warns++;
+            diag_t *d = diag_new(DIAG_WARN, vlog_loc(inst));
+            diag_printf(d, "missing port connection for %pQ", port_name);
+            diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
+            diag_hint(d, vlog_loc(inst), "instance %pQ", vlog_ident(inst));
+            diag_emit(d);
+         }
+         else {
+            ctx->stats->missing_port_suppressed++;
+         }
          continue;
       }
 
@@ -17335,6 +17345,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
 
    for (generic_list_t *it = generic_override; it != NULL; it = it->next)
       warnf("generic value for %pI not used", it->name);
+
+   if (stats.missing_port_suppressed > 0)
+      notef("suppressed %u additional missing port connection warnings "
+            "(use --verbose to show all)", stats.missing_port_suppressed);
 
    if (!has_vlog_root) {
       ident_t b0_name = tree_ident(tree_stmt(e, 0));
