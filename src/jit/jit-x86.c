@@ -2076,6 +2076,10 @@ static void jit_x86_macro_fexp(code_blob_t *blob, jit_x86_state_t *state,
 
 static void jit_x86_macro_trim(code_blob_t *blob, jit_ir_t *ir)
 {
+   if (ir->arg1.kind == JIT_VALUE_INT64 && ir->arg1.int64 == 1) {
+      MOV(ADDR(TLAB_REG, offsetof(tlab_t, alloc)), IMM(0), __DWORD);
+      return;
+   }
    const ptrdiff_t off = offsetof(jit_anchor_t, watermark);
    MOV(__EAX, ADDR(__EBP, ANCHOR_OFFSET + off), __DWORD);
    MOV(ADDR(TLAB_REG, offsetof(tlab_t, alloc)), __EAX, __DWORD);

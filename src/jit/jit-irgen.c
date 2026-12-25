@@ -81,6 +81,7 @@ typedef struct {
    mir_block_t     curblock;
    unsigned        bufsz;
    bool            used_tlab;
+   bool            entry_used_tlab;
    bool            stateless;
    bool            needs_context;
    bool            have_frame;   // The layout of the frame has been made
@@ -713,6 +714,12 @@ static void macro_case(jit_irgen_t *g, jit_value_t test, jit_value_t cmp,
 static void macro_trim(jit_irgen_t *g)
 {
    irgen_emit_nullary(g, MACRO_TRIM, JIT_CC_NONE, JIT_REG_INVALID);
+}
+
+static void macro_trim_zero(jit_irgen_t *g)
+{
+   irgen_emit_unary(g, MACRO_TRIM, JIT_SZ_UNSPEC, JIT_CC_NONE,
+                    JIT_REG_INVALID, jit_value_from_int64(1));
 }
 
 static void macro_reexec(jit_irgen_t *g)
@@ -3297,7 +3304,13 @@ static void irgen_op_resume(jit_irgen_t *g, mir_value_t n)
    jit_value_t new_state = irgen_alloc_temp(g);
    j_recv(g, new_state, 0);
 
-   irgen_pcall_suspend(g, new_state, cont);
+   irgen_label_t *done = irgen_alloc_label(g);
+   irgen_pcall_suspend(g, new_state, done);
+
+   irgen_bind_label(g, done);
+   if (mir_get_kind(g->mu) == MIR_UNIT_PROCESS && !g->entry_used_tlab
+       && g->signal_only)
+      macro_trim_zero(g);
 
    irgen_bind_label(g, cont);
 }
@@ -8060,6 +8073,7 @@ static void irgen_instance_entry(jit_irgen_t *g)
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
+   g->entry_used_tlab = g->used_tlab;
    irgen_context_struct(g);
 
    // Stash context pointer
@@ -8075,6 +8089,7 @@ static void irgen_process_entry(jit_irgen_t *g)
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
+   g->entry_used_tlab = g->used_tlab;
 
    if (g->stateless) {
       g->contextarg = irgen_alloc_reg(g, 1);
@@ -8093,6 +8108,7 @@ static void irgen_process_entry(jit_irgen_t *g)
       jit_value_t context = irgen_alloc_temp(g);
       j_recv(g, context, 0);
       j_store(g, JIT_SZ_PTR, context, jit_addr_from_value(g->statereg, 0));
+      j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
    }
 }
 
@@ -8100,6 +8116,7 @@ static void irgen_property_entry(jit_irgen_t *g)
 {
    irgen_params(g, 1);
    irgen_stack_vars(g);
+   g->entry_used_tlab = g->used_tlab;
 
    jit_value_t state = irgen_alloc_reg(g, 1);
    j_recv(g, state, 0);
@@ -8145,6 +8162,7 @@ static void irgen_procedure_entry(jit_irgen_t *g)
 
    // Stash context pointer
    j_store(g, JIT_SZ_PTR, g->params[0], jit_addr_from_value(g->statereg, 0));
+   j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
 }
 
 static void irgen_thunk_entry(jit_irgen_t *g)
@@ -8193,6 +8211,7 @@ static void irgen_protected_entry(jit_irgen_t *g)
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
+   g->entry_used_tlab = g->used_tlab;
    irgen_context_struct(g);
 
    // Stash context pointer

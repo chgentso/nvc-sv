@@ -13812,12 +13812,44 @@ island_flush_ext_outs_act(rt_model_t *m, rt_island_t *isl, bool can_delta)
    const uint64_t *always = isl->ext_out_always_mask;
    const uint32_t *emap = isl->ext_out_map;
    const uint32_t nw = isl->n_ext_out_words;
+   if (likely(always == NULL)) {
+      for (uint32_t c = 0; c < nw; c++) {
+         const uint32_t w = widx[c];
+         uint64_t bm = wbits[w] & emask[c];
+         if (likely(bm == 0))
+            continue;
+         do {
+            const uint32_t sidx = (w << 6) + (uint32_t)__builtin_ctzll(bm);
+            bm &= bm - 1u;
+            const rt_island_ext_out_desc_t *ed = &(ed_base[emap[sidx]]);
+            if (likely(ed->src != NULL)) {
+               WSTAT_COUNT(&(isl->sigs[ed->sig_idx]), 2);
+               if (island_bytes_diff(ed->cur, ed->src, ed->nbytes)) {
+                  rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+                  WSTAT_COUNT(os, 3);
+                  os->flags |= RT_ISIG_VHDL_SCHED;
+                  sched_island_publish(m, os->sig, ed->src, os->sig_offset,
+                                       os->width * os->nelems);
+               }
+            }
+            else if (ed->word != NULL) {
+               rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+               os->flags |= RT_ISIG_VHDL_SCHED;
+               if ((os->flags & RT_ISIG_LAST_OUT_VALID)
+                   && os->last_out_a == *ed->word && os->last_out_b == 0
+                   && !isl->has_forces && os->ext_write_watch == NULL)
+                  continue;
+               island_sched_out_sig(m, isl, os);
+            }
+            else
+               island_flush_comb_out_sig(m, isl, &(isl->sigs[ed->sig_idx]));
+         } while (bm != 0);
+      }
+      return true;
+   }
    for (uint32_t c = 0; c < nw; c++) {
       const uint32_t w = widx[c];
-      uint64_t bm = wbits[w];
-      if (unlikely(always != NULL))
-         bm |= always[c];
-      bm &= emask[c];
+      uint64_t bm = (wbits[w] | always[c]) & emask[c];
       while (bm != 0) {
          const uint32_t sidx = (w << 6) + (uint32_t)__builtin_ctzll(bm);
          bm &= bm - 1u;
@@ -16095,7 +16127,7 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
    }
    else {
       const bool has_forces = any_forces && isl->has_forces;
-      if (likely(dmask & (UINT64_C(1) << 63))) {
+      if (likely(!has_forces && (dmask & (UINT64_C(1) << 63)))) {
          uint64_t bits = dmask & ((UINT64_C(1) << 62) - 1u);
          const bool overflow = !!(dmask & (UINT64_C(1) << 62));
          if (bits == 0 && !overflow)
