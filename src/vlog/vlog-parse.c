@@ -17607,6 +17607,32 @@ static bool is_associative_dimension(void)
    }
 }
 
+static bool vlog_type_has_real(vlog_node_t t)
+{
+   if (t == NULL)
+      return false;
+
+   t = vlog_get_type(t);
+   if (t == NULL)
+      return false;
+
+   if (vlog_kind(t) == V_DATA_TYPE) {
+      switch (vlog_subkind(t)) {
+      case DT_REAL:
+      case DT_SHORTREAL:
+      case DT_REALTIME:
+         return true;
+      case DT_ASSOC:
+      case DT_DYNARRAY:
+      case DT_QUEUE:
+         return vlog_has_type(t) && vlog_type_has_real(vlog_type(t));
+      default:
+         return false;
+      }
+   }
+   return false;
+}
+
 static bool vlog_type_invalid_assoc_key(vlog_node_t t)
 {
    if (t == NULL)
@@ -17619,17 +17645,15 @@ static bool vlog_type_invalid_assoc_key(vlog_node_t t)
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
       switch (vlog_subkind(t)) {
-      case DT_REAL:
-      case DT_SHORTREAL:
-      case DT_REALTIME:
-         return true;
       case DT_ASSOC:
          if (vlog_has_ref(t) && vlog_type_invalid_assoc_key(vlog_ref(t)))
             return true;
-         return vlog_has_type(t) && vlog_type_invalid_assoc_key(vlog_type(t));
+         return vlog_type_has_real(t)
+            || (vlog_has_type(t) && vlog_type_invalid_assoc_key(vlog_type(t)));
       case DT_DYNARRAY:
       case DT_QUEUE:
-         return vlog_has_type(t) && vlog_type_invalid_assoc_key(vlog_type(t));
+         return vlog_type_has_real(t)
+            || (vlog_has_type(t) && vlog_type_invalid_assoc_key(vlog_type(t)));
       default:
          return false;
       }
