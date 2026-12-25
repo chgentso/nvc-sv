@@ -81,7 +81,6 @@ typedef struct {
    mir_block_t     curblock;
    unsigned        bufsz;
    bool            used_tlab;
-   bool            entry_used_tlab;
    bool            stateless;
    bool            needs_context;
    bool            have_frame;   // The layout of the frame has been made
@@ -716,10 +715,15 @@ static void macro_trim(jit_irgen_t *g)
    irgen_emit_nullary(g, MACRO_TRIM, JIT_CC_NONE, JIT_REG_INVALID);
 }
 
-static void macro_trim_zero(jit_irgen_t *g)
+static void macro_trim_to(jit_irgen_t *g, jit_value_t wm)
 {
    irgen_emit_unary(g, MACRO_TRIM, JIT_SZ_UNSPEC, JIT_CC_NONE,
-                    JIT_REG_INVALID, jit_value_from_int64(1));
+                    JIT_REG_INVALID, wm);
+}
+
+static void macro_get_watermark(jit_irgen_t *g, jit_value_t result)
+{
+   irgen_emit_nullary(g, MACRO_TRIM, JIT_CC_NONE, result.reg);
 }
 
 static void macro_reexec(jit_irgen_t *g)
@@ -1546,7 +1550,15 @@ static void irgen_op_return(jit_irgen_t *g, mir_value_t n)
 
    case MIR_UNIT_PROCEDURE:
       j_send(g, 0, jit_null_ptr());
-      macro_trim(g);
+      if (g->statereg.kind != JIT_VALUE_INVALID) {
+         jit_value_t wm = irgen_alloc_temp(g);
+         j_load(g, JIT_SZ_32, wm,
+                jit_addr_from_value(g->statereg,
+                                    2 * sizeof(void *) + sizeof(int32_t)));
+         macro_trim_to(g, wm);
+      }
+      else
+         macro_trim(g);
       break;
 
    case MIR_UNIT_INSTANCE:
@@ -3304,13 +3316,7 @@ static void irgen_op_resume(jit_irgen_t *g, mir_value_t n)
    jit_value_t new_state = irgen_alloc_temp(g);
    j_recv(g, new_state, 0);
 
-   irgen_label_t *done = irgen_alloc_label(g);
-   irgen_pcall_suspend(g, new_state, done);
-
-   irgen_bind_label(g, done);
-   if (mir_get_kind(g->mu) == MIR_UNIT_PROCESS && !g->entry_used_tlab
-       && g->signal_only)
-      macro_trim_zero(g);
+   irgen_pcall_suspend(g, new_state, cont);
 
    irgen_bind_label(g, cont);
 }
@@ -7845,6 +7851,8 @@ static void irgen_context_struct(jit_irgen_t *g)
    if (kind == MIR_UNIT_PROCESS || kind == MIR_UNIT_PROCEDURE) {
       sz += sizeof(void *);   // Suspended procedure state
       sz += sizeof(int32_t);  // State number
+      if (kind == MIR_UNIT_PROCEDURE)
+         sz += sizeof(uint32_t);  // Saved TLAB watermark on initial entry
    }
 
    const int nvars = mir_count_vars(g->mu);
@@ -8073,7 +8081,6 @@ static void irgen_instance_entry(jit_irgen_t *g)
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
-   g->entry_used_tlab = g->used_tlab;
    irgen_context_struct(g);
 
    // Stash context pointer
@@ -8089,7 +8096,6 @@ static void irgen_process_entry(jit_irgen_t *g)
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
-   g->entry_used_tlab = g->used_tlab;
 
    if (g->stateless) {
       g->contextarg = irgen_alloc_reg(g, 1);
@@ -8116,7 +8122,6 @@ static void irgen_property_entry(jit_irgen_t *g)
 {
    irgen_params(g, 1);
    irgen_stack_vars(g);
-   g->entry_used_tlab = g->used_tlab;
 
    jit_value_t state = irgen_alloc_reg(g, 1);
    j_recv(g, state, 0);
@@ -8160,9 +8165,16 @@ static void irgen_procedure_entry(jit_irgen_t *g)
    irgen_params(g, 1);
    irgen_context_struct(g);
 
-   // Stash context pointer
+   // Stash context pointer and initial TLAB watermark
    j_store(g, JIT_SZ_PTR, g->params[0], jit_addr_from_value(g->statereg, 0));
    j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
+   {
+      jit_value_t wm = irgen_alloc_temp(g);
+      macro_get_watermark(g, wm);
+      j_store(g, JIT_SZ_32, wm,
+              jit_addr_from_value(g->statereg,
+                                  2 * sizeof(void *) + sizeof(int32_t)));
+   }
 }
 
 static void irgen_thunk_entry(jit_irgen_t *g)
@@ -8211,7 +8223,6 @@ static void irgen_protected_entry(jit_irgen_t *g)
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
-   g->entry_used_tlab = g->used_tlab;
    irgen_context_struct(g);
 
    // Stash context pointer

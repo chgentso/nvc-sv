@@ -3615,41 +3615,6 @@ static inline uint32_t eval_one_step_ex(core_rt_region_t *reg, uint32_t si, bool
                                          jit_scalar_t *args, tlab_t *tlab,
                                          bool wdirty)
 {
-   if (likely(!wdirty && !f4 && reg->n_unfired_astars == 0)) {
-      const core_desc_view_t *d = &(reg->d);
-      const core_desc_step_t *st = &(d->steps[si]);
-      if (likely(st->kind == CORE_STEP_COMB)) {
-         const core_desc_comb_t *cp = &(d->comb_parts[st->idx]);
-         core_bail_state_t *bs = &(reg->comb_bail[st->idx]);
-         if (likely(unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs))) {
-            const int64_t ret = call_unit_2s_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
-            if (likely((ret & 1) == 0)) {
-               bail_on_ok(bs);
-               reg->st_comb_2s++;
-               const bool multi_grp = (!cp->is_scc && d->hdr->step_gating_ok
-                                       && st->chg_count > 0);
-               uint32_t cmask = likely(multi_grp)
-                  ? (uint32_t)((uint64_t)ret >> 3)
-                  : ((ret & 2) != 0 ? all_grps_mask(st->chg_count) : 0u);
-               if (unlikely(reg_unit_has_x(reg, reg->comb_has_x, st->idx, cp->x_bit))) {
-                  zero_slot_ranges_b(reg, cp->wr_off, cp->wr_count);
-                  reg_unit_xbit_put(reg, reg->comb_has_x, st->idx, cp->x_bit, false);
-                  cmask = all_grps_mask(st->chg_count);
-               }
-               return cmask;
-            }
-            bail_on_bail(bs);
-            reg->st_comb_bails++;
-            const int64_t ret4 = call_unit_4s_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
-            reg->st_comb_4s++;
-            reg->comb_4s_cnt[st->idx]++;
-            reg_unit_xbit_put(reg, reg->comb_has_x, st->idx, cp->x_bit, (ret4 & 1) != 0);
-            if (unlikely((ret4 & 4) != 0))
-               bump_xbit_b_epoch(reg, cp->x_bit);
-            return all_grps_mask(st->chg_count);
-         }
-      }
-   }
    return wdirty ? eval_one_step_wd(reg, si, f4, args, tlab)
                  : eval_one_step(reg, si, f4, args, tlab);
 }

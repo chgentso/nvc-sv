@@ -2074,10 +2074,18 @@ static void jit_x86_macro_fexp(code_blob_t *blob, jit_x86_state_t *state,
    jit_x86_put(blob, ir->result, __XMM0, slots);
 }
 
-static void jit_x86_macro_trim(code_blob_t *blob, jit_ir_t *ir)
+static void jit_x86_macro_trim(code_blob_t *blob, jit_ir_t *ir,
+                               const phys_slot_t *slots)
 {
-   if (ir->arg1.kind == JIT_VALUE_INT64 && ir->arg1.int64 == 1) {
-      MOV(ADDR(TLAB_REG, offsetof(tlab_t, alloc)), IMM(0), __DWORD);
+   if (ir->result != JIT_REG_INVALID) {
+      const ptrdiff_t off = offsetof(jit_anchor_t, watermark);
+      MOV(__EAX, ADDR(__EBP, ANCHOR_OFFSET + off), __DWORD);
+      jit_x86_put(blob, ir->result, __EAX, slots);
+      return;
+   }
+   if (ir->arg1.kind != JIT_VALUE_INVALID) {
+      jit_x86_get_copy(blob, __EAX, ir->arg1, slots);
+      MOV(ADDR(TLAB_REG, offsetof(tlab_t, alloc)), __EAX, __DWORD);
       return;
    }
    const ptrdiff_t off = offsetof(jit_anchor_t, watermark);
@@ -2246,7 +2254,7 @@ static void jit_x86_op(code_blob_t *blob, jit_x86_state_t *state, jit_ir_t *ir,
       jit_x86_macro_fexp(blob, state, ir, slots);
       break;
    case MACRO_TRIM:
-      jit_x86_macro_trim(blob, ir);
+      jit_x86_macro_trim(blob, ir, slots);
       break;
    case MACRO_MEM_DIRTY:
       jit_x86_macro_mem_dirty(blob);

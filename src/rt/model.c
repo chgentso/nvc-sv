@@ -3035,8 +3035,6 @@ static void run_process_inner(rt_model_t *m, rt_proc_t *proc)
 
    tlab_t *tlab = proc->tlab ?: thread->tlab;
    assert(tlab->mem_dirty == 0);
-   const uint32_t saved_tlab_alloc = (proc->tlab != NULL && !is_verilog)
-      ? proc->tlab->alloc : 0;
 
    if (is_verilog && unlikely(!proc->signal_only_known)) {
       tlab->mem_dirty = 0;
@@ -3072,25 +3070,6 @@ static void run_process_inner(rt_model_t *m, rt_proc_t *proc)
    if (proc->tlab != NULL && result.pointer == NULL) {
       tlab_release(m->jit, proc->tlab);
       proc->tlab = NULL;
-   }
-   else if (proc->tlab != NULL && !is_verilog
-            && proc->tlab->alloc > saved_tlab_alloc) {
-      // Reclaim expression temporaries allocated during a resumed procedure
-      // step when every suspended frame in the call chain lies below
-      // saved_tlab_alloc (no new procedure frame was allocated above it).
-      const uintptr_t lo = (uintptr_t)proc->tlab->data + saved_tlab_alloc;
-      const uintptr_t hi = (uintptr_t)proc->tlab->data + proc->tlab->alloc;
-      bool can_reclaim = true;
-      for (void *p = result.pointer; p != NULL && p != (void *)-1;
-           p = *((void **)p + 1)) {
-         const uintptr_t addr = (uintptr_t)p;
-         if (addr >= lo && addr < hi) {
-            can_reclaim = false;
-            break;
-         }
-      }
-      if (can_reclaim)
-         proc->tlab->alloc = saved_tlab_alloc;
    }
    else if (proc->tlab == NULL && result.pointer != NULL) {
       TRACE("claiming TLAB for private use (used %u/%u)",
