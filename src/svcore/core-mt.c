@@ -485,14 +485,64 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
    }
 
    // -------------------------------------------------------------------------
-   // Step B: Guaranteed-Acyclic Topological Macro-Task Coarsening (M <= 64)
+   // Step B: Guaranteed-Acyclic Level-Aware Wide Macro-Task Coarsening (M <= 64)
    // -------------------------------------------------------------------------
    if (S > 0) {
+      // Compute topological level of each step so independent steps at the
+      // same depth are distributed across all T tiles for maximum width.
+      uint32_t *step_lvl LOCAL = xcalloc_array(S, sizeof(uint32_t));
+      uint32_t max_lvl = 0;
+      for (uint32_t si = 0; si < S; si++) {
+         uint32_t lv = 0;
+         for (uint32_t e = step_pred_off[si]; e < step_pred_off[si + 1u]; e++) {
+            const uint32_t p = step_pred_pool[e];
+            if (step_lvl[p] + 1u > lv)
+               lv = step_lvl[p] + 1u;
+         }
+         step_lvl[si] = lv;
+         if (lv > max_lvl)
+            max_lvl = lv;
+      }
+
+      // Re-balance per-level tile assignment so every wide level spreads
+      // evenly across all T tiles while keeping FF-affinity preference.
+      uint32_t *lvl_cnt LOCAL = xcalloc_array(max_lvl + 1u, sizeof(uint32_t));
+      for (uint32_t si = 0; si < S; si++)
+         lvl_cnt[step_lvl[si]]++;
+
+      uint64_t *lvl_tot_w LOCAL = xcalloc_array(max_lvl + 1u, sizeof(uint64_t));
+      for (uint32_t si = 0; si < S; si++)
+         lvl_tot_w[step_lvl[si]] += MAX(1u, g->step_irs[si]);
+
+      // Track per-level per-tile weight for wide levels (cnt >= T)
+      uint64_t (*lvl_tw)[SVCORE_MT_MAX_THREADS] LOCAL =
+         xcalloc_array(max_lvl + 1u, sizeof(uint64_t[SVCORE_MT_MAX_THREADS]));
+      for (uint32_t si = 0; si < S; si++) {
+         const uint32_t lv = step_lvl[si];
+         if (lvl_cnt[lv] < T)
+            continue;
+         const uint32_t sw = MAX(1u, g->step_irs[si]);
+         const uint64_t cap = MAX(1u, (lvl_tot_w[lv] * 115u) / (100u * T) + sw);
+         uint32_t pref = step_tile[si];
+         if (lvl_tw[lv][pref] + sw <= cap) {
+            lvl_tw[lv][pref] += sw;
+         }
+         else {
+            uint32_t best = 0;
+            for (uint32_t t = 1u; t < T; t++) {
+               if (lvl_tw[lv][t] < lvl_tw[lv][best])
+                  best = t;
+            }
+            step_tile[si] = (uint16_t)best;
+            lvl_tw[lv][best] += sw;
+         }
+      }
+
+      // Target ~3-4 wide waves of T tasks (<= 64 total)
       const uint32_t m_target =
-         MIN(SVCORE_MT_MAX_TASKS,
-             MAX(4u * T, MIN(8u * T, MAX(1u, S / 4u))));
+         MIN(SVCORE_MT_MAX_TASKS, MAX(2u * T, MIN(4u * T, MAX(1u, S / 8u))));
       const uint32_t irs_budget =
-         (uint32_t)MAX(12000u, (uint32_t)(tot_step_irs / MAX(1u, m_target)));
+         (uint32_t)MAX(1u, (uint32_t)(tot_step_irs / MAX(1u, m_target)));
 
       uint32_t raw_m = 0;
       int32_t  open_task[SVCORE_MT_MAX_THREADS];

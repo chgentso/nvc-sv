@@ -3239,9 +3239,11 @@ static inline bool bail_allow_2s(core_bail_state_t *bs)
 
 static inline void bail_on_ok(core_bail_state_t *bs)
 {
-   bs->streak = 0;
-   bs->backoff = 0;
-   bs->skip = 0;
+   if (unlikely(bs->streak || bs->backoff || bs->skip)) {
+      bs->streak = 0;
+      bs->backoff = 0;
+      bs->skip = 0;
+   }
 }
 
 static inline void bail_on_bail(core_bail_state_t *bs)
@@ -8398,13 +8400,11 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          reg->pending_mw_banks.count = 0;
 
          // 2. Fused 1-epoch parallel FF commit + MTask DAG + hot FF presample
-         const bool allow_presample =
-            !reg->has_seq_viols && reg->n_unfired_astars == 0;
          bool mt_st = false, mt_step = false;
          (void)svcore_mt_run_nba_fused(mgr->mt_pool, reg->mt,
                                        reg->force_4s,
                                        reg->wdirty_bmap != NULL,
-                                       allow_presample,
+                                       true,
                                        &mt_st, &mt_step);
          any_state_changed |= mt_st;
          ran_steps |= mt_step;
@@ -9398,13 +9398,15 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
       const int64_t bailed = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
-      if (likely(bailed == 0)) {
-         bail_on_ok(bs);
-         w->st_ff_2s++;
-         mt->presample_4s[bkid] = 0;
-         mt->presample_has_x[bkid] = 0;
-         ran_2s = true;
-      }
+         if (likely(bailed == 0)) {
+            bail_on_ok(bs);
+            w->st_ff_2s++;
+            if (unlikely(mt->presample_4s[bkid] != 0))
+               mt->presample_4s[bkid] = 0;
+            if (unlikely(mt->presample_has_x[bkid] != 0))
+               mt->presample_has_x[bkid] = 0;
+            ran_2s = true;
+         }
       else {
          bail_on_bail(bs);
          w->st_ff_bails++;
@@ -9435,8 +9437,10 @@ void svcore_rt_mt_sample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
       if (likely(bailed == 0)) {
          bail_on_ok(bs);
          w->st_ff_2s++;
-         reg->ff_bank_4s[bkid] = 0;
-         reg->ff_bank_has_x[bkid] = 0;
+         if (unlikely(reg->ff_bank_4s[bkid] != 0))
+            reg->ff_bank_4s[bkid] = 0;
+         if (unlikely(reg->ff_bank_has_x[bkid] != 0))
+            reg->ff_bank_has_x[bkid] = 0;
          ran_2s = true;
       }
       else {
@@ -9625,10 +9629,8 @@ static void svcore_mt_init_region(rt_svcore_mgr_t *mgr, jit_t *jit,
          const uint32_t b = d->u32_pool[cd->ff_bank_off + k];
          if (b < B) {
             ff_cd[b] = ci;
-            if (!reg->has_seq_viols) {
-               ff_elig[b] = 1;
-               any_presample = true;
-            }
+            ff_elig[b] = 1;
+            any_presample = true;
          }
       }
    }
