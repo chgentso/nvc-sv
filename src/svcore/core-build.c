@@ -397,7 +397,8 @@ static bool core_auto_pre_opt_ok(const core_region_t *r, const char **why)
    const unsigned max_cut_pct =
       core_auto_env_u("NVC_SV_CORE_AUTO_MAX_CUT_PCT", 50);
 
-   const uint64_t seq = (uint64_t)r->ffs.count + (uint64_t)r->latches.count;
+   const uint64_t seq = (uint64_t)r->ffs.count + (uint64_t)r->latches.count
+      + (uint64_t)r->svas.count;
    if (seq < min_ffs) {
       *why = "below min sequential state";
       return false;
