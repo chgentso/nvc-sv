@@ -4508,6 +4508,79 @@ static vlog_node_t elab_wildcard_imported(vlog_node_t parent, ident_t port_name,
    return NULL;
 }
 
+static vlog_node_t elab_wildcard_decl_in(vlog_node_t scope, ident_t port_name,
+                                         bool allow_param, bool check_order,
+                                         const loc_t *wloc)
+{
+   const int ndecls = vlog_decls(scope);
+   for (int j = 0; j < ndecls; j++) {
+      vlog_node_t d = vlog_decl(scope, j);
+      switch (vlog_kind(d)) {
+      case V_GENVAR_DECL:
+         if (!(vlog_flags(scope) & VLOG_F_GEN_BODY))
+            break;
+         // Fall-through
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+         if (!allow_param)
+            break;
+         // Fall-through
+      case V_NET_DECL:
+      case V_VAR_DECL:
+      case V_PORT_DECL:
+         if (vlog_ident(d) == port_name) {
+            if (check_order && elab_loc_after(vlog_loc(d), wloc))
+               break;
+            return d;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+   return NULL;
+}
+
+static vlog_node_t elab_wildcard_lookup_scopes(vlog_node_t parent,
+                                               const elab_ctx_t *ctx,
+                                               ident_t port_name,
+                                               bool allow_param,
+                                               bool check_order,
+                                               bool check_imports,
+                                               bool is_bind,
+                                               const loc_t *wloc)
+{
+   if (!is_bind) {
+      for (const elab_ctx_t *sc = ctx->parent;
+           sc != NULL && sc->out != NULL; sc = sc->parent) {
+         if (tree_decls(sc->out) == 0)
+            continue;
+         tree_t h = tree_decl(sc->out, 0);
+         if (tree_kind(h) != T_HIER || !tree_has_ref(h)
+             || tree_kind(tree_ref(h)) != T_VERILOG)
+            break;
+         vlog_node_t gbody = tree_vlog(tree_ref(h));
+         if (!(vlog_flags(gbody) & VLOG_F_GEN_BODY))
+            break;
+
+         vlog_node_t d = elab_wildcard_decl_in(gbody, port_name, allow_param,
+                                               check_order, wloc);
+         if (d == NULL && check_imports)
+            d = elab_wildcard_imported(gbody, port_name, allow_param,
+                                       check_order, wloc);
+         if (d != NULL)
+            return d;
+      }
+   }
+
+   vlog_node_t d = elab_wildcard_decl_in(parent, port_name, allow_param,
+                                         check_order, wloc);
+   if (d == NULL && check_imports)
+      d = elab_wildcard_imported(parent, port_name, allow_param,
+                                 check_order, wloc);
+   return d;
+}
+
 static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                                bool nocase, const elab_ctx_t *ctx)
 {
@@ -4654,54 +4727,18 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       else if (wildcard != NULL && vlog_has_ref(wildcard)) {
          vlog_node_t parent = vlog_ref(wildcard);
          const loc_t *wloc = vlog_loc(wildcard);
-         const int ndecls = vlog_decls(parent);
          const bool allow_param = vlog_subkind(port) == V_PORT_INPUT;
-         for (int j = 0; j < ndecls; j++) {
-            vlog_node_t d = vlog_decl(parent, j);
-            switch (vlog_kind(d)) {
-            case V_PARAM_DECL:
-            case V_LOCALPARAM:
-               if (!allow_param)
-                  break;
-               // Fall-through
-            case V_NET_DECL:
-            case V_VAR_DECL:
-            case V_PORT_DECL:
-               if (vlog_ident(d) == port_name) {
-                  const loc_t *dloc = vlog_loc(d);
-                  if (!(vlog_flags(wildcard) & VLOG_F_BIND_WILDCARD)
-                      && dloc->file_ref == wloc->file_ref
-                      && (dloc->first_line > wloc->first_line
-                          || (dloc->first_line == wloc->first_line
-                              && dloc->first_column > wloc->first_column)))
-                     break;
+         const bool is_bind = !!(vlog_flags(wildcard) & VLOG_F_BIND_WILDCARD);
+         const bool check_order = !is_bind;
 
-                  value = vlog_new(V_REF);
-                  vlog_set_ident(value, port_name);
-                  vlog_set_ref(value, d);
-                  vlog_set_loc(value, wloc);
-               }
-               break;
-            default:
-               break;
-            }
-
-            if (value != NULL)
-               break;
-         }
-
-         if (value == NULL) {
-            const bool check_order =
-               !(vlog_flags(wildcard) & VLOG_F_BIND_WILDCARD);
-            vlog_node_t d = elab_wildcard_imported(parent, port_name,
-                                                   allow_param, check_order,
-                                                   wloc);
-            if (d != NULL) {
-               value = vlog_new(V_REF);
-               vlog_set_ident(value, port_name);
-               vlog_set_ref(value, d);
-               vlog_set_loc(value, wloc);
-            }
+         vlog_node_t d = elab_wildcard_lookup_scopes(parent, ctx, port_name,
+                                                     allow_param, check_order,
+                                                     true, is_bind, wloc);
+         if (d != NULL) {
+            value = vlog_new(V_REF);
+            vlog_set_ident(value, port_name);
+            vlog_set_ref(value, d);
+            vlog_set_loc(value, wloc);
          }
 
          if (value == NULL) {
@@ -4776,6 +4813,26 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
 
             vlog_add_stmt(ei->body, a);
             continue;
+         }
+      }
+
+      if (value == NULL && wildcard != NULL && conn == NULL
+          && vlog_has_ref(wildcard)
+          && !(vlog_flags(wildcard) & VLOG_F_BIND_WILDCARD)) {
+         // When a port has no default value, also accept a local declaration
+         // appearing later in the instantiating scope (preserving default-value
+         // and package-import ordering checked above)
+         const bool allow_param = vlog_subkind(port) == V_PORT_INPUT;
+         const loc_t *wloc = vlog_loc(wildcard);
+         vlog_node_t d = elab_wildcard_lookup_scopes(vlog_ref(wildcard), ctx,
+                                                     port_name, allow_param,
+                                                     false, false, false, wloc);
+         if (d != NULL) {
+            value = vlog_new(V_REF);
+            vlog_set_ident(value, port_name);
+            vlog_set_ref(value, d);
+            vlog_set_loc(value, wloc);
+            where = wloc;
          }
       }
 

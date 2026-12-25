@@ -51254,8 +51254,11 @@ static void vlog_scan_stmt_driven_inputs(vlog_node_t mod, vlog_node_t scope,
 
                   ident_t pname = vlog_ident(port);
                   vlog_node_t net = vlog_unwrap_port_decl(
-                     vlog_lookup_decl_by_ident(wscope, pname));
-                  if (net == NULL && wscope != mod)
+                     vlog_lookup_decl_by_ident(scope, pname));
+                  if (net == NULL && wscope != scope)
+                     net = vlog_unwrap_port_decl(
+                        vlog_lookup_decl_by_ident(wscope, pname));
+                  if (net == NULL && mod != scope && mod != wscope)
                      net = vlog_unwrap_port_decl(
                         vlog_lookup_decl_by_ident(mod, pname));
                   if (net != NULL && vlog_kind(net) == V_NET_DECL) {

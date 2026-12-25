@@ -1254,7 +1254,7 @@ static void scan_wildcard_conns(analyze_ctx_t *ctx, vlog_node_t inst,
          continue;
 
       vlog_node_t actual = NULL;
-      vlog_node_t scopes[] = { wscope, ctx->body };
+      vlog_node_t scopes[] = { ctx->body, wscope };
       for (int i = 0; i < 2 && actual == NULL; i++) {
          if (i == 1 && wscope == ctx->body)
             break;
