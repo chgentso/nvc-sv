@@ -572,18 +572,27 @@ static nfa_frag_t build_nfa_frag(sva_auto_ctx_t *b, snfa_t *nfa, vlog_node_t v)
                      if (fr_empty && rempty_acc >= 0) {
                         if (lo == 1)
                            delay_empty = true;
+                        // empty ##k empty (k >= 2) matches 1[*k-1], ending at
+                        // tick start + k - 2 (IEEE 1800-2017 16.9.2.1).
                         int64_t k2lo = lo < 2 ? 2 : lo;
-                        int64_t d2lo = k2lo - 1;
-                        int64_t d2hi = hi < 0 ? -1 : hi - 1;
-                        if (d2hi < 0 || d2hi >= d2lo)
+                        if (hi < 0 || hi >= k2lo) {
+                           int64_t d2lo = k2lo - 2;
+                           int64_t d2hi = hi < 0 ? -1 : hi - 2;
                            connect_delay(b, nfa, src, d2lo, d2hi,
                                          rempty_acc, v, rclk);
+                        }
                      }
                   }
                   else {
                      connect_delay(b, nfa, src, lo, hi, fr.start, v, rclk);
-                     if (fr_empty && rempty_acc >= 0)
-                        connect_delay(b, nfa, src, lo, hi, rempty_acc, v, rclk);
+                     if (fr_empty && rempty_acc >= 0) {
+                        // w1 ##k empty (k >= 1) ends at tick e1 + k - 1
+                        // (e.g. w1 ##1 empty == w1, ending at e1).
+                        int64_t dlo = lo - 1;
+                        int64_t dhi = hi < 0 ? -1 : hi - 1;
+                        connect_delay(b, nfa, src, dlo, dhi,
+                                      rempty_acc, v, rclk);
+                     }
                   }
                }
             }
@@ -599,16 +608,18 @@ static nfa_frag_t build_nfa_frag(sva_auto_ctx_t *b, snfa_t *nfa, vlog_node_t v)
                         if (hi != 0 || b->fatal_on_error)
                            delay_empty = true;
                         if (hi < 0 || hi >= 2) {
-                           int64_t d2hi = hi < 0 ? -1 : hi - 1;
-                           connect_delay(b, nfa, src, 1, d2hi, rempty_acc, v,
+                           int64_t d2hi = hi < 0 ? -1 : hi - 2;
+                           connect_delay(b, nfa, src, 0, d2hi, rempty_acc, v,
                                          rclk);
                         }
                      }
                   }
                   else {
                      connect_delay(b, nfa, src, lo, hi, fr.start, v, rclk);
-                     if (fr_empty && rempty_acc >= 0)
-                        connect_delay(b, nfa, src, lo, hi, rempty_acc, v, rclk);
+                     if (fr_empty && rempty_acc >= 0 && hi != 0) {
+                        int64_t dhi = hi < 0 ? -1 : hi - 1;
+                        connect_delay(b, nfa, src, 0, dhi, rempty_acc, v, rclk);
+                     }
                   }
                }
             }
@@ -644,9 +655,13 @@ static nfa_frag_t build_nfa_frag(sva_auto_ctx_t *b, snfa_t *nfa, vlog_node_t v)
             int rempty_acc = -1;
             if (fr_empty && !b->failed) {
                rempty_acc = snfa_add_state(b, nfa, v, rclk);
+               // ##k empty (k >= 1) matches 1[*k], ending at tick start + k - 1.
                int64_t klo = lo < 1 ? 1 : lo;
-               if (hi < 0 || hi >= klo)
-                  connect_delay(b, nfa, s, klo, hi, rempty_acc, v, rclk);
+               if (hi < 0 || hi >= klo) {
+                  int64_t dlo = klo - 1;
+                  int64_t dhi = hi < 0 ? -1 : hi - 1;
+                  connect_delay(b, nfa, s, dlo, dhi, rempty_acc, v, rclk);
+               }
             }
             if (b->failed) {
                frag_free(&fr);

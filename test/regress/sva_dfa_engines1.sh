@@ -32,8 +32,8 @@ for cfg in off islands fast core; do
   diff -u out_off_0.txt "out_${cfg}_0.txt"
   diff -u out_off_0.txt "out_${cfg}_1.txt"
 
-  # Verify DFA stats: 8 DFA-compiled + 1 local-var fallback = 9 total
-  grep -E '\[sva-dfa\] total=9 dfa=8 layered=[1-9][0-9]* nonlayered=[1-9][0-9]* fallback=1' \
+  # Verify DFA stats: 12 DFA-compiled + 1 local-var fallback = 13 total
+  grep -E '\[sva-dfa\] total=13 dfa=12 layered=[1-9][0-9]* nonlayered=[1-9][0-9]* fallback=1' \
     "err_${cfg}_1.txt"
 done
 
@@ -65,3 +65,8 @@ grep -q 'CPROP HIT' out_off_0.txt
 grep -q 'CSEQ HIT' out_off_0.txt
 grep -q 'UNB PASS' out_off_0.txt
 grep -q 'LV PASS' out_off_0.txt
+[ "$(grep -c '^T23 OVL_COV HIT$' out_off_0.txt)" -eq 3 ]
+[ "$(grep -c '^T25 OVL_COV HIT$' out_off_0.txt)" -eq 1 ]
+[ "$(grep -c '^T24 OVL_RANGE PASS$' out_off_0.txt)" -eq 3 ]
+[ "$(grep -c '^T28 OVL_RANGE FAIL$' out_off_0.txt)" -eq 3 ]
+grep -q 'FINAL q=1 ovl_cov=5 ovl_pass=18 ovl_fail=7' out_off_0.txt

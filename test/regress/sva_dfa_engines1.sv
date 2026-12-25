@@ -70,6 +70,17 @@ module sva_dfa_eng_dut (
   ap_lv_fb: assert property (p_lv_fb)
     $display("T%0d LV PASS", cyc);
     else $display("T%0d LV FAIL", cyc);
+
+  // 10. Overlapping cover property with zero-length repetition [*0:2] (fused in svcore)
+  cp_ovl_rep0: cover property (@(posedge clk) disable iff (rst)
+    (req && !gnt) ##1 (req && !gnt)[*0:2] ##1 gnt)
+    $display("T%0d OVL_COV HIT", cyc);
+
+  // 11. Overlapping non-layered assert property with ##[1:3] (fused in svcore)
+  ap_ovl_range: assert property (@(posedge clk) disable iff (rst)
+    first_match(a ##[1:3] b) |-> ##1 c)
+    $display("T%0d OVL_RANGE PASS", cyc);
+    else $display("T%0d OVL_RANGE FAIL", cyc);
 endmodule
 
 module sva_dfa_engines1;
@@ -78,8 +89,20 @@ module sva_dfa_engines1;
   logic a = 0, b = 0, c = 0, req = 0, gnt = 0;
   logic q_out;
   int cyc = 0;
+  int c_ovl_cov = 0;
+  int n_ovl_pass = 0, n_ovl_fail = 0;
 
   always #5 clk = ~clk;
+
+  // Overlapping [*0:2] cover and ##[1:3] assert with counter action blocks
+  cp_tb_rep0: cover property (@(posedge clk) disable iff (rst)
+    (req && !gnt) ##1 (req && !gnt)[*0:2] ##1 gnt)
+    c_ovl_cov++;
+
+  ap_tb_range: assert property (@(posedge clk) disable iff (rst)
+    first_match(a ##[1:3] b) |-> ##1 c)
+    n_ovl_pass++;
+    else n_ovl_fail++;
 
   sva_dfa_eng_dut u_dut (
     .clk   (clk),
@@ -135,11 +158,27 @@ module sva_dfa_engines1;
     step(19, 0, 0, 0, 0, 0, 0);
     $asserton;
 
-    // Phase 4: trigger strong property right before $finish (must flush fail at end-of-sim)
-    step(20, 0, 0, 1, 1, 0, 0);
-    step(21, 0, 0, 0, 0, 0, 0);
+    // Phase 4: overlapping [*0:2] cover (3 attempts match same gnt tick + 1-cycle [*0])
+    // and overlapping ##[1:3] assert (3 attempts collide on same b tick -> 3 passes, then 3 fails)
+    step(20, 1, 0, 0, 1, 0, 0);  // req=1, a=1 (attempt 1)
+    step(21, 1, 0, 0, 1, 0, 0);  // req=1, a=1 (attempt 2)
+    step(22, 1, 0, 0, 1, 0, 0);  // req=1, a=1 (attempt 3)
+    step(23, 0, 1, 0, 0, 1, 0);  // gnt=1 -> 3 [*0:2] cover hits; b=1 -> 3 ##[1:3] matches
+    step(24, 1, 0, 1, 1, 0, 0);  // c=1 -> 3 ##[1:3] non-vac passes; req=1 (1-cycle [*0]), a=1
+    step(25, 1, 0, 0, 0, 1, 0);  // gnt=1 -> 1 [*0] cover hit; a=1
+    step(26, 1, 0, 0, 0, 0, 0);  // a=1
+    step(27, 0, 1, 0, 0, 0, 0);  // b=1 -> 3 ##[1:3] matches
+    step(28, 0, 0, 0, 0, 0, 0);  // c=0 -> 3 ##[1:3] fails
+
+    // Phase 5: trigger strong property right before $finish (must flush fail at end-of-sim)
+    step(29, 0, 0, 1, 1, 0, 0);
+    step(30, 0, 0, 0, 0, 0, 0);
     @(negedge clk);
-    $display("FINAL q=%b", q_out);
+    $display("FINAL q=%b ovl_cov=%0d ovl_pass=%0d ovl_fail=%0d",
+             q_out, c_ovl_cov, n_ovl_pass, n_ovl_fail);
+    if (c_ovl_cov < 4 || n_ovl_pass < 3 || n_ovl_fail < 3)
+      $fatal(1, "unexpected overlapping counts cov=%0d pass=%0d fail=%0d",
+             c_ovl_cov, n_ovl_pass, n_ovl_fail);
     $finish;
   end
 endmodule
