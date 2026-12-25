@@ -1,0 +1,1205 @@
+//
+//  Copyright (C) 2026  Christos Gentsos
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#include "util.h"
+#include "jit/jit.h"
+#include "jit/jit-priv.h"
+#include "rt/mspace.h"
+#include "svcore/core-mt.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#else
+#include <pthread.h>
+#endif
+
+static inline void svcore_spin_backoff(uint32_t *spins)
+{
+   if (likely(++(*spins) < 2048u)) {
+      spin_wait();
+   }
+   else {
+      *spins = 0;
+#ifdef __linux__
+      sched_yield();
+#else
+      spin_wait();
+#endif
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Low-Latency Adaptive Spin-Futex Wakeup Primitive
+
+#ifdef __linux__
+static inline void svcore_futex_wait(uint32_t *addr, uint32_t expected)
+{
+   syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+}
+
+static inline void svcore_futex_wake_all(uint32_t *addr)
+{
+   syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+#else
+static pthread_mutex_t svcore_fallback_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  svcore_fallback_cv  = PTHREAD_COND_INITIALIZER;
+
+static inline void svcore_futex_wait(uint32_t *addr, uint32_t expected)
+{
+   pthread_mutex_lock(&svcore_fallback_mtx);
+   if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == expected)
+      pthread_cond_wait(&svcore_fallback_cv, &svcore_fallback_mtx);
+   pthread_mutex_unlock(&svcore_fallback_mtx);
+}
+
+static inline void svcore_futex_wake_all(uint32_t *addr)
+{
+   (void)addr;
+   pthread_mutex_lock(&svcore_fallback_mtx);
+   pthread_cond_broadcast(&svcore_fallback_cv);
+   pthread_mutex_unlock(&svcore_fallback_mtx);
+}
+#endif
+
+static uint64_t svcore_mt_min_nba_ns(void)
+{
+   static int64_t cached = -1;
+   if (unlikely(cached < 0)) {
+      const char *env = getenv("NVC_SV_CORE_MT_MIN_NS");
+      cached = (env != NULL && *env != '\0')
+         ? MAX(0, atoll(env))
+         : (int64_t)SVCORE_MT_MIN_NBA_NS;
+   }
+   return (uint64_t)cached;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Lock-Free Chase-Lev Work-Stealing Deque (Capacity 64)
+
+static inline void deque_reset(svcore_mt_deque_t *d)
+{
+   __atomic_store_n(&d->top, 0, __ATOMIC_RELAXED);
+   __atomic_store_n(&d->bottom, 0, __ATOMIC_RELAXED);
+}
+
+static inline void deque_push(svcore_mt_deque_t *d, uint16_t item)
+{
+   const int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_RELAXED);
+   d->ring[b & 63] = item;
+   __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELEASE);
+}
+
+static inline bool deque_pop(svcore_mt_deque_t *d, uint16_t *out)
+{
+   const int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_RELAXED) - 1;
+   __atomic_store_n(&d->bottom, b, __ATOMIC_SEQ_CST);
+   int64_t t = __atomic_load_n(&d->top, __ATOMIC_SEQ_CST);
+   if (t <= b) {
+      const uint16_t item = d->ring[b & 63];
+      if (t == b) {
+         if (!__atomic_compare_exchange_n(&d->top, &t, t + 1, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELAXED);
+            return false;
+         }
+         __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELAXED);
+      }
+      *out = item;
+      return true;
+   }
+   __atomic_store_n(&d->bottom, t, __ATOMIC_RELAXED);
+   return false;
+}
+
+static inline bool deque_steal(svcore_mt_deque_t *d, uint16_t *out)
+{
+   int64_t t = __atomic_load_n(&d->top, __ATOMIC_ACQUIRE);
+   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+   const int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_ACQUIRE);
+   if (t < b) {
+      const uint16_t item = d->ring[t & 63];
+      if (__atomic_compare_exchange_n(&d->top, &t, t + 1, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+         *out = item;
+         return true;
+      }
+   }
+   return false;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Worker Buffer Sizing & Per-Epoch Reset
+
+static void worker_ensure_caps(svcore_mt_worker_t *w, const svcore_mt_reg_t *mt,
+                               bool need_wdirty, uint32_t n_state_words)
+{
+   const uint32_t smw = MAX(1u, mt->smw);
+   if (smw > w->smw_cap) {
+      w->ran_steps_acc = xrealloc_array(w->ran_steps_acc, smw, sizeof(uint64_t));
+      w->back_todo_acc = xrealloc_array(w->back_todo_acc, smw, sizeof(uint64_t));
+      w->smw_cap = smw;
+   }
+   const uint32_t fmw = MAX(1u, mt->ff_mask_words);
+   if (fmw > w->ff_mw_cap) {
+      w->ff_dirty_acc   = xrealloc_array(w->ff_dirty_acc, fmw, sizeof(uint64_t));
+      w->presampled_acc = xrealloc_array(w->presampled_acc, fmw, sizeof(uint64_t));
+      w->ff_mw_cap = fmw;
+   }
+   if (need_wdirty && n_state_words > w->wdirty_nsw_cap) {
+      const uint32_t nsw = MAX(1u, n_state_words);
+      free(w->wdirty_bmap);
+      free(w->wdirty_list);
+      w->wdirty_bmap = xcalloc_array((nsw + 63u) / 64u, sizeof(uint64_t));
+      w->wdirty_list = xcalloc_array(1u + nsw, sizeof(uint32_t));
+      w->wdirty_nsw_cap = nsw;
+   }
+}
+
+static inline void worker_reset_epoch_state(svcore_mt_worker_t *w,
+                                            const svcore_mt_reg_t *mt,
+                                            bool wdirty)
+{
+   w->mw_dirty_acc        = 0;
+   w->n_changed_ff_hits   = 0;
+   w->n_astar_step_hits   = 0;
+   w->n_astar_ff_hits     = 0;
+   w->any_state_changed   = false;
+   w->any_step_changed    = false;
+   w->out_pub_dirty       = false;
+   w->deriv_clk_ff_chg    = false;
+   w->deriv_arst_ff_chg   = false;
+   w->deriv_clk_step_chg  = false;
+   w->deriv_arst_step_chg = false;
+   w->hit_back_edge       = false;
+
+   w->st_comb_2s    = 0;
+   w->st_comb_4s    = 0;
+   w->st_comb_bails = 0;
+   w->st_comb_ran   = 0;
+   w->st_latch_2s   = 0;
+   w->st_latch_4s   = 0;
+   w->st_latch_bails = 0;
+   w->st_ff_2s      = 0;
+   w->st_ff_4s      = 0;
+   w->st_ff_bails   = 0;
+   w->st_ff_unchg   = 0;
+
+   if (mt->smw > 0) {
+      memset(w->ran_steps_acc, 0, mt->smw * sizeof(uint64_t));
+      memset(w->back_todo_acc, 0, mt->smw * sizeof(uint64_t));
+   }
+   if (mt->ff_mask_words > 0) {
+      memset(w->ff_dirty_acc, 0, mt->ff_mask_words * sizeof(uint64_t));
+      if (mt->presample_enabled)
+         memset(w->presampled_acc, 0, mt->ff_mask_words * sizeof(uint64_t));
+   }
+
+   if (unlikely(wdirty && w->wdirty_list != NULL && w->wdirty_list[0] != 0)) {
+      const uint32_t cnt = w->wdirty_list[0];
+      for (uint32_t i = 1u; i <= cnt; i++) {
+         const uint32_t sl = w->wdirty_list[i];
+         w->wdirty_bmap[sl >> 6] &= ~(UINT64_C(1) << (sl & 63u));
+      }
+      w->wdirty_list[0] = 0;
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// 2-Level Registered-Tile + Acyclic Macro-Task Partitioner (M <= 64)
+
+typedef struct {
+   uint32_t id;
+   uint32_t clk_dom;
+} ff_sort_key_t;
+
+static int cmp_ff_sort_key(const void *a, const void *b)
+{
+   const ff_sort_key_t *ka = (const ff_sort_key_t *)a;
+   const ff_sort_key_t *kb = (const ff_sort_key_t *)b;
+   if (ka->clk_dom != kb->clk_dom)
+      return ka->clk_dom < kb->clk_dom ? -1 : 1;
+   return ka->id < kb->id ? -1 : (ka->id > kb->id ? 1 : 0);
+}
+
+svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
+                                     uint32_t nthreads,
+                                     const svcore_mt_graph_in_t *g)
+{
+   const uint32_t T = MIN(nthreads, SVCORE_MT_MAX_THREADS);
+   if (T <= 1u || (g->n_steps < 32u && g->n_ff_banks < 16u))
+      return NULL;
+
+   const uint32_t S = g->n_steps;
+   const uint32_t B = g->n_ff_banks;
+
+   svcore_mt_reg_t *mt = xcalloc(sizeof(svcore_mt_reg_t));
+   mt->reg               = reg;
+   mt->n_tiles           = T;
+   mt->n_steps           = S;
+   mt->n_ff_banks        = B;
+   mt->smw               = g->smw;
+   mt->ff_mask_words     = g->ff_mask_words;
+   mt->presample_enabled = g->presample_enabled;
+   mt->tiles             = xcalloc_array(T, sizeof(svcore_mt_tile_t));
+   mt->ff_to_tile        = xcalloc_array(MAX(1u, B), sizeof(uint16_t));
+   mt->step_to_task      = xcalloc_array(MAX(1u, S), sizeof(uint16_t));
+   mt->step_local_idx    = xcalloc_array(MAX(1u, S), sizeof(uint16_t));
+   mt->step_prev_x       = xcalloc_array(MAX(1u, S), 1);
+   mt->ff_prev_x         = xcalloc_array(MAX(1u, B), 1);
+
+   if (B > 0) {
+      mt->pending_ff_mask   = xcalloc_array(MAX(1u, g->ff_mask_words), sizeof(uint64_t));
+      mt->presampled_ff     = xcalloc_array(MAX(1u, g->ff_mask_words), sizeof(uint64_t));
+      mt->presample_4s      = xcalloc_array(B, 1);
+      mt->presample_has_x   = xcalloc_array(B, 1);
+      mt->ff_presample_elig = xcalloc_array(B, 1);
+      if (g->ff_presample_elig != NULL)
+         memcpy(mt->ff_presample_elig, g->ff_presample_elig, B);
+   }
+
+   // -------------------------------------------------------------------------
+   // Step A: Registered-Boundary Affinity Tiling (T tiles)
+   // -------------------------------------------------------------------------
+   uint16_t *step_tile LOCAL = xcalloc_array(MAX(1u, S), sizeof(uint16_t));
+   uint64_t tile_ff_w[SVCORE_MT_MAX_THREADS]   = {};
+   uint64_t tile_step_w[SVCORE_MT_MAX_THREADS] = {};
+
+   // A1. Seed FF banks grouped by (clk_dom, bank_id) into T balanced buckets
+   if (B > 0) {
+      ff_sort_key_t *keys LOCAL = xmalloc_array(B, sizeof(ff_sort_key_t));
+      uint64_t tot_ff_w = 0;
+      for (uint32_t b = 0; b < B; b++) {
+         keys[b].id      = b;
+         keys[b].clk_dom = g->ff_clk_dom[b];
+         tot_ff_w += MAX(1u, g->ff_nwords[b] * 4u);
+      }
+      qsort(keys, B, sizeof(ff_sort_key_t), cmp_ff_sort_key);
+
+      const uint64_t target_ff = MAX(1u, (tot_ff_w + T - 1u) / T);
+      uint32_t cur_t = 0;
+      uint64_t acc_w = 0;
+      for (uint32_t i = 0; i < B; i++) {
+         const uint32_t b = keys[i].id;
+         const uint64_t w = MAX(1u, g->ff_nwords[b] * 4u);
+         if (cur_t + 1u < T && acc_w >= target_ff) {
+            cur_t++;
+            acc_w = 0;
+         }
+         mt->ff_to_tile[b] = (uint16_t)cur_t;
+         tile_ff_w[cur_t] += w;
+         acc_w += w;
+      }
+   }
+
+   // Build reverse step->FF and FF->step incidence for affinity scoring
+   uint32_t *step_in_ff_off LOCAL = xcalloc_array(S + 1u, sizeof(uint32_t));
+   for (uint32_t b = 0; b < B; b++) {
+      for (uint32_t e = g->ff_step_off[b]; e < g->ff_step_off[b + 1u]; e++) {
+         const uint32_t si = g->ff_step_pool[e];
+         if (si < S)
+            step_in_ff_off[si + 1u]++;
+      }
+   }
+   for (uint32_t si = 0; si < S; si++)
+      step_in_ff_off[si + 1u] += step_in_ff_off[si];
+   uint32_t *step_in_ff_pool LOCAL =
+      xmalloc_array(MAX(1u, step_in_ff_off[S]), sizeof(uint32_t));
+   {
+      uint32_t *cur LOCAL = xmalloc_array(S + 1u, sizeof(uint32_t));
+      memcpy(cur, step_in_ff_off, (S + 1u) * sizeof(uint32_t));
+      for (uint32_t b = 0; b < B; b++) {
+         for (uint32_t e = g->ff_step_off[b]; e < g->ff_step_off[b + 1u]; e++) {
+            const uint32_t si = g->ff_step_pool[e];
+            if (si < S)
+               step_in_ff_pool[cur[si]++] = b;
+         }
+      }
+   }
+
+   // Build reverse step predecessor CSR (from forward step_succ)
+   uint32_t *step_pred_off LOCAL = xcalloc_array(S + 1u, sizeof(uint32_t));
+   for (uint32_t si = 0; si < S; si++) {
+      for (uint32_t e = g->step_succ_off[si]; e < g->step_succ_off[si + 1u]; e++) {
+         const uint32_t dst = g->step_succ_pool[e];
+         if (dst > si && dst < S)
+            step_pred_off[dst + 1u]++;
+      }
+   }
+   for (uint32_t si = 0; si < S; si++)
+      step_pred_off[si + 1u] += step_pred_off[si];
+   uint32_t *step_pred_pool LOCAL =
+      xmalloc_array(MAX(1u, step_pred_off[S]), sizeof(uint32_t));
+   {
+      uint32_t *cur LOCAL = xmalloc_array(S + 1u, sizeof(uint32_t));
+      memcpy(cur, step_pred_off, (S + 1u) * sizeof(uint32_t));
+      for (uint32_t si = 0; si < S; si++) {
+         for (uint32_t e = g->step_succ_off[si]; e < g->step_succ_off[si + 1u]; e++) {
+            const uint32_t dst = g->step_succ_pool[e];
+            if (dst > si && dst < S)
+               step_pred_pool[cur[dst]++] = si;
+         }
+      }
+   }
+
+   // A2. Seed step tiles from upstream/downstream FF affinity
+   uint64_t tot_step_irs = 0;
+   for (uint32_t si = 0; si < S; si++)
+      tot_step_irs += MAX(1u, g->step_irs[si]);
+   const uint64_t max_step_tile_w =
+      MAX(1u, (uint64_t)((double)tot_step_irs * 1.12 / (double)T) + 1u);
+
+   for (uint32_t si = 0; si < S; si++) {
+      uint64_t score[SVCORE_MT_MAX_THREADS] = {};
+      for (uint32_t e = step_in_ff_off[si]; e < step_in_ff_off[si + 1u]; e++) {
+         const uint32_t b = step_in_ff_pool[e];
+         score[mt->ff_to_tile[b]] += MAX(4u, g->ff_nwords[b] * 4u);
+      }
+      for (uint32_t e = g->step_ff_off[si]; e < g->step_ff_off[si + 1u]; e++) {
+         const uint32_t b = g->step_ff_pool[e];
+         if (b < B)
+            score[mt->ff_to_tile[b]] += 8u;
+      }
+      for (uint32_t e = step_pred_off[si]; e < step_pred_off[si + 1u]; e++) {
+         const uint32_t p = step_pred_pool[e];
+         score[step_tile[p]] += 3u;
+      }
+
+      uint32_t best_t = 0;
+      uint64_t best_s = 0;
+      bool any_s = false;
+      const uint32_t sw = MAX(1u, g->step_irs[si]);
+      for (uint32_t t = 0; t < T; t++) {
+         if (score[t] > 0 && tile_step_w[t] + sw <= max_step_tile_w) {
+            if (!any_s || score[t] > best_s
+                || (score[t] == best_s && tile_step_w[t] < tile_step_w[best_t])) {
+               best_s = score[t];
+               best_t = t;
+               any_s  = true;
+            }
+         }
+      }
+      if (!any_s) {
+         // Pick lightest tile
+         best_t = 0;
+         for (uint32_t t = 1u; t < T; t++) {
+            if (tile_step_w[t] < tile_step_w[best_t])
+               best_t = t;
+         }
+      }
+      step_tile[si] = (uint16_t)best_t;
+      tile_step_w[best_t] += sw;
+   }
+
+   // A3. 2-pass balanced greedy boundary refinement
+   for (int pass = 0; pass < 2; pass++) {
+      for (uint32_t si = 0; si < S; si++) {
+         const uint32_t cur_t = step_tile[si];
+         const uint32_t sw = MAX(1u, g->step_irs[si]);
+         uint64_t score[SVCORE_MT_MAX_THREADS] = {};
+         for (uint32_t e = step_in_ff_off[si]; e < step_in_ff_off[si + 1u]; e++)
+            score[mt->ff_to_tile[step_in_ff_pool[e]]] += 4u;
+         for (uint32_t e = g->step_ff_off[si]; e < g->step_ff_off[si + 1u]; e++) {
+            const uint32_t b = g->step_ff_pool[e];
+            if (b < B)
+               score[mt->ff_to_tile[b]] += 8u;
+         }
+         for (uint32_t e = step_pred_off[si]; e < step_pred_off[si + 1u]; e++)
+            score[step_tile[step_pred_pool[e]]] += 2u;
+         for (uint32_t e = g->step_succ_off[si]; e < g->step_succ_off[si + 1u]; e++) {
+            const uint32_t d = g->step_succ_pool[e];
+            if (d > si && d < S)
+               score[step_tile[d]] += 2u;
+         }
+
+         uint32_t best_t = cur_t;
+         uint64_t best_s = score[cur_t];
+         for (uint32_t t = 0; t < T; t++) {
+            if (t == cur_t)
+               continue;
+            if (score[t] > best_s && tile_step_w[t] + sw <= max_step_tile_w) {
+               best_s = score[t];
+               best_t = t;
+            }
+         }
+         if (best_t != cur_t) {
+            tile_step_w[cur_t] -= sw;
+            tile_step_w[best_t] += sw;
+            step_tile[si] = (uint16_t)best_t;
+         }
+      }
+   }
+
+   // Populate each tile's FF bank lists (sorted ascending)
+   if (B > 0) {
+      uint32_t cnt_ff[SVCORE_MT_MAX_THREADS]  = {};
+      uint32_t cnt_pre[SVCORE_MT_MAX_THREADS] = {};
+      for (uint32_t b = 0; b < B; b++) {
+         const uint32_t t = mt->ff_to_tile[b];
+         cnt_ff[t]++;
+         if (mt->presample_enabled && mt->ff_presample_elig[b])
+            cnt_pre[t]++;
+      }
+      for (uint32_t t = 0; t < T; t++) {
+         mt->tiles[t].ff_bank_mask   = xcalloc_array(MAX(1u, g->ff_mask_words), sizeof(uint64_t));
+         mt->tiles[t].presample_mask = xcalloc_array(MAX(1u, g->ff_mask_words), sizeof(uint64_t));
+         if (cnt_ff[t] > 0)
+            mt->tiles[t].ff_banks = xmalloc_array(cnt_ff[t], sizeof(uint32_t));
+         if (cnt_pre[t] > 0)
+            mt->tiles[t].root_presample_ffs =
+               xmalloc_array(cnt_pre[t], sizeof(uint32_t));
+      }
+      for (uint32_t b = 0; b < B; b++) {
+         const uint32_t t = mt->ff_to_tile[b];
+         mt->tiles[t].ff_banks[mt->tiles[t].n_ff_banks++] = b;
+         mt->tiles[t].ff_bank_mask[b >> 6] |= UINT64_C(1) << (b & 63u);
+         if (mt->presample_enabled && mt->ff_presample_elig[b]) {
+            mt->tiles[t].root_presample_ffs[mt->tiles[t].n_root_presample_ffs++] = b;
+            mt->tiles[t].presample_mask[b >> 6] |= UINT64_C(1) << (b & 63u);
+         }
+      }
+   }
+
+   // -------------------------------------------------------------------------
+   // Step B: Guaranteed-Acyclic Topological Macro-Task Coarsening (M <= 64)
+   // -------------------------------------------------------------------------
+   if (S > 0) {
+      const uint32_t m_target =
+         MIN(SVCORE_MT_MAX_TASKS,
+             MAX(4u * T, MIN(8u * T, MAX(1u, S / 4u))));
+      const uint32_t irs_budget =
+         (uint32_t)MAX(12000u, (uint32_t)(tot_step_irs / MAX(1u, m_target)));
+
+      uint32_t raw_m = 0;
+      int32_t  open_task[SVCORE_MT_MAX_THREADS];
+      for (uint32_t t = 0; t < T; t++)
+         open_task[t] = -1;
+
+      uint16_t raw_owner[SVCORE_MT_MAX_TASKS] = {};
+      uint32_t raw_irs[SVCORE_MT_MAX_TASKS]   = {};
+      uint32_t raw_cnt[SVCORE_MT_MAX_TASKS]   = {};
+      uint64_t raw_preds[SVCORE_MT_MAX_TASKS] = {};
+      uint64_t raw_succs[SVCORE_MT_MAX_TASKS] = {};
+      uint64_t reach_desc[SVCORE_MT_MAX_TASKS] = {};
+      uint16_t *raw_step_task LOCAL = xmalloc_array(S, sizeof(uint16_t));
+
+      for (uint32_t si = 0; si < S; si++) {
+         const uint32_t t = step_tile[si];
+         const uint32_t sw = MAX(1u, g->step_irs[si]);
+
+         uint64_t pred_m = 0;
+         for (uint32_t e = step_pred_off[si]; e < step_pred_off[si + 1u]; e++) {
+            const uint32_t p = step_pred_pool[e];
+            pred_m |= (UINT64_C(1) << raw_step_task[p]);
+         }
+
+         int32_t chosen = -1;
+         const int32_t u = open_task[t];
+         if (u >= 0
+             && (((reach_desc[u] & ~(UINT64_C(1) << u)) & pred_m) == 0u)
+             && (raw_irs[u] + sw <= irs_budget || raw_m >= SVCORE_MT_MAX_TASKS)) {
+            chosen = u;
+         }
+         else if (raw_m >= SVCORE_MT_MAX_TASKS) {
+            // Must merge into an existing macro-task without creating a cycle.
+            // A proper descendant (d != cand) of cand must not be in pred_m.
+            uint32_t best_irs = UINT32_MAX;
+            for (uint32_t cand = 0; cand < raw_m; cand++) {
+               if (((reach_desc[cand] & ~(UINT64_C(1) << cand)) & pred_m) != 0u)
+                  continue;
+               const uint32_t eff = raw_owner[cand] == t
+                  ? raw_irs[cand] : (raw_irs[cand] + 1000000u);
+               if (eff < best_irs) {
+                  best_irs = eff;
+                  chosen = (int32_t)cand;
+               }
+            }
+            assert(chosen >= 0);
+         }
+
+         if (chosen >= 0) {
+            const uint32_t c = (uint32_t)chosen;
+            raw_step_task[si] = (uint16_t)c;
+            raw_irs[c] += sw;
+            raw_cnt[c]++;
+            const uint64_t new_p = pred_m & ~(UINT64_C(1) << c);
+            if (new_p != 0u) {
+               const uint64_t added = new_p & ~raw_preds[c];
+               raw_preds[c] |= new_p;
+               uint64_t pm = added;
+               while (pm != 0u) {
+                  const uint32_t p = (uint32_t)__builtin_ctzll(pm);
+                  pm &= pm - 1u;
+                  raw_succs[p] |= (UINT64_C(1) << c);
+               }
+               if (added != 0u) {
+                  const uint64_t rdesc_c = reach_desc[c];
+                  for (uint32_t a = 0; a < raw_m; a++) {
+                     if ((reach_desc[a] & added) != 0u)
+                        reach_desc[a] |= rdesc_c;
+                  }
+               }
+            }
+         }
+         else {
+            const uint32_t c = raw_m++;
+            assert(c < SVCORE_MT_MAX_TASKS);
+            raw_owner[c]     = (uint16_t)t;
+            raw_irs[c]       = sw;
+            raw_cnt[c]       = 1u;
+            raw_preds[c]     = pred_m;
+            raw_succs[c]     = 0u;
+            reach_desc[c]    = (UINT64_C(1) << c);
+            raw_step_task[si] = (uint16_t)c;
+            open_task[t]     = (int32_t)c;
+
+            uint64_t pm = pred_m;
+            while (pm != 0u) {
+               const uint32_t p = (uint32_t)__builtin_ctzll(pm);
+               pm &= pm - 1u;
+               raw_succs[p] |= (UINT64_C(1) << c);
+            }
+            if (pred_m != 0u) {
+               const uint64_t bit_c = UINT64_C(1) << c;
+               for (uint32_t a = 0; a < c; a++) {
+                  if ((reach_desc[a] & pred_m) != 0u)
+                     reach_desc[a] |= bit_c;
+               }
+            }
+         }
+      }
+
+      // Kahn's topological sort of raw macro-tasks [0..raw_m-1]
+      uint32_t indeg[SVCORE_MT_MAX_TASKS] = {};
+      uint16_t queue[SVCORE_MT_MAX_TASKS];
+      uint32_t qh = 0, qt = 0;
+      for (uint32_t u = 0; u < raw_m; u++) {
+         indeg[u] = (uint32_t)__builtin_popcountll(raw_preds[u]);
+         if (indeg[u] == 0u)
+            queue[qt++] = (uint16_t)u;
+      }
+
+      uint16_t old_to_new[SVCORE_MT_MAX_TASKS] = {};
+      uint16_t new_to_old[SVCORE_MT_MAX_TASKS] = {};
+      uint32_t sorted = 0;
+      while (qh < qt) {
+         const uint16_t u = queue[qh++];
+         old_to_new[u] = (uint16_t)sorted;
+         new_to_old[sorted] = u;
+         sorted++;
+         uint64_t sm = raw_succs[u];
+         while (sm != 0u) {
+            const uint32_t v = (uint32_t)__builtin_ctzll(sm);
+            sm &= sm - 1u;
+            if (--indeg[v] == 0u)
+               queue[qt++] = (uint16_t)v;
+         }
+      }
+      assert(sorted == raw_m);
+
+      mt->n_tasks = raw_m;
+      mt->tasks   = xcalloc_array(raw_m, sizeof(svcore_mt_task_t));
+      mt->task_rt = xcalloc_aligned(64, raw_m * sizeof(svcore_mt_task_rt_t));
+      mt->task_steps = xmalloc_array(S, sizeof(uint32_t));
+
+      uint32_t step_cursor = 0;
+      uint32_t slab_words  = 0;
+      for (uint32_t nid = 0; nid < raw_m; nid++) {
+         const uint32_t oid = new_to_old[nid];
+         svcore_mt_task_t *tk = &(mt->tasks[nid]);
+         tk->id         = (uint16_t)nid;
+         tk->owner_tile = raw_owner[oid];
+         tk->step_off   = (uint16_t)step_cursor;
+         tk->step_cnt   = (uint16_t)raw_cnt[oid];
+         tk->todo_words = (uint16_t)((raw_cnt[oid] + 63u) / 64u);
+         tk->est_irs    = raw_irs[oid];
+         tk->static_indeg = (uint16_t)__builtin_popcountll(raw_preds[oid]);
+
+         if (tk->todo_words > 7u) {
+            tk->slab_off = slab_words;
+            slab_words += tk->todo_words;
+         }
+
+         uint64_t sm = raw_succs[oid];
+         uint64_t new_sm = 0;
+         uint16_t sc = 0;
+         while (sm != 0u) {
+            const uint32_t ov = (uint32_t)__builtin_ctzll(sm);
+            sm &= sm - 1u;
+            const uint16_t nv = old_to_new[ov];
+            assert(nv > nid);
+            new_sm |= (UINT64_C(1) << nv);
+            tk->succ_ids[sc++] = nv;
+         }
+         tk->succ_mask = new_sm;
+         tk->succ_cnt  = sc;
+         if (tk->static_indeg == 0u)
+            mt->tiles[tk->owner_tile].root_mtask_mask |= (UINT64_C(1) << nid);
+
+         step_cursor += raw_cnt[oid];
+      }
+      assert(step_cursor == S);
+      if (slab_words > 0)
+         mt->task_todo_slab = xcalloc_array(slab_words, sizeof(uint64_t));
+
+      uint32_t fill[SVCORE_MT_MAX_TASKS] = {};
+      for (uint32_t si = 0; si < S; si++) {
+         const uint16_t nid = old_to_new[raw_step_task[si]];
+         const uint32_t li  = fill[nid]++;
+         mt->step_to_task[si]   = nid;
+         mt->step_local_idx[si] = (uint16_t)li;
+         mt->task_steps[mt->tasks[nid].step_off + li] = si;
+      }
+      // Steps were inserted in ascending si order, so each task's slice is sorted
+   }
+
+   return mt;
+}
+
+void svcore_mt_reg_free(svcore_mt_reg_t *mt)
+{
+   if (mt == NULL)
+      return;
+   for (uint32_t t = 0; t < mt->n_tiles; t++) {
+      free(mt->tiles[t].ff_banks);
+      free(mt->tiles[t].root_presample_ffs);
+      free(mt->tiles[t].ff_bank_mask);
+      free(mt->tiles[t].presample_mask);
+   }
+   free(mt->tiles);
+   free(mt->tasks);
+   free(mt->task_rt);
+   free(mt->task_todo_slab);
+   free(mt->task_steps);
+   free(mt->step_to_task);
+   free(mt->step_local_idx);
+   free(mt->ff_to_tile);
+   free(mt->step_prev_x);
+   free(mt->ff_prev_x);
+   free(mt->pending_ff_mask);
+   free(mt->presampled_ff);
+   free(mt->presample_4s);
+   free(mt->presample_has_x);
+   free(mt->ff_presample_elig);
+   free(mt);
+}
+
+void svcore_mt_invalidate_presample(svcore_mt_reg_t *mt)
+{
+   if (mt == NULL || !mt->has_presampled)
+      return;
+   if (mt->presampled_ff != NULL && mt->ff_mask_words > 0) {
+      svcore_rt_mt_restore_presampled_to_dirty(mt->reg, mt);
+      memset(mt->presampled_ff, 0, mt->ff_mask_words * sizeof(uint64_t));
+   }
+   mt->has_presampled = false;
+}
+
+void svcore_mt_reg_reset(svcore_mt_reg_t *mt)
+{
+   if (mt == NULL)
+      return;
+   if (mt->presampled_ff != NULL && mt->ff_mask_words > 0)
+      memset(mt->presampled_ff, 0, mt->ff_mask_words * sizeof(uint64_t));
+   mt->has_presampled = false;
+   if (mt->n_steps > 0)
+      memset(mt->step_prev_x, 0, mt->n_steps);
+   if (mt->n_ff_banks > 0)
+      memset(mt->ff_prev_x, 0, mt->n_ff_banks);
+   mt->ewma_nba_ns     = 0;
+   mt->epoch_count     = 0;
+   mt->mt_bypass       = false;
+   mt->ewma_calibrated = false;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Lock-Free Macro-Task DAG Execution & Worker Loop
+
+static inline uint64_t *task_todo_ptr(svcore_mt_reg_t *mt, uint32_t u)
+{
+   return mt->tasks[u].todo_words <= 7u
+      ? mt->task_rt[u].local_todo
+      : (mt->task_todo_slab + mt->tasks[u].slab_off);
+}
+
+static void execute_one_mtask(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
+                              svcore_mt_worker_t *w, uint32_t start_u)
+{
+   const bool f4     = pool->epoch_f4;
+   const bool wdirty = pool->epoch_wdirty;
+   core_rt_region_t *reg = mt->reg;
+   const uint32_t tid = w->tid;
+
+   uint16_t ready_stack[SVCORE_MT_MAX_TASKS];
+   uint32_t rsp = 0;
+   ready_stack[rsp++] = (uint16_t)start_u;
+
+   while (rsp > 0) {
+      const uint32_t u = ready_stack[--rsp];
+      const svcore_mt_task_t *tk = &(mt->tasks[u]);
+      svcore_mt_task_rt_t *rt = &(mt->task_rt[u]);
+
+      if (__atomic_load_n(&rt->dirty_any, __ATOMIC_ACQUIRE) != 0u) {
+         const uint32_t tw = tk->todo_words;
+         uint64_t todo_stack[8];
+         uint64_t *todo_u = tw <= 8u
+            ? todo_stack : xmalloc_array(tw, sizeof(uint64_t));
+         uint64_t *src = task_todo_ptr(mt, u);
+         for (uint32_t wi = 0; wi < tw; wi++) {
+            todo_u[wi] = __atomic_load_n(&src[wi], __ATOMIC_ACQUIRE);
+            __atomic_store_n(&src[wi], 0u, __ATOMIC_RELAXED);
+         }
+         __atomic_store_n(&rt->dirty_any, 0u, __ATOMIC_RELAXED);
+
+         uint64_t cross_mask = 0;
+         const uint32_t *tsteps = mt->task_steps + tk->step_off;
+         for (uint32_t wi = 0; wi < tw; wi++) {
+            while (todo_u[wi] != 0u) {
+               const uint32_t bit = (uint32_t)__builtin_ctzll(todo_u[wi]);
+               todo_u[wi] &= todo_u[wi] - 1u;
+               const uint32_t li = wi * 64u + bit;
+               if (likely(li < tk->step_cnt)) {
+                  const uint32_t si = tsteps[li];
+                  w->st_comb_ran++;
+                  (void)svcore_rt_mt_eval_step(reg, mt, w, si, f4, wdirty,
+                                               todo_u, u, &cross_mask);
+               }
+            }
+         }
+         if (unlikely(todo_u != todo_stack))
+            free(todo_u);
+      }
+
+      __atomic_sub_fetch(&pool->tasks_rem, 1u, __ATOMIC_ACQ_REL);
+
+      // Decrement pending_preds on all successors; resolve clean successors
+      // inline and push dirty remote successors to deque for stealing.
+      bool kept_dirty_inline = false;
+      const uint16_t sc = tk->succ_cnt;
+      for (uint16_t i = 0; i < sc; i++) {
+         const uint16_t v = tk->succ_ids[i];
+         if (__atomic_sub_fetch(&mt->task_rt[v].pending_preds, 1u,
+                                __ATOMIC_ACQ_REL) == 0u) {
+            if (__atomic_load_n(&mt->task_rt[v].dirty_any,
+                                __ATOMIC_ACQUIRE) == 0u) {
+               // Clean macro-task: resolve inline with 0 queue traffic!
+               ready_stack[rsp++] = v;
+            }
+            else if (!kept_dirty_inline && mt->tasks[v].owner_tile == tid) {
+               ready_stack[rsp++] = v;
+               kept_dirty_inline = true;
+            }
+            else {
+               deque_push(&w->deque, v);
+            }
+         }
+      }
+   }
+}
+
+static void worker_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_worker_t *w)
+{
+   svcore_mt_reg_t *mt = pool->active_mt_reg;
+   core_rt_region_t *reg = mt->reg;
+   const uint32_t tid = w->tid;
+   const uint32_t T   = pool->nthreads;
+   const bool f4      = pool->epoch_f4;
+   const bool wdirty  = pool->epoch_wdirty;
+   const svcore_mt_tile_t *tile = &(mt->tiles[tid]);
+
+   worker_reset_epoch_state(w, mt, wdirty);
+   deque_reset(&w->deque);
+
+   // Sub-Phase 1: Parallel Tile FF-Bank Commit via bitmask intersection
+   if (mt->n_ff_banks > 0) {
+      const uint32_t fmw = mt->ff_mask_words;
+      const uint64_t *tmask = tile->ff_bank_mask;
+      const uint64_t *pmask = mt->pending_ff_mask;
+      for (uint32_t wi = 0; wi < fmw; wi++) {
+         uint64_t bits = tmask[wi] & pmask[wi];
+         const uint32_t base = wi * 64u;
+         while (bits != 0u) {
+            const uint32_t bkid = base + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            svcore_rt_mt_commit_ff_bank(reg, mt, w, bkid, wdirty);
+         }
+      }
+   }
+
+   // 300ns In-Register Sense Barrier (state_a/b & has_x now globally visible)
+   if (__atomic_sub_fetch(&pool->phase1_rem, 1u, __ATOMIC_ACQ_REL) == 0u) {
+      __atomic_store_n(&pool->phase1_go, 1u, __ATOMIC_RELEASE);
+   }
+   else {
+      uint32_t sp = 0;
+      while (__atomic_load_n(&pool->phase1_go, __ATOMIC_ACQUIRE) == 0u)
+         svcore_spin_backoff(&sp);
+   }
+
+   // Sub-Phase 2: Lock-Free Macro-Task Combinational DAG
+   if (mt->n_tasks > 0) {
+      uint64_t rmask = tile->root_mtask_mask;
+      while (rmask != 0u) {
+         const uint16_t u = (uint16_t)__builtin_ctzll(rmask);
+         rmask &= rmask - 1u;
+         deque_push(&w->deque, u);
+      }
+
+      uint32_t sp = 0;
+      while (__atomic_load_n(&pool->tasks_rem, __ATOMIC_ACQUIRE) > 0u) {
+         uint16_t u = 0;
+         if (deque_pop(&w->deque, &u)) {
+            sp = 0;
+            execute_one_mtask(pool, mt, w, u);
+            continue;
+         }
+         bool stole = false;
+         for (uint32_t off = 1u; off < T; off++) {
+            const uint32_t vic = (tid + off) % T;
+            if (deque_steal(&pool->workers[vic].deque, &u)) {
+               w->st_steals++;
+               sp = 0;
+               execute_one_mtask(pool, mt, w, u);
+               stole = true;
+               break;
+            }
+         }
+         if (!stole)
+            svcore_spin_backoff(&sp);
+      }
+   }
+
+   // Sub-Phase 3: Fused Cache-Hot Next-Edge Root-Clock FF Pre-Sampling
+   if (pool->epoch_do_presample && mt->n_ff_banks > 0) {
+      if (__atomic_sub_fetch(&pool->phase2_rem, 1u, __ATOMIC_ACQ_REL) == 0u) {
+         __atomic_store_n(&pool->phase2_go, 1u, __ATOMIC_RELEASE);
+      }
+      else {
+         uint32_t sp = 0;
+         while (__atomic_load_n(&pool->phase2_go, __ATOMIC_ACQUIRE) == 0u)
+            svcore_spin_backoff(&sp);
+      }
+
+      bool any_back = false;
+      for (uint32_t ti = 0; ti < T; ti++) {
+         if (unlikely(pool->workers[ti].hit_back_edge)) {
+            any_back = true;
+            break;
+         }
+      }
+
+      if (!any_back) {
+         const uint32_t fmw = mt->ff_mask_words;
+         const uint64_t *pmask = tile->presample_mask;
+         const uint64_t *base_dirty = svcore_rt_mt_ff_dirty_ptr(reg);
+         for (uint32_t wi = 0; wi < fmw; wi++) {
+            const uint64_t tm = pmask[wi];
+            if (tm == 0u)
+               continue;
+            uint64_t dm = base_dirty[wi];
+            for (uint32_t ti = 0; ti < T; ti++)
+               dm |= pool->workers[ti].ff_dirty_acc[wi];
+            uint64_t bits = tm & dm;
+            const uint32_t base = wi * 64u;
+            while (bits != 0u) {
+               const uint32_t bkid = base + (uint32_t)__builtin_ctzll(bits);
+               bits &= bits - 1u;
+               svcore_rt_mt_presample_ff_bank(reg, mt, w, bkid, f4);
+            }
+         }
+      }
+   }
+}
+
+static void worker_run_active_sample(svcore_mt_pool_t *pool, svcore_mt_worker_t *w)
+{
+   svcore_mt_reg_t *mt = pool->active_mt_reg;
+   core_rt_region_t *reg = mt->reg;
+   const uint32_t n = pool->n_sample_banks;
+   const uint32_t *banks = pool->sample_banks;
+   const bool f4 = pool->epoch_f4;
+   const uint32_t T = pool->nthreads;
+   const uint32_t tid = w->tid;
+
+   w->st_ff_2s    = 0;
+   w->st_ff_4s    = 0;
+   w->st_ff_bails = 0;
+
+   const uint32_t start = (tid * n) / T;
+   const uint32_t end   = ((tid + 1u) * n) / T;
+   for (uint32_t i = start; i < end; i++)
+      svcore_rt_mt_sample_ff_bank(reg, mt, w, banks[i], f4);
+}
+
+static void worker_exec_epoch(svcore_mt_pool_t *pool, svcore_mt_worker_t *w)
+{
+   switch (pool->epoch_kind) {
+   case SVCORE_EPOCH_NBA_FUSED:
+      worker_run_nba_fused(pool, w);
+      break;
+   case SVCORE_EPOCH_ACTIVE_SAMPLE:
+      worker_run_active_sample(pool, w);
+      break;
+   default:
+      break;
+   }
+}
+
+static void svcore_worker_guarded_loop(void *arg)
+{
+   svcore_mt_worker_t *w = (svcore_mt_worker_t *)arg;
+   svcore_mt_pool_t *pool = w->pool;
+   jit_t *jit = pool->jit;
+
+   jit_batch_ctx_t bctx;
+   jit_batch_begin(jit, &bctx);
+   svcore_rt_mt_init_tls(jit, w->tlab, w->batch_args);
+
+   uint32_t my_seq = 0;
+   for (;;) {
+      bool got = false;
+      for (int spin = 0; spin < SVCORE_MT_SPIN_ITERS; spin++) {
+         if (unlikely(__atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) != 0u)) {
+            jit_batch_end(&bctx);
+            return;
+         }
+         const uint32_t seq = __atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE);
+         if (seq != my_seq) {
+            my_seq = seq;
+            got = true;
+            break;
+         }
+         spin_wait();
+      }
+
+      if (!got) {
+         __atomic_fetch_add(&pool->parked_count, 1u, __ATOMIC_SEQ_CST);
+         while (__atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) == 0u
+                && __atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE) == my_seq) {
+            svcore_futex_wait(&pool->epoch_seq, my_seq);
+         }
+         __atomic_fetch_sub(&pool->parked_count, 1u, __ATOMIC_SEQ_CST);
+
+         if (unlikely(__atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) != 0u)) {
+            jit_batch_end(&bctx);
+            return;
+         }
+         const uint32_t seq = __atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE);
+         if (seq == my_seq)
+            continue;
+         my_seq = seq;
+      }
+
+      tlab_reset(w->tlab);
+      worker_exec_epoch(pool, w);
+      tlab_reset(w->tlab);
+
+      __atomic_sub_fetch(&pool->workers_done, 1u, __ATOMIC_ACQ_REL);
+   }
+}
+
+static void *svcore_worker_entry(void *arg)
+{
+   svcore_mt_worker_t *w = (svcore_mt_worker_t *)arg;
+   mspace_stack_limit(MSPACE_CURRENT_FRAME);
+   jit_init_thread();
+   (void)jit_run_guarded(w->pool->jit, svcore_worker_guarded_loop, w);
+   jit_exit_thread();
+   return NULL;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Pool Lifecycle & Main-Thread Dispatch
+
+svcore_mt_pool_t *svcore_mt_pool_new(rt_svcore_mgr_t *mgr, jit_t *jit,
+                                     uint32_t nthreads)
+{
+   const uint32_t T = MIN(nthreads, SVCORE_MT_MAX_THREADS);
+   if (T <= 1u)
+      return NULL;
+
+   svcore_mt_pool_t *pool = xcalloc_aligned(64, sizeof(svcore_mt_pool_t));
+   pool->mgr      = mgr;
+   pool->jit      = jit;
+   pool->nthreads = T;
+   pool->nworkers = T - 1u;
+   pool->workers  = xcalloc_aligned(64, T * sizeof(svcore_mt_worker_t));
+
+   for (uint32_t i = 0; i < T; i++) {
+      svcore_mt_worker_t *w = &(pool->workers[i]);
+      w->pool = pool;
+      w->tid  = i;
+      if (i > 0) {
+         w->tlab   = tlab_acquire(jit);
+         w->thread = thread_create(svcore_worker_entry, w, "svcore %u", i);
+      }
+   }
+   return pool;
+}
+
+void svcore_mt_pool_free(svcore_mt_pool_t *pool)
+{
+   if (pool == NULL)
+      return;
+
+   __atomic_store_n(&pool->stop, 1u, __ATOMIC_SEQ_CST);
+   __atomic_add_fetch(&pool->epoch_seq, 1u, __ATOMIC_SEQ_CST);
+   if (__atomic_load_n(&pool->parked_count, __ATOMIC_SEQ_CST) > 0u)
+      svcore_futex_wake_all(&pool->epoch_seq);
+
+   for (uint32_t i = 1u; i < pool->nthreads; i++) {
+      if (pool->workers[i].thread != NULL)
+         thread_join(pool->workers[i].thread);
+   }
+
+   for (uint32_t i = 0; i < pool->nthreads; i++) {
+      svcore_mt_worker_t *w = &(pool->workers[i]);
+      free(w->ff_dirty_acc);
+      free(w->ran_steps_acc);
+      free(w->back_todo_acc);
+      free(w->presampled_acc);
+      free(w->wdirty_bmap);
+      free(w->wdirty_list);
+      free(w->changed_ff_hits);
+      free(w->astar_step_hits);
+      free(w->astar_ff_hits);
+   }
+   free(pool->workers);
+   free(pool);
+}
+
+static void pool_dispatch_and_wait(svcore_mt_pool_t *pool)
+{
+   __atomic_store_n(&pool->workers_done, pool->nthreads, __ATOMIC_RELEASE);
+   const uint32_t next_seq =
+      __atomic_load_n(&pool->epoch_seq, __ATOMIC_RELAXED) + 1u;
+   __atomic_store_n(&pool->epoch_seq, next_seq, __ATOMIC_SEQ_CST);
+
+   if (unlikely(__atomic_load_n(&pool->parked_count, __ATOMIC_SEQ_CST) > 0u))
+      svcore_futex_wake_all(&pool->epoch_seq);
+
+   // Thread 0 participates as tile 0!
+   worker_exec_epoch(pool, &(pool->workers[0]));
+
+   __atomic_sub_fetch(&pool->workers_done, 1u, __ATOMIC_ACQ_REL);
+   uint32_t sp = 0;
+   while (__atomic_load_n(&pool->workers_done, __ATOMIC_ACQUIRE) > 0u)
+      svcore_spin_backoff(&sp);
+}
+
+bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
+                             bool f4, bool wdirty, bool allow_presample,
+                             bool *any_state_changed_out,
+                             bool *any_step_changed_out)
+{
+   if (pool == NULL || mt == NULL || mt->mt_bypass)
+      return false;
+
+   mt->epoch_count++;
+   const bool measure = (!mt->ewma_calibrated && mt->epoch_count >= 32u
+                         && mt->epoch_count < 48u);
+   const uint64_t t0 = measure ? get_timestamp_ns() : 0;
+
+   const uint32_t nsw = svcore_rt_mt_state_words(mt->reg);
+   for (uint32_t i = 0; i < pool->nthreads; i++)
+      worker_ensure_caps(&(pool->workers[i]), mt, wdirty, nsw);
+
+   // Reset per-task atomic indegree counters
+   for (uint32_t u = 0; u < mt->n_tasks; u++)
+      __atomic_store_n(&mt->task_rt[u].pending_preds,
+                       mt->tasks[u].static_indeg, __ATOMIC_RELAXED);
+
+   // Scatter any pre-existing dirty_steps (from MW/arst commits) into task_rt
+   svcore_rt_mt_seed_initial_dirty(mt->reg, mt);
+
+   pool->epoch_kind         = SVCORE_EPOCH_NBA_FUSED;
+   pool->active_mt_reg      = mt;
+   pool->epoch_f4           = f4;
+   pool->epoch_wdirty       = wdirty;
+   pool->epoch_do_presample = allow_presample && mt->presample_enabled && !f4;
+
+   __atomic_store_n(&pool->phase1_rem, pool->nthreads, __ATOMIC_RELAXED);
+   __atomic_store_n(&pool->phase1_go, 0u, __ATOMIC_RELAXED);
+   __atomic_store_n(&pool->phase2_rem, pool->nthreads, __ATOMIC_RELAXED);
+   __atomic_store_n(&pool->phase2_go, 0u, __ATOMIC_RELAXED);
+   __atomic_store_n(&pool->tasks_rem, mt->n_tasks, __ATOMIC_RELAXED);
+
+   pool_dispatch_and_wait(pool);
+   mt->mt_epochs++;
+
+   // Deterministic reduction on thread 0
+   bool any_st = false, any_step = false;
+   for (uint32_t i = 0; i < pool->nthreads; i++) {
+      any_st   |= pool->workers[i].any_state_changed;
+      any_step |= pool->workers[i].any_step_changed;
+      mt->total_steals += pool->workers[i].st_steals;
+      pool->workers[i].st_steals = 0;
+   }
+   svcore_rt_mt_reduce_epoch(mt->reg, mt, pool, wdirty);
+
+   *any_state_changed_out = any_st;
+   *any_step_changed_out  = any_step;
+
+   if (unlikely(mt->presample_enabled && mt->epoch_count == 64u)) {
+      // Auto-disable speculative pre-sampling if invalidations (e.g. frequent
+      // async resets or external input churn) keep hit rate below 50%.
+      if (mt->presample_hits < mt->presample_misses) {
+         svcore_mt_invalidate_presample(mt);
+         mt->presample_enabled = false;
+      }
+   }
+
+   if (unlikely(measure)) {
+      const uint64_t dt = get_timestamp_ns() - t0;
+      mt->ewma_nba_ns = (mt->ewma_nba_ns == 0)
+         ? dt : ((mt->ewma_nba_ns * 3u + dt) >> 2);
+      if (mt->epoch_count == 47u) {
+         mt->ewma_calibrated = true;
+         const uint64_t min_ns = svcore_mt_min_nba_ns();
+         if (min_ns > 0 && mt->ewma_nba_ns * pool->nthreads < min_ns)
+            mt->mt_bypass = true;
+      }
+   }
+
+   return true;
+}
+
+void svcore_mt_run_active_sample(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
+                                 const uint32_t *banks, uint32_t n_banks,
+                                 bool f4)
+{
+   pool->epoch_kind    = SVCORE_EPOCH_ACTIVE_SAMPLE;
+   pool->active_mt_reg = mt;
+   pool->sample_banks  = banks;
+   pool->n_sample_banks = n_banks;
+   pool->epoch_f4      = f4;
+   pool->epoch_wdirty  = false;
+   pool->epoch_do_presample = false;
+   __atomic_store_n(&pool->sample_next, 0u, __ATOMIC_RELAXED);
+
+   pool_dispatch_and_wait(pool);
+}
