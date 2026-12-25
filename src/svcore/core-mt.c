@@ -99,53 +99,20 @@ static uint64_t svcore_mt_min_nba_ns(void)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Lock-Free Chase-Lev Work-Stealing Deque (Capacity 64)
+// Lock-Free 64-Bit Affinity-First Task Claim (Zero Deques, Zero Steal Scans)
 
-static inline void deque_reset(svcore_mt_deque_t *d)
+static inline bool pool_claim_task(svcore_mt_pool_t *pool, uint64_t aff,
+                                   uint16_t *out, bool *was_steal)
 {
-   __atomic_store_n(&d->top, 0, __ATOMIC_RELAXED);
-   __atomic_store_n(&d->bottom, 0, __ATOMIC_RELAXED);
-}
-
-static inline void deque_push(svcore_mt_deque_t *d, uint16_t item)
-{
-   const int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_RELAXED);
-   d->ring[b & 63] = item;
-   __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELEASE);
-}
-
-static inline bool deque_pop(svcore_mt_deque_t *d, uint16_t *out)
-{
-   const int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_RELAXED) - 1;
-   __atomic_store_n(&d->bottom, b, __ATOMIC_SEQ_CST);
-   int64_t t = __atomic_load_n(&d->top, __ATOMIC_SEQ_CST);
-   if (t <= b) {
-      const uint16_t item = d->ring[b & 63];
-      if (t == b) {
-         if (!__atomic_compare_exchange_n(&d->top, &t, t + 1, false,
-                                          __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELAXED);
-            return false;
-         }
-         __atomic_store_n(&d->bottom, b + 1, __ATOMIC_RELAXED);
-      }
-      *out = item;
-      return true;
-   }
-   __atomic_store_n(&d->bottom, t, __ATOMIC_RELAXED);
-   return false;
-}
-
-static inline bool deque_steal(svcore_mt_deque_t *d, uint16_t *out)
-{
-   int64_t t = __atomic_load_n(&d->top, __ATOMIC_ACQUIRE);
-   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-   const int64_t b = __atomic_load_n(&d->bottom, __ATOMIC_ACQUIRE);
-   if (t < b) {
-      const uint16_t item = d->ring[t & 63];
-      if (__atomic_compare_exchange_n(&d->top, &t, t + 1, false,
-                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-         *out = item;
+   uint64_t cur = __atomic_load_n(&pool->ready_mask, __ATOMIC_ACQUIRE);
+   while (cur != 0u) {
+      const uint64_t pref = cur & aff;
+      const uint32_t bit = (uint32_t)__builtin_ctzll(pref != 0u ? pref : cur);
+      const uint64_t next = cur & ~(UINT64_C(1) << bit);
+      if (__atomic_compare_exchange_n(&pool->ready_mask, &cur, next, true,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+         *out = (uint16_t)bit;
+         *was_steal = (pref == 0u);
          return true;
       }
    }
@@ -538,9 +505,12 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
          }
       }
 
-      // Target ~3-4 wide waves of T tasks (<= 64 total)
+      // Target coarser waves of T tasks (M <= m_cap) so each macro-task
+      // carries >= 3-5 us of work and keeps dispatch/sync overhead < 5%.
+      const uint32_t m_cap =
+         MIN(24u, MAX(2u * T, MIN(3u * T, SVCORE_MT_MAX_TASKS)));
       const uint32_t m_target =
-         MIN(SVCORE_MT_MAX_TASKS, MAX(2u * T, MIN(4u * T, MAX(1u, S / 8u))));
+         MIN(m_cap, MAX(2u * T, MAX(1u, S / 16u)));
       const uint32_t irs_budget =
          (uint32_t)MAX(1u, (uint32_t)(tot_step_irs / MAX(1u, m_target)));
 
@@ -571,10 +541,10 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
          const int32_t u = open_task[t];
          if (u >= 0
              && (((reach_desc[u] & ~(UINT64_C(1) << u)) & pred_m) == 0u)
-             && (raw_irs[u] + sw <= irs_budget || raw_m >= SVCORE_MT_MAX_TASKS)) {
+             && (raw_irs[u] + sw <= irs_budget || raw_m >= m_cap)) {
             chosen = u;
          }
-         else if (raw_m >= SVCORE_MT_MAX_TASKS) {
+         else if (raw_m >= m_cap) {
             // Must merge into an existing macro-task without creating a cycle.
             // A proper descendant (d != cand) of cand must not be in pred_m.
             uint32_t best_irs = UINT32_MAX;
@@ -707,8 +677,11 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
          }
          tk->succ_mask = new_sm;
          tk->succ_cnt  = sc;
-         if (tk->static_indeg == 0u)
+         mt->tiles[tk->owner_tile].affinity_mask |= (UINT64_C(1) << nid);
+         if (tk->static_indeg == 0u) {
             mt->tiles[tk->owner_tile].root_mtask_mask |= (UINT64_C(1) << nid);
+            mt->all_root_mask |= (UINT64_C(1) << nid);
+         }
 
          step_cursor += raw_cnt[oid];
       }
@@ -847,8 +820,9 @@ static void execute_one_mtask(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
       __atomic_sub_fetch(&pool->tasks_rem, 1u, __ATOMIC_ACQ_REL);
 
       // Decrement pending_preds on all successors; resolve clean successors
-      // inline and push dirty remote successors to deque for stealing.
+      // and first local dirty successor inline, batch remote dirty into ready_mask.
       bool kept_dirty_inline = false;
+      uint64_t push_mask = 0u;
       const uint16_t sc = tk->succ_cnt;
       for (uint16_t i = 0; i < sc; i++) {
          const uint16_t v = tk->succ_ids[i];
@@ -856,7 +830,7 @@ static void execute_one_mtask(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
                                 __ATOMIC_ACQ_REL) == 0u) {
             if (__atomic_load_n(&mt->task_rt[v].dirty_any,
                                 __ATOMIC_ACQUIRE) == 0u) {
-               // Clean macro-task: resolve inline with 0 queue traffic!
+               // Clean macro-task: resolve inline with 0 ready_mask traffic!
                ready_stack[rsp++] = v;
             }
             else if (!kept_dirty_inline && mt->tasks[v].owner_tile == tid) {
@@ -864,10 +838,12 @@ static void execute_one_mtask(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
                kept_dirty_inline = true;
             }
             else {
-               deque_push(&w->deque, v);
+               push_mask |= (UINT64_C(1) << v);
             }
          }
       }
+      if (push_mask != 0u)
+         __atomic_fetch_or(&pool->ready_mask, push_mask, __ATOMIC_RELEASE);
    }
 }
 
@@ -882,7 +858,6 @@ static void worker_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_worker_t *w)
    const svcore_mt_tile_t *tile = &(mt->tiles[tid]);
 
    worker_reset_epoch_state(w, mt, wdirty);
-   deque_reset(&w->deque);
 
    // Sub-Phase 1: Parallel Tile FF-Bank Commit via bitmask intersection
    if (mt->n_ff_banks > 0) {
@@ -910,36 +885,22 @@ static void worker_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_worker_t *w)
          svcore_spin_backoff(&sp);
    }
 
-   // Sub-Phase 2: Lock-Free Macro-Task Combinational DAG
+   // Sub-Phase 2: Lock-Free 64-Bit Affinity-First Macro-Task DAG
    if (mt->n_tasks > 0) {
-      uint64_t rmask = tile->root_mtask_mask;
-      while (rmask != 0u) {
-         const uint16_t u = (uint16_t)__builtin_ctzll(rmask);
-         rmask &= rmask - 1u;
-         deque_push(&w->deque, u);
-      }
-
+      const uint64_t aff = tile->affinity_mask;
       uint32_t sp = 0;
       while (__atomic_load_n(&pool->tasks_rem, __ATOMIC_ACQUIRE) > 0u) {
          uint16_t u = 0;
-         if (deque_pop(&w->deque, &u)) {
+         bool stole = false;
+         if (pool_claim_task(pool, aff, &u, &stole)) {
+            if (stole)
+               w->st_steals++;
             sp = 0;
             execute_one_mtask(pool, mt, w, u);
-            continue;
          }
-         bool stole = false;
-         for (uint32_t off = 1u; off < T; off++) {
-            const uint32_t vic = (tid + off) % T;
-            if (deque_steal(&pool->workers[vic].deque, &u)) {
-               w->st_steals++;
-               sp = 0;
-               execute_one_mtask(pool, mt, w, u);
-               stole = true;
-               break;
-            }
-         }
-         if (!stole)
+         else {
             svcore_spin_backoff(&sp);
+         }
       }
    }
 
@@ -1163,6 +1124,38 @@ static void pool_dispatch_and_wait(svcore_mt_pool_t *pool)
       svcore_spin_backoff(&sp);
 }
 
+bool svcore_mt_should_run(svcore_mt_reg_t *mt)
+{
+   if (mt == NULL || mt->mt_bypass)
+      return false;
+   if (mt->ewma_calibrated)
+      return true;
+   if (svcore_mt_min_nba_ns() == 0u) {
+      mt->ewma_calibrated = true;
+      return true;
+   }
+   // Warm up first 32 epochs on thread 0 so hot JIT units compile without
+   // j->mir_lock contention and we measure true single-thread cycle cost.
+   return false;
+}
+
+void svcore_mt_record_st_sample(svcore_mt_reg_t *mt, uint64_t dt_ns)
+{
+   if (mt == NULL || mt->ewma_calibrated)
+      return;
+   mt->epoch_count++;
+   if (mt->epoch_count >= 16u) {
+      mt->ewma_nba_ns = (mt->ewma_nba_ns == 0u)
+         ? dt_ns : ((mt->ewma_nba_ns * 3u + dt_ns) >> 2);
+   }
+   if (mt->epoch_count >= 32u) {
+      mt->ewma_calibrated = true;
+      const uint64_t min_ns = svcore_mt_min_nba_ns();
+      if (min_ns > 0u && mt->ewma_nba_ns < min_ns)
+         mt->mt_bypass = true;
+   }
+}
+
 bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
                              bool f4, bool wdirty, bool allow_presample,
                              bool *any_state_changed_out,
@@ -1172,9 +1165,6 @@ bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
       return false;
 
    mt->epoch_count++;
-   const bool measure = (!mt->ewma_calibrated && mt->epoch_count >= 32u
-                         && mt->epoch_count < 48u);
-   const uint64_t t0 = measure ? get_timestamp_ns() : 0;
 
    const uint32_t nsw = svcore_rt_mt_state_words(mt->reg);
    for (uint32_t i = 0; i < pool->nthreads; i++)
@@ -1198,6 +1188,7 @@ bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
    __atomic_store_n(&pool->phase1_go, 0u, __ATOMIC_RELAXED);
    __atomic_store_n(&pool->phase2_rem, pool->nthreads, __ATOMIC_RELAXED);
    __atomic_store_n(&pool->phase2_go, 0u, __ATOMIC_RELAXED);
+   __atomic_store_n(&pool->ready_mask, mt->all_root_mask, __ATOMIC_RELAXED);
    __atomic_store_n(&pool->tasks_rem, mt->n_tasks, __ATOMIC_RELAXED);
 
    pool_dispatch_and_wait(pool);
@@ -1216,24 +1207,10 @@ bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
    *any_state_changed_out = any_st;
    *any_step_changed_out  = any_step;
 
-   if (unlikely(mt->presample_enabled && mt->epoch_count == 64u)) {
-      // Auto-disable speculative pre-sampling if invalidations (e.g. frequent
-      // async resets or external input churn) keep hit rate below 50%.
-      if (mt->presample_hits < mt->presample_misses) {
+   if (unlikely(mt->presample_enabled && mt->mt_epochs == 64u)) {
+      if (mt->presample_hits * 2u < mt->presample_misses) {
          svcore_mt_invalidate_presample(mt);
          mt->presample_enabled = false;
-      }
-   }
-
-   if (unlikely(measure)) {
-      const uint64_t dt = get_timestamp_ns() - t0;
-      mt->ewma_nba_ns = (mt->ewma_nba_ns == 0)
-         ? dt : ((mt->ewma_nba_ns * 3u + dt) >> 2);
-      if (mt->epoch_count == 47u) {
-         mt->ewma_calibrated = true;
-         const uint64_t min_ns = svcore_mt_min_nba_ns();
-         if (min_ns > 0 && mt->ewma_nba_ns * pool->nthreads < min_ns)
-            mt->mt_bypass = true;
       }
    }
 

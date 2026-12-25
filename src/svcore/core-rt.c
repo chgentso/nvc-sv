@@ -4362,7 +4362,8 @@ static void sample_triggered_clks(core_rt_region_t *reg)
          const bool has_pre = unlikely(mt != NULL && mt->has_presampled && !f4);
          uint32_t mt_miss_buf[256];
          uint32_t n_mt_miss = 0;
-         const bool use_mt_sample = (mt != NULL && mt_pool != NULL && !mt->mt_bypass);
+         const bool use_mt_sample = (mt != NULL && mt_pool != NULL
+                                  && mt->ewma_calibrated && !mt->mt_bypass);
          for (unsigned w = 0; w < 4; w++) {
             const uint64_t dom_m = cm[w];
             if (dom_m == 0)
@@ -4458,7 +4459,8 @@ static void sample_triggered_clks(core_rt_region_t *reg)
          const core_desc_smask_t cm = reg->cd_ff_smask[i];
          const uint64_t *src = reg->bank_mask_pool + cm.off;
          const bool has_pre = unlikely(mt != NULL && mt->has_presampled && !f4);
-         const bool use_mt_sample = (mt != NULL && mt_pool != NULL && !mt->mt_bypass);
+         const bool use_mt_sample = (mt != NULL && mt_pool != NULL
+                                  && mt->ewma_calibrated && !mt->mt_bypass);
          uint32_t sbuf_miss[256];
          uint32_t *miss_buf = use_mt_sample
             ? (d->hdr->n_ff_banks <= 256u ? sbuf_miss
@@ -8382,10 +8384,12 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       bool ran_steps = false;
       uint32_t n_clk_bks = reg->pending_ff_banks.count;
 
-      if (unlikely(reg->mt != NULL && !reg->mt->mt_bypass
-                   && mgr->mt_pool != NULL
+      if (unlikely(reg->mt != NULL && svcore_mt_should_run(reg->mt)
                    && reg->pending_arsts.count == 0
                    && reg->pending_arst_xp.count == 0)) {
+         if (unlikely(mgr->mt_pool == NULL))
+            mgr->mt_pool = svcore_mt_pool_new(mgr, rt_island_model_jit(m),
+                                              (uint32_t)opt_get_int(OPT_SIM_THREADS));
          // 1. Commit pending memory write banks in canonical order on thread 0
          //    so multi-port SRAM writes are 100% deterministic.
          for (unsigned pi = 0; pi < reg->pending_mw_banks.count; pi++) {
@@ -8431,10 +8435,11 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          }
       }
       else {
-      if (unlikely(reg->mt != NULL
-                   && (reg->pending_arsts.count > 0
-                       || reg->pending_arst_xp.count > 0)))
-         svcore_mt_invalidate_presample(reg->mt);
+      const bool mt_calibrating = unlikely(reg->mt != NULL
+                                           && !reg->mt->ewma_calibrated
+                                           && reg->pending_arsts.count == 0
+                                           && reg->pending_arst_xp.count == 0);
+      const uint64_t mt_st_t0 = mt_calibrating ? get_timestamp_ns() : 0;
 
       any_state_changed = unlikely(reg->wdirty_bmap != NULL)
          ? commit_pending_ff_banks_wd(reg)
@@ -8605,6 +8610,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          reg->deriv_clk_step_chg = dclk;
          reg->deriv_arst_step_chg = darst;
       }
+      if (unlikely(mt_calibrating && n_clk_bks >= 16u && any_state_changed))
+         svcore_mt_record_st_sample(reg->mt, get_timestamp_ns() - mt_st_t0);
       }
 
       if (any_state_changed || ran_steps) {
@@ -9391,6 +9398,12 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
                                     svcore_mt_worker_t *w, uint32_t bkid,
                                     bool f4)
 {
+   // Never speculatively pre-sample cold uncompiled FF banks: avoids j->mir_lock
+   // contention and spurious background LLVM compilation of never-triggered banks.
+   if (unlikely(load_acquire(&reg->ff_2s[bkid].native_fn) == NULL
+                && load_acquire(&reg->ff_4s[bkid].native_fn) == NULL))
+      return;
+
    const core_desc_ff_bank_t *bk = &(reg->d.ff_banks[bkid]);
    core_bail_state_t *bs = &(reg->ff_bail[bkid]);
    jit_scalar_t *args = core_batch_args;
@@ -9584,9 +9597,8 @@ static void svcore_mt_init_region(rt_svcore_mgr_t *mgr, jit_t *jit,
       svcore_mt_reg_reset(reg->mt);
       return;
    }
-
-   if (mgr->mt_pool == NULL)
-      mgr->mt_pool = svcore_mt_pool_new(mgr, jit, nthreads);
+   (void)mgr;
+   (void)jit;
 
    const uint32_t S = h->n_steps;
    const uint32_t B = h->n_ff_banks;
@@ -9834,21 +9846,20 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
           c2, c4, cb, cskip, l2, l4, lb, f2, f4, fb, funchg, fskip,
           m2, m4, mb, mwc, mskip, arst, act, nba, pub);
 
-   if (mgr->mt_pool != NULL) {
-      for (unsigned i = 0; i < mgr->regions.count; i++) {
-         const svcore_mt_reg_t *mt = mgr->regions.items[i]->mt;
-         if (mt == NULL)
-            continue;
-         const uint64_t ptot = mt->presample_hits + mt->presample_misses;
-         const double ppct = ptot > 0
-            ? 100.0 * (double)mt->presample_hits / (double)ptot : 0.0;
-         printf("SVCORE-MT: region[%u] threads=%u tasks=%u epochs=%"PRIu64
-                " presample=%.1f%% (%"PRIu64"/%"PRIu64") steals=%"PRIu64
-                " bypass=%s\n",
-                i, mt->n_tiles, mt->n_tasks, mt->mt_epochs,
-                ppct, mt->presample_hits, ptot, mt->total_steals,
-                mt->mt_bypass ? "yes" : "no");
-      }
+   for (unsigned i = 0; i < mgr->regions.count; i++) {
+      const svcore_mt_reg_t *mt = mgr->regions.items[i]->mt;
+      if (mt == NULL)
+         continue;
+      const uint64_t ptot = mt->presample_hits + mt->presample_misses;
+      const double ppct = ptot > 0
+         ? 100.0 * (double)mt->presample_hits / (double)ptot : 0.0;
+      printf("SVCORE-MT: region[%u] threads=%u tasks=%u epochs=%"PRIu64
+             " presample=%.1f%% (%"PRIu64"/%"PRIu64") steals=%"PRIu64
+             " ewma=%.1fus bypass=%s\n",
+             i, mt->n_tiles, mt->n_tasks, mt->mt_epochs,
+             ppct, mt->presample_hits, ptot, mt->total_steals,
+             (double)mt->ewma_nba_ns / 1000.0,
+             mt->mt_bypass ? "yes" : "no");
    }
    if (mgr->st_dump_only > 0)
       printf("SVCORE-RT: wave direct nets=%u of %u dump-only of %u mats, %u outputs (kernel path: "

@@ -29,7 +29,7 @@
 #define SVCORE_MT_MAX_THREADS   16u
 #define SVCORE_MT_MAX_TASKS     64u   // Fits in a single uint64_t DAG mask
 #define SVCORE_MT_SPIN_ITERS    1200  // ~4-6 us spin before futex park
-#define SVCORE_MT_MIN_NBA_NS    12000 // Adaptive bypass threshold (12 us)
+#define SVCORE_MT_MIN_NBA_NS    16000 // Adaptive ST bypass threshold (16 us)
 
 typedef struct _core_rt_region core_rt_region_t;
 typedef struct _rt_svcore_mgr  rt_svcore_mgr_t;
@@ -68,16 +68,9 @@ typedef struct {
    uint32_t  n_root_presample_ffs;
    uint64_t *ff_bank_mask;       // [ff_mask_words] bitmask of owned FF banks
    uint64_t *presample_mask;     // [ff_mask_words] bitmask of owned presample FFs
+   uint64_t  affinity_mask;      // Bitmask of all mtasks owned by this tile
    uint64_t  root_mtask_mask;    // Owned mtasks with static_indeg == 0
 } svcore_mt_tile_t;
-
-// Lock-free per-tile Chase-Lev / SPMC ring queue (capacity = 64 = power of 2)
-typedef struct __attribute__((aligned(64))) {
-   int64_t   top;              // Atomic (thieves CAS)
-   int64_t   bottom;           // Atomic (owner push/pop)
-   uint16_t  ring[64];
-   uint8_t   pad[64 - ((2 * sizeof(int64_t) + 64 * sizeof(uint16_t)) & 63)];
-} svcore_mt_deque_t;
 
 // Per-worker thread-local execution state (64B-aligned, zero false sharing)
 typedef struct __attribute__((aligned(64))) {
@@ -87,7 +80,6 @@ typedef struct __attribute__((aligned(64))) {
    jit_scalar_t            batch_args[8];
    uint32_t                tid;            // 0 = main sim thread, 1..T-1 = workers
    uint32_t                pad0;
-   svcore_mt_deque_t       deque;
 
    // Per-epoch private accumulators (reduced by tid 0 after epoch completes)
    uint64_t                mw_dirty_acc;
@@ -151,6 +143,7 @@ typedef struct _svcore_mt_reg {
    uint16_t            *ff_to_tile;        // [n_ff_banks] -> tile id
    uint8_t             *step_prev_x;       // [n_steps] cached X-state
    uint8_t             *ff_prev_x;         // [n_ff_banks] cached X-state
+   uint64_t             all_root_mask;     // Bitmask of all static_indeg == 0 mtasks
 
    // Exact 1-cycle lookahead pre-sample tracking
    bool                 presample_enabled;
@@ -207,6 +200,8 @@ struct _svcore_mt_pool {
    __attribute__((aligned(64))) uint32_t phase2_rem;    // Atomic DAG-done barrier
    uint32_t                              phase2_go;     // Atomic sense release
 
+   __attribute__((aligned(64))) uint64_t ready_mask;    // Atomic 64-bit ready mtask bitmask
+
    __attribute__((aligned(64))) uint32_t tasks_rem;     // Unresolved mtasks
    uint32_t                              workers_done;  // Epoch completion
    uint32_t                              sample_next;   // Atomic index for ACTIVE_SAMPLE
@@ -246,6 +241,10 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
 void svcore_mt_reg_free(svcore_mt_reg_t *mt);
 void svcore_mt_reg_reset(svcore_mt_reg_t *mt);
 void svcore_mt_invalidate_presample(svcore_mt_reg_t *mt);
+
+// Adaptive ST warmup check: returns true if region should run MT this epoch
+bool svcore_mt_should_run(svcore_mt_reg_t *mt);
+void svcore_mt_record_st_sample(svcore_mt_reg_t *mt, uint64_t dt_ns);
 
 // Epoch execution (called from core-rt.c on thread 0)
 bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
