@@ -7721,8 +7721,22 @@ void model_run(rt_model_t *m, uint64_t stop_time)
 
    run_callbacks(m, START_OF_SIMULATION);
 
-   while (!should_stop_now(m, stop_time))
+   while (!should_stop_now(m, stop_time)) {
+      if (unlikely(m->svsim != NULL && rt_svsim_mt_active(m, m->svsim))
+          && !m->quiet.next_is_delta
+          && !m->force_stop
+          && m->now > 0
+          && m->samplers == NULL
+          && m->phase_cbs[NEXT_TIME_STEP] == NULL
+          && m->phase_cbs[NEXT_CYCLE] == NULL
+          && m->phase_cbs[START_OF_PROCESSES] == NULL
+          && m->phase_cbs[LAST_KNOWN_DELTA_CYCLE] == NULL
+          && m->phase_cbs[END_TIME_STEP] == NULL) {
+         if (rt_svsim_mt_advance(m, m->svsim, stop_time))
+            continue;
+      }
       model_cycle(m);
+   }
 
    if (m->nsva_procs > 0 && (!m->force_stop || m->finished)) {
       // Attempts of strong properties that have not completed fail
@@ -15145,6 +15159,32 @@ jit_t *rt_island_model_jit(rt_model_t *m)
 rt_svsim_mgr_t **rt_svsim_model_ref(rt_model_t *m)
 {
    return &(m->svsim);
+}
+
+uint64_t model_next_non_svsim_time(rt_model_t *m, rt_event_fn_t skip_fn,
+                                   uint64_t stop_time)
+{
+   while (heap_size(m->eventq_heap) > 0) {
+      void *top = heap_min(m->eventq_heap);
+      if (pointer_tag(top) == EVENT_TIMEOUT) {
+         rt_callback_t *cb = untag_pointer(top, rt_callback_t);
+         if (cb->fn == skip_fn) {
+            heap_extract_min(m->eventq_heap);
+            free(cb);
+            continue;
+         }
+      }
+      const uint64_t k = heap_min_key(m->eventq_heap);
+      return MIN(k, stop_time);
+   }
+   return stop_time;
+}
+
+void model_svsim_mt_set_now(rt_model_t *m, uint64_t now)
+{
+   m->now = now;
+   m->iteration = 0;
+   sync_quiet(m);
 }
 
 rt_svcore_mgr_t **rt_svcore_model_ref(rt_model_t *m)

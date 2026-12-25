@@ -99,6 +99,9 @@ void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
 void model_svsim_stamp_t0(rt_model_t *m, rt_signal_t *s, uint32_t offset);
 void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                           uint32_t count);
+uint64_t model_next_non_svsim_time(rt_model_t *m, rt_event_fn_t skip_fn,
+                                   uint64_t stop_time);
+void model_svsim_mt_set_now(rt_model_t *m, uint64_t now);
 void watch_set_inline_svsim(rt_watch_t *w, bool enable);
 void model_svsim_wake_sva_procs(rt_model_t *m, rt_proc_t **procs,
                                 uint32_t count);
@@ -160,6 +163,10 @@ void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now);
 // Time zero (model.c reset_scope/reset loop)
 void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr);
 void rt_svsim_adopt_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr);
+void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr);
+bool rt_svsim_mt_active(rt_model_t *m, rt_svsim_mgr_t *mgr);
+bool rt_svsim_mt_advance(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                         uint64_t stop_time);
 void rt_svsim_eval_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr,
                            uint64_t now, uint32_t iter);
 void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr);
