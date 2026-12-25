@@ -22,7 +22,7 @@ package p2;
   localparam int A = 99;
 endpackage
 
-module sub(input int x, input int dflt = 7, output int out_dflt);
+module sub(input int x, input int dflt = 7, output wire [31:0] out_dflt);
   assign out_dflt = dflt;
 endmodule
 
@@ -37,7 +37,7 @@ module ok_lookup;
   localparam int V2 = A;
   int B = 30;
   int x = 1;
-  wire int out_dflt;
+  wire [31:0] out_dflt;
   sub u(.out_dflt(out_dflt), .*);
   import p_late::dflt;
   initial begin
@@ -169,7 +169,7 @@ program prg;
 endprogram
 module bad_prog_ref;
   prg p();
-  wire int w = p.v;
+  wire [31:0] w = p.v;
 endmodule
 EOF
 nvc -a bad_prog_ref.sv
