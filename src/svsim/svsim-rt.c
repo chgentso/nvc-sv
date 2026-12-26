@@ -7167,7 +7167,8 @@ void rt_svsim_adopt_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr)
                 && !(mgr->hot[g].slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP))
                 && !(mgr->hot[g].aux & SVSIM_HAUX_STAGE_DST)) {
                mgr->hot[g].flags |= SVSIM_NET_INPUT;
-               if (mgr->nets[g].watch == NULL && mgr->nets[g].sig != NULL)
+               if (mgr->built && mgr->nets[g].watch == NULL
+                   && mgr->nets[g].sig != NULL)
                   svsim_watch_input(m, mgr, g);
             }
          }
