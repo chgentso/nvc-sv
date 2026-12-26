@@ -4539,3 +4539,4 @@ vlog_sdf_svsim_ntf1 shell
 vhdl_island_unhold_dirty1 shell
 cover_lcov1      shell
 vhdl_tlab_loop_wait1 normal,2008
+vhdl_trig_res_fast1 normal,2008

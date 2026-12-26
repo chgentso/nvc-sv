@@ -45,6 +45,7 @@ typedef enum {
    R_IDENT     = (1 << 1),
    R_COMPOSITE = (1 << 2),
    R_BLOB      = (1 << 3),
+   R_ASSOC     = (1 << 4),
 } res_flags_t;
 
 #define NET_F_FORCED       (1 << 0)

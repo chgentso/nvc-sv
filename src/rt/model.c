@@ -910,7 +910,11 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
       .m = m, .dq = dq, .idx = 0, .spawn_idx = 0, .resched_iters = 0
    };
 
-   const bool prev_guarded = thread->jit_guarded;
+   if (likely(thread->jit_guarded)) {
+      deferq_run_body(&ctx);
+      return;
+   }
+
    thread->jit_guarded = true;
 
    while (!jit_run_guarded(m->jit, deferq_run_body, &ctx)) {
@@ -923,7 +927,7 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
          flush_deferred(m);
    }
 
-   thread->jit_guarded = prev_guarded;
+   thread->jit_guarded = false;
 }
 
 static void deferq_run(rt_model_t *m, deferq_t *dq)
@@ -3276,6 +3280,21 @@ static res_memo_t *memo_resolution_fn(rt_model_t *m, rt_signal_t *signal,
       memo->flags |= R_MEMO;
       if (identity)
          memo->flags |= R_IDENT;
+
+      bool assoc = true;
+      for (int i = 0; i < nlits && assoc; i++) {
+         for (int j = 0; j < nlits && assoc; j++) {
+            const int ij = memo->tab2[i][j];
+            for (int k = 0; k < nlits; k++) {
+               if (memo->tab2[ij][k] != memo->tab2[i][(int)memo->tab2[j][k]]) {
+                  assoc = false;
+                  break;
+               }
+            }
+         }
+      }
+      if (assoc)
+         memo->flags |= R_ASSOC;
    }
 
    TRACE("memoised resolution function %pi for type %pT",
@@ -4265,44 +4284,77 @@ static void call_resolution(rt_model_t *m, rt_nexus_t *n, res_memo_t *r,
    }
    else if ((r->flags & R_MEMO) && nonnull == 1) {
       // Resolution function has been memoised so do a table lookup
-
-      model_thread_t *thread = model_thread(m);
-      assert(thread->tlab != NULL);
-
-      const uint32_t mark = tlab_mark(thread->tlab);
-
-      void *resolved = tlab_alloc(thread->tlab, n->width * n->size);
       char *p0 = source_value(n, s0);
-
-      for (int j = 0; j < n->width; j++) {
-         const int index = ((uint8_t *)p0)[j];
-         ((int8_t *)resolved)[j] = r->tab1[index];
+      if (likely(n->width <= 64)) {
+         int8_t resolved[64];
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = r->tab1[((uint8_t *)p0)[j]];
+         put_driving(m, n, resolved);
       }
-
-      put_driving(m, n, resolved);
-      tlab_trim(thread->tlab, mark);
+      else {
+         model_thread_t *thread = model_thread(m);
+         assert(thread->tlab != NULL);
+         const uint32_t mark = tlab_mark(thread->tlab);
+         int8_t *resolved = tlab_alloc(thread->tlab, n->width);
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = r->tab1[((uint8_t *)p0)[j]];
+         put_driving(m, n, resolved);
+         tlab_trim(thread->tlab, mark);
+      }
    }
    else if ((r->flags & R_MEMO) && nonnull == 2) {
       // Resolution function has been memoised so do a table lookup
-
-      model_thread_t *thread = model_thread(m);
-      assert(thread->tlab != NULL);
-
-      const uint32_t mark = tlab_mark(thread->tlab);
-
-      void *resolved = tlab_alloc(thread->tlab, n->width * n->size);
-
       char *p0 = source_value(n, s0), *p1 = NULL;
       for (rt_source_t *s1 = s0->chain_input;
            s1 && (p1 = source_value(n, s1)) == NULL;
            s1 = s1->chain_input)
          ;
 
-      for (int j = 0; j < n->width; j++)
-         ((int8_t *)resolved)[j] = r->tab2[(int)p0[j]][(int)p1[j]];
+      if (likely(n->width <= 64)) {
+         int8_t resolved[64];
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = r->tab2[(uint8_t)p0[j]][(uint8_t)p1[j]];
+         put_driving(m, n, resolved);
+      }
+      else {
+         model_thread_t *thread = model_thread(m);
+         assert(thread->tlab != NULL);
+         const uint32_t mark = tlab_mark(thread->tlab);
+         int8_t *resolved = tlab_alloc(thread->tlab, n->width);
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = r->tab2[(uint8_t)p0[j]][(uint8_t)p1[j]];
+         put_driving(m, n, resolved);
+         tlab_trim(thread->tlab, mark);
+      }
+   }
+   else if ((r->flags & (R_MEMO | R_ASSOC)) == (R_MEMO | R_ASSOC) && nonnull > 2) {
+      // Associative memoised resolution function (e.g. IEEE.STD_LOGIC_1164.RESOLVED)
+      uint8_t stack_buf[64];
+      model_thread_t *thread = NULL;
+      uint32_t mark = 0;
+      uint8_t *resolved;
+      if (likely(n->width <= 64))
+         resolved = stack_buf;
+      else {
+         thread = model_thread(m);
+         assert(thread->tlab != NULL);
+         mark = tlab_mark(thread->tlab);
+         resolved = tlab_alloc(thread->tlab, n->width);
+      }
+
+      const uint8_t *p0 = source_value(n, s0);
+      memcpy(resolved, p0, n->width);
+      for (rt_source_t *s = s0->chain_input; s; s = s->chain_input) {
+         const uint8_t *ps = source_value(n, s);
+         if (ps != NULL) {
+            for (int j = 0; j < n->width; j++)
+               resolved[j] = (uint8_t)r->tab2[resolved[j]][ps[j]];
+         }
+      }
 
       put_driving(m, n, resolved);
-      tlab_trim(thread->tlab, mark);
+      if (unlikely(thread != NULL))
+         tlab_trim(thread->tlab, mark);
    }
    else if (r->flags & R_BLOB) {
       // The function is called with the values of all the sources for
@@ -4454,6 +4506,37 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
                         ? nexus_driving(inp) : nexus_effective(inp));
             return;
          }
+      }
+   }
+   else if (n->n_sources == 2 && !(n->flags & NET_F_FORCED)
+            && n->signal->resolution != NULL
+            && (n->signal->resolution->flags & R_MEMO)
+            && n->width <= 64) {
+      rt_source_t *s0 = &(n->sources);
+      rt_source_t *s1 = s0->chain_input;
+      if (s1 != NULL && !s0->disconnected && !s1->disconnected
+          && ((s0->tag == SOURCE_DRIVER)
+              || (s0->tag == SOURCE_PORT
+                  && !(s0->u.port.input->flags & NET_F_INOUT)))
+          && ((s1->tag == SOURCE_DRIVER)
+              || (s1->tag == SOURCE_PORT
+                  && !(s1->u.port.input->flags & NET_F_INOUT)))) {
+         const uint8_t *p0 = (s0->tag == SOURCE_DRIVER)
+            ? value_ptr(n, &(s0->u.driver.waveforms.value))
+            : ((s0->u.port.input->flags & NET_F_EFFECTIVE)
+               ? nexus_driving(s0->u.port.input)
+               : nexus_effective(s0->u.port.input));
+         const uint8_t *p1 = (s1->tag == SOURCE_DRIVER)
+            ? value_ptr(n, &(s1->u.driver.waveforms.value))
+            : ((s1->u.port.input->flags & NET_F_EFFECTIVE)
+               ? nexus_driving(s1->u.port.input)
+               : nexus_effective(s1->u.port.input));
+         const res_memo_t *rm = n->signal->resolution;
+         int8_t resolved[64];
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = rm->tab2[p0[j]][p1[j]];
+         put_driving(m, n, resolved);
+         return;
       }
    }
 
@@ -5739,6 +5822,40 @@ static bool run_trigger(rt_model_t *m, rt_trigger_t *t)
          FOR_ALL_SIZES(s->nexus.size, COMPARE_SCALAR);
 
          TRACE("cmp trigger %p ==> %"PRIi64, t, t->result.integer);
+      }
+      break;
+
+   case STD_RISING_TRIGGER:
+   case STD_FALLING_TRIGGER:
+      {
+         static const uint8_t x01[9] = { 1, 1, 2, 3, 1, 1, 2, 3, 1 };
+         rt_signal_t *s = t->args[0].pointer;
+         const uint32_t offset = t->args[1].integer;
+
+         bool ev;
+         if (likely(s->nexus.chain == NULL))
+            ev = (s->nexus.last_event == m->now
+                  && s->nexus.event_delta == m->iteration);
+         else {
+            rt_nexus_t *n = split_nexus(m, s, offset, 1);
+            ev = (n->last_event == m->now && n->event_delta == m->iteration);
+         }
+
+         if (ev) {
+            const uint8_t cur = ((const uint8_t *)s->shared.data)[offset];
+            const uint8_t last =
+               ((const uint8_t *)(s->shared.data + s->shared.size))[offset];
+            if (likely(cur < 9 && last < 9)) {
+               if (t->kind == STD_RISING_TRIGGER)
+                  t->result.integer = (x01[cur] == 3 && x01[last] == 2);
+               else
+                  t->result.integer = (x01[cur] == 2 && x01[last] == 3);
+            }
+            else
+               t->result.integer = 0;
+         }
+         else
+            t->result.integer = 0;
       }
       break;
 
@@ -7346,8 +7463,10 @@ static void model_cycle_body(rt_model_t *m)
    }
 
    (void)mtp_enter(MTP_DRIVERQ);
-   deferq_swap(&m->next_driverq, &m->driverq);
-   deferq_run(m, &m->next_driverq);
+   if (m->driverq.count > 0) {
+      deferq_swap(&m->next_driverq, &m->driverq);
+      deferq_run(m, &m->next_driverq);
+   }
 
    unsigned resched_iters = 0;
    do {
@@ -7381,7 +7500,8 @@ static void model_cycle_body(rt_model_t *m)
    } while (m->reschedq.count > 0);
 
    (void)mtp_enter(MTP_OTHER);
-   sync_event_cache(m);
+   if (unlikely(m->eventsigs.count > 0))
+      sync_event_cache(m);
 
    m->blocking_update = true;
 
@@ -7393,16 +7513,23 @@ static void model_cycle_body(rt_model_t *m)
 #endif
 
    m->trigger_epoch++;
-   deferq_run(m, &m->triggerq);  // Sensitivity list filter
+   if (m->triggerq.count > 0)
+      deferq_run(m, &m->triggerq);  // Sensitivity list filter
 
    run_callbacks_fast(m, START_OF_PROCESSES);
 
-   if (!model_eval_comb(m, false))
-      return;
+   if (unlikely((m->islands != NULL && m->has_verilog) || m->svsim != NULL
+                || (m->svcore != NULL && rt_svcore_has_update_dirty(m->svcore)))) {
+      if (!model_eval_comb(m, false))
+         return;
+   }
+   else if (unlikely(m->islands != NULL))
+      rt_island_promote_deferred(m->islands);
 
    if (m->shuffle)
       deferq_shuffle(&m->procq);
 
+ fast_proc_delta:
    // Run all non-postponed processes and event callbacks
    deferq_swap(&m->next_procq, &m->procq);
    (void)mtp_enter(MTP_TASKQ);
@@ -7474,8 +7601,35 @@ static void model_cycle_body(rt_model_t *m)
 
    // Verilog scheduling regions
 
-   if (m->quiet.next_is_delta)
+   if (m->quiet.next_is_delta) {
+      if (likely(!m->force_stop && !m->has_verilog && !m->checker_verify
+                 && !m->shuffle && !m->has_level_trigger
+                 && !__trace_on
+                 && m->driverq.count == 0 && m->reschedq.count == 0
+                 && m->triggerq.count == 0 && m->eventsigs.count == 0
+                 && heap_size(m->driving_heap) == 0
+                 && heap_size(m->effective_heap) == 0
+                 && m->phase_cbs[NEXT_CYCLE] == NULL
+                 && m->phase_cbs[START_OF_PROCESSES] == NULL
+                 && m->phase_cbs[END_OF_PROCESSES] == NULL
+                 && m->svsim == NULL && m->svcore == NULL
+                 && (m->islands == NULL
+                     || (!rt_island_has_dirty(m->islands)
+                         && !rt_island_has_ff_sample(m->islands)))
+                 && m->procq.count > 0)) {
+         if (unlikely(m->stop_delta > 0 && m->iteration + 1 >= m->stop_delta)) {
+            m->quiet.iteration = m->iteration = m->iteration + 1;
+            sync_quiet(m);
+            reached_iteration_limit(m);
+            return;
+         }
+         m->quiet.next_is_delta = false;
+         m->quiet.iteration = m->iteration = m->iteration + 1;
+         m->trigger_epoch++;
+         goto fast_proc_delta;
+      }
       goto next_delta;
+   }
 
    if (unlikely(m->inactiveq.count > 0)) {
       TRACE("begin inactive region");
@@ -7739,16 +7893,16 @@ static void run_final_procs(rt_model_t *m, rt_scope_t *s)
    }
 }
 
-void model_run(rt_model_t *m, uint64_t stop_time)
+typedef struct {
+   rt_model_t *m;
+   uint64_t    stop_time;
+} model_run_guard_ctx_t;
+
+static void model_run_loop_body(void *arg)
 {
-   MODEL_ENTRY(m);
-
-   if (m->force_stop)
-      return;   // Was error during intialisation
-
-   mtp_start();
-
-   run_callbacks(m, START_OF_SIMULATION);
+   model_run_guard_ctx_t *ctx = arg;
+   rt_model_t *m = ctx->m;
+   const uint64_t stop_time = ctx->stop_time;
 
    while (!should_stop_now(m, stop_time)) {
       if (unlikely(m->svsim_mt_enabled && m->svsim != NULL
@@ -7767,6 +7921,38 @@ void model_run(rt_model_t *m, uint64_t stop_time)
       }
       model_cycle(m);
    }
+}
+
+void model_run(rt_model_t *m, uint64_t stop_time)
+{
+   MODEL_ENTRY(m);
+
+   if (m->force_stop)
+      return;   // Was error during intialisation
+
+   mtp_start();
+
+   run_callbacks(m, START_OF_SIMULATION);
+
+   model_thread_t *thread = model_thread(m);
+   const bool prev_guarded = thread->jit_guarded;
+   thread->jit_guarded = true;
+
+   model_run_guard_ctx_t rctx = { .m = m, .stop_time = stop_time };
+   if (!jit_run_guarded(m->jit, model_run_loop_body, &rctx)) {
+      m->force_stop = true;
+      thread->active_obj = NULL;
+      thread->active_scope = NULL;
+      if (thread->tlab != NULL)
+         tlab_reset(thread->tlab);
+      if (unlikely(m->ndeferred > 0))
+         flush_deferred(m);
+      m->next_procq.count = 0;
+      m->next_inactiveq.count = 0;
+      m->reschedq.count = 0;
+   }
+
+   thread->jit_guarded = prev_guarded;
 
    if (m->nsva_procs > 0 && (!m->force_stop || m->finished)) {
       // Attempts of strong properties that have not completed fail
@@ -10836,8 +11022,10 @@ static void arm_trigger(rt_model_t *m, rt_trigger_t *t, rt_wakeable_t *obj)
 {
    switch (t->kind) {
    case CMP_TRIGGER:
+   case STD_RISING_TRIGGER:
+   case STD_FALLING_TRIGGER:
       {
-         assert(t->nargs == 3);
+         assert(t->nargs >= 2);
          rt_signal_t *s = t->args[0].pointer;
          int32_t offset = t->args[1].integer;
 
@@ -17653,6 +17841,31 @@ void *x_function_trigger(jit_handle_t handle, unsigned nargs,
                          const jit_scalar_t *args)
 {
    rt_model_t *m = get_model();
+
+   if (nargs == 3) {
+      static ident_t id_rising = NULL, id_falling = NULL;
+      if (unlikely(id_rising == NULL)) {
+         id_rising = ident_new("IEEE.STD_LOGIC_1164.RISING_EDGE(U)B");
+         id_falling = ident_new("IEEE.STD_LOGIC_1164.FALLING_EDGE(U)B");
+      }
+      ident_t name = jit_get_name(m->jit, handle);
+      if (name == id_rising || name == id_falling) {
+         sig_shared_t *ss = args[1].pointer;
+         rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+         if (!(s->shared.flags & SIG_F_PACKED) && s->nexus.size == 1) {
+            const trigger_kind_t kind = (name == id_rising)
+               ? STD_RISING_TRIGGER : STD_FALLING_TRIGGER;
+            const uint32_t offset = args[2].integer;
+            const uint64_t hash = mix_bits_64(s) ^ mix_bits_32(offset)
+               ^ mix_bits_32(kind);
+            const jit_scalar_t eargs[] = {
+               { .pointer = s },
+               { .integer = offset }
+            };
+            return new_trigger(m, kind, hash, JIT_HANDLE_INVALID, 2, eargs);
+         }
+      }
+   }
 
    uint64_t hash = mix_bits_32(handle);
    for (int i = 0; i < nargs; i++)
