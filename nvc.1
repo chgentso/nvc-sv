@@ -61,7 +61,7 @@ loaded.
 .\" --cover-export
 .It Fl \-cover-export Ar
 Export collected coverage information from the internal database format
-to an external format such as Cobertura XML, XML, or JSON.
+to an external format such as Cobertura XML, XML, JSON, or LCOV.
 .\" --cover-merge
 .It Fl \-cover-merge Ar
 Merge multiple coverage databases into a single database.
@@ -1686,7 +1686,12 @@ to change between releases.
 .It Cm json
 Structured JSON summary of coverage totals, instances, assertions
 and functional cover items.
+.It Cm lcov
+LCOV tracefile format with per-file statement and branch hit counts.
 .El
+.\" --exclude-file
+.It Fl \-exclude-file= Ns Ar file
+Apply exclude file before exporting coverage data.
 .\" --output
 .It Fl o , Fl \-output= Ns Ar file
 Write output to

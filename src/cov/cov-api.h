@@ -361,11 +361,19 @@ bool cover_should_emit_array_toggle(cover_data_t *db, int width);
 cover_rpt_t *cover_report_new(cover_data_t *db, int item_limit);
 void cover_report_free(cover_rpt_t *rpt);
 
+typedef enum {
+   COV_EXPORT_COBERTURA,
+   COV_EXPORT_XML,
+   COV_EXPORT_JSON,
+   COV_EXPORT_LCOV,
+} cover_export_fmt_t;
+
 void cover_report(const char *path, cover_data_t *data, int item_limit);
 void cover_export_cobertura(const cover_data_t *db, FILE *f,
                             const char *relative);
 void cover_export_xml(const cover_data_t *db, FILE *f, const char *relative);
 void cover_export_json(cover_data_t *data, FILE *f, const char *relative);
+void cover_export_lcov(const cover_data_t *db, FILE *f, const char *relative);
 
 //
 // Interface to code generator

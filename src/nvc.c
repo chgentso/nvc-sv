@@ -4101,36 +4101,44 @@ static cover_data_t *merge_coverage_files(int argc, int next_cmd, char **argv,
 static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
 {
    static struct option long_options[] = {
-      { "format",   required_argument, 0, 'f' },
-      { "output",   required_argument, 0, 'o' },
-      { "relative", optional_argument, 0, 'r' },
+      { "format",       required_argument, 0, 'f' },
+      { "output",       required_argument, 0, 'o' },
+      { "relative",     optional_argument, 0, 'r' },
+      { "exclude-file", required_argument, 0, 'e' },
       { 0, 0, 0, 0 }
    };
 
    const int next_cmd = scan_cmd(2, argc, argv);
 
-   enum { UNSET, COBERTURA, XML, JSON } format = UNSET;
-   const char *output = NULL, *relative = NULL;
+   cover_export_fmt_t format = COV_EXPORT_COBERTURA;
+   bool format_set = false;
+   const char *output = NULL, *relative = NULL, *exclude_file = NULL;
    int c, index;
    const char *spec = ":o:";
    while ((c = getopt_long(next_cmd, argv, spec, long_options, &index)) != -1) {
       switch (c) {
       case 'f':
          if (strcasecmp(optarg, "cobertura") == 0)
-            format = COBERTURA;
+            format = COV_EXPORT_COBERTURA;
          else if (strcasecmp(optarg, "xml") == 0)
-            format = XML;
+            format = COV_EXPORT_XML;
          else if (strcasecmp(optarg, "json") == 0)
-            format = JSON;
+            format = COV_EXPORT_JSON;
+         else if (strcasecmp(optarg, "lcov") == 0)
+            format = COV_EXPORT_LCOV;
          else
-            fatal("unknown format '%s', valid formats are: cobertura, xml, json",
-                  optarg);
+            fatal("unknown format '%s', valid formats are: "
+                  "cobertura, xml, json, lcov", optarg);
+         format_set = true;
          break;
       case 'o':
          output = optarg;
          break;
       case 'r':
          relative = optarg ?: ".";
+         break;
+      case 'e':
+         exclude_file = optarg;
          break;
       case '?':
          bad_option("coverage export", argv);
@@ -4141,11 +4149,12 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
       }
    }
 
-   if (format == UNSET) {
+   if (!format_set) {
       diag_t *d = diag_new(DIAG_FATAL, NULL);
       diag_printf(d, "the $bold$--format$$ option is required");
       diag_hint(d, NULL, "pass $bold$--format=cobertura$$, "
-                "$bold$--format=xml$$, or $bold$--format=json$$");
+                "$bold$--format=xml$$, $bold$--format=json$$, "
+                "or $bold$--format=lcov$$");
       diag_emit(d);
       return EXIT_FAILURE;
    }
@@ -4180,22 +4189,28 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
             "is deprecated, pass the path to the coverage database instead");
    }
 
+   if (exclude_file && cover) {
+      progress("loading exclude file %s", exclude_file);
+      cover_load_exclude_file(exclude_file, cover);
+   }
+
    FILE *file = stdout;
    if (output != NULL)
       file = create_file("%s", output);
 
    switch (format) {
-   case COBERTURA:
+   case COV_EXPORT_COBERTURA:
       cover_export_cobertura(cover, file, relative);
       break;
-   case XML:
+   case COV_EXPORT_XML:
       cover_export_xml(cover, file, relative);
       break;
-   case JSON:
+   case COV_EXPORT_JSON:
       cover_export_json(cover, file, relative);
       break;
-   case UNSET:
-      should_not_reach_here();
+   case COV_EXPORT_LCOV:
+      cover_export_lcov(cover, file, relative);
+      break;
    }
 
    if (file != stdout)
@@ -4676,9 +4691,11 @@ static void usage(void)
       },
       { "Coverage export options",
         {
-           { "--format=FMT", "File format (cobertura, xml, or json)" },
+           { "--format=FMT", "File format (cobertura, xml, json, or lcov)" },
            { "-o, --output=FILE", "Output file name" },
            { "--relative=PATH", "Report file names relative to PATH" },
+           { "--exclude-file=FILE",
+             "Apply exclude file when exporting coverage" },
         }
       },
       { "Install options",

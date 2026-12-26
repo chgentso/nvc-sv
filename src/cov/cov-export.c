@@ -34,6 +34,23 @@
 #include <time.h>
 
 ////////////////////////////////////////////////////////////////////////////////
+// Common helpers
+
+static bool cover_bin_is_excluded(const cover_data_t *db, cover_obj_t bin)
+{
+   const cover_flags_t flags = cover_get_flags(db, bin);
+   if (flags & (COV_FLAG_EXCLUDED | COV_FLAG_EXCLUDED_USER))
+      return true;
+
+   const cover_mask_t mask = cover_get_u32(db, COVER_NULL_OBJ,
+                                           COV_ATTR_MASK, 0);
+   if ((mask & COVER_MASK_EXCLUDE_UNREACHABLE) && (flags & COV_FLAG_UNREACHABLE))
+      return true;
+
+   return false;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Cobertura XML export
 
 typedef struct _cobertura_class cobertura_class_t;
@@ -189,27 +206,41 @@ static void cobertura_export_scope(cobertura_report_t *report,
       if (loc.file_ref != FILE_INVALID && loc.file_ref != class->file_ref)
          iclass = cobertura_find_class(report, class->name, &loc);
 
-      cobertura_line_t *l = cobertura_get_line(iclass, &loc);
-
       switch (kind) {
       case COV_ITEM_STMT:
          {
             cover_obj_t bin = cover_at(report->data, item, COV_REL_BINS, 0);
+            if (cover_bin_is_excluded(report->data, bin))
+               continue;
+
+            cobertura_line_t *l = cobertura_get_line(iclass, &loc);
             l->stmt_hits += cover_get_u32(report->data, bin, COV_ATTR_DATA, 0);
          }
          break;
       case COV_ITEM_BRANCH:
          {
-            const cover_src_t source =
-               cover_get_u32(report->data, item, COV_ATTR_SOURCE,
-                             COV_SRC_UNKNOWN);
-            cobertura_cond_t *cond = cobertura_get_cond(l, &loc, source);
-
             cover_obj_t bins[2];
             int nbins = cover_rel(report->data, item, COV_REL_BINS, 0, bins, 2);
             assert(nbins <= ARRAY_LEN(bins));
 
+            bool any_active = false;
             for (int j = 0; j < nbins; j++) {
+               if (!cover_bin_is_excluded(report->data, bins[j]))
+                  any_active = true;
+            }
+            if (!any_active)
+               continue;
+
+            const cover_src_t source =
+               cover_get_u32(report->data, item, COV_ATTR_SOURCE,
+                             COV_SRC_UNKNOWN);
+            cobertura_line_t *l = cobertura_get_line(iclass, &loc);
+            cobertura_cond_t *cond = cobertura_get_cond(l, &loc, source);
+
+            for (int j = 0; j < nbins; j++) {
+               if (cover_bin_is_excluded(report->data, bins[j]))
+                  continue;
+
                uint32_t data = cover_get_u32(report->data, bins[j],
                                              COV_ATTR_DATA, 0);
                const unsigned flags =
@@ -1061,4 +1092,329 @@ void cover_export_json(cover_data_t *data, FILE *f, const char *relative)
    fputs(first_func ? "]\n}\n" : "\n  ]\n}\n", f);
 
    ACLEAR(insts);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// LCOV tracefile export
+
+typedef struct {
+   unsigned lineno;
+   uint64_t hits;
+} lcov_line_t;
+
+typedef struct {
+   loc_t       loc;
+   cover_src_t source;
+   bool        has_true;
+   bool        has_false;
+   bool        has_choice;
+   uint64_t    hits_true;
+   uint64_t    hits_false;
+   uint64_t    hits_choice;
+} lcov_branch_t;
+
+typedef struct {
+   char             *path;
+   A(lcov_line_t)    lines;
+   A(lcov_branch_t)  branches;
+} lcov_file_t;
+
+typedef struct {
+   const cover_data_t *data;
+   const char         *relative;
+   hash_t             *file_map;
+   A(lcov_file_t *)    files;
+} lcov_report_t;
+
+static lcov_file_t *lcov_get_file(lcov_report_t *report, const loc_t *loc)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+   get_relative_path(tb, report->relative, loc_file_str(loc));
+
+   ident_t key = ident_new(tb_get(tb));
+   lcov_file_t *lf = hash_get(report->file_map, key);
+   if (lf != NULL)
+      return lf;
+
+   lf = xcalloc(sizeof(lcov_file_t));
+   lf->path = tb_claim(tb);
+
+   hash_put(report->file_map, key, lf);
+   APUSH(report->files, lf);
+   return lf;
+}
+
+static lcov_line_t *lcov_get_line(lcov_file_t *lf, unsigned lineno)
+{
+   if (lf->lines.count > 0) {
+      lcov_line_t *last = &lf->lines.items[lf->lines.count - 1];
+      if (last->lineno == lineno)
+         return last;
+
+      for (unsigned i = 0; i < lf->lines.count - 1; i++) {
+         if (lf->lines.items[i].lineno == lineno)
+            return &lf->lines.items[i];
+      }
+   }
+
+   APUSH(lf->lines, ((lcov_line_t){ .lineno = lineno }));
+   return &ATOP(lf->lines);
+}
+
+static lcov_branch_t *lcov_get_branch(lcov_file_t *lf, const loc_t *loc,
+                                      cover_src_t source)
+{
+   for (unsigned i = 0; i < lf->branches.count; i++) {
+      lcov_branch_t *b = &lf->branches.items[i];
+      if (b->source == source && loc_eq(&b->loc, loc))
+         return b;
+   }
+
+   APUSH(lf->branches, ((lcov_branch_t){
+      .loc    = *loc,
+      .source = source,
+   }));
+   return &ATOP(lf->branches);
+}
+
+static void lcov_collect_scope(lcov_report_t *report, cover_obj_t inst,
+                               cover_obj_t scope)
+{
+   cover_iter_t item_it = cover_begin(report->data, scope, COV_REL_ITEMS);
+   cover_obj_t item;
+   while (cover_next(&item_it, &item)) {
+      const cover_item_kind_t kind = cover_get_kind(report->data, item);
+      if (kind != COV_ITEM_STMT && kind != COV_ITEM_BRANCH)
+         continue;
+
+      loc_t loc = cover_get_loc(report->data, item, COV_ATTR_LOC);
+      if (loc.file_ref == FILE_INVALID || loc_file_str(&loc) == NULL
+          || loc.first_line == LINE_INVALID || loc.first_line == 0)
+         continue;
+
+      switch (kind) {
+      case COV_ITEM_STMT:
+         {
+            cover_obj_t bin = cover_at(report->data, item, COV_REL_BINS, 0);
+            if (cover_bin_is_excluded(report->data, bin))
+               continue;
+
+            lcov_file_t *lf = lcov_get_file(report, &loc);
+            lcov_line_t *l = lcov_get_line(lf, loc.first_line);
+            l->hits += cover_get_u32(report->data, bin, COV_ATTR_DATA, 0);
+         }
+         break;
+
+      case COV_ITEM_BRANCH:
+         {
+            cover_obj_t bins[2];
+            int nbins = cover_rel(report->data, item, COV_REL_BINS, 0, bins, 2);
+            assert(nbins <= ARRAY_LEN(bins));
+
+            bool any_active = false;
+            for (int j = 0; j < nbins; j++) {
+               if (!cover_bin_is_excluded(report->data, bins[j]))
+                  any_active = true;
+            }
+            if (!any_active)
+               continue;
+
+            const cover_src_t source =
+               cover_get_u32(report->data, item, COV_ATTR_SOURCE,
+                             COV_SRC_UNKNOWN);
+            lcov_file_t *lf = lcov_get_file(report, &loc);
+            lcov_branch_t *b = lcov_get_branch(lf, &loc, source);
+
+            for (int j = 0; j < nbins; j++) {
+               if (cover_bin_is_excluded(report->data, bins[j]))
+                  continue;
+
+               const uint32_t data =
+                  cover_get_u32(report->data, bins[j], COV_ATTR_DATA, 0);
+               const cover_flags_t flags =
+                  cover_get_flags(report->data, bins[j]);
+
+               if (flags & COV_FLAG_TRUE) {
+                  b->has_true = true;
+                  b->hits_true += data;
+               }
+               if (flags & COV_FLAG_FALSE) {
+                  b->has_false = true;
+                  b->hits_false += data;
+               }
+               if (flags & COV_FLAG_CHOICE) {
+                  b->has_choice = true;
+                  b->hits_choice += data;
+               }
+            }
+         }
+         break;
+
+      default:
+         break;
+      }
+   }
+
+   cover_iter_t child_it = cover_begin(report->data, scope, COV_REL_CHILDREN);
+   cover_obj_t child;
+   while (cover_next(&child_it, &child)) {
+      if (cover_equals(cover_get_obj(report->data, child, COV_ATTR_INST), inst))
+         lcov_collect_scope(report, inst, child);
+   }
+}
+
+static void lcov_collect_inst(lcov_report_t *report, cover_obj_t inst)
+{
+   cover_obj_t root = cover_get_obj(report->data, inst, COV_ATTR_ROOT);
+   lcov_collect_scope(report, inst, root);
+
+   cover_iter_t it = cover_begin(report->data, inst, COV_REL_CHILDREN);
+   cover_obj_t child;
+   while (cover_next(&it, &child))
+      lcov_collect_inst(report, child);
+}
+
+static int lcov_cmp_file(const void *a, const void *b)
+{
+   const lcov_file_t *fa = *(const lcov_file_t *const *)a;
+   const lcov_file_t *fb = *(const lcov_file_t *const *)b;
+   return strcmp(fa->path, fb->path);
+}
+
+static int lcov_cmp_line(const void *a, const void *b)
+{
+   const lcov_line_t *la = a;
+   const lcov_line_t *lb = b;
+   return (la->lineno > lb->lineno) - (la->lineno < lb->lineno);
+}
+
+static int lcov_cmp_branch(const void *a, const void *b)
+{
+   const lcov_branch_t *ba = a;
+   const lcov_branch_t *bb = b;
+   if (ba->loc.first_line != bb->loc.first_line)
+      return (ba->loc.first_line > bb->loc.first_line)
+         - (ba->loc.first_line < bb->loc.first_line);
+   if (ba->loc.first_column != bb->loc.first_column)
+      return (ba->loc.first_column > bb->loc.first_column)
+         - (ba->loc.first_column < bb->loc.first_column);
+   return (ba->source > bb->source) - (ba->source < bb->source);
+}
+
+static void lcov_emit_brda(FILE *f, unsigned lineno, unsigned block,
+                           unsigned branch, uint64_t hits,
+                           uint64_t block_total, unsigned *brf, unsigned *brh)
+{
+   (*brf)++;
+   if (hits > 0) {
+      (*brh)++;
+      fprintf(f, "BRDA:%u,%u,%u,%" PRIu64 "\n", lineno, block, branch, hits);
+   }
+   else if (block_total > 0)
+      fprintf(f, "BRDA:%u,%u,%u,0\n", lineno, block, branch);
+   else
+      fprintf(f, "BRDA:%u,%u,%u,-\n", lineno, block, branch);
+}
+
+void cover_export_lcov(const cover_data_t *db, FILE *f, const char *relative)
+{
+   assert(db != NULL);
+   assert(f != NULL);
+
+   lcov_report_t report = {
+      .data     = db,
+      .relative = relative,
+      .file_map = hash_new(64),
+      .files    = AINIT,
+   };
+
+   cover_iter_t it = cover_begin(db, COVER_NULL_OBJ, COV_REL_CHILDREN);
+   cover_obj_t root;
+   while (cover_next(&it, &root))
+      lcov_collect_inst(&report, root);
+
+   cover_obj_t root0 = cover_at(db, COVER_NULL_OBJ, COV_REL_CHILDREN, 0);
+   ident_t top_name = NULL;
+   if (!cover_is_null(root0)) {
+      top_name = cover_get_ident(db, root0, COV_ATTR_NAME);
+      if (top_name == NULL)
+         top_name = cover_get_ident(db, root0, COV_ATTR_LIB_NAME);
+   }
+
+   if (report.files.count > 1)
+      qsort(report.files.items, report.files.count, sizeof(lcov_file_t *),
+            lcov_cmp_file);
+
+   for (unsigned i = 0; i < report.files.count; i++) {
+      lcov_file_t *lf = report.files.items[i];
+      if (lf->lines.count == 0 && lf->branches.count == 0)
+         continue;
+
+      fprintf(f, "TN:%s\n", top_name ? istr(top_name) : "");
+      fprintf(f, "SF:%s\n", lf->path);
+
+      if (lf->lines.count > 1)
+         qsort(lf->lines.items, lf->lines.count, sizeof(lcov_line_t),
+               lcov_cmp_line);
+
+      unsigned lh = 0;
+      for (unsigned j = 0; j < lf->lines.count; j++) {
+         const lcov_line_t *l = &lf->lines.items[j];
+         fprintf(f, "DA:%u,%" PRIu64 "\n", l->lineno, l->hits);
+         if (l->hits > 0)
+            lh++;
+      }
+      fprintf(f, "LF:%u\n", lf->lines.count);
+      fprintf(f, "LH:%u\n", lh);
+
+      if (lf->branches.count > 0) {
+         if (lf->branches.count > 1)
+            qsort(lf->branches.items, lf->branches.count,
+                  sizeof(lcov_branch_t), lcov_cmp_branch);
+
+         unsigned brf = 0, brh = 0;
+         unsigned cur_line = 0, block_idx = 0;
+         for (unsigned j = 0; j < lf->branches.count; j++) {
+            const lcov_branch_t *b = &lf->branches.items[j];
+            if (b->loc.first_line != cur_line) {
+               cur_line = b->loc.first_line;
+               block_idx = 0;
+            }
+            else
+               block_idx++;
+
+            const uint64_t block_total =
+               (b->has_true ? b->hits_true : 0)
+               + (b->has_false ? b->hits_false : 0)
+               + (b->has_choice ? b->hits_choice : 0);
+
+            unsigned branch_idx = 0;
+            if (b->has_true)
+               lcov_emit_brda(f, cur_line, block_idx, branch_idx++,
+                              b->hits_true, block_total, &brf, &brh);
+            if (b->has_false)
+               lcov_emit_brda(f, cur_line, block_idx, branch_idx++,
+                              b->hits_false, block_total, &brf, &brh);
+            if (b->has_choice)
+               lcov_emit_brda(f, cur_line, block_idx, branch_idx++,
+                              b->hits_choice, block_total, &brf, &brh);
+         }
+         if (brf > 0) {
+            fprintf(f, "BRF:%u\n", brf);
+            fprintf(f, "BRH:%u\n", brh);
+         }
+      }
+
+      fputs("end_of_record\n", f);
+   }
+
+   for (unsigned i = 0; i < report.files.count; i++) {
+      lcov_file_t *lf = report.files.items[i];
+      ACLEAR(lf->lines);
+      ACLEAR(lf->branches);
+      free(lf->path);
+      free(lf);
+   }
+   ACLEAR(report.files);
+   hash_free(report.file_map);
 }
