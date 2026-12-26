@@ -4524,3 +4524,4 @@ rt_prof_sv1      shell
 svcore_mt1       shell
 vhdl_svcore1     shell
 vlog_pp_inc_quote1 verilog
+vlog_clocking_func_drive1 verilog

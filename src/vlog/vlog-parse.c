@@ -4244,14 +4244,17 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
    if (at_instance_index(true))
       p_instance_index(mr);
 
+   bool is_cb = false;
    ident_t suffix;
    for (;;) {
       consume(tDOT);
 
       suffix = p_identifier();
 
-      if (is_clocking_name(suffix, hier_owner(mr)))
+      if (is_clocking_name(suffix, hier_owner(mr))) {
          suffix = clocking_member(suffix);
+         is_cb = true;
+      }
 
       const bool indexed = at_instance_index(true);
       if (peek() != tDOT && !indexed)
@@ -4295,6 +4298,8 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
    vlog_set_value(v, mr);
    vlog_set_ident(v, suffix);
    vlog_set_loc(v, CURRENT_LOC);
+   if (is_cb)
+      vlog_set_flags(v, VLOG_F_CLOCKVAR);
 
    if (current_package != NULL && current_module == NULL) {
       // Items in a package cannot refer to the design hierarchy (26.2)
@@ -12328,6 +12333,7 @@ static vlog_node_t clocking_tick_ref(vlog_node_t lhs)
          if (vlog_has_value(base))
             vlog_set_value(ref, clocking_copy_expr(vlog_value(base)));
          vlog_set_loc(ref, vlog_loc(base));
+         vlog_set_flags(ref, VLOG_F_CLOCKVAR);
          return ref;
       }
    }
@@ -27994,6 +28000,7 @@ static vlog_node_t clocking_var(vlog_node_t parent, ident_t name,
    vlog_set_ident(v, name);
    vlog_set_type(v, type);
    vlog_set_loc(v, loc);
+   vlog_set_flags(v, VLOG_F_CLOCKVAR);
 
    if (like != NULL && vlog_kind(like) != V_PORT_DECL) {
       const int nranges = vlog_ranges(like);

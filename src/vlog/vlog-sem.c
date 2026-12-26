@@ -2127,17 +2127,56 @@ static void vlog_nba_event_auto_cb(vlog_node_t v, void *ctx)
    }
 }
 
+static bool vlog_is_clocking_drive(vlog_node_t target)
+{
+   while (target != NULL) {
+      switch (vlog_kind(target)) {
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+         target = vlog_value(target);
+         break;
+      case V_REF:
+         return vlog_has_ref(target)
+            && (vlog_flags(vlog_ref(target)) & VLOG_F_CLOCKVAR);
+      case V_MEMBER_REF:
+         {
+            vlog_node_t d = NULL;
+            if (vlog_has_ref(target))
+               d = vlog_member_decl(target);
+            else {
+               vlog_node_t ptype = vlog_get_type(vlog_value(target));
+               if (ptype != NULL && vlog_kind(ptype) == V_DATA_TYPE
+                   && vlog_subkind(ptype) == DT_VIRTUAL
+                   && vlog_virtual_iface(ptype) != NULL)
+                  d = vlog_virtual_decl(target);
+            }
+            if (d != NULL && (vlog_flags(d) & VLOG_F_CLOCKVAR))
+               return true;
+            target = vlog_value(target);
+         }
+         break;
+      case V_HIER_REF:
+         return (vlog_flags(target) & VLOG_F_CLOCKVAR)
+            || (vlog_has_ref(target)
+                && (vlog_flags(vlog_ref(target)) & VLOG_F_CLOCKVAR));
+      default:
+         return false;
+      }
+   }
+   return false;
+}
+
 static void vlog_check_nbassign(vlog_node_t v)
 {
+   vlog_node_t target = vlog_target(v);
+   type_mask_t lmask = vlog_check_expr(target);
+
    if (in_final)
       error_at(vlog_loc(v), "non-blocking assignment is not allowed in a "
                "final procedure");
-   else if (in_function && !in_sv_unit)
+   else if (in_function && !in_sv_unit && !vlog_is_clocking_drive(target))
       error_at(vlog_loc(v), "non-blocking assignment is not allowed in a "
                "function");
-
-   vlog_node_t target = vlog_target(v);
-   type_mask_t lmask = vlog_check_expr(target);
 
    vlog_check_variable_lvalue(target, target);
 
