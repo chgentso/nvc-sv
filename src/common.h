@@ -180,6 +180,7 @@ typedef enum {
 
 type_t std_type(tree_t std, std_type_t which);
 tree_t std_func(ident_t mangled);
+tree_t std_int_op(subprogram_kind_t kind, int nparams);
 
 typedef enum {
    IEEE_STD_ULOGIC,

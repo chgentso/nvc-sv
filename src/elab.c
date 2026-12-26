@@ -946,6 +946,27 @@ static tree_t elab_to_verilog(type_t from, type_t to, bool shim)
    return NULL;
 }
 
+static bool elab_vhdl_ident_matches_vlog(ident_t vhdl_id, ident_t vlog_id,
+                                         bool exact_case)
+{
+   const char *vs = istr(vhdl_id);
+   const size_t vlen = ident_len(vhdl_id);
+   const char *ms = istr(vlog_id);
+
+   if (vlen >= 2 && vs[0] == '\\' && vs[vlen - 1] == '\\') {
+      LOCAL_TEXT_BUF tb = tb_new();
+      for (size_t i = 1; i + 1 < vlen; i++) {
+         if (vs[i] == '\\' && i + 2 < vlen && vs[i + 1] == '\\')
+            i++;
+         tb_append(tb, vs[i]);
+      }
+      return exact_case ? (strcmp(tb_get(tb), ms) == 0)
+                        : (strcasecmp(tb_get(tb), ms) == 0);
+   }
+
+   return exact_case ? (strcmp(vs, ms) == 0) : ident_casecmp(vhdl_id, vlog_id);
+}
+
 static tree_t elab_mixed_binding(tree_t comp, const elab_instance_t *ei)
 {
    assert(tree_kind(comp) == T_COMPONENT);
@@ -976,12 +997,16 @@ static tree_t elab_mixed_binding(tree_t comp, const elab_instance_t *ei)
       assert(tree_ident(vport) == vlog_ident(mport));
 
       tree_t cport = NULL;
-      for (int j = 0; j < vhdl_nports; j++) {
-         tree_t pj = tree_port(comp, j);
-         if (ident_casecmp(tree_ident(pj), name)) {
-            cport = pj;
-            mask_set(&have, j);
-            break;
+      for (int pass = 0; pass < 2 && cport == NULL; pass++) {
+         for (int j = 0; j < vhdl_nports; j++) {
+            if (mask_test(&have, j))
+               continue;
+            tree_t pj = tree_port(comp, j);
+            if (elab_vhdl_ident_matches_vlog(tree_ident(pj), name, pass == 0)) {
+               cport = pj;
+               mask_set(&have, j);
+               break;
+            }
          }
       }
 
@@ -10884,6 +10909,12 @@ static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
       if (value == NULL)
          fatal_at(tree_loc(ctx->out), "cannot get value of generic %pI",
                   tree_ident(cg));
+      const bool is_default = (tree_kind(value) == T_OPEN && tree_has_value(cg))
+         || (tree_has_value(cg) && value == tree_value(cg));
+      if (is_default && (tree_flags(cg) & TREE_F_PREDEFINED) && vlog_has_value(d)) {
+         named = true;
+         continue;
+      }
       else if (tree_kind(value) == T_OPEN && tree_has_value(cg))
          value = tree_value(cg);
 

@@ -13464,6 +13464,128 @@ static tree_t p_sequential_statement(void)
 bool vlog_get_const(vlog_node_t v, int64_t *value);
 bool vlog_bounds(vlog_node_t v, int64_t *left, int64_t *right);
 
+static tree_t p_verilog_bound_expr(vlog_node_t v, tree_t comp, type_t t_integer)
+{
+   if (v == NULL)
+      return NULL;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t ref = vlog_ref(v);
+         if (vlog_kind(ref) == V_PARAM_DECL) {
+            LOCAL_TEXT_BUF tb = tb_new();
+            tb_istr(tb, vlog_ident(ref));
+            tb_upcase(tb);
+            ident_t gid = ident_new(tb_get(tb));
+            const int ngen = tree_generics(comp);
+            for (int i = 0; i < ngen; i++) {
+               tree_t g = tree_generic(comp, i);
+               if (tree_ident(g) == gid && type_is_integer(tree_type(g)))
+                  return make_ref(g);
+            }
+         }
+         else if (vlog_kind(ref) == V_LOCALPARAM && vlog_has_value(ref))
+            return p_verilog_bound_expr(vlog_value(ref), comp, t_integer);
+      }
+      break;
+   case V_BINARY:
+      {
+         subprogram_kind_t sk = S_USER;
+         switch (vlog_subkind(v)) {
+         case V_BINARY_PLUS:   sk = S_ADD; break;
+         case V_BINARY_MINUS:  sk = S_SUB; break;
+         case V_BINARY_TIMES:  sk = S_MUL; break;
+         case V_BINARY_DIVIDE: sk = S_DIV; break;
+         default: return NULL;
+         }
+         tree_t l = p_verilog_bound_expr(vlog_left(v), comp, t_integer);
+         tree_t r = p_verilog_bound_expr(vlog_right(v), comp, t_integer);
+         tree_t fn = std_int_op(sk, 2);
+         if (l == NULL || r == NULL || fn == NULL)
+            return NULL;
+
+         tree_t call = tree_new(T_FCALL);
+         tree_set_ident(call, tree_ident(fn));
+         tree_set_ref(call, fn);
+         tree_set_type(call, t_integer);
+         tree_set_loc(call, tree_loc(comp));
+         add_param(call, l, P_POS, NULL);
+         add_param(call, r, P_POS, NULL);
+         return call;
+      }
+   case V_UNARY:
+      {
+         tree_t arg = p_verilog_bound_expr(vlog_value(v), comp, t_integer);
+         if (arg == NULL)
+            return NULL;
+         if (vlog_subkind(v) == V_UNARY_IDENTITY)
+            return arg;
+         if (vlog_subkind(v) == V_UNARY_NEG) {
+            tree_t fn = std_int_op(S_NEGATE, 1);
+            if (fn == NULL)
+               return NULL;
+            tree_t call = tree_new(T_FCALL);
+            tree_set_ident(call, tree_ident(fn));
+            tree_set_ref(call, fn);
+            tree_set_type(call, t_integer);
+            tree_set_loc(call, tree_loc(comp));
+            add_param(call, arg, P_POS, NULL);
+            return call;
+         }
+         return NULL;
+      }
+   default:
+      break;
+   }
+
+   int64_t ival;
+   if (vlog_get_const(v, &ival))
+      return get_int_lit(comp, t_integer, ival);
+
+   return NULL;
+}
+
+static bool p_verilog_eval_bound(vlog_node_t v, int64_t *out)
+{
+   if (v == NULL)
+      return false;
+   if (vlog_get_const(v, out))
+      return true;
+   switch (vlog_kind(v)) {
+   case V_REF:
+      return vlog_has_ref(v) && p_verilog_eval_bound(vlog_ref(v), out);
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      return vlog_has_value(v) && p_verilog_eval_bound(vlog_value(v), out);
+   case V_BINARY:
+      {
+         int64_t l, r;
+         if (!p_verilog_eval_bound(vlog_left(v), &l)
+             || !p_verilog_eval_bound(vlog_right(v), &r))
+            return false;
+         switch (vlog_subkind(v)) {
+         case V_BINARY_PLUS:   *out = l + r; return true;
+         case V_BINARY_MINUS:  *out = l - r; return true;
+         case V_BINARY_TIMES:  *out = l * r; return true;
+         case V_BINARY_DIVIDE: if (r != 0) { *out = l / r; return true; } return false;
+         default: return false;
+         }
+      }
+   case V_UNARY:
+      {
+         int64_t r;
+         if (!p_verilog_eval_bound(vlog_value(v), &r))
+            return false;
+         if (vlog_subkind(v) == V_UNARY_IDENTITY) { *out = r; return true; }
+         if (vlog_subkind(v) == V_UNARY_NEG) { *out = -r; return true; }
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
 static tree_t p_verilog_component(tree_t inst)
 {
    // Direct instantiation of a Verilog module with entity work.name is
@@ -13520,9 +13642,44 @@ static tree_t p_verilog_component(tree_t inst)
       tree_set_subkind(g, PORT_IN);
       tree_set_loc(g, CURRENT_LOC);
 
-      int64_t ival;
-      if (vlog_has_value(d) && vlog_get_const(vlog_value(d), &ival))
-         tree_set_value(g, get_int_lit(g, t_integer, ival));
+      if (vlog_has_value(d)) {
+         vlog_node_t val = vlog_value(d);
+         int64_t ival;
+         if (vlog_kind(val) == V_STRING) {
+            type_t t_string = std_type(NULL, STD_STRING);
+            type_t elem = type_base_recur(type_elem(t_string));
+            tree_set_type(g, t_string);
+            tree_t str = tree_new(T_STRING);
+            tree_set_loc(str, CURRENT_LOC);
+            number_t n = vlog_number(val);
+            for (int j = number_width(n) / 8 - 1; j >= 0; j--) {
+               const uint8_t byte = number_byte(n, j);
+               tree_t lit = type_enum_literal(elem, byte);
+               tree_add_char(str, make_ref(lit));
+            }
+            tree_set_type(str, subtype_for_string(str, t_string));
+            tree_set_value(g, str);
+         }
+         else if (vlog_kind(val) == V_REAL) {
+            type_t t_real = std_type(NULL, STD_REAL);
+            tree_set_type(g, t_real);
+            tree_t lit = tree_new(T_LITERAL);
+            tree_set_subkind(lit, L_REAL);
+            tree_set_dval(lit, vlog_dval(val));
+            tree_set_type(lit, t_real);
+            tree_set_loc(lit, CURRENT_LOC);
+            tree_set_value(g, lit);
+         }
+         else if (vlog_get_const(val, &ival))
+            tree_set_value(g, get_int_lit(g, t_integer, ival));
+         else {
+            // Non-constant parameter default (e.g. depending on another
+            // parameter): provide a synthetic placeholder so VHDL allows
+            // omitting the generic and Verilog evaluates its own default.
+            tree_set_value(g, get_int_lit(g, t_integer, 0));
+            tree_set_flag(g, TREE_F_PREDEFINED);
+         }
+      }
 
       tree_add_generic(comp, g);
    }
@@ -13552,33 +13709,55 @@ static tree_t p_verilog_component(tree_t inst)
       vlog_node_t dt = vlog_type(d);
       if (vlog_ranges(dt) == 0)
          tree_set_type(p, t_logic);
+      else if (vlog_ranges(dt) != 1) {
+         parse_error(CURRENT_LOC, "port %s of Verilog module %s must have "
+                     "one dimension with constant bounds to be instantiated "
+                     "directly", tb_get(tb), istr(unit));
+         return NULL;
+      }
       else {
-         int64_t left, right;
-         if (vlog_ranges(dt) != 1
-             || !vlog_bounds(vlog_range(dt, 0), &left, &right)) {
-            parse_error(CURRENT_LOC, "port %s of Verilog module %s must have "
-                        "one dimension with constant bounds to be instantiated "
-                        "directly", tb_get(tb), istr(unit));
-            return NULL;
+         vlog_node_t dim = vlog_range(dt, 0);
+         int64_t left = 1, right = 0;
+         tree_t l_expr = NULL, r_expr = NULL;
+         if (vlog_bounds(dim, &left, &right)) {
+            l_expr = get_int_lit(p, t_integer, left);
+            r_expr = get_int_lit(p, t_integer, right);
+         }
+         else {
+            l_expr = p_verilog_bound_expr(vlog_left(dim), comp, t_integer);
+            r_expr = p_verilog_bound_expr(vlog_right(dim), comp, t_integer);
+            int64_t ev_l, ev_r;
+            if (p_verilog_eval_bound(vlog_left(dim), &ev_l)
+                && p_verilog_eval_bound(vlog_right(dim), &ev_r)) {
+               left = ev_l;
+               right = ev_r;
+            }
          }
 
-         tree_t r = tree_new(T_RANGE);
-         tree_set_subkind(r, left >= right ? RANGE_DOWNTO : RANGE_TO);
-         tree_set_left(r, get_int_lit(p, t_integer, left));
-         tree_set_right(r, get_int_lit(p, t_integer, right));
-         tree_set_type(r, t_integer);
-         tree_set_loc(r, CURRENT_LOC);
+         if (l_expr == NULL || r_expr == NULL) {
+            // Parameter-dependent width that cannot be expressed in VHDL:
+            // leave unconstrained so the VHDL actual determines the bounds.
+            tree_set_type(p, t_vector);
+         }
+         else {
+            tree_t r = tree_new(T_RANGE);
+            tree_set_subkind(r, left >= right ? RANGE_DOWNTO : RANGE_TO);
+            tree_set_left(r, l_expr);
+            tree_set_right(r, r_expr);
+            tree_set_type(r, t_integer);
+            tree_set_loc(r, CURRENT_LOC);
 
-         tree_t c = tree_new(T_CONSTRAINT);
-         tree_set_subkind(c, C_INDEX);
-         tree_set_loc(c, CURRENT_LOC);
-         tree_add_range(c, r);
+            tree_t c = tree_new(T_CONSTRAINT);
+            tree_set_subkind(c, C_INDEX);
+            tree_set_loc(c, CURRENT_LOC);
+            tree_add_range(c, r);
 
-         type_t sub = type_new(T_SUBTYPE);
-         type_set_base(sub, t_vector);
-         type_set_constraint(sub, c);
+            type_t sub = type_new(T_SUBTYPE);
+            type_set_base(sub, t_vector);
+            type_set_constraint(sub, c);
 
-         tree_set_type(p, sub);
+            tree_set_type(p, sub);
+         }
       }
 
       tree_add_port(comp, p);

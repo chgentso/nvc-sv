@@ -1750,6 +1750,26 @@ tree_t std_func(ident_t mangled)
    return NULL;
 }
 
+tree_t std_int_op(subprogram_kind_t kind, int nparams)
+{
+   tree_t std = cached_std(NULL);
+   type_t t_int = std_type(std, STD_INTEGER);
+
+   const int ndecls = tree_decls(std);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(std, i);
+      if (tree_kind(d) == T_FUNC_DECL && tree_subkind(d) == kind) {
+         type_t ft = tree_type(d);
+         if (type_params(ft) == nparams
+             && type_eq(type_result(ft), t_int)
+             && type_eq(type_param(ft, 0), t_int))
+            return d;
+      }
+   }
+
+   return NULL;
+}
+
 tree_t verilog_func(ident_t mangled)
 {
    tree_t pack = cached_verilog();
