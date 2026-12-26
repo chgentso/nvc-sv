@@ -1285,6 +1285,9 @@ static void mir_ra_linear_scan(mir_unit_t *mu, live_range_t *lrg,
       if (!mir_is_null(lr.value))
          sorted[cnt[lr.first]++] = lr;
    }
+   if (nlive_out != NULL && nlive > 0
+       && opt_get_verbose(OPT_RA_VERBOSE, istr(mu->name)))
+      memcpy(lrg, sorted, nlive * sizeof(live_range_t));
 
    assert(mu->vregs == NULL);
    mu->vregs = xmalloc_array(mu->num_nodes, sizeof(mir_vreg_t));

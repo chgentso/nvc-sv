@@ -3163,7 +3163,6 @@ struct _commit_pool {
    unsigned       produced;
    unsigned       consumed;
    unsigned       applied;
-   unsigned       last_trim;
    unsigned       nworkers;
    nvc_lock_t     mtx;
    bool           done;
@@ -3286,10 +3285,6 @@ static void commit_pool_drain(commit_pool_t *p, emit_ctx_t *ec)
       commit_pool_apply(p, ec, job);
       p->applied++;
    }
-   if (p->active && p->applied - p->last_trim >= 128) {
-      commit_trim_heap();
-      p->last_trim = p->applied;
-   }
 }
 
 static void commit_pool_enqueue(commit_pool_t *p, emit_ctx_t *ec,
@@ -3333,9 +3328,9 @@ static void commit_pool_enqueue(commit_pool_t *p, emit_ctx_t *ec,
 
 static void commit_pool_throttle(commit_pool_t *p, emit_ctx_t *ec)
 {
-   while (p->produced - p->applied > 8) {
+   while (p->produced - p->applied > 32) {
       commit_pool_drain(p, ec);
-      if (p->produced - p->applied > 8)
+      if (p->produced - p->applied > 32)
          thread_sleep(20);
    }
 }

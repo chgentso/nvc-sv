@@ -1580,12 +1580,17 @@ static void *lazy_prep_worker(void *arg)
          break;
       }
 
+#ifndef __MINGW32__
+      const uint64_t off = atomic_fetch_add(&st->lazy_off, comp_len);
+      const bool wrote = persist_pwrite_all(st->lazy_fd, comp, comp_len, off);
+#else
       nvc_lock(&st->lazy_mtx);
       const uint64_t off = st->lazy_off;
       const bool wrote = persist_pwrite_all(st->lazy_fd, comp, comp_len, off);
       if (wrote)
          st->lazy_off += comp_len;
       nvc_unlock(&st->lazy_mtx);
+#endif
       free(comp);
       if (!wrote) {
          atomic_store(&st->failed, true);
