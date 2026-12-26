@@ -26128,9 +26128,9 @@ static void fix_spec_scopes(void)
 
    save_generic_classes();
 
-   // Initialised when the simulation starts if used by a module
+   // Initialised when the simulation starts if used by a module or program
    vlog_node_t du = vlog_symtab_design_unit(symtab);
-   if (du != NULL && vlog_kind(du) == V_MODULE) {
+   if (du != NULL && (vlog_kind(du) == V_MODULE || vlog_kind(du) == V_PROGRAM)) {
       for (int i = 0; i < unit_specs.count; i++)
          add_scope_init(du, vlog_ident2(unit_specs.items[i]));
    }
@@ -36073,6 +36073,8 @@ static vlog_node_t p_program_declaration(void)
       p_non_port_program_item(v);
 
    consume(tENDPROGRAM);
+
+   flush_deferred_bodies(true);
 
    disable_scope_leave(v, true, &ds);
 

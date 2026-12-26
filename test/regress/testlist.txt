@@ -4527,3 +4527,4 @@ vlog_pp_inc_quote1 verilog
 vlog_clocking_func_drive1 verilog
 vlog_relaxed_multi_assign1 shell
 vlog_island_task_read1 verilog
+vlog_program_spec1 verilog

@@ -1015,12 +1015,24 @@ static void collect_unit_cb(const void *key, void *value)
 static int cmp_wr_unit_by_name(const void *a, const void *b)
 {
    const wr_unit_t *ua = a, *ub = b;
+   if (ua->name == ub->name)
+      return 0;
+   if (ua->name == NULL)
+      return -1;
+   if (ub->name == NULL)
+      return 1;
    return strcmp(istr(ua->name), istr(ub->name));
 }
 
 static int cmp_wr_defer_by_name(const void *a, const void *b)
 {
    const wr_defer_t *da = a, *db = b;
+   if (da->name == db->name)
+      return 0;
+   if (da->name == NULL)
+      return -1;
+   if (db->name == NULL)
+      return 1;
    return strcmp(istr(da->name), istr(db->name));
 }
 
@@ -1558,14 +1570,16 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
    chash_iter(mc->map, collect_unit_cb);
    active_wr_collect = NULL;
 
-   qsort(col.units.items, col.units.count, sizeof(wr_unit_t),
-         cmp_wr_unit_by_name);
+   if (col.units.count > 1)
+      qsort(col.units.items, col.units.count, sizeof(wr_unit_t),
+            cmp_wr_unit_by_name);
    for (unsigned i = 0; i < col.units.count; i++)
       hash_put(col.name_to_unit, col.units.items[i].name,
                (void *)(uintptr_t)(i + 1u));
 
-   qsort(col.defers.items, col.defers.count, sizeof(wr_defer_t),
-         cmp_wr_defer_by_name);
+   if (col.defers.count > 1)
+      qsort(col.defers.items, col.defers.count, sizeof(wr_defer_t),
+            cmp_wr_defer_by_name);
 
    bool ok = true;
    vlog_persist_state_t vstate = {};
