@@ -9219,7 +9219,9 @@ static void deposit_notify(rt_model_t *m, rt_nexus_t *n)
       }
    }
 
-   if (unlikely(n->signal->shared.flags & SIG_F_ISLAND) && n->n_sources == 0) {
+   if (n->n_sources == 0
+       && (unlikely(n->signal->shared.flags & SIG_F_ISLAND)
+           || unlikely(n->outputs != NULL))) {
       for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
          switch (o->tag) {
          case SOURCE_PORT:
@@ -9311,8 +9313,9 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                ? save_deferred(m, target, 1, &ov) : false;
 
             if ((target->flags & NET_F_EFFECTIVE)
-                && unlikely(target->signal->shared.flags & SIG_F_ISLAND)
-                && target->n_sources == 0)
+                && target->n_sources == 0
+                && (unlikely(target->signal->shared.flags & SIG_F_ISLAND)
+                    || unlikely(target->outputs != NULL)))
                *(uint8_t *)nexus_driving(target) = nv;
 
             *last = ov;
@@ -9366,8 +9369,9 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
          const bool defer = save_deferred(m, target, valuesz, eff);
 
          if ((target->flags & NET_F_EFFECTIVE)
-             && unlikely(target->signal->shared.flags & SIG_F_ISLAND)
-             && target->n_sources == 0)
+             && target->n_sources == 0
+             && (unlikely(target->signal->shared.flags & SIG_F_ISLAND)
+                 || unlikely(target->outputs != NULL)))
             memcpy(nexus_driving(target), vptr, valuesz);
 
          copy2(last, eff, vptr, valuesz);

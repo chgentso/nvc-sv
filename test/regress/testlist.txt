@@ -4534,3 +4534,4 @@ mixed_kwports1 shell
 mixed_direct_param1 shell
 mixed_passthrough_reg1 shell
 mixed_extcase1 shell
+mixed_real_comb1 shell
