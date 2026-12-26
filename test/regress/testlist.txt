@@ -4536,3 +4536,4 @@ mixed_passthrough_reg1 shell
 mixed_extcase1 shell
 mixed_real_comb1 shell
 vlog_sdf_svsim_ntf1 shell
+vhdl_island_unhold_dirty1 shell

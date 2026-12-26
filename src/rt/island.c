@@ -7947,12 +7947,13 @@ static void island_spec_put_sig(rt_island_mgr_t *mgr, rt_signal_t *sig,
 // differ from the next ones in every bit so the commit takes the new value
 // and notifies its readers as for any change
 __attribute__((noinline))
-static void island_spec_ff_unhold(rt_island_domain_t *dom)
+static uint64_t island_spec_ff_unhold(rt_island_domain_t *dom)
 {
    rt_island_t *isl = dom->isl;
    rt_island_spec_t *sp = isl->spec;
    uint8_t *req = island_spec_req(isl);
    uint8_t *held = island_spec_held(isl);
+   uint64_t unheld_mask = 0;
    bool any = false;
    // Only this domain's stores (another domain commits its own)
    for (uint32_t k = 0; k < dom->n_write_sigs; k++) {
@@ -7970,10 +7971,12 @@ static void island_spec_ff_unhold(rt_island_domain_t *dom)
       sp->n_held--;
       sp->unholds++;
       island_spec_set_sig_layout(isl, i, true);
+      unheld_mask |= UINT64_C(1) << (k < 62u ? k : 62u);
       any = true;
    }
    if (any)
       island_spec_rebuild(isl);
+   return unheld_mask;
 }
 
 // No flip-flop commit of island ISL is pending and nothing forces it: its
@@ -15957,7 +15960,7 @@ static inline void island_commit_vhdl_desc(rt_model_t *m, rt_island_t *isl,
       island_notify_vhdl_ff_desc(m, isl, d);
 }
 
-static void island_spec_ff_unhold(rt_island_domain_t *dom);
+static uint64_t island_spec_ff_unhold(rt_island_domain_t *dom);
 
 static inline __attribute__((always_inline)) bool
 island_commit_bytes_vhdl(uint8_t * restrict dst,
@@ -16046,7 +16049,7 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
 {
    rt_island_t *isl = dom->isl;
    if (unlikely(dom->spec_held_w))
-      island_spec_ff_unhold(dom);
+      dmask |= island_spec_ff_unhold(dom);
    const rt_island_ff_desc_t *descs = dom->ff_descs;
    const uint32_t n_write = dom->n_write_sigs;
    bool comb_need_eval = false;
@@ -16205,7 +16208,8 @@ static void island_commit_vhdl_ff_domains(rt_model_t *m, rt_island_mgr_t *mgr)
             for (uint32_t d = 0; d < n_doms; d++) {
                const uint64_t dmask = entries[d].dirty_mask;
                entries[d].dirty_mask = 0;
-               if (dmask == (UINT64_C(1) << 63))
+               if (dmask == (UINT64_C(1) << 63) && !entries[d].dom->spec_held_w
+                   && !any_forces)
                   continue;
                island_commit_vhdl_domain_mask(m, entries[d].dom, dmask,
                                               any_forces);
@@ -16214,7 +16218,8 @@ static void island_commit_vhdl_ff_domains(rt_model_t *m, rt_island_mgr_t *mgr)
          else {
             for (uint32_t d = 0; d < sd->n_doms; d++) {
                rt_island_domain_t *dom = sd->doms[d];
-               if (dom->ff_dirty_mask == (UINT64_C(1) << 63)) {
+               if (dom->ff_dirty_mask == (UINT64_C(1) << 63)
+                   && !dom->spec_held_w && !any_forces) {
                   dom->ff_dirty_mask = 0;
                   continue;
                }
@@ -17017,7 +17022,7 @@ static void island_commit_domain(rt_model_t *m, rt_island_domain_t *dom)
    rt_island_t *isl = dom->isl;
    island_snapshot_shadows(isl);
    if (unlikely(dom->spec_held_w))
-      island_spec_ff_unhold(dom);
+      (void)island_spec_ff_unhold(dom);
    const bool has_forces = isl->has_forces;
    const bool use_runs = !has_forces && dom->ff_runs != NULL;
    const rt_island_ff_desc_t *descs = use_runs ? dom->ff_runs : dom->ff_descs;
