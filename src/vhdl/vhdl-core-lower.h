@@ -30,6 +30,7 @@
 #define VHDL_CORE_AUTO_MIN_PROCS 64u
 
 bool vhdl_core_is_enabled(cover_data_t *cover);
+bool vhdl_core_has_eligible_subtree(tree_t top);
 void vhdl_core_build_regions(tree_t top, core_design_t **design_io);
 ident_t vhdl_core_reg_helper_sym(ident_t root_name);
 ident_t vhdl_core_find_helper_sym(ident_t root_name);

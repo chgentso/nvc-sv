@@ -44,6 +44,7 @@
 #include "svsim/svsim-auto.h"
 #include "thread.h"
 #include "type.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "vhdl/vhdl-island.h"
 #include "vhdl/vhdl-island-lower.h"
 #include "vhdl/vhdl-phase.h"
@@ -17371,7 +17372,8 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       && !opt_get_int(OPT_DEBUG_STMTS)
       && !access_is_full(NULL)
       && ((vhdl_eng == VHDL_ENGINE_CORE && stats.vhdl_procs > 0)
-          || (vhdl_eng == VHDL_ENGINE_AUTO && stats.vhdl_procs >= 64));
+          || (vhdl_eng == VHDL_ENGINE_AUTO && stats.vhdl_procs >= 64))
+      && vhdl_core_has_eligible_subtree(e);
 
    if (!has_vlog_root && !want_vhdl_core) {
       ident_t b0_name = tree_ident(tree_stmt(e, 0));

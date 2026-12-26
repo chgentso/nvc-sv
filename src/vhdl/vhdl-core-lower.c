@@ -4984,6 +4984,125 @@ static bool vc_register_block_sigs(vc_ctx_t *ctx, tree_t block, bool is_root)
    return true;
 }
 
+typedef struct {
+   const char *fail_reason;
+} vc_prescan_ctx_t;
+
+static void vc_prescan_proc_cb(tree_t t, void *arg)
+{
+   vc_prescan_ctx_t *ps = arg;
+   if (ps->fail_reason != NULL)
+      return;
+
+   switch (tree_kind(t)) {
+   case T_REPORT:
+   case T_ASSERT:
+      ps->fail_reason = "report/assert in RTL process";
+      break;
+   case T_REF:
+      {
+         tree_t decl = tree_ref(t);
+         if (decl != NULL && tree_kind(decl) == T_ENUM_LIT) {
+            type_t base = type_base_recur(tree_type(t));
+            const well_known_t wk = is_well_known(type_ident(base));
+            if ((wk == W_IEEE_ULOGIC || wk == W_IEEE_LOGIC)
+                && tree_pos(decl) >= 4)
+               ps->fail_reason = "9-state std_logic enum literal";
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static bool vc_prescan_block(tree_t block, bool is_root,
+                             const char **reason_out)
+{
+   const int nports = tree_ports(block);
+   for (int i = 0; i < nports; i++) {
+      tree_t p = tree_port(block, i);
+      if (tree_class(p) == C_VARIABLE) {
+         *reason_out = "variable port";
+         return false;
+      }
+      const port_mode_t pmode = tree_subkind(p);
+      if (pmode == PORT_INOUT || pmode == PORT_LINKAGE) {
+         *reason_out = "inout port";
+         return false;
+      }
+   }
+
+   const int ndecls = tree_decls(block);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(block, i);
+      if (tree_kind(d) != T_SIGNAL_DECL || !tree_has_value(d))
+         continue;
+      type_t dt = tree_type(d);
+      if (type_is_array(dt) && dimension_of(dt) == 1
+          && !type_is_unconstrained(dt)) {
+         tree_t rng = range_of(dt, 0);
+         int64_t l = 0, rr = 0;
+         if (folded_int(tree_left(rng), &l) && folded_int(tree_right(rng), &rr)) {
+            const int64_t len = (tree_subkind(rng) == RANGE_TO)
+               ? (rr - l + 1) : (l - rr + 1);
+            if (len > 64 && len <= 65536) {
+               tree_t iv = tree_value(d);
+               if (tree_kind(iv) != T_AGGREGATE || tree_assocs(iv) != 1
+                   || tree_subkind(tree_assoc(iv, 0)) != A_OTHERS) {
+                  *reason_out = "inferred memory with initializer";
+                  return false;
+               }
+            }
+         }
+      }
+   }
+
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(block, i);
+      const tree_kind_t sk = tree_kind(s);
+      if (sk == T_BLOCK) {
+         if (vc_block_is_readonly_cutout(s))
+            continue;
+         if (!vc_prescan_block(s, false, reason_out))
+            return false;
+      }
+      else if (sk == T_PROCESS) {
+         if (vc_proc_is_readonly_observer(s)) {
+            if (!is_root) {
+               *reason_out = "child block observer process";
+               return false;
+            }
+            continue;
+         }
+         const int pnd = tree_decls(s);
+         for (int di = 0; di < pnd; di++) {
+            tree_t pd = tree_decl(s, di);
+            const tree_kind_t pk = tree_kind(pd);
+            if (pk == T_CONST_DECL || pk == T_TYPE_DECL || pk == T_SUBTYPE_DECL
+                || pk == T_FUNC_DECL || pk == T_FUNC_BODY)
+               continue;
+            if (pk != T_VAR_DECL) {
+               *reason_out = "unsupported process decl";
+               return false;
+            }
+            if (type_is_record(tree_type(pd))) {
+               *reason_out = "unsupported var type";
+               return false;
+            }
+         }
+         vc_prescan_ctx_t ps = { .fail_reason = NULL };
+         tree_visit(s, vc_prescan_proc_cb, &ps);
+         if (ps.fail_reason != NULL) {
+            *reason_out = ps.fail_reason;
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
 static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
                                            const tree_t *outer_anc,
                                            int n_outer_anc)
@@ -5001,6 +5120,15 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    const char *flt = getenv("NVC_VHDL_CORE_FILTER");
    if (flt != NULL && flt[0] != '\0' && strstr(istr(tree_ident(hier)), flt) == NULL)
       return NULL;
+
+   const char *prescan_reason = NULL;
+   if (!vc_prescan_block(root, true, &prescan_reason)) {
+      const char *denv = getenv("NVC_VHDL_CORE_DUMP");
+      if (denv != NULL && atoi(denv) > 0)
+         printf("VHDL-CORE: reject %s (%s [prescan])\n",
+                istr(tree_ident(hier)), prescan_reason ?: "unknown");
+      return NULL;
+   }
 
    core_region_t *r = xcalloc(sizeof(core_region_t));
    r->root_block = root;
@@ -5201,6 +5329,53 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
       if (tree_kind(s) == T_BLOCK)
          vc_walk_blocks(s, min_procs, design_io, top, anc, next_n);
    }
+}
+
+static bool vc_block_has_eligible(tree_t block, unsigned min_procs)
+{
+   tree_t hier = tree_decl(block, 0);
+   if (hier != NULL && tree_kind(hier) == T_HIER
+       && tree_subkind(hier) == T_VERILOG)
+      return false;
+
+   if (tree_ports(block) > 0 && hier != NULL && tree_kind(hier) == T_HIER) {
+      bool has_non_vhdl = false;
+      const unsigned n_procs = vc_count_subtree_procs(block, &has_non_vhdl);
+      if (!has_non_vhdl && n_procs >= min_procs && n_procs > 0) {
+         const char *flt = getenv("NVC_VHDL_CORE_FILTER");
+         if (flt == NULL || flt[0] == '\0'
+             || strstr(istr(tree_ident(hier)), flt) != NULL) {
+            const char *reason = NULL;
+            if (vc_prescan_block(block, true, &reason))
+               return true;
+         }
+      }
+   }
+
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(block, i);
+      if (tree_kind(s) == T_BLOCK && vc_block_has_eligible(s, min_procs))
+         return true;
+   }
+   return false;
+}
+
+bool vhdl_core_has_eligible_subtree(tree_t top)
+{
+   assert(tree_kind(top) == T_ELAB);
+
+   const int eng = opt_get_int(OPT_VHDL_ENGINE);
+   const unsigned min_procs = (eng == VHDL_ENGINE_CORE)
+      ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
+
+   const int ntops = tree_stmts(top);
+   for (int i = 0; i < ntops; i++) {
+      tree_t s = tree_stmt(top, i);
+      if (tree_kind(s) == T_BLOCK && vc_block_has_eligible(s, min_procs))
+         return true;
+   }
+   return false;
 }
 
 void vhdl_core_build_regions(tree_t top, core_design_t **design_io)
