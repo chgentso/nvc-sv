@@ -4895,8 +4895,10 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
                      return false;
                   }
                }
+               uint32_t mfl = (!tree_has_value(d) && eti.elem_kind == VISIG_STD_LOGIC)
+                  ? CORE_NET_INIT_STD_U : 0u;
                int32_t mnid = vc_add_net(ctx->r, eti.width, eti.is_signed,
-                                         eti.is_two_state, 0, block, hname);
+                                         eti.is_two_state, mfl, block, hname);
                core_net_t *mn = &(ctx->r->nets.items[mnid]);
                mn->is_mem    = true;
                mn->mem_depth = (uint32_t)len;

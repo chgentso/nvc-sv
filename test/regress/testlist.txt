@@ -4518,3 +4518,4 @@ formallvar2      shell
 sva_dfa1         shell
 sva_dfa_engines1 shell
 svcore_mt1       shell
+vhdl_svcore1     shell

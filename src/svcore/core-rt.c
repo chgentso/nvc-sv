@@ -72,6 +72,7 @@ typedef enum {
    CORE_IO_VHDL_SCHED = (1u << 5),   // Publish via next-delta sched_island_publish
    CORE_IO_INIT_STD_U = (1u << 6),   // Uninitialized std_logic ('U' at t=0)
    CORE_IO_SCALAR_INT = (1u << 7),   // Scalar integer/enum rt_signal_t
+   CORE_IO_INIT_ZERO  = (1u << 8),   // Explicit all-zero memory initializer
 } core_desc_io_flags_t;
 
 typedef enum {
@@ -905,12 +906,15 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    // Memories
    for (unsigned i = 0; i < r->memories.count; i++) {
       const core_net_t *net = &(r->nets.items[r->memories.items[i]]);
+      uint32_t mfl = net->is_two_state ? CORE_IO_TWO_STATE : 0;
+      if ((r->flags & CORE_REG_VHDL) && !(net->flags & CORE_NET_INIT_STD_U))
+         mfl |= CORE_IO_INIT_ZERO;
       core_desc_mem_t dm = {
          .width  = net->width,
          .nwords = core_nwords(net->width),
          .depth  = net->mem_depth,
          .x_bit  = s->mem_x_bit[i],
-         .flags  = net->is_two_state ? CORE_IO_TWO_STATE : 0,
+         .flags  = mfl,
       };
       APUSH(mems, dm);
    }
@@ -2601,7 +2605,8 @@ static void read_signal_to_ab_ex(const rt_signal_t *sig, int32_t sig_off,
    static const uint8_t std_map_sv[9]   = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
    static const uint8_t std_map_vhdl[9] = { 2, 3, 0, 1, 3, 3, 0, 1, 3 };
    const uint8_t *std_map = is_vhdl ? std_map_vhdl : std_map_sv;
-   const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
+   const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0
+      || (is_vhdl && !two_state && !is_scalar_int);
    const uint8_t *src = sig->shared.data + sig_off;
 
    uint32_t i = 0;
@@ -2784,7 +2789,8 @@ static bool publish_ab_to_signal_ex(rt_model_t *m, rt_signal_t *sig,
       return true;
    }
 
-   const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
+   const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0
+      || (is_vhdl && !two_state && !is_scalar_int);
    uint8_t sbuf[256];
    uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
    encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, is_vhdl, bytes);
@@ -3157,6 +3163,7 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
 
    // Fast path for 1-bit byte-per-bit Verilog signals (clocks, resets, enables)
    if (likely(io->width == 1
+              && (reg->d.hdr->flags & CORE_REG_VHDL) == 0
               && !(sb->sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC)))) {
       const uint8_t v = sb->sig->shared.data[sb->offset] & 3u;
       uint64_t av = v & 1u;
@@ -6974,7 +6981,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          const core_desc_mem_t *dm = &(d->mems[i]);
          const bool inv = (dm->flags & CORE_IO_TWO_STATE) == 0;
          const bool ts = two_state || !inv;
-         if (inv && ts) {
+         if (inv && (ts || (dm->flags & CORE_IO_INIT_ZERO))) {
             // 4-state memory running under --2state: logical 0 => stored wm
             const size_t words = (size_t)dm->depth * dm->nwords;
             if (dm->width == dm->nwords * 64u) {
@@ -7169,7 +7176,8 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             continue;
          if (!(io->flags & CORE_IO_CLOCK) || (io->flags & CORE_IO_ASYNC_RST))
             continue;
-         if (sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC))
+         if ((d->hdr->flags & CORE_REG_VHDL) != 0
+             || (sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC)))
             continue;
          if (!h->step_gating_ok || io->dirty_steps.n_w > 0)
             continue;
@@ -7933,11 +7941,12 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                const core_sig_bind_t *sb = &(reg->in_sigs[idx]);
                uint8_t raw = sb->sig->shared.data[sb->offset];
                uint8_t v;
-               if (sb->sig->shared.flags & SIG_F_STD_LOGIC) {
+               const bool is_vhdl = (reg->d.hdr->flags & CORE_REG_VHDL) != 0;
+               if ((sb->sig->shared.flags & SIG_F_STD_LOGIC) != 0
+                   || (is_vhdl && (io->flags & (CORE_IO_TWO_STATE | CORE_IO_SCALAR_INT)) == 0)) {
                   static const uint8_t std_map_sv[9]   = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
                   static const uint8_t std_map_vhdl[9] = { 2, 3, 0, 1, 3, 3, 0, 1, 3 };
-                  const uint8_t *sm = (reg->d.hdr->flags & CORE_REG_VHDL)
-                     ? std_map_vhdl : std_map_sv;
+                  const uint8_t *sm = is_vhdl ? std_map_vhdl : std_map_sv;
                   v = raw < 9 ? sm[raw] : 3;
                }
                else
