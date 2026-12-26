@@ -4568,3 +4568,11 @@ vlog_finish_nba_final1 verilog
 vhdl_postponed_fail1 gold,fail,2008
 vhdl_res_majority1 normal,2008
 vhdl_to_int_ovf1 shell
+svcore_mt_stress1 shell
+svsim_mt_stress1 shell
+sva_dfa_stress1  shell
+fastpath_force_release1 shell
+fastpath_vhdl_headless_wave1 shell
+fastpath_mixed_boundary1 shell
+sdf_svsim_stress1 shell
+cover_lcov_edge1 shell
