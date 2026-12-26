@@ -948,11 +948,14 @@ static void mspace_gc_locked(mspace_t *m)
    }
 
    const uint64_t now_us = get_timestamp_us();
+   const uint64_t gc_us = now_us - start_ticks;
    const size_t live = (m->maxlines - freelines) * LINE_SIZE;
    m->allocated = live;
    if (live > m->gc_limit / 2)
       m->gc_limit = MIN(m->maxsize, MAX(m->gc_limit * 2, live * 2));
    else if (m->last_gc_us != 0 && now_us - m->last_gc_us < 100000
+            && (gc_us * 20 > now_us - m->last_gc_us
+                || now_us - m->last_gc_us < 25000)
             && m->gc_limit < 256 * 1024 * 1024)
       m->gc_limit = MIN(m->maxsize,
                         MIN((size_t)256 * 1024 * 1024, m->gc_limit * 2));
