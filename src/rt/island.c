@@ -2378,16 +2378,12 @@ rt_island_mgr_t *rt_island_mgr_new(rt_model_t *m)
          island_wstats = hash_new(256);
       const char *act = getenv("NVC_ISLAND_ACT");
       island_act_enabled = act == NULL || atoi(act) != 0;
-      // Off with simulation threads: island_eval_cluster_mt marks the
-      // readers in the cluster directly
       const char *pack = getenv("NVC_ISLAND_PACK");
       island_pack_on = pack == NULL || atoi(pack) != 0;
       const char *pdom = getenv("NVC_ISLAND_PACK_DOM");
-      island_pack_dom_on = (pdom == NULL || atoi(pdom) != 0)
-         && opt_get_int(OPT_SIM_THREADS) <= 1;
+      island_pack_dom_on = (pdom == NULL || atoi(pdom) != 0);
       const char *dpub = getenv("NVC_ISLAND_DIRECT_PUB");
-      island_direct_pub_on = (dpub == NULL || atoi(dpub) != 0)
-         && opt_get_int(OPT_SIM_THREADS) <= 1;
+      island_direct_pub_on = (dpub == NULL || atoi(dpub) != 0);
       const char *dslice = getenv("NVC_ISLAND_DIRECT_SLICE");
       island_direct_slice_on = (dslice == NULL || atoi(dslice) != 0);
       island_act_stats = getenv("NVC_ISLAND_ACT_STATS") != NULL;
@@ -8830,8 +8826,7 @@ static void island_spec_rt_setup(rt_island_t *isl)
    }
 
    const char *env = getenv("NVC_ISLAND_SPEC_RT");
-   if (!usable || sp->force_a || opt_get_int(OPT_SIM_THREADS) > 1
-       || (env != NULL && env[0] == '0')) {
+   if (!usable || sp->force_a || (env != NULL && env[0] == '0')) {
       sp->pinned = true;
       return;
    }
@@ -12785,8 +12780,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
          }
       }
 
-      const bool use_bits = island_pack_on && mgr->fast
-         && opt_get_int(OPT_SIM_THREADS) <= 1;
+      const bool use_bits = island_pack_on && mgr->fast;
       for (unsigned i = 0; i < mgr->clusters.count; i++) {
          rt_super_island_t *cl = mgr->clusters.items[i];
          cl->is_vhdl = false;
@@ -14291,14 +14285,19 @@ static bool island_eval_cluster_mt(jit_t *jit, rt_super_island_t *cl,
    }
 
    if (ok) {
+      if (cl->dirty_bits != NULL)
+         memset(cl->dirty_bits, 0, cl->n_dirty_words * sizeof(uint64_t));
       if (unlikely(redo_pos != UINT32_MAX)) {
          // A direct wire back to an island earlier in the order (a cycle
          // in the island graph) changed: the main thread requeues the
          // cluster for the next pass as island_eval_cluster() does
          uint32_t n_dirty = 0;
          for (uint32_t k = redo_pos; k < cl->n_islands; k++) {
-            if (cl->islands[k]->dirty)
+            if (cl->islands[k]->dirty) {
                n_dirty++;
+               if (cl->dirty_bits != NULL)
+                  cl->dirty_bits[k >> 6] |= UINT64_C(1) << (k & 63);
+            }
          }
          cl->has_dirty = n_dirty > 0;
          cl->min_dirty_pos = n_dirty > 0 ? redo_pos : UINT32_MAX;
@@ -14500,6 +14499,18 @@ static bool island_pool_run(rt_island_pool_t *pool,
                             void *const *items, uint32_t n_items,
                             tlab_t *main_tlab)
 {
+   if (kind != ISLAND_TASK_EVAL_SVA) {
+      rt_island_mgr_t *mgr = pool->mgr;
+      for (unsigned i = 0; i < mgr->islands.count; i++) {
+         rt_island_t *isl = mgr->islands.items[i];
+         if (isl->spec != NULL && !isl->spec->pinned) {
+            isl->spec->pinned = true;
+            if (isl->spec_a)
+               island_spec_demote(isl, RT_ISLAND_DEOPT_STATE);
+         }
+      }
+   }
+
    pool->task_kind = kind;
    pool->items = items;
    pool->n_items = n_items;
