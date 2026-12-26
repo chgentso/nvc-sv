@@ -8114,7 +8114,7 @@ static void irgen_process_entry(jit_irgen_t *g)
       jit_value_t context = irgen_alloc_temp(g);
       j_recv(g, context, 0);
       j_store(g, JIT_SZ_PTR, context, jit_addr_from_value(g->statereg, 0));
-      j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
+      j_store(g, JIT_SZ_PTR, jit_value_from_int64(0), irgen_pcall_ptr(g));
    }
 }
 
@@ -8167,7 +8167,7 @@ static void irgen_procedure_entry(jit_irgen_t *g)
 
    // Stash context pointer and initial TLAB watermark
    j_store(g, JIT_SZ_PTR, g->params[0], jit_addr_from_value(g->statereg, 0));
-   j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
+   j_store(g, JIT_SZ_PTR, jit_value_from_int64(0), irgen_pcall_ptr(g));
    {
       jit_value_t wm = irgen_alloc_temp(g);
       macro_get_watermark(g, wm);
