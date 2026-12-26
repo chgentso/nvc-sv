@@ -7621,8 +7621,11 @@ static void model_cycle_body(rt_model_t *m)
 
       // Run all postponed processes and event callbacks
       (void)mtp_enter(MTP_TASKQ);
-      if (unlikely(m->svsim != NULL))
+      if (unlikely(m->svsim != NULL)) {
          rt_svsim_eval_tchecks(m, m->svsim, m->now, m->iteration);
+         if (unlikely(m->reschedq.count > 0 && m->postponedq.count == 0))
+            deferq_swap(&m->reschedq, &m->postponedq);
+      }
       deferq_run_procs(m, &m->postponedq);
       deferq_run_procs(m, &m->latepostq);
       (void)mtp_enter(MTP_OTHER);
@@ -7639,10 +7642,15 @@ static void model_cycle_body(rt_model_t *m)
 
       // A postponed process of a Verilog timing check toggles its notifier
       // in the time step of the violation: the combinational logic of an
-      // island or svsim that reads it was marked dirty while no delta cycle
-      // could be requested (rt_island_request_delta), so run it now
+      // island or svsim (or a kernel process / port update) that reads it
+      // was marked dirty while no delta cycle could be requested, so run
+      // it now
       if (unlikely(m->has_verilog) && !m->force_stop
           && (m->postponed_delta
+              || m->procq.count > 0
+              || m->reschedq.count > 0
+              || heap_size(m->driving_heap) > 0
+              || heap_size(m->effective_heap) > 0
               || (m->islands != NULL && rt_island_has_dirty(m->islands))
               || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
               || (m->svcore != NULL

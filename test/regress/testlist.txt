@@ -4535,3 +4535,4 @@ mixed_direct_param1 shell
 mixed_passthrough_reg1 shell
 mixed_extcase1 shell
 mixed_real_comb1 shell
+vlog_sdf_svsim_ntf1 shell
