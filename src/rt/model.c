@@ -1015,7 +1015,7 @@ static void *static_alloc(rt_model_t *m, size_t size)
    return ptr;
 }
 
-static void run_callbacks(rt_model_t *m, model_phase_t phase)
+static __attribute__((noinline)) void run_callbacks(rt_model_t *m, model_phase_t phase)
 {
    rt_callback_t *list = m->phase_cbs[phase];
    m->phase_cbs[phase] = NULL;
@@ -1040,6 +1040,12 @@ static void run_callbacks(rt_model_t *m, model_phase_t phase)
       it->next = m->free_phase_cbs;
       m->free_phase_cbs = it;
    }
+}
+
+static inline void run_callbacks_fast(rt_model_t *m, model_phase_t phase)
+{
+   if (unlikely(m->phase_cbs[phase] != NULL))
+      run_callbacks(m, phase);
 }
 
 static void run_samplers(rt_model_t *m)
@@ -7257,9 +7263,9 @@ static void model_cycle_body(rt_model_t *m)
       sv_reap_procs(m);
 
    if (m->iteration == 0)
-      run_callbacks(m, NEXT_TIME_STEP);
+      run_callbacks_fast(m, NEXT_TIME_STEP);
 
-   run_callbacks(m, NEXT_CYCLE);
+   run_callbacks_fast(m, NEXT_CYCLE);
 
    (void)mtp_enter(MTP_SCHED);
 
@@ -7379,7 +7385,7 @@ static void model_cycle_body(rt_model_t *m)
    m->trigger_epoch++;
    deferq_run(m, &m->triggerq);  // Sensitivity list filter
 
-   run_callbacks(m, START_OF_PROCESSES);
+   run_callbacks_fast(m, START_OF_PROCESSES);
 
    if (!model_eval_comb(m, false))
       return;
@@ -7451,7 +7457,7 @@ static void model_cycle_body(rt_model_t *m)
 
    m->procs_started = true;
 
-   run_callbacks(m, END_OF_PROCESSES);
+   run_callbacks_fast(m, END_OF_PROCESSES);
 
    if (m->init_events.count > 0)
       fire_init_events(m);
@@ -7596,7 +7602,7 @@ static void model_cycle_body(rt_model_t *m)
          (void)mtp_enter(MTP_OTHER);
       }
 
-      run_callbacks(m, LAST_KNOWN_DELTA_CYCLE);
+      run_callbacks_fast(m, LAST_KNOWN_DELTA_CYCLE);
       if (unlikely(m->svcore != NULL && rt_svcore_has_viols(m->svcore)))
          rt_svcore_check_violations(m, m->svcore);
    }
@@ -7619,7 +7625,7 @@ static void model_cycle_body(rt_model_t *m)
 
       rorder_window_end();
 
-      run_callbacks(m, END_TIME_STEP);
+      run_callbacks_fast(m, END_TIME_STEP);
 
       m->can_create_delta = true;
       sync_quiet(m);

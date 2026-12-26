@@ -3703,38 +3703,93 @@ static void opt_apply_replacements(opt_ctx_t *oc)
 ////////////////////////////////////////////////////////////////////////////////
 // Dead Vertex Elimination (DCE) & Pool Compaction
 
+static void opt_dce_mark_ff(core_region_t *r, uint32_t fi,
+                            uint8_t *ff_live, i32_list_t *work,
+                            i32_list_t *net_work)
+{
+   if (ff_live[fi])
+      return;
+   ff_live[fi] = 1;
+   const core_ff_t *ff = &(r->ffs.items[fi]);
+   if (ff->vert_id >= 0)   APUSH(*work, ff->vert_id);
+   if (ff->d_v >= 0)       APUSH(*work, ff->d_v);
+   if (ff->en_v >= 0)      APUSH(*work, ff->en_v);
+   if (ff->rst_val_v >= 0) APUSH(*work, ff->rst_val_v);
+   if (ff->xedge_d_v >= 0) APUSH(*work, ff->xedge_d_v);
+   if (ff->clk_net >= 0)       APUSH(*net_work, core_net_find(r, ff->clk_net));
+   if (ff->rst_net >= 0)       APUSH(*net_work, core_net_find(r, ff->rst_net));
+   if (ff->xedge_rst_net >= 0) APUSH(*net_work, core_net_find(r, ff->xedge_rst_net));
+}
+
+static void opt_dce_mark_latch(core_region_t *r, uint32_t li,
+                               uint8_t *latch_live, i32_list_t *work)
+{
+   if (latch_live[li])
+      return;
+   latch_live[li] = 1;
+   const core_latch_t *lt = &(r->latches.items[li]);
+   if (lt->vert_id >= 0) APUSH(*work, lt->vert_id);
+   if (lt->en_v >= 0)    APUSH(*work, lt->en_v);
+   if (lt->d_v >= 0)     APUSH(*work, lt->d_v);
+}
+
 static void opt_dce_and_compact(core_region_t *r)
 {
-   const uint32_t nverts = r->verts.count;
-   const uint32_t nnets = r->nets.count;
+   const uint32_t nverts   = r->verts.count;
+   const uint32_t nnets    = r->nets.count;
+   const uint32_t nffs     = r->ffs.count;
+   const uint32_t nlatches = r->latches.count;
 
    uint8_t *live LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint8_t));
+   uint8_t *ff_live LOCAL = xcalloc_array(MAX(1u, nffs), sizeof(uint8_t));
+   uint8_t *latch_live LOCAL = xcalloc_array(MAX(1u, nlatches), sizeof(uint8_t));
+   uint8_t *net_read LOCAL = xcalloc_array(MAX(1u, nnets), sizeof(uint8_t));
+
+   int32_t *ff_head LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   int32_t *ff_next LOCAL = xmalloc_array(MAX(1u, nffs), sizeof(int32_t));
+   int32_t *lt_head LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   int32_t *lt_next LOCAL = xmalloc_array(MAX(1u, nlatches), sizeof(int32_t));
+   memset(ff_head, 0xff, MAX(1u, nnets) * sizeof(int32_t));
+   memset(lt_head, 0xff, MAX(1u, nnets) * sizeof(int32_t));
+
+   for (uint32_t i = 0; i < nffs; i++) {
+      const int32_t tnid = core_net_find(r, r->ffs.items[i].net_id);
+      ff_next[i] = ff_head[tnid];
+      ff_head[tnid] = (int32_t)i;
+   }
+   for (uint32_t i = 0; i < nlatches; i++) {
+      const int32_t tnid = core_net_find(r, r->latches.items[i].net_id);
+      lt_next[i] = lt_head[tnid];
+      lt_head[tnid] = (int32_t)i;
+   }
+
    i32_list_t work = AINIT;
+   i32_list_t net_work = AINIT;
+
+   const uint32_t root_net_flags = CORE_NET_OUTPUT | CORE_NET_MATERIALISED
+      | CORE_NET_WRITABLE | CORE_NET_CLOCK | CORE_NET_ASYNC_RST;
 
    for (uint32_t i = 0; i < nnets; i++) {
       const core_net_t *net = &(r->nets.items[i]);
       if (net->alias_to >= 0)
          continue;
-      if ((net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
-                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST)) != 0
-          && net_is_pure_comb(net))
+      if ((net->flags & root_net_flags) != 0 && net_is_pure_comb(net))
          APUSH(work, net->driver_v);
       if (net->init_v >= 0)
          APUSH(work, net->init_v);
    }
-   for (unsigned i = 0; i < r->ffs.count; i++) {
+   const bool keep_all_seq = (r->opaques.count > 0);
+   for (uint32_t i = 0; i < nffs; i++) {
       const core_ff_t *ff = &(r->ffs.items[i]);
-      if (ff->vert_id >= 0)   APUSH(work, ff->vert_id);
-      if (ff->d_v >= 0)       APUSH(work, ff->d_v);
-      if (ff->en_v >= 0)      APUSH(work, ff->en_v);
-      if (ff->rst_val_v >= 0) APUSH(work, ff->rst_val_v);
-      if (ff->xedge_d_v >= 0) APUSH(work, ff->xedge_d_v);
+      const int32_t tnid = core_net_find(r, ff->net_id);
+      if (keep_all_seq || (r->nets.items[tnid].flags & root_net_flags) != 0)
+         opt_dce_mark_ff(r, i, ff_live, &work, &net_work);
    }
-   for (unsigned i = 0; i < r->latches.count; i++) {
+   for (uint32_t i = 0; i < nlatches; i++) {
       const core_latch_t *lt = &(r->latches.items[i]);
-      if (lt->vert_id >= 0) APUSH(work, lt->vert_id);
-      if (lt->en_v >= 0)    APUSH(work, lt->en_v);
-      if (lt->d_v >= 0)     APUSH(work, lt->d_v);
+      const int32_t tnid = core_net_find(r, lt->net_id);
+      if (keep_all_seq || (r->nets.items[tnid].flags & root_net_flags) != 0)
+         opt_dce_mark_latch(r, i, latch_live, &work);
    }
    for (unsigned i = 0; i < r->memwrs.count; i++) {
       const core_memwr_t *mw = &(r->memwrs.items[i]);
@@ -3742,17 +3797,23 @@ static void opt_dce_and_compact(core_region_t *r)
       if (mw->en_v >= 0)    APUSH(work, mw->en_v);
       if (mw->addr_v >= 0)  APUSH(work, mw->addr_v);
       if (mw->data_v >= 0)  APUSH(work, mw->data_v);
+      if (mw->clk_net >= 0)       APUSH(net_work, core_net_find(r, mw->clk_net));
+      if (mw->rst_net >= 0)       APUSH(net_work, core_net_find(r, mw->rst_net));
+      if (mw->xedge_rst_net >= 0) APUSH(net_work, core_net_find(r, mw->xedge_rst_net));
    }
    for (unsigned i = 0; i < r->viols.count; i++) {
       const core_viol_t *vl = &(r->viols.items[i]);
       if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
       if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
       if (vl->sel_v >= 0)      APUSH(work, vl->sel_v);
+      if (vl->clk_net >= 0)    APUSH(net_work, core_net_find(r, vl->clk_net));
+      if (vl->rst_net >= 0)    APUSH(net_work, core_net_find(r, vl->rst_net));
    }
    for (unsigned i = 0; i < r->svas.count; i++) {
       const core_sva_t *sv = &(r->svas.items[i]);
       if (sv->leaf_mask_v >= 0) APUSH(work, sv->leaf_mask_v);
       if (sv->dis_v >= 0)       APUSH(work, sv->dis_v);
+      if (sv->clk_net >= 0)     APUSH(net_work, core_net_find(r, sv->clk_net));
    }
    for (unsigned i = 0; i < r->sva_hists.count; i++) {
       const core_sva_hist_t *sh = &(r->sva_hists.items[i]);
@@ -3768,17 +3829,44 @@ static void opt_dce_and_compact(core_region_t *r)
    uint8_t *as_pushed LOCAL = r->astars.count > 0
       ? xcalloc_array(r->astars.count, sizeof(uint8_t)) : NULL;
    do {
-      while (work.count > 0) {
-         const int32_t u = APOP(work);
-         if (u < 0 || live[u])
-            continue;
-         live[u] = 1;
-         deps.count = 0;
-         opt_collect_deps(r, NULL, NULL, u, &deps);
-         for (unsigned k = 0; k < deps.count; k++) {
-            const int32_t d = deps.items[k];
-            if (d >= 0 && !live[d])
-               APUSH(work, d);
+      while (work.count > 0 || net_work.count > 0) {
+         while (net_work.count > 0) {
+            const int32_t rnid = APOP(net_work);
+            if (rnid < 0 || net_read[rnid])
+               continue;
+            net_read[rnid] = 1;
+            const core_net_t *rnet = &(r->nets.items[rnid]);
+            if (net_is_pure_comb(rnet) && rnet->driver_v >= 0 && !live[rnet->driver_v])
+               APUSH(work, rnet->driver_v);
+            for (int32_t fi = ff_head[rnid]; fi >= 0; fi = ff_next[fi])
+               opt_dce_mark_ff(r, (uint32_t)fi, ff_live, &work, &net_work);
+            for (int32_t li = lt_head[rnid]; li >= 0; li = lt_next[li])
+               opt_dce_mark_latch(r, (uint32_t)li, latch_live, &work);
+         }
+         while (work.count > 0) {
+            const int32_t u = APOP(work);
+            if (u < 0 || live[u])
+               continue;
+            live[u] = 1;
+            const core_vert_t *uv = &(r->verts.items[u]);
+            if (uv->op == CORE_OP_NET_RD && uv->a >= 0) {
+               const int32_t rnid = core_net_find(r, uv->a);
+               if (!net_read[rnid])
+                  APUSH(net_work, rnid);
+            }
+            else if (uv->op == CORE_OP_FF && uv->aux_id >= 0) {
+               opt_dce_mark_ff(r, (uint32_t)uv->aux_id, ff_live, &work, &net_work);
+            }
+            else if (uv->op == CORE_OP_LATCH && uv->aux_id >= 0) {
+               opt_dce_mark_latch(r, (uint32_t)uv->aux_id, latch_live, &work);
+            }
+            deps.count = 0;
+            opt_collect_deps(r, NULL, NULL, u, &deps);
+            for (unsigned k = 0; k < deps.count; k++) {
+               const int32_t d = deps.items[k];
+               if (d >= 0 && !live[d])
+                  APUSH(work, d);
+            }
          }
       }
       for (unsigned ai = 0; ai < r->astars.count; ai++) {
@@ -3792,14 +3880,14 @@ static void opt_dce_and_compact(core_region_t *r)
             as_pushed[ai] = 1;
             for (unsigned j = 0; j < as->sens_nets.count; j++) {
                const int32_t snid = core_net_find(r, as->sens_nets.items[j]);
-               const core_net_t *sn = &(r->nets.items[snid]);
-               if (net_is_pure_comb(sn) && sn->driver_v >= 0 && !live[sn->driver_v])
-                  APUSH(work, sn->driver_v);
+               if (!net_read[snid])
+                  APUSH(net_work, snid);
             }
          }
       }
-   } while (work.count > 0);
+   } while (work.count > 0 || net_work.count > 0);
    ACLEAR(work);
+   ACLEAR(net_work);
    ACLEAR(deps);
 
    int32_t *remap LOCAL = xmalloc_array(MAX(1u, nverts), sizeof(int32_t));
@@ -3807,17 +3895,26 @@ static void opt_dce_and_compact(core_region_t *r)
    for (uint32_t i = 0; i < nverts; i++)
       remap[i] = live[i] ? (int32_t)(new_n++) : -1;
 
-   A(core_vert_t) new_verts = AINIT;
+   int32_t *ff_remap LOCAL = xmalloc_array(MAX(1u, nffs), sizeof(int32_t));
+   uint32_t new_nffs = 0;
+   for (uint32_t i = 0; i < nffs; i++)
+      ff_remap[i] = ff_live[i] ? (int32_t)(new_nffs++) : -1;
+
+   int32_t *lt_remap LOCAL = xmalloc_array(MAX(1u, nlatches), sizeof(int32_t));
+   uint32_t new_nlatches = 0;
+   for (uint32_t i = 0; i < nlatches; i++)
+      lt_remap[i] = latch_live[i] ? (int32_t)(new_nlatches++) : -1;
+
    A(int32_t)     new_args  = AINIT;
    A(uint64_t)    new_ca    = AINIT;
    A(uint64_t)    new_cb    = AINIT;
-   ARESERVE(new_verts, new_n);
 
    r->n_const_verts = 0;
    r->n_net_rd_verts = 0;
    r->n_mem_rd_verts = 0;
    r->n_expr_verts = 0;
 
+   // Compact r->verts strictly in-place (remap[i] <= i is guaranteed)
    for (uint32_t i = 0; i < nverts; i++) {
       if (!live[i])
          continue;
@@ -3895,7 +3992,19 @@ static void opt_dce_and_compact(core_region_t *r)
          break;
 
       case CORE_OP_FF:
+         if (v.a >= 0) v.a = remap[v.a];
+         if (v.b >= 0) v.b = remap[v.b];
+         if (v.c >= 0) v.c = remap[v.c];
+         if (v.aux_id >= 0) v.aux_id = ff_remap[v.aux_id];
+         break;
+
       case CORE_OP_LATCH:
+         if (v.a >= 0) v.a = remap[v.a];
+         if (v.b >= 0) v.b = remap[v.b];
+         if (v.c >= 0) v.c = remap[v.c];
+         if (v.aux_id >= 0) v.aux_id = lt_remap[v.aux_id];
+         break;
+
       case CORE_OP_MEM_WR:
       case CORE_OP_OPAQUE:
          if (v.a >= 0) v.a = remap[v.a];
@@ -3911,10 +4020,67 @@ static void opt_dce_and_compact(core_region_t *r)
          break;
       }
 
-      APUSH(new_verts, v);
+      r->verts.items[v.id] = v;
+   }
+   r->verts.count = new_n;
+   if (new_n == 0) {
+      ACLEAR(r->verts);
+   }
+   else if (new_n * 4u < r->verts.limit * 3u && r->verts.limit > 1024u) {
+      r->verts.items = xrealloc_array(r->verts.items, new_n, sizeof(core_vert_t));
+      r->verts.limit = new_n;
    }
 
-   // Remap all nets, FFs, latches, memwrs, opaques
+   // Compact FFs and latches in-place
+   if (new_nffs < nffs) {
+      uint32_t dst = 0;
+      for (uint32_t i = 0; i < nffs; i++) {
+         if (!ff_live[i])
+            continue;
+         core_ff_t ff = r->ffs.items[i];
+         if (ff.vert_id >= 0)   ff.vert_id = remap[ff.vert_id];
+         if (ff.d_v >= 0)       ff.d_v = remap[ff.d_v];
+         if (ff.en_v >= 0)      ff.en_v = remap[ff.en_v];
+         if (ff.rst_val_v >= 0) ff.rst_val_v = remap[ff.rst_val_v];
+         if (ff.xedge_d_v >= 0) ff.xedge_d_v = remap[ff.xedge_d_v];
+         r->ffs.items[dst++] = ff;
+      }
+      r->ffs.count = dst;
+   }
+   else {
+      for (uint32_t i = 0; i < nffs; i++) {
+         core_ff_t *ff = &(r->ffs.items[i]);
+         if (ff->vert_id >= 0)   ff->vert_id = remap[ff->vert_id];
+         if (ff->d_v >= 0)       ff->d_v = remap[ff->d_v];
+         if (ff->en_v >= 0)      ff->en_v = remap[ff->en_v];
+         if (ff->rst_val_v >= 0) ff->rst_val_v = remap[ff->rst_val_v];
+         if (ff->xedge_d_v >= 0) ff->xedge_d_v = remap[ff->xedge_d_v];
+      }
+   }
+
+   if (new_nlatches < nlatches) {
+      uint32_t dst = 0;
+      for (uint32_t i = 0; i < nlatches; i++) {
+         if (!latch_live[i])
+            continue;
+         core_latch_t lt = r->latches.items[i];
+         if (lt.vert_id >= 0) lt.vert_id = remap[lt.vert_id];
+         if (lt.en_v >= 0)    lt.en_v = remap[lt.en_v];
+         if (lt.d_v >= 0)     lt.d_v = remap[lt.d_v];
+         r->latches.items[dst++] = lt;
+      }
+      r->latches.count = dst;
+   }
+   else {
+      for (uint32_t i = 0; i < nlatches; i++) {
+         core_latch_t *lt = &(r->latches.items[i]);
+         if (lt->vert_id >= 0) lt->vert_id = remap[lt->vert_id];
+         if (lt->en_v >= 0)    lt->en_v = remap[lt->en_v];
+         if (lt->d_v >= 0)     lt->d_v = remap[lt->d_v];
+      }
+   }
+
+   // Remap all nets, memwrs, viols, svas, opaques
    for (uint32_t i = 0; i < nnets; i++) {
       core_net_t *net = &(r->nets.items[i]);
       if (net->driver_v >= 0)
@@ -3923,24 +4089,26 @@ static void opt_dce_and_compact(core_region_t *r)
          net->init_v = remap[net->init_v];
       if (net->rd_vert >= 0)
          net->rd_vert = remap[net->rd_vert];
-      if (net->driver_v >= 0 && new_verts.items[net->driver_v].op == CORE_OP_CONST)
+      if (net->driver_v >= 0 && r->verts.items[net->driver_v].op == CORE_OP_CONST)
          net->flags |= CORE_NET_CONST;
+      if ((net->flags & CORE_NET_FF) && new_nffs < nffs) {
+         bool any_live = false;
+         for (int32_t fi = ff_head[i]; fi >= 0; fi = ff_next[fi]) {
+            if (ff_live[fi]) { any_live = true; break; }
+         }
+         if (!any_live)
+            net->flags &= ~CORE_NET_FF;
+      }
+      if ((net->flags & CORE_NET_LATCH) && new_nlatches < nlatches) {
+         bool any_live = false;
+         for (int32_t li = lt_head[i]; li >= 0; li = lt_next[li]) {
+            if (latch_live[li]) { any_live = true; break; }
+         }
+         if (!any_live)
+            net->flags &= ~CORE_NET_LATCH;
+      }
    }
 
-   for (unsigned i = 0; i < r->ffs.count; i++) {
-      core_ff_t *ff = &(r->ffs.items[i]);
-      if (ff->vert_id >= 0)   ff->vert_id = remap[ff->vert_id];
-      if (ff->d_v >= 0)       ff->d_v = remap[ff->d_v];
-      if (ff->en_v >= 0)      ff->en_v = remap[ff->en_v];
-      if (ff->rst_val_v >= 0) ff->rst_val_v = remap[ff->rst_val_v];
-      if (ff->xedge_d_v >= 0) ff->xedge_d_v = remap[ff->xedge_d_v];
-   }
-   for (unsigned i = 0; i < r->latches.count; i++) {
-      core_latch_t *lt = &(r->latches.items[i]);
-      if (lt->vert_id >= 0) lt->vert_id = remap[lt->vert_id];
-      if (lt->en_v >= 0)    lt->en_v = remap[lt->en_v];
-      if (lt->d_v >= 0)     lt->d_v = remap[lt->d_v];
-   }
    for (unsigned i = 0; i < r->memwrs.count; i++) {
       core_memwr_t *mw = &(r->memwrs.items[i]);
       if (mw->vert_id >= 0) mw->vert_id = remap[mw->vert_id];
@@ -3969,13 +4137,9 @@ static void opt_dce_and_compact(core_region_t *r)
          r->opaques.items[i].vert_id = remap[r->opaques.items[i].vert_id];
    }
 
-   ACLEAR(r->verts);
    ACLEAR(r->arg_pool);
    ACLEAR(r->const_a);
    ACLEAR(r->const_b);
-   r->verts.items = new_verts.items;
-   r->verts.count = new_verts.count;
-   r->verts.limit = new_verts.limit;
    r->arg_pool.items = new_args.items;
    r->arg_pool.count = new_args.count;
    r->arg_pool.limit = new_args.limit;

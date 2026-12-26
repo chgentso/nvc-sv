@@ -5902,6 +5902,29 @@ static bool vi_lower_expr_inner(vi_lower_t *l, tree_t expr, vi_val_t *out)
    }
 }
 
+static void vi_mark_ff_dirty_if(vi_lower_t *l, const vhdl_isl_sig_t *isig,
+                                mir_value_t cond)
+{
+   if (!l->is_ff || l->ff_dom == NULL || mir_is_null(l->ff_dirty_var))
+      return;
+   const uint32_t isl_sig_idx = (uint32_t)(isig - l->isl->sigs);
+   uint32_t bit = 62u;
+   for (uint32_t w = 0; w < l->ff_dom->n_write_sigs; w++) {
+      if (l->ff_dom->write_isl_sigs[w] == isl_sig_idx) {
+         bit = (w < 62u) ? w : 62u;
+         break;
+      }
+   }
+   mir_unit_t *mu = l->mu;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+   mir_value_t cur = mir_build_load(mu, l->ff_dirty_var);
+   mir_value_t bval = mir_build_select(mu, t64, cond,
+                                       mir_const_vec(mu, t64, UINT64_C(1) << bit, 0),
+                                       mir_const_vec(mu, t64, 0, 0));
+   mir_value_t upd = mir_build_binary(mu, MIR_VEC_BIT_OR, t64, cur, bval);
+   mir_build_store(mu, l->ff_dirty_var, upd);
+}
+
 static void vi_mark_ff_dirty(vi_lower_t *l, const vhdl_isl_sig_t *isig)
 {
    if (!l->is_ff || l->ff_dom == NULL || mir_is_null(l->ff_dirty_var))
@@ -6249,7 +6272,6 @@ static bool vi_assign_leaf_sig(vi_lower_t *l, const vhdl_isig_t *s,
                                       vi_off(mu, is_full ? 0 : pos_off),
                                       sub_w, val);
    const uint32_t dst_off = isig->a_off + (l->is_ff ? l->ff_stride : 0u);
-   vi_mark_ff_dirty(l, isig);
 
    if (s->elem_kind == VISIG_ENUM || s->elem_kind == VISIG_INT) {
       if (val.kind != VIVAL_INT)
@@ -6258,11 +6280,24 @@ static bool vi_assign_leaf_sig(vi_lower_t *l, const vhdl_isig_t *s,
          mir_value_t ptr = vi_state_ptr_at(l, dst_off);
          mir_value_t v = mir_build_cast(mu, vi_u8_type(mu),
                                         vi_to_i64(mu, val.val));
+         if (l->is_ff && l->ff_dom != NULL && !mir_is_null(l->ff_dirty_var)) {
+            mir_value_t cur = mir_build_load(mu, vi_state_ptr_at(l, isig->a_off));
+            vi_mark_ff_dirty_if(l, isig, mir_build_cmp(mu, MIR_CMP_NEQ, v, cur));
+         }
          mir_build_store(mu, ptr, v);
          return true;
       }
       mir_type_t vt = mir_vec2_type(mu, (int)s->byte_size * 8, s->is_signed);
       mir_value_t v = vi_cast_vec2(mu, vt, vi_to_i64(mu, val.val));
+      if (l->is_ff && l->ff_dom != NULL && !mir_is_null(l->ff_dirty_var)
+          && s->byte_size <= 8) {
+         mir_value_t cur = mir_build_island_load(
+            mu, vt, l->state_ptr, vi_off(mu, isig->a_off),
+            vi_off(mu, -1), vi_off(mu, 0));
+         vi_mark_ff_dirty_if(l, isig, mir_build_cmp(mu, MIR_CMP_NEQ, v, cur));
+      }
+      else
+         vi_mark_ff_dirty(l, isig);
       mir_build_island_store(mu, l->state_ptr, vi_off(mu, dst_off),
                              vi_off(mu, -1), vi_off(mu, 0), v);
       return true;
@@ -6280,10 +6315,21 @@ static bool vi_assign_leaf_sig(vi_lower_t *l, const vhdl_isig_t *s,
          mir_value_t v = (val.kind == VIVAL_VEC) ? val.val : vi_to_vec2_1(l, val);
          if (val.is_signed != s->is_signed)
             v = mir_build_cast(mu, mir_vec2_type(mu, (int)s->width, s->is_signed), v);
+         if (l->is_ff && l->ff_dom != NULL && !mir_is_null(l->ff_dirty_var)
+             && !s->is_array2d && s->width <= 64) {
+            mir_type_t vt = mir_vec2_type(mu, (int)s->width, s->is_signed);
+            mir_value_t cur = mir_build_island_load(
+               mu, vt, l->state_ptr, vi_off(mu, isig->a_off),
+               vi_off(mu, -1), vi_off(mu, 0));
+            vi_mark_ff_dirty_if(l, isig, mir_build_cmp(mu, MIR_CMP_NEQ, v, cur));
+         }
+         else
+            vi_mark_ff_dirty(l, isig);
          mir_build_island_store(mu, l->state_ptr, vi_off(mu, dst_off),
                                 vi_off(mu, -1), elem_idx, v);
          return true;
       }
+      vi_mark_ff_dirty(l, isig);
       if (s->is_array2d)
          vi_spec_check_row(l, s, isig, half, elem_idx);
       mir_value_t cur = mir_build_island_load(
@@ -6299,9 +6345,15 @@ static bool vi_assign_leaf_sig(vi_lower_t *l, const vhdl_isig_t *s,
    // Mode B (9-state flat byte array)
    mir_value_t base = vi_state_ptr_at(l, dst_off);
    if (!s->is_vector && !s->is_array2d) {
-      mir_build_store(mu, base, mir_build_cast(mu, vi_u8_type(mu), val.val));
+      mir_value_t v = mir_build_cast(mu, vi_u8_type(mu), val.val);
+      if (l->is_ff && l->ff_dom != NULL && !mir_is_null(l->ff_dirty_var)) {
+         mir_value_t cur = mir_build_load(mu, vi_state_ptr_at(l, isig->a_off));
+         vi_mark_ff_dirty_if(l, isig, mir_build_cmp(mu, MIR_CMP_NEQ, v, cur));
+      }
+      mir_build_store(mu, base, v);
       return true;
    }
+   vi_mark_ff_dirty(l, isig);
 
    mir_value_t off = vi_off(mu, is_full ? 0 : pos_off);
    if (s->is_array2d) {

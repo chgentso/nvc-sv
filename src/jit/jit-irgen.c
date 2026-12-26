@@ -715,6 +715,17 @@ static void macro_trim(jit_irgen_t *g)
    irgen_emit_nullary(g, MACRO_TRIM, JIT_CC_NONE, JIT_REG_INVALID);
 }
 
+static void macro_trim_to(jit_irgen_t *g, jit_value_t wm)
+{
+   irgen_emit_unary(g, MACRO_TRIM, JIT_SZ_UNSPEC, JIT_CC_NONE,
+                    JIT_REG_INVALID, wm);
+}
+
+static void macro_get_watermark(jit_irgen_t *g, jit_value_t result)
+{
+   irgen_emit_nullary(g, MACRO_TRIM, JIT_CC_NONE, result.reg);
+}
+
 static void macro_reexec(jit_irgen_t *g)
 {
    irgen_emit_nullary(g, MACRO_REEXEC, JIT_CC_NONE, JIT_REG_INVALID);
@@ -1539,7 +1550,15 @@ static void irgen_op_return(jit_irgen_t *g, mir_value_t n)
 
    case MIR_UNIT_PROCEDURE:
       j_send(g, 0, jit_null_ptr());
-      macro_trim(g);
+      if (g->statereg.kind != JIT_VALUE_INVALID) {
+         jit_value_t wm = irgen_alloc_temp(g);
+         j_load(g, JIT_SZ_32, wm,
+                jit_addr_from_value(g->statereg,
+                                    2 * sizeof(void *) + sizeof(int32_t)));
+         macro_trim_to(g, wm);
+      }
+      else
+         macro_trim(g);
       break;
 
    case MIR_UNIT_INSTANCE:
@@ -7832,6 +7851,8 @@ static void irgen_context_struct(jit_irgen_t *g)
    if (kind == MIR_UNIT_PROCESS || kind == MIR_UNIT_PROCEDURE) {
       sz += sizeof(void *);   // Suspended procedure state
       sz += sizeof(int32_t);  // State number
+      if (kind == MIR_UNIT_PROCEDURE)
+         sz += sizeof(uint32_t);  // Saved TLAB watermark on initial entry
    }
 
    const int nvars = mir_count_vars(g->mu);
@@ -8093,6 +8114,7 @@ static void irgen_process_entry(jit_irgen_t *g)
       jit_value_t context = irgen_alloc_temp(g);
       j_recv(g, context, 0);
       j_store(g, JIT_SZ_PTR, context, jit_addr_from_value(g->statereg, 0));
+      j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
    }
 }
 
@@ -8143,8 +8165,16 @@ static void irgen_procedure_entry(jit_irgen_t *g)
    irgen_params(g, 1);
    irgen_context_struct(g);
 
-   // Stash context pointer
+   // Stash context pointer and initial TLAB watermark
    j_store(g, JIT_SZ_PTR, g->params[0], jit_addr_from_value(g->statereg, 0));
+   j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
+   {
+      jit_value_t wm = irgen_alloc_temp(g);
+      macro_get_watermark(g, wm);
+      j_store(g, JIT_SZ_32, wm,
+              jit_addr_from_value(g->statereg,
+                                  2 * sizeof(void *) + sizeof(int32_t)));
+   }
 }
 
 static void irgen_thunk_entry(jit_irgen_t *g)

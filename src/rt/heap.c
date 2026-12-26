@@ -107,9 +107,12 @@ void *heap_extract_min(heap_t *h)
    assert(h->size >= 1);
 
    void *min = USER(h, 1);
-   NODE(h, 1) = NODE(h, h->size);
-   --(h->size);
-   min_heapify(h, 1);
+   const size_t new_size = --(h->size);
+   if (new_size > 0) {
+      NODE(h, 1) = NODE(h, new_size + 1);
+      if (new_size > 1)
+         min_heapify(h, 1);
+   }
    return min;
 }
 
@@ -136,13 +139,19 @@ void heap_insert(heap_t *h, uint64_t key, void *user)
       h->nodes = xrealloc_array(h->nodes, h->max_size, sizeof(heap_node_t));
    }
 
-   ++(h->size);
+   const size_t sz = ++(h->size);
+   if (likely(sz == 1)) {
+      KEY(h, 1) = key;
+      USER(h, 1) = user;
+      SEQ(h, 1) = 0;
+      return;
+   }
 
-   KEY(h, h->size) = UINT64_MAX;
-   USER(h, h->size) = user;
-   SEQ(h, h->size) = 0;
+   KEY(h, sz) = UINT64_MAX;
+   USER(h, sz) = user;
+   SEQ(h, sz) = 0;
 
-   heap_decrease_key(h, h->size, key);
+   heap_decrease_key(h, sz, key);
 }
 
 void heap_insert_ordered(heap_t *h, uint64_t key, void *user)

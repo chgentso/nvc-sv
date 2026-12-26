@@ -926,8 +926,17 @@ static void interp_case(jit_interp_t *state, jit_ir_t *ir)
 
 static void interp_trim(jit_interp_t *state, jit_ir_t *ir)
 {
-   assert(state->tlab->alloc >= state->anchor->watermark);
-   state->tlab->alloc = state->anchor->watermark;
+   if (ir->result != JIT_REG_INVALID) {
+      state->regs[ir->result].integer = state->anchor->watermark;
+      return;
+   }
+   if (ir->arg1.kind != JIT_VALUE_INVALID) {
+      state->tlab->alloc = (uint32_t)interp_get_int(state, ir->arg1);
+   }
+   else {
+      assert(state->tlab->alloc >= state->anchor->watermark);
+      state->tlab->alloc = state->anchor->watermark;
+   }
 }
 
 static void interp_reexec(jit_interp_t *state, jit_ir_t *ir)

@@ -104,7 +104,7 @@ typedef struct {
    mir_block_t          bail_block;
    mir_value_t          any_out_b;     // Accumulated OR of written b words (_4s)
    mir_value_t          any_chg;       // Accumulated XOR of old vs new written words
-   mir_value_t          any_b_chg;     // Accumulated XOR of old_b vs new_b (_4s)
+   mir_value_t          any_b_chg;     // Accumulated (~old_b & new_b) (_4s 0->1 X-taint)
    uint32_t             n_chg_groups;  // 0 = scalar any_chg, 1..32 = per-group mask
    mir_value_t          chg_grp[CORE_MAX_CHG_GROUPS];
 
@@ -720,7 +720,7 @@ static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
          if (ec->track_changed) {
             mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
             mir_value_t xb = u64_xor(ec, old_b, ev->b[w]);
-            ec->any_b_chg = u64_or(ec, ec->any_b_chg, xb);
+            ec->any_b_chg = u64_or(ec, ec->any_b_chg, u64_and(ec, xb, ev->b[w]));
             if (ec->n_chg_groups > 0) {
                const uint32_t g = ec->s->slot_chg_grp[slot + w];
                if (g < ec->n_chg_groups) {
@@ -3136,8 +3136,10 @@ static ident_t shape_dedup_lookup_or_insert(shape_dedup_t *sd, uint8_t kind,
 
 static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes)
 {
-   if (ec->census)
+   if (ec->census) {
+      mir_optimise(mu, MIR_PASS_O0);
       census_note(ec, nnodes);
+   }
    if (ec->norm) {
       mir_unit_discard(mu);
       if (ec->rank_n > 0) {
@@ -3165,12 +3167,17 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
             ec->shared_units++;
          }
          else {
-            mir_unit_set_precomputed_hash(mu, digest, has_loci);
+            if (!ec->census)
+               mir_optimise(mu, MIR_PASS_O0);
+            if (mir_unit_cache_hash_loci(mu, digest, NULL, NULL, &has_loci))
+               mir_unit_set_precomputed_hash(mu, digest, has_loci);
             mir_put_unit(ec->mc, mu);
             ec->emitted_units++;
          }
       }
       else {
+         if (!ec->census)
+            mir_optimise(mu, MIR_PASS_O0);
          mir_put_unit(ec->mc, mu);
          ec->emitted_units++;
       }
@@ -3189,6 +3196,8 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
       ec->smap_off_dom.count = 0;
    }
    else {
+      if (!ec->census)
+         mir_optimise(mu, MIR_PASS_O0);
       mir_put_unit(ec->mc, mu);
       ec->emitted_units++;
    }
@@ -3252,8 +3261,6 @@ static uint32_t finish_unit(emit_ctx_t *ec)
       }
    }
 
-   mir_optimise(mu, MIR_PASS_O0);
-
    uint32_t nnodes = 0;
    const unsigned nb = mir_count_blocks(mu);
    for (unsigned b = 0; b < nb; b++)
@@ -3274,8 +3281,6 @@ static uint32_t finish_mw_unit(emit_ctx_t *ec, mir_value_t en_mask)
       mir_set_cursor(mu, ec->bail_block, MIR_APPEND);
       mir_build_return(mu, mir_const(mu, ec->t_offset, 1));
    }
-
-   mir_optimise(mu, MIR_PASS_O0);
 
    uint32_t nnodes = 0;
    const unsigned nb = mir_count_blocks(mu);
@@ -3564,7 +3569,7 @@ static void emit_latch_step(emit_ctx_t *ec, core_latch_step_t *ls, bool is_4s)
             mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
             mir_value_t new_b = u64_sel(ec, en_true, dv.b[w], old_b);
             mir_value_t xb = u64_xor(ec, old_b, new_b);
-            ec->any_b_chg = u64_or(ec, ec->any_b_chg, xb);
+            ec->any_b_chg = u64_or(ec, ec->any_b_chg, u64_and(ec, xb, new_b));
             ec->any_chg = u64_or(ec, ec->any_chg, xb);
             wd = u64_or(ec, wd, xb);
             store_word(ec, ec->p_state_b, slot + w, new_b);

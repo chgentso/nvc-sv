@@ -2036,6 +2036,8 @@ struct _core_rt_region {
    A(uint32_t)       deriv_clk_wdoms;
    A(uint32_t)       prim_arst_doms;
    A(uint32_t)       deriv_arst_doms;
+   A(core_clk_wgrp_t) deriv_arst_wgrps;
+   A(uint32_t)       deriv_arst_wdoms;
    uint8_t          *in_pure_clk;
    uint32_t         *in_clk_dom_off;
    uint32_t         *in_clk_dom_cnt;
@@ -4106,17 +4108,57 @@ static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
 static bool check_arst_domains(core_rt_region_t *reg, bool want_derived)
 {
    const core_desc_view_t *d = &(reg->d);
-   const uint32_t *list = want_derived ? reg->deriv_arst_doms.items
-                                       : reg->prim_arst_doms.items;
-   const unsigned count = want_derived ? reg->deriv_arst_doms.count
-                                       : reg->prim_arst_doms.count;
    bool any = false;
+   if (want_derived) {
+      const uint64_t *sa = reg->state_a;
+      const uint64_t *sb = reg->state_b;
+      for (unsigned gi = 0; gi < reg->deriv_arst_wgrps.count; gi++) {
+         core_clk_wgrp_t *wg = &(reg->deriv_arst_wgrps.items[gi]);
+         const uint64_t wa = sa[wg->word_slot];
+         const uint64_t wb = sb[wg->word_slot];
+         if (likely(wa == wg->prev_a && wb == wg->prev_b))
+            continue;
+         wg->prev_a = wa;
+         wg->prev_b = wb;
+         const uint32_t *doms = reg->deriv_arst_wdoms.items + wg->dom_off;
+         for (uint32_t k = 0; k < wg->dom_count; k++) {
+            const uint32_t i = doms[k];
+            const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
+            const uint32_t b = ad->rst_bit & 63u;
+            const uint8_t cur = (uint8_t)((((wb >> b) & 1u) << 1) | ((wa >> b) & 1u));
+            const uint8_t old = reg->prev_rst[i];
+            if (cur != old) {
+               reg->prev_rst[i] = cur;
+               if (is_arst_active_edge(old, cur, (core_edge_t)ad->rst_edge)) {
+                  if (!reg->arst_pending[i]) {
+                     reg->arst_pending[i] = 1;
+                     APUSH(reg->pending_arsts, i);
+                     reg->n_pending_commits++;
+                     mgr_enqueue_commit(reg);
+                  }
+                  any = true;
+               }
+               else if (is_arst_x_edge(old, cur, (core_edge_t)ad->rst_edge)) {
+                  if (!reg->arst_x_triggered[i]) {
+                     reg->arst_x_triggered[i] = 1;
+                     APUSH(reg->triggered_arst_x, i);
+                     reg->n_triggered_clks++;
+                     mgr_enqueue_trig(reg);
+                  }
+                  any = true;
+               }
+            }
+         }
+      }
+      return any;
+   }
+
+   const uint32_t *list = reg->prim_arst_doms.items;
+   const unsigned count = reg->prim_arst_doms.count;
    for (unsigned k = 0; k < count; k++) {
       const uint32_t i = list[k];
       const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
-      const uint8_t cur = want_derived
-         ? read_state_bit4(reg, ad->rst_slot, ad->rst_bit)
-         : read_prim_dom_bit4(reg, ad->rst_slot, ad->rst_bit);
+      const uint8_t cur = read_prim_dom_bit4(reg, ad->rst_slot, ad->rst_bit);
       const uint8_t old = reg->prev_rst[i];
       if (cur != old) {
          reg->prev_rst[i] = cur;
@@ -5788,6 +5830,43 @@ void *x_svcore_register(const void *desc_blob, size_t size)
          APUSH(reg->prim_arst_doms, i);
       }
    }
+   if (reg->deriv_arst_doms.count > 0) {
+      const uint32_t nsw = MAX(1u, h->n_state_words);
+      int32_t *wgrp_map LOCAL = xmalloc_array(nsw, sizeof(int32_t));
+      memset(wgrp_map, 0xff, nsw * sizeof(int32_t));
+      A(uint32_t) w_counts = AINIT;
+      for (unsigned k = 0; k < reg->deriv_arst_doms.count; k++) {
+         const uint32_t di = reg->deriv_arst_doms.items[k];
+         const core_desc_arst_dom_t *ad = &(reg->d.arst_domains[di]);
+         const uint32_t ws = ad->rst_slot + (ad->rst_bit >> 6);
+         if (wgrp_map[ws] < 0) {
+            wgrp_map[ws] = (int32_t)reg->deriv_arst_wgrps.count;
+            core_clk_wgrp_t wg = { .word_slot = ws };
+            APUSH(reg->deriv_arst_wgrps, wg);
+            APUSH(w_counts, 0u);
+         }
+         w_counts.items[wgrp_map[ws]]++;
+      }
+      uint32_t off = 0;
+      for (unsigned gi = 0; gi < reg->deriv_arst_wgrps.count; gi++) {
+         reg->deriv_arst_wgrps.items[gi].dom_off = off;
+         reg->deriv_arst_wgrps.items[gi].dom_count = w_counts.items[gi];
+         off += w_counts.items[gi];
+         w_counts.items[gi] = 0;
+      }
+      ARESERVE(reg->deriv_arst_wdoms, off);
+      reg->deriv_arst_wdoms.count = off;
+      for (unsigned k = 0; k < reg->deriv_arst_doms.count; k++) {
+         const uint32_t di = reg->deriv_arst_doms.items[k];
+         const core_desc_arst_dom_t *ad = &(reg->d.arst_domains[di]);
+         const uint32_t ws = ad->rst_slot + (ad->rst_bit >> 6);
+         const int32_t gi = wgrp_map[ws];
+         const uint32_t pos = reg->deriv_arst_wgrps.items[gi].dom_off
+            + w_counts.items[gi]++;
+         reg->deriv_arst_wdoms.items[pos] = di;
+      }
+      ACLEAR(w_counts);
+   }
 
    if (h->n_svas > 0) {
       reg->has_svas = true;
@@ -7313,6 +7392,11 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
          wg->prev_a = reg->state_a[wg->word_slot];
          wg->prev_b = reg->state_b[wg->word_slot];
       }
+      for (unsigned gi = 0; gi < reg->deriv_arst_wgrps.count; gi++) {
+         core_clk_wgrp_t *wg = &(reg->deriv_arst_wgrps.items[gi]);
+         wg->prev_a = reg->state_a[wg->word_slot];
+         wg->prev_b = reg->state_b[wg->word_slot];
+      }
       for (uint32_t i = 0; i < h->n_arst_domains; i++) {
          const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
          const uint8_t cur = (ad->is_derived & CORE_DOM_DERIVED)
@@ -7923,8 +8007,9 @@ static inline __attribute__((always_inline)) bool commit_pending_ff_banks_ex(
                }
                if (is_4s) {
                   if (sb[rel] != nb[rel]) {
+                     if ((~sb[rel] & nb[rel]) != 0)
+                        b_changed = true;
                      sb[rel] = nb[rel];
-                     b_changed = true;
                      sub_chg = true;
                   }
                }
@@ -7947,8 +8032,9 @@ static inline __attribute__((always_inline)) bool commit_pending_ff_banks_ex(
                   }
                   if (is_4s) {
                      if (sb[rel + w] != nb[rel + w]) {
+                        if ((~sb[rel + w] & nb[rel + w]) != 0)
+                           b_changed = true;
                         sb[rel + w] = nb[rel + w];
-                        b_changed = true;
                         sub_chg = true;
                         wc = true;
                      }
@@ -7974,8 +8060,9 @@ static inline __attribute__((always_inline)) bool commit_pending_ff_banks_ex(
                   }
                   if (is_4s) {
                      if (sb[rel + w] != nb[rel + w]) {
+                        if ((~sb[rel + w] & nb[rel + w]) != 0)
+                           b_changed = true;
                         sb[rel + w] = nb[rel + w];
-                        b_changed = true;
                         sub_chg = true;
                         wc = true;
                      }
@@ -7999,8 +8086,13 @@ static inline __attribute__((always_inline)) bool commit_pending_ff_banks_ex(
                }
                if (is_4s) {
                   if (memcmp(sb + rel, nb + rel, sbytes) != 0) {
-                     memcpy(sb + rel, nb + rel, sbytes);
-                     b_changed = true;
+                     uint64_t b01 = 0;
+                     for (uint32_t w = 0; w < snw; w++) {
+                        b01 |= (~sb[rel + w] & nb[rel + w]);
+                        sb[rel + w] = nb[rel + w];
+                     }
+                     if (b01 != 0)
+                        b_changed = true;
                      sub_chg = true;
                   }
                }
@@ -8079,8 +8171,9 @@ static inline __attribute__((always_inline)) bool commit_pending_ff_banks_ex(
                   wc = true;
                }
                if (sb[w] != nb[w]) {
+                  if ((~sb[w] & nb[w]) != 0)
+                     b_changed = true;
                   sb[w] = nb[w];
-                  b_changed = true;
                   changed = true;
                   wc = true;
                }
@@ -8094,8 +8187,13 @@ static inline __attribute__((always_inline)) bool commit_pending_ff_banks_ex(
                changed = true;
             }
             if (memcmp(sb, nb, nbytes) != 0) {
-               memcpy(sb, nb, nbytes);
-               b_changed = true;
+               uint64_t b01 = 0;
+               for (uint32_t w = 0; w < bk->nwords; w++) {
+                  b01 |= (~sb[w] & nb[w]);
+                  sb[w] = nb[w];
+               }
+               if (b01 != 0)
+                  b_changed = true;
                changed = true;
             }
          }
@@ -8805,6 +8903,8 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       ACLEAR(reg->deriv_clk_wdoms);
       ACLEAR(reg->prim_arst_doms);
       ACLEAR(reg->deriv_arst_doms);
+      ACLEAR(reg->deriv_arst_wgrps);
+      ACLEAR(reg->deriv_arst_wdoms);
       free(reg->in_pure_clk);
       free(reg->in_clk_dom_off);
       free(reg->in_clk_dom_cnt);
