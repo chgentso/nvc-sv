@@ -9219,16 +9219,21 @@ static void deposit_notify(rt_model_t *m, rt_nexus_t *n)
       }
    }
 
-   if (n->n_sources == 0
-       && (unlikely(n->signal->shared.flags & SIG_F_ISLAND)
-           || unlikely(n->outputs != NULL))) {
+   const bool island_out = unlikely(n->signal->shared.flags & SIG_F_ISLAND);
+   const bool unres_port_out = unlikely(n->outputs != NULL)
+      && !(n->flags & NET_F_INOUT) && n->signal->resolution == NULL;
+   if (n->n_sources == 0 && (island_out || unres_port_out)) {
       for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
          switch (o->tag) {
          case SOURCE_PORT:
-            update_driving(m, o->u.port.output, false);
+            if (island_out
+                || (!(o->u.port.output->flags & NET_F_INOUT)
+                    && o->u.port.output->signal->resolution == NULL))
+               update_driving(m, o->u.port.output, false);
             break;
          case SOURCE_ACTIVE:
-            wakeup_one(m, o->u.wakeable);
+            if (island_out)
+               wakeup_one(m, o->u.wakeable);
             break;
          default:
             should_not_reach_here();
@@ -9315,7 +9320,9 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
             if ((target->flags & NET_F_EFFECTIVE)
                 && target->n_sources == 0
                 && (unlikely(target->signal->shared.flags & SIG_F_ISLAND)
-                    || unlikely(target->outputs != NULL)))
+                    || (unlikely(target->outputs != NULL)
+                        && !(target->flags & NET_F_INOUT)
+                        && target->signal->resolution == NULL)))
                *(uint8_t *)nexus_driving(target) = nv;
 
             *last = ov;
@@ -9371,7 +9378,9 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
          if ((target->flags & NET_F_EFFECTIVE)
              && target->n_sources == 0
              && (unlikely(target->signal->shared.flags & SIG_F_ISLAND)
-                 || unlikely(target->outputs != NULL)))
+                 || (unlikely(target->outputs != NULL)
+                     && !(target->flags & NET_F_INOUT)
+                     && target->signal->resolution == NULL)))
             memcpy(nexus_driving(target), vptr, valuesz);
 
          copy2(last, eff, vptr, valuesz);
