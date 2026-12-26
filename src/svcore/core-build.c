@@ -12588,8 +12588,11 @@ static void split_writable_nets(flat_ctx_t *fc)
       return;
 
    int32_t *wr_in_nid LOCAL = xmalloc_array(orig_nets, sizeof(int32_t));
-   for (unsigned i = 0; i < orig_nets; i++)
+   uint32_t *wr_mat_idx LOCAL = xmalloc_array(orig_nets, sizeof(uint32_t));
+   for (unsigned i = 0; i < orig_nets; i++) {
       wr_in_nid[i] = -1;
+      wr_mat_idx[i] = UINT32_MAX;
+   }
 
    for (unsigned i = 0; i < orig_nets; i++) {
       if (r->nets.items[i].alias_to >= 0 || r->nets.items[i].is_mem)
@@ -12603,8 +12606,12 @@ static void split_writable_nets(flat_ctx_t *fc)
          const core_mat_t *cm = &(r->mat_nets.items[m]);
          if (!cm->is_mem && !cm->is_scalarised
              && core_net_find(r, cm->raw_nid) == (int32_t)i) {
-            mat_idx = m;
-            break;
+            if (cm->raw_nid == (int32_t)i) {
+               mat_idx = m;
+               break;
+            }
+            if (mat_idx == UINT32_MAX)
+               mat_idx = m;
          }
       }
       if (mat_idx == UINT32_MAX)
@@ -12662,6 +12669,7 @@ static void split_writable_nets(flat_ctx_t *fc)
 
       r->nets.items[i].rd_vert = -1;
       wr_in_nid[i] = in_nid;
+      wr_mat_idx[i] = mat_idx;
 
       core_writable_t cw = {
          .out_idx     = out_idx,
@@ -12746,6 +12754,15 @@ static void split_writable_nets(flat_ctx_t *fc)
          if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0)
             as->sens_nets.items[k] = wr_in_nid[cn];
       }
+   }
+   for (unsigned mi = 0; mi < r->mat_nets.count; mi++) {
+      core_mat_t *cm = &(r->mat_nets.items[mi]);
+      if (cm->is_mem || cm->is_scalarised)
+         continue;
+      const int32_t cn = core_net_find(r, cm->raw_nid);
+      if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0
+          && wr_mat_idx[cn] != mi)
+         cm->raw_nid = wr_in_nid[cn];
    }
 }
 
