@@ -35,8 +35,12 @@
 #include <pthread.h>
 #endif
 
-#define SVSIM_MT_MAX_TILES   16u
-#define SVSIM_MT_SPIN_ITERS  400
+#define SVSIM_MT_MAX_TILES            16u
+#define SVSIM_MT_SPIN_ITERS           300
+#define SVSIM_MT_BARRIER_SPIN         300
+#define SVSIM_MT_MIN_STAGES_PER_TILE  1000u
+#define SVSIM_MT_ADAPT_WARMUP         8192u
+#define SVSIM_MT_ADAPT_WINDOW         16384u
 
 typedef struct _svsim_mt      svsim_mt_t;
 typedef struct _svsim_mt_tile svsim_mt_tile_t;
@@ -61,6 +65,7 @@ typedef struct {
 typedef struct {
    uint32_t          nnets;
    uint32_t          ncomb;
+   uint32_t          nstages;
    uint32_t          dly_cnt;
    uint32_t          dly_cap;
    uint32_t         *net_weight;    // [nnets] work weight per net
@@ -225,8 +230,10 @@ struct _svsim_mt {
 
    __attribute__((aligned(64))) uint32_t phase1_rem;
    uint32_t                              phase1_seq;
+   uint32_t                              phase1_waiters;
 
    __attribute__((aligned(64))) uint32_t workers_rem;
+   uint32_t                              workers_waiters;
 
 #if defined(__MINGW32__)
    CRITICAL_SECTION     park_mtx;
@@ -236,12 +243,18 @@ struct _svsim_mt {
    pthread_cond_t       park_cv;
 #endif
 
-   // Run-time epoch statistics
+   // Run-time epoch statistics & adaptive work-per-epoch guardrail
    uint64_t             n_epochs;
    uint64_t             n_par_epochs;
    uint64_t             n_single_epochs;
    uint64_t             n_steps_coalesced;
    uint64_t             n_cross_msgs;
+   uint64_t             adapt_epochs;
+   uint64_t             adapt_par_epochs;
+   uint64_t             adapt_par_work;
+   bool                 force_mt;
+   bool                 adapt_done;
+   bool                 demoted;
    bool                 stats_on;
 };
 

@@ -161,24 +161,35 @@ nvc --std=2019 -a cells.sv
 nvc -e --sv-engine=fast --sdf=mt_top=mt_top.sdf mt_top
 
 nvc --threads=1 -r mt_top >out1.txt 2>err1.txt || true
-NVC_SVSIM_MT_STATS=1 nvc --threads=2 -r mt_top >out2.txt 2>err2.txt || true
-NVC_SVSIM_MT_STATS=1 nvc --threads=4 -r mt_top >out4.txt 2>err4.txt || true
+# Tiny netlist auto-bypasses SVSIM-MT by default (1.00x single-thread fast path)
+NVC_SVSIM_MT_STATS=1 nvc --threads=4 -r mt_top >out_auto.txt 2>err_auto.txt || true
+if grep -q "SVSIM-MT:" out_auto.txt; then
+  echo "ERROR: tiny netlist should have auto-bypassed SVSIM-MT"
+  exit 1
+fi
+# Force SVSIM-MT on small netlist to exercise YAWNS multi-thread execution
+NVC_SVSIM_MT_FORCE=1 NVC_SVSIM_MT_STATS=1 nvc --threads=2 -r mt_top >out2.txt 2>err2.txt || true
+NVC_SVSIM_MT_FORCE=1 NVC_SVSIM_MT_STATS=1 nvc --threads=4 -r mt_top >out4.txt 2>err4.txt || true
 
 # Verify SVSIM-MT activated with positive delta_cut and epochs on T=2 and T=4
 grep -E "SVSIM-MT: tiles=2 delta_cut=[1-9]" out2.txt
 grep -E "SVSIM-MT: tiles=4 delta_cut=[1-9]" out4.txt
 
-# Verify bit-exact hash parity across T=1, T=2, T=4
+# Verify bit-exact hash parity across T=1, auto-bypass T=4, forced T=2, forced T=4
 grep "^MT_YAWNS_HASH=" out1.txt >h1.txt
+grep "^MT_YAWNS_HASH=" out_auto.txt >h_auto.txt
 grep "^MT_YAWNS_HASH=" out2.txt >h2.txt
 grep "^MT_YAWNS_HASH=" out4.txt >h4.txt
+diff -u h1.txt h_auto.txt
 diff -u h1.txt h2.txt
 diff -u h1.txt h4.txt
 
-# Verify identical timing-check violation count across T=1, T=2, T=4
+# Verify identical timing-check violation count across T=1, auto-bypass T=4, T=2, T=4
 grep -c "timing check violation" err1.txt >v1.txt
+grep -c "timing check violation" err_auto.txt >v_auto.txt
 grep -c "timing check violation" err2.txt >v2.txt
 grep -c "timing check violation" err4.txt >v4.txt
 test "$(cat v1.txt)" -ge 1
+diff -u v1.txt v_auto.txt
 diff -u v1.txt v2.txt
 diff -u v1.txt v4.txt

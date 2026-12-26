@@ -31,8 +31,11 @@
 
 #ifdef __linux__
 #include <linux/futex.h>
+#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#elif !defined(__MINGW32__)
+#include <sched.h>
 #endif
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -79,6 +82,92 @@ static inline void svsim_mt_wake_all(svsim_mt_t *mt)
    pthread_cond_broadcast(&mt->park_cv);
    pthread_mutex_unlock(&mt->park_mtx);
 #endif
+}
+
+static inline void svsim_mt_yield_cpu(void)
+{
+#if defined(__MINGW32__)
+   SwitchToThread();
+#else
+   sched_yield();
+#endif
+}
+
+static inline void svsim_mt_phase1_wait(svsim_mt_t *mt, uint32_t my_seq)
+{
+   for (int spin = 0; spin < SVSIM_MT_BARRIER_SPIN; spin++) {
+      if (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) == my_seq)
+         return;
+      spin_wait();
+   }
+   for (int y = 0; y < 4; y++) {
+      if (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) == my_seq)
+         return;
+      svsim_mt_yield_cpu();
+   }
+#ifdef __linux__
+   __atomic_add_fetch(&mt->phase1_waiters, 1u, __ATOMIC_SEQ_CST);
+   for (;;) {
+      const uint32_t cur = __atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE);
+      if (cur == my_seq)
+         break;
+      syscall(SYS_futex, &mt->phase1_seq, FUTEX_WAIT_PRIVATE,
+              cur, NULL, NULL, 0);
+   }
+   __atomic_sub_fetch(&mt->phase1_waiters, 1u, __ATOMIC_RELAXED);
+#else
+   while (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) != my_seq)
+      svsim_mt_yield_cpu();
+#endif
+}
+
+static inline void svsim_mt_phase1_release(svsim_mt_t *mt, uint32_t my_seq)
+{
+   __atomic_store_n(&mt->phase1_seq, my_seq, __ATOMIC_SEQ_CST);
+#ifdef __linux__
+   if (unlikely(__atomic_load_n(&mt->phase1_waiters, __ATOMIC_SEQ_CST) != 0u))
+      syscall(SYS_futex, &mt->phase1_seq, FUTEX_WAKE_PRIVATE, INT_MAX,
+              NULL, NULL, 0);
+#endif
+}
+
+static inline void svsim_mt_workers_wait(svsim_mt_t *mt)
+{
+   for (int spin = 0; spin < SVSIM_MT_BARRIER_SPIN; spin++) {
+      if (__atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE) == 0u)
+         return;
+      spin_wait();
+   }
+   for (int y = 0; y < 4; y++) {
+      if (__atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE) == 0u)
+         return;
+      svsim_mt_yield_cpu();
+   }
+#ifdef __linux__
+   __atomic_add_fetch(&mt->workers_waiters, 1u, __ATOMIC_SEQ_CST);
+   for (;;) {
+      const uint32_t cur = __atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE);
+      if (cur == 0u)
+         break;
+      syscall(SYS_futex, &mt->workers_rem, FUTEX_WAIT_PRIVATE,
+              cur, NULL, NULL, 0);
+   }
+   __atomic_sub_fetch(&mt->workers_waiters, 1u, __ATOMIC_RELAXED);
+#else
+   while (__atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE) != 0u)
+      svsim_mt_yield_cpu();
+#endif
+}
+
+static inline void svsim_mt_worker_done(svsim_mt_t *mt)
+{
+   if (__atomic_sub_fetch(&mt->workers_rem, 1u, __ATOMIC_SEQ_CST) == 0u) {
+#ifdef __linux__
+      if (unlikely(__atomic_load_n(&mt->workers_waiters, __ATOMIC_SEQ_CST) != 0u))
+         syscall(SYS_futex, &mt->workers_rem, FUTEX_WAKE_PRIVATE, 1,
+                 NULL, NULL, 0);
+#endif
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -562,16 +651,14 @@ static void *svsim_mt_worker_entry(void *arg)
 
       // Sense barrier before parallel per-dst outbox drain
       if (__atomic_sub_fetch(&mt->phase1_rem, 1u, __ATOMIC_ACQ_REL) == 0u)
-         __atomic_store_n(&mt->phase1_seq, my_seq, __ATOMIC_RELEASE);
-      else {
-         while (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) != my_seq)
-            spin_wait();
-      }
+         svsim_mt_phase1_release(mt, my_seq);
+      else
+         svsim_mt_phase1_wait(mt, my_seq);
 
       // Phase 2: drain all incoming outboxes[0..T-1][tid] in canonical src order
       svsim_mt_drain_dst_outboxes(mt, tile->tid);
 
-      __atomic_sub_fetch(&mt->workers_rem, 1u, __ATOMIC_RELEASE);
+      svsim_mt_worker_done(mt);
    }
 }
 
@@ -584,7 +671,17 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
    if (req_threads <= 1 || g->nnets < 4 || g->n_pedges == 0)
       return NULL;
 
+   const char *fenv = getenv("NVC_SVSIM_MT_FORCE");
+   const bool force_mt = (fenv != NULL && *fenv != '\0' && strcmp(fenv, "0") != 0);
+
    uint32_t n_tiles = MIN(req_threads, SVSIM_MT_MAX_TILES);
+   if (!force_mt) {
+      const uint32_t useful = g->nstages / SVSIM_MT_MIN_STAGES_PER_TILE;
+      if (useful < 2u)
+         return NULL;
+      if (n_tiles > useful)
+         n_tiles = useful;
+   }
    if (n_tiles < 2)
       return NULL;
 
@@ -1009,6 +1106,7 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
    const char *senv2 = getenv("NVC_SVSIM_STATS");
    mt->stats_on = (senv != NULL && atoi(senv) > 0)
       || (senv2 != NULL && atoi(senv2) > 0);
+   mt->force_mt = force_mt;
 
 #if defined(__MINGW32__)
    InitializeCriticalSection(&mt->park_mtx);
@@ -1069,11 +1167,12 @@ void svsim_mt_print_stats(const svsim_mt_t *mt)
       return;
    printf("SVSIM-MT: tiles=%u delta_cut=%"PRIu64"fs (%.1fps) cut_edges=%u "
           "bdy_nets=%u epochs=%"PRIu64" (par=%"PRIu64" single=%"PRIu64") "
-          "steps=%"PRIu64" cross_msgs=%"PRIu64" weights=[",
+          "steps=%"PRIu64" cross_msgs=%"PRIu64"%s weights=[",
           mt->n_tiles, mt->delta_cut, (double)mt->delta_cut / 1000.0,
           mt->n_cut_edges, mt->n_bdy_nets,
           mt->n_epochs, mt->n_par_epochs, mt->n_single_epochs,
-          mt->n_steps_coalesced, mt->n_cross_msgs);
+          mt->n_steps_coalesced, mt->n_cross_msgs,
+          mt->demoted ? " demoted=1" : "");
    for (uint32_t t = 0; t < mt->n_tiles; t++)
       printf("%s%u", t ? "," : "", mt->tile_weights[t]);
    printf("]\n");
@@ -1270,22 +1369,20 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          }
 
          if (__atomic_sub_fetch(&mt->phase1_rem, 1u, __ATOMIC_ACQ_REL) == 0u)
-            __atomic_store_n(&mt->phase1_seq, cur_seq, __ATOMIC_RELEASE);
-         else {
-            while (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) != cur_seq)
-               spin_wait();
-         }
+            svsim_mt_phase1_release(mt, cur_seq);
+         else
+            svsim_mt_phase1_wait(mt, cur_seq);
 
          svsim_mt_drain_dst_outboxes(mt, 0u);
 
-         while (__atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE) != 0u)
-            spin_wait();
+         svsim_mt_workers_wait(mt);
       }
 
       // Deterministic post-epoch reduction on thread 0:
       // 1. Collect per-tile stats (and drain outboxes serially for inline epochs)
       uint32_t max_serial = base_serial;
       uint32_t total_viols = 0;
+      uint64_t epoch_work = 0;
       bool any_err = false;
       for (uint32_t src = 0; src < n_tiles; src++) {
          svsim_mt_tile_t *st = &(mt->tiles[src]);
@@ -1298,6 +1395,9 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          total_viols += st->viols.count;
          mt->n_steps_coalesced += st->st_steps;
          mt->n_cross_msgs += st->st_cross_msgs;
+         if (par_ran && !mt->adapt_done)
+            epoch_work += st->st_steps + st->st_lut_evals + st->st_ff_runs
+               + st->st_stage_net + st->st_stage_path;
          svsim_mt_rt_flush_stats(mgr, st);
 
          if (!par_ran) {
@@ -1316,6 +1416,26 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          }
       }
       *serial_io = max_serial + 1u;
+
+      // Adaptive work-per-epoch guardrail: after warmup, sample activity and
+      // demote to single-threaded svsim if parallel work cannot amortize barriers.
+      if (unlikely(!mt->adapt_done && !mt->force_mt)) {
+         if (mt->n_epochs > SVSIM_MT_ADAPT_WARMUP) {
+            mt->adapt_epochs++;
+            if (par_ran) {
+               mt->adapt_par_epochs++;
+               mt->adapt_par_work += epoch_work;
+            }
+            if (mt->n_epochs >= SVSIM_MT_ADAPT_WINDOW) {
+               mt->adapt_done = true;
+               if (mt->adapt_par_epochs * 10u < mt->adapt_epochs
+                   || (mt->adapt_par_epochs > 0
+                       && mt->adapt_par_work < mt->adapt_par_epochs * 12u)) {
+                  mt->demoted = true;
+               }
+            }
+         }
+      }
 
       // 2. Report any deferred timing check violations in chronological order
       if (unlikely(total_viols > 0)) {
@@ -1345,6 +1465,8 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          model_stop(m);
          break;
       }
+      if (unlikely(mt->demoted))
+         break;
    }
 
    if (did_any) {

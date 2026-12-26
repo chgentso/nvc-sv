@@ -20357,6 +20357,11 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
        || mgr->nccones > 0 || mgr->n_reports > 0)
       return;
 
+   const char *fenv = getenv("NVC_SVSIM_MT_FORCE");
+   const bool force_mt = (fenv != NULL && *fenv != '\0' && strcmp(fenv, "0") != 0);
+   if (!force_mt && mgr->nstages < 2u * SVSIM_MT_MIN_STAGES_PER_TILE)
+      return;
+
    // Ensure mgr->dly is pre-sized for all static nets + vector stages so no
    // worker thread can ever trigger a realloc of mgr->dly.
    svsim_dly_ensure(mgr, MAX(mgr->nnets, mgr->dly_cnt));
@@ -20621,6 +20626,7 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
    const svsim_mt_graph_t graph = {
       .nnets      = nnets,
       .ncomb      = ncomb,
+      .nstages    = mgr->nstages,
       .dly_cnt    = dly_cnt,
       .dly_cap    = mgr->dly_cap,
       .net_weight = net_weight,
@@ -20705,13 +20711,67 @@ bool rt_svsim_mt_active(rt_model_t *m, rt_svsim_mgr_t *mgr)
    return mgr->mt != NULL && mgr->nforced == 0 && mgr->vhold_pend == 0;
 }
 
+static void rt_svsim_mt_demote(rt_svsim_mgr_t *mgr)
+{
+   svsim_mt_t *mt = mgr->mt;
+   if (mt == NULL)
+      return;
+
+   // Migrate pending tile delay heaps & overflow chains back to single-thread mgr
+   for (uint32_t t = 0; t < mt->n_tiles; t++) {
+      svsim_mt_tile_t *tile = &(mt->tiles[t]);
+      while (tile->dly_heap_cnt > 0) {
+         svsim_mt_dslot_t *tds = svsim_mt_dheap_pop(tile);
+         const uint64_t when = tds->when;
+         svsim_dslot_t *ds = svsim_dslot_get(mgr, when);
+         for (unsigned i = 0; i < tds->nets.count; i++)
+            APUSH(ds->nets, tds->nets.items[i]);
+         svsim_mt_dslot_recycle(tile, tds);
+      }
+   }
+
+   for (uint32_t q = 0; q < mt->dly_cap; q++) {
+      svsim_delay_t *d = &(mgr->dly[q]);
+      if ((d->flags & SVSIM_DLY_VALID) && d->ovf != 0) {
+         svsim_mt_tile_t *tile = &(mt->tiles[mt->dly_tile[q]]);
+         uint32_t old_cur = d->ovf;
+         uint32_t new_head = 0, new_tail = 0;
+         while (old_cur != 0) {
+            const svsim_mt_ovf_t *oov = &(tile->dly_ovf[old_cur - 1]);
+            const uint32_t nid = svsim_dly_alloc_ovf(mgr);
+            svsim_dly_ovf_t *nov = &(mgr->dly_ovf[nid - 1]);
+            nov->due  = oov->due;
+            nov->bits = oov->bits;
+            nov->next = 0;
+            if (new_head == 0)
+               new_head = nid;
+            else
+               mgr->dly_ovf[new_tail - 1].next = nid;
+            new_tail = nid;
+            old_cur = oov->next;
+         }
+         svsim_mt_ovf_free_chain(tile, d->ovf);
+         d->ovf = new_head;
+      }
+   }
+
+   mgr->mt = NULL;
+   svsim_mt_destroy(mt);
+   svsim_update_mark_slow(mgr);
+   mgr->dly_armed = false;
+   svsim_dly_arm_earliest(mgr);
+}
+
 bool rt_svsim_mt_advance(rt_model_t *m, rt_svsim_mgr_t *mgr, uint64_t stop_time)
 {
    if (!rt_svsim_mt_active(m, mgr))
       return false;
    if (mgr->dly_armed)
       mgr->dly_armed = false;
-   return svsim_mt_advance_loop(m, mgr, mgr->mt, stop_time, &(mgr->serial));
+   const bool did = svsim_mt_advance_loop(m, mgr, mgr->mt, stop_time, &(mgr->serial));
+   if (unlikely(mgr->mt != NULL && mgr->mt->demoted))
+      rt_svsim_mt_demote(mgr);
+   return did;
 }
 
 bool svsim_mt_rt_can_advance(rt_svsim_mgr_t *mgr)
