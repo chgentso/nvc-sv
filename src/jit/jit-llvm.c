@@ -2759,9 +2759,15 @@ static void cgen_macro_case(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 static void cgen_macro_trim(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    if (ir->result != JIT_REG_INVALID) {
-      LLVMValueRef watermark_ptr = LLVMBuildStructGEP2(obj->builder,
-                                                       obj->types[LLVM_ANCHOR],
-                                                       cgb->func->anchor, 3, "");
+      LLVMValueRef watermark_ptr;
+      if (ir->arg1.kind != JIT_VALUE_INVALID)
+         watermark_ptr = LLVMBuildStructGEP2(obj->builder,
+                                             obj->types[LLVM_TLAB],
+                                             cgb->func->tlab, 1, "");
+      else
+         watermark_ptr = LLVMBuildStructGEP2(obj->builder,
+                                             obj->types[LLVM_ANCHOR],
+                                             cgb->func->anchor, 3, "");
       LLVMValueRef watermark = LLVMBuildLoad2(obj->builder,
                                               obj->types[LLVM_INT32],
                                               watermark_ptr, "");

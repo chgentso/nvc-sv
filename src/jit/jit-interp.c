@@ -927,7 +927,8 @@ static void interp_case(jit_interp_t *state, jit_ir_t *ir)
 static void interp_trim(jit_interp_t *state, jit_ir_t *ir)
 {
    if (ir->result != JIT_REG_INVALID) {
-      state->regs[ir->result].integer = state->anchor->watermark;
+      state->regs[ir->result].integer = (ir->arg1.kind != JIT_VALUE_INVALID)
+         ? state->tlab->alloc : state->anchor->watermark;
       return;
    }
    if (ir->arg1.kind != JIT_VALUE_INVALID) {

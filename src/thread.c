@@ -1457,7 +1457,11 @@ void stop_world(stop_world_fn_t callback, void *arg)
    ts.tv_sec += SUSPEND_TIMEOUT;
 
    for (; signalled > 0; signalled--) {
-      if (sem_timedwait(&stop_sem, &ts) != 0)
+      int rc;
+      do {
+         rc = sem_timedwait(&stop_sem, &ts);
+      } while (rc != 0 && errno == EINTR);
+      if (rc != 0)
          fatal_trace("timeout waiting for %d threads to suspend", signalled);
    }
 
@@ -1519,7 +1523,11 @@ void start_world(void)
    ts.tv_sec += SUSPEND_TIMEOUT;
 
    for (; signalled > 0; signalled--) {
-      if (sem_timedwait(&stop_sem, &ts) != 0)
+      int rc;
+      do {
+         rc = sem_timedwait(&stop_sem, &ts);
+      } while (rc != 0 && errno == EINTR);
+      if (rc != 0)
          fatal_trace("timeout waiting for %d threads to resume", signalled);
    }
 
