@@ -2136,8 +2136,12 @@ static bool vlog_is_clocking_drive(vlog_node_t target)
          target = vlog_value(target);
          break;
       case V_REF:
-         return vlog_has_ref(target)
-            && (vlog_flags(vlog_ref(target)) & VLOG_F_CLOCKVAR);
+         if (vlog_has_ref(target)) {
+            vlog_node_t d = vlog_ref(target);
+            return vlog_kind(d) == V_VAR_DECL
+               && (vlog_flags(d) & VLOG_F_CLOCKVAR);
+         }
+         return false;
       case V_MEMBER_REF:
          {
             vlog_node_t d = NULL;
@@ -2150,15 +2154,19 @@ static bool vlog_is_clocking_drive(vlog_node_t target)
                    && vlog_virtual_iface(ptype) != NULL)
                   d = vlog_virtual_decl(target);
             }
-            if (d != NULL && (vlog_flags(d) & VLOG_F_CLOCKVAR))
+            if (d != NULL && vlog_kind(d) == V_VAR_DECL
+                && (vlog_flags(d) & VLOG_F_CLOCKVAR))
                return true;
             target = vlog_value(target);
          }
          break;
       case V_HIER_REF:
-         return (vlog_flags(target) & VLOG_F_CLOCKVAR)
-            || (vlog_has_ref(target)
-                && (vlog_flags(vlog_ref(target)) & VLOG_F_CLOCKVAR));
+         if (vlog_has_ref(target)) {
+            vlog_node_t d = vlog_ref(target);
+            return vlog_kind(d) == V_VAR_DECL
+               && (vlog_flags(d) & VLOG_F_CLOCKVAR);
+         }
+         return strchr(istr(vlog_ident(target)), '$') != NULL;
       default:
          return false;
       }
