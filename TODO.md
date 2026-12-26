@@ -173,6 +173,8 @@ See GATE-LEVEL.md.
 - Formal wildcard equality (`==?`, used for `casez`/`casex` path guards) is synthesizable only when the right operand is a literal; other forms stop with a `"sorry"`.
 
 ## VHDL
+
+- VHDL `svcore` dual-mode promotion requires every bound FF and memory bit to be a known `'0'`/`'1'` (or `'U'` in memory) to stay in the 2-state core; regions whose state contains uninitialized/unknown bits remain in Mode B after a promotion probe, because the 4-state core cannot reproduce VHDL 9-state metavalue warnings and `NUMERIC_STD` FALSE-on-metavalue results. Clocked process-local variables with persistent state and latches also keep a region non-promotable.
 - A signal parameter of array type given by individual association of several elements inside a subprogram body, with non-static choices, with gaps in an unconstrained range, or with an unresolved `out`/`inout` actual also driven directly by the same process is not supported.
 
 - VHDL-1987 (`--std=1987`) is not supported.

@@ -40,6 +40,7 @@ typedef enum {
    SVCORE_BIND_OUTPUT      = 1,
    SVCORE_BIND_MAT         = 2,
    SVCORE_BIND_PASSTHROUGH = 3,
+   SVCORE_BIND_STATE       = 4,
 } svcore_bind_kind_t;
 
 // Descriptor serialization (build time -> embedded MIR const array)
@@ -111,5 +112,12 @@ bool rt_svcore_eval(rt_model_t *m, rt_svcore_mgr_t *mgr, svcore_slot_t slot);
 bool rt_svcore_commit(rt_model_t *m, rt_svcore_mgr_t *mgr);
 void rt_svcore_eval_svas(rt_model_t *m, rt_svcore_mgr_t *mgr);
 void rt_svcore_check_violations(rt_model_t *m, rt_svcore_mgr_t *mgr);
+
+// VHDL Mode-B / core switching (model.c, island.c, core-rt.c)
+void rt_svcore_attach_vhdl_mode_b(rt_model_t *m, rt_scope_t *root_scope,
+                                  const char *root_name,
+                                  tree_t *cutout_blocks, unsigned n_cutouts,
+                                  tree_t *obs_procs, unsigned n_obs);
+void rt_svcore_vhdl_tick(rt_model_t *m, rt_svcore_mgr_t *mgr, bool settled);
 
 #endif  // _SVCORE_CORE_RT_H

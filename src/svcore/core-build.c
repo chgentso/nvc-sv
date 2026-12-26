@@ -170,6 +170,7 @@ static void core_region_free(core_region_t *r)
    ACLEAR(r->vhdl_in_binds);
    ACLEAR(r->vhdl_out_binds);
    ACLEAR(r->vhdl_mat_binds);
+   ACLEAR(r->vhdl_state_binds);
    ACLEAR(r->vhdl_obs_procs);
    free(r);
 }
@@ -201,7 +202,6 @@ void svcore_release_region_graph(core_region_t *r)
    if (r == NULL)
       return;
 
-   ACLEAR(r->blocks);
    ACLEAR(r->verts);
    ACLEAR(r->arg_pool);
    ACLEAR(r->const_a);
@@ -328,6 +328,27 @@ core_region_t *svcore_find_region_by_shell(tree_t block)
       return NULL;
    svcore_ensure_active_maps(current_design);
    return hash_get(current_design->shell_map, block);
+}
+
+core_region_t *svcore_find_region_member(tree_t block)
+{
+   if (current_design == NULL || block == NULL)
+      return NULL;
+   core_region_t *r = svcore_find_region_by_root(block);
+   if (r != NULL)
+      return r;
+   r = svcore_find_region_by_shell(block);
+   if (r != NULL)
+      return r;
+   for (unsigned i = 0; i < current_design->regions.count; i++) {
+      core_region_t *cand = current_design->regions.items[i];
+      if (!svcore_region_is_active(cand))
+         continue;
+      for (unsigned j = 0; j < cand->blocks.count; j++)
+         if (cand->blocks.items[j] == block)
+            return cand;
+   }
+   return NULL;
 }
 
 static hset_t *reheated_region_roots = NULL;

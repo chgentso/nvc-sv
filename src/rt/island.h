@@ -648,6 +648,7 @@ typedef struct _rt_island {
    uint32_t               n_port_mirrors;
    uint32_t               cap_port_mirrors;
    bool                   has_active_port_mirrors;
+   uint8_t               *vhdl_core_mute; // Non-NULL while a VHDL core region owns it
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb
@@ -766,6 +767,11 @@ typedef struct {
 rt_island_mgr_t *rt_island_mgr_new(rt_model_t *m);
 void rt_island_mgr_free(rt_island_mgr_t *mgr);
 void rt_island_reset_all(rt_island_mgr_t *mgr);
+void rt_island_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
+                                uint8_t *flag, rt_scope_t **cutout_scopes,
+                                unsigned n_cutouts);
+void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
+                          bool reprocess_edge);
 bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab, bool first_pass, bool *progress);
 void rt_island_mark_sv_reset_edges(rt_island_mgr_t *mgr);

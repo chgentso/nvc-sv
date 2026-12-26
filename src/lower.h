@@ -51,6 +51,7 @@ typedef struct _lower_unit {
    cover_obj_t      cscope;
    bool             finished;
    bool             in_port_map;
+   bool             preserve_mir;   // Keep an already-persisted MIR instance unit
    lower_mode_t     mode;
    unsigned         deferred;
    struct _force_scan *force_scan;   // Ports forced with mode in
@@ -100,6 +101,9 @@ vcode_stamp_t lower_bounds(type_t type);
 lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
                              cover_data_t *cover, cover_obj_t cscope,
                              tree_t block);
+lower_unit_t *lower_instance_preserve(unit_registry_t *ur, lower_unit_t *parent,
+                                      cover_data_t *cover, cover_obj_t cscope,
+                                      tree_t block);
 lower_unit_t *lower_vhdl_svcore_shell(unit_registry_t *ur, lower_unit_t *parent,
                                       cover_data_t *cover, cover_obj_t cscope,
                                       tree_t block);

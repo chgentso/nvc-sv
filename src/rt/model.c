@@ -53,6 +53,7 @@
 #include "rt/sva.h"
 #include "svcore/core-rt.h"
 #include "svsim/svsim.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "svsim/svsim-rt.h"
 #include "thread.h"
 #include "tree.h"
@@ -430,6 +431,10 @@ typedef struct _rt_model {
    signal_list_t      eventsigs;
    init_event_list_t  init_events;
    A(rt_proc_t *)     comb_late;
+   A(rt_proc_t *)     vhdl_skipped_procs;
+   A(rt_proc_t *)     vhdl_wake_now;
+   bool               process_queue_ran;
+   deferq_t          *running_procq;
    rt_trigger_t     **triggertab;
    unsigned           triggertab_size;
    unsigned           ntriggers;
@@ -910,6 +915,8 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
    };
 
    const bool prev_guarded = thread->jit_guarded;
+   deferq_t *prev_running = m->running_procq;
+   m->running_procq = dq;
    thread->jit_guarded = true;
 
    while (!jit_run_guarded(m->jit, deferq_run_body, &ctx)) {
@@ -922,6 +929,7 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
          flush_deferred(m);
    }
 
+   m->running_procq = prev_running;
    thread->jit_guarded = prev_guarded;
 }
 
@@ -1265,6 +1273,10 @@ static void cleanup_scope(rt_model_t *m, rt_scope_t *scope)
       free(p);
    }
    ACLEAR(scope->procs);
+   if (scope->vhdl_obs_procs != NULL) {
+      hset_free(scope->vhdl_obs_procs);
+      scope->vhdl_obs_procs = NULL;
+   }
 
    for (int i = 0; i < scope->signals.count; i++)
       cleanup_signal(m, scope->signals.items[i]);
@@ -1402,6 +1414,8 @@ void model_free(rt_model_t *m)
 
    ACLEAR(m->sva_batch);
    ACLEAR(m->sva_batch_tmp);
+   ACLEAR(m->vhdl_skipped_procs);
+   ACLEAR(m->vhdl_wake_now);
 
    if (m->s0_stats != NULL) {
       s0_stats_report_and_free(m);
@@ -2219,6 +2233,57 @@ void model_run_island_init(rt_model_t *m, rt_scope_t *s, vcode_unit_t thunk)
    vcode_unit_unref(thunk);
 }
 
+static bool scope_is_cutout(rt_scope_t *s, rt_scope_t **cuts, unsigned n)
+{
+   for (unsigned i = 0; i < n; i++)
+      if (cuts[i] != NULL && cuts[i] == s)
+         return true;
+   return false;
+}
+
+static void attach_vhdl_mute_scope(rt_scope_t *s, uint8_t *flag,
+                                   rt_scope_t **cuts, unsigned n_cuts,
+                                   tree_t *obs, unsigned n_obs)
+{
+   if (s == NULL || scope_is_cutout(s, cuts, n_cuts)
+       || vhdl_core_block_is_cutout(s->where)) {
+      if (s != NULL)
+         s->vhdl_core_mute = NULL;
+      return;
+   }
+   s->vhdl_core_mute = flag;
+   if (n_obs > 0 && s->vhdl_obs_procs == NULL) {
+      s->vhdl_obs_procs = hset_new(4);
+      for (unsigned k = 0; k < n_obs; k++)
+         hset_insert(s->vhdl_obs_procs, obs[k]);
+   }
+   for (int i = 0; i < s->procs.count; i++) {
+      rt_proc_t *p = s->procs.items[i];
+      bool is_obs = vhdl_core_proc_is_observer(p->where);
+      for (unsigned k = 0; k < n_obs && !is_obs; k++)
+         if (p->where == obs[k]) {
+            is_obs = true;
+            break;
+         }
+      if (!is_obs) {
+         p->vhdl_core_mute = flag;
+      }
+   }
+   for (int i = 0; i < s->children.count; i++)
+      attach_vhdl_mute_scope(s->children.items[i], flag, cuts, n_cuts, obs, n_obs);
+}
+
+void rt_model_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
+                               uint8_t *flag, rt_scope_t **cutout_scopes,
+                               unsigned n_cutouts, tree_t *obs_procs,
+                               unsigned n_obs)
+{
+   if (m == NULL || root_scope == NULL || flag == NULL)
+      return;
+   attach_vhdl_mute_scope(root_scope, flag, cutout_scopes, n_cutouts,
+                          obs_procs, n_obs);
+}
+
 rt_scope_t *find_scope(rt_model_t *m, tree_t container)
 {
    return hash_get(m->scopes, container);
@@ -2972,6 +3037,14 @@ static void run_process_inner(rt_model_t *m, rt_proc_t *proc)
          istr(proc->name));
 
    rt_wakeable_t *obj = &(proc->wakeable);
+
+   if (unlikely(proc->vhdl_core_mute != NULL && *proc->vhdl_core_mute)) {
+      if (!proc->vhdl_skip_queued) {
+         proc->vhdl_skip_queued = 1;
+         APUSH(m->vhdl_skipped_procs, proc);
+      }
+      return;   // Mode-B process muted while a VHDL core region owns it
+   }
 
    if (unlikely(obj->forked && obj->zombie))
       return;   // Disabled by disable fork
@@ -4847,7 +4920,8 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
                m->has_fused = true;
                break;
             }
-            if ((rt_svcore_is_root_scope(m, s) || rt_svcore_is_shell_scope(m, s))
+            if (s->vhdl_core_mute == NULL
+                && (rt_svcore_is_root_scope(m, s) || rt_svcore_is_shell_scope(m, s))
                 && !mir_contains_unit(jit_get_mir(m->jit), sym)) {
                m->has_fused = true;
                break;
@@ -4858,6 +4932,12 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
             p->name      = ident_prefix(path, ident_downcase(name), ':');
             p->scope     = s;
             p->privdata  = mptr_new(m->mspace, "process privdata");
+
+            if (s->vhdl_core_mute != NULL
+                && !vhdl_core_proc_is_observer(t)
+                && !(s->vhdl_obs_procs != NULL
+                     && hset_contains(s->vhdl_obs_procs, t)))
+               p->vhdl_core_mute = s->vhdl_core_mute;
 
             p->closure.handle = jit_lazy_compile(m->jit, sym);
             p->closure.nargs = 1;
@@ -5836,6 +5916,47 @@ static void procq_do(rt_model_t *m, rt_wakeable_t *obj, defer_fn_t fn,
    }
 
    set_pending(obj);
+}
+
+void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag)
+{
+   if (m == NULL || flag == NULL)
+      return;
+   unsigned dst = 0;
+   for (unsigned i = 0; i < m->vhdl_skipped_procs.count; i++) {
+      rt_proc_t *p = m->vhdl_skipped_procs.items[i];
+      if (p->vhdl_core_mute != flag) {
+         m->vhdl_skipped_procs.items[dst++] = p;
+         continue;
+      }
+      p->vhdl_skip_queued = 0;
+      if (p->wakeable.postponed || p->wakeable.reschedule
+          || p->wakeable.observed || p->wakeable.reactive)
+         procq_do(m, &p->wakeable, async_run_process, p);
+      else if (m->running_procq != NULL) {
+         deferq_do(m->running_procq, async_run_process, p);
+         set_pending(&p->wakeable);
+      }
+      else if (!m->process_queue_ran)
+         procq_do(m, &p->wakeable, async_run_process, p);
+      else
+         APUSH(m->vhdl_wake_now, p);
+   }
+   m->vhdl_skipped_procs.count = dst;
+}
+
+static void drain_vhdl_wake_now(rt_model_t *m)
+{
+   for (unsigned i = 0; i < m->vhdl_wake_now.count; i++) {
+      rt_proc_t *p = m->vhdl_wake_now.items[i];
+      if (p->vhdl_core_mute != NULL && *p->vhdl_core_mute)
+         continue;
+      if (p->wakeable.pending)
+         continue;
+      set_pending(&p->wakeable);
+      async_run_process(m, p);
+   }
+   m->vhdl_wake_now.count = 0;
 }
 
 static void async_edge_callback(rt_model_t *m, void *arg)
@@ -7258,6 +7379,7 @@ static void model_cycle_body(rt_model_t *m)
    }
 
    m->blocking_update = false;
+   m->process_queue_ran = false;
 
    TRACE("begin cycle");
 
@@ -7402,6 +7524,7 @@ static void model_cycle_body(rt_model_t *m)
 
    // Run all non-postponed processes and event callbacks
    deferq_swap(&m->next_procq, &m->procq);
+   m->process_queue_ran = true;
    (void)mtp_enter(MTP_TASKQ);
    deferq_run_procs(m, &m->next_procq);
    if (unlikely(m->sva_batch.count > 0))
@@ -7434,6 +7557,8 @@ static void model_cycle_body(rt_model_t *m)
          m->quiet.next_is_delta = true;
    }
 
+   drain_vhdl_wake_now(m);
+
    if (unlikely(model_finishing(m))) {
       // The delta cycle that ran $finish: svsim leaves the combinational
       // processes it would run here, which need another delta cycle
@@ -7459,6 +7584,8 @@ static void model_cycle_body(rt_model_t *m)
           || (m->islands != NULL && rt_island_has_dirty(m->islands)))
          m->quiet.next_is_delta = true;
    }
+
+   drain_vhdl_wake_now(m);
 
    rorder_window_end();
 
@@ -7593,6 +7720,8 @@ static void model_cycle_body(rt_model_t *m)
    }
 
  next_delta:
+   if (m->svcore != NULL)
+      rt_svcore_vhdl_tick(m, m->svcore, !m->quiet.next_is_delta);
    if (unlikely(m->checker_verify))
       rt_checker_verify_step_end(m);
    if (unlikely(m->has_verilog))

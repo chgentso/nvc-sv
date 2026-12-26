@@ -71,6 +71,7 @@ typedef struct _reheat_ctx {
    hset_t             *lowered_blocks;
    bool                has_config;
    bool                in_core_cutout_walk;
+   bool                in_vhdl_core;
 } reheat_ctx_t;
 
 static void reheat_inherit(reheat_ctx_t *ctx, const reheat_ctx_t *parent)
@@ -83,6 +84,7 @@ static void reheat_inherit(reheat_ctx_t *ctx, const reheat_ctx_t *parent)
    ctx->instances = parent->instances;
    ctx->lowered_blocks = parent->lowered_blocks;
    ctx->has_config = parent->has_config;
+   ctx->in_vhdl_core = parent->in_vhdl_core;
 }
 
 static bool reheat_is_instantiable(object_t *obj)
@@ -777,6 +779,7 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    ctx.dotted = tree_ident(hier);
    ctx.cloned = tree_ident2(hier);
 
+   bool vc_dual = false;
    if (tree_subkind(hier) == T_VERILOG) {
       if (!hset_contains(ctx.lowered_blocks, b)) {
          vlog_node_t body = tree_vlog(tree_ref(hier));
@@ -831,29 +834,47 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    }
    else {
       cover_obj_t scope = reheat_cover_scope(ctx.cover, ctx.dotted);
+      core_region_t *vc0 = svcore_find_region_member(b);
+      const bool vc_root =
+         (vc0 != NULL && (vc0->flags & CORE_REG_VHDL)
+          && b == vc0->root_block)
+         || mir_contains_unit(ctx.mir, vhdl_core_reg_helper_sym(ctx.dotted));
+      vc_dual = parent->in_vhdl_core || vc_root
+         || (vc0 != NULL && (vc0->flags & CORE_REG_VHDL));
+      const bool persisted_unit = mir_contains_unit(ctx.mir, ctx.dotted);
 
-      if (svcore_is_region_root(b) || svcore_is_cutout_shell(b))
-         ctx.lowered = lower_vhdl_svcore_shell(ctx.registry, parent->lowered,
-                                               ctx.cover, scope, b);
+      if (vc_dual) {
+         if (persisted_unit)
+            ctx.lowered = lower_instance_preserve(ctx.registry, parent->lowered,
+                                                  ctx.cover, scope, b);
+         else
+            ctx.lowered = lower_instance(ctx.registry, parent->lowered,
+                                         ctx.cover, scope, b);
+      }
       else if ((mir_contains_unit(ctx.mir, vhdl_core_reg_helper_sym(ctx.dotted))
                 || parent->in_core_cutout_walk)
-               && mir_contains_unit(ctx.mir, ctx.dotted))
+               && persisted_unit)
          ctx.lowered = NULL;   // Persisted VHDL svcore region root/shell/cutout in .elab.mir
       else
          ctx.lowered = lower_instance(ctx.registry, parent->lowered, ctx.cover,
                                       scope, b);
    }
 
+   ctx.in_vhdl_core = vc_dual;
    ctx.scope = create_scope(ctx.model, b, parent->scope);
 
+   core_region_t *vcore = svcore_find_region_member(b);
    if (rt_svcore_is_root_scope(ctx.model, ctx.scope)) {
       svcore_note_region_root(b);
-      if (!rt_svcore_scope_has_cutouts(ctx.model, ctx.scope))
+      if (vc_dual)
+         ctx.in_core_cutout_walk = false;   // dual lowering: keep Mode B alive
+      else if (!rt_svcore_scope_has_cutouts(ctx.model, ctx.scope))
          return;
-      ctx.in_core_cutout_walk = true;
+      else
+         ctx.in_core_cutout_walk = true;
    }
    else if (rt_svcore_is_shell_scope(ctx.model, ctx.scope)) {
-      ctx.in_core_cutout_walk = true;
+      ctx.in_core_cutout_walk = !vc_dual;
    }
    else {
       ctx.in_core_cutout_walk = false;
@@ -875,8 +896,7 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
       }
    }
 
-   if (ctx.lowered != NULL && ctx.scope != NULL && tree_subkind(hier) != T_VERILOG
-       && !svcore_is_region_root(b) && !svcore_is_cutout_shell(b)) {
+   if (ctx.lowered != NULL && ctx.scope != NULL && tree_subkind(hier) != T_VERILOG) {
       tree_t unit = tree_ref(hier);
       if (unit != NULL && (is_design_unit(unit)
                            || vhdl_island_gen_block_eligible(b))) {
@@ -888,6 +908,21 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          vcode_unit_t thunk = lower_vhdl_ext_reads(ctx.registry, ctx.lowered, b);
          model_run_island_init(ctx.model, ctx.scope, thunk);
       }
+   }
+
+   if (vc_dual && !parent->in_vhdl_core && ctx.scope != NULL) {
+      const unsigned nc = vcore != NULL ? vcore->cutouts.count : 0;
+      const unsigned no = vcore != NULL ? vcore->vhdl_obs_procs.count : 0;
+      tree_t *cuts = nc > 0 ? xmalloc_array(nc, sizeof(tree_t)) : NULL;
+      tree_t *obs = no > 0 ? xmalloc_array(no, sizeof(tree_t)) : NULL;
+      for (unsigned i = 0; i < nc; i++)
+         cuts[i] = vcore->cutouts.items[i].block;
+      for (unsigned i = 0; i < no; i++)
+         obs[i] = vcore->vhdl_obs_procs.items[i];
+      rt_svcore_attach_vhdl_mode_b(ctx.model, ctx.scope,
+                                   istr(ctx.dotted), cuts, nc, obs, no);
+      free(cuts);
+      free(obs);
    }
 
 }

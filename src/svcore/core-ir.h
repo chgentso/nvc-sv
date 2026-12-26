@@ -65,6 +65,7 @@ typedef enum {
 
 typedef enum {
    CORE_REG_VHDL    = (1u << 0),   // VHDL RTL region (next-delta publish, skip UPDATE slot)
+   CORE_REG_VHDL_PROMOTABLE = (1u << 1), // all state can be bound to VHDL signals
 } core_reg_flags_t;
 
 #define CORE_VHDL_BIND_MAX_DEPTH 8
@@ -76,6 +77,32 @@ typedef struct {
    uint8_t  path_len;
    uint32_t bit_off;
 } core_vhdl_bind_t;
+
+typedef enum {
+   CORE_VHDL_STATE_FF    = 1,
+   CORE_VHDL_STATE_LATCH = 2,
+   CORE_VHDL_STATE_MEM   = 3,
+} core_vhdl_state_kind_t;
+
+typedef enum {
+   CORE_VS_STD_LOGIC  = (1u << 0),
+   CORE_VS_SCALAR_INT = (1u << 1),
+   CORE_VS_TWO_STATE  = (1u << 2),
+   CORE_VS_MEM        = (1u << 3),
+   CORE_VS_ARRAY_ELEM = (1u << 4), // element of an unpacked array signal
+} core_vhdl_state_flags_t;
+
+typedef struct {
+   core_vhdl_bind_t bind;
+   uint8_t  kind;         // core_vhdl_state_kind_t
+   uint32_t width;
+   uint32_t nwords;
+   uint32_t flags;        // core_vhdl_state_flags_t
+   int32_t  net_id;       // FF/latch core net
+   int32_t  mem_idx;      // index into r->memories for MEM
+   uint32_t elem_stride;  // bytes per element in the VHDL memory signal
+   uint32_t depth;
+} core_vhdl_state_bind_t;
 
 typedef enum {
    CORE_OP_CONST,
@@ -428,6 +455,7 @@ typedef struct {
    A(core_vhdl_bind_t)   vhdl_in_binds;
    A(core_vhdl_bind_t)   vhdl_out_binds;
    A(core_vhdl_bind_t)   vhdl_mat_binds;
+   A(core_vhdl_state_bind_t) vhdl_state_binds;
    A(tree_t)             vhdl_obs_procs;
 
    // Stats populated during flattening
@@ -884,6 +912,7 @@ bool svcore_is_enabled(cover_data_t *cover);
 bool svcore_region_is_active(const core_region_t *r);
 core_region_t *svcore_find_region_by_root(tree_t block);
 core_region_t *svcore_find_region_by_shell(tree_t block);
+core_region_t *svcore_find_region_member(tree_t block);
 bool svcore_is_region_root(tree_t block);
 void svcore_note_region_root(tree_t block);
 bool svcore_region_has_cutouts(tree_t block);

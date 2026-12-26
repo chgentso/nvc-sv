@@ -110,7 +110,7 @@ void vhdl_core_emit_reg_helper(core_region_t *r, mir_context_t *mc)
    mir_optimise(mu, MIR_PASS_O0);
    mir_put_unit(mc, mu);
 
-   if (r->cutout_shells.count > 0) {
+   {
       ident_t fsym = vhdl_core_find_helper_sym(r->root_name);
       mir_unit_t *fmu = mir_unit_new(mc, fsym, tree_to_object(r->root_block),
                                      MIR_UNIT_FUNCTION, NULL);
@@ -305,16 +305,31 @@ static int32_t vc_extract(core_region_t *r, int32_t src, uint32_t lo,
          }
       }
       else if (sv.op == CORE_OP_MUX_IF) {
+         if (sv.b == sv.c) {
+            src = sv.b;
+            continue;
+         }
+         const core_vert_t bv = r->verts.items[sv.b];
+         const core_vert_t cv = r->verts.items[sv.c];
+         if (bv.op == CORE_OP_PART_INSERT && cv.op == CORE_OP_PART_INSERT
+             && bv.a == cv.a) {
+            // Both arms update slices of the same base: extract each arm
+            // instead of keeping a read of the whole signal in the result
+            const int32_t tv = vc_extract(r, sv.b, lo, width);
+            const int32_t fv = vc_extract(r, sv.c, lo, width);
+            if (tv == fv)
+               return tv;
+            return vc_mux(r, sv.a, tv, fv, width, false,
+                          sv.is_two_state != 0);
+         }
          // Only unwrap when one branch is a disjoint PART_INSERT over the
          // other branch; pushing extract down both branches of a MUX DAG
          // causes exponential O(2^N) vertex blowup.
-         const core_vert_t bv = r->verts.items[sv.b];
          if (bv.op == CORE_OP_PART_INSERT && bv.a == sv.c
              && (lo + width <= bv.bit_lo || lo >= bv.bit_lo + bv.ins_width)) {
             src = sv.c;
             continue;
          }
-         const core_vert_t cv = r->verts.items[sv.c];
          if (cv.op == CORE_OP_PART_INSERT && cv.a == sv.b
              && (lo + width <= cv.bit_lo || lo >= cv.bit_lo + cv.ins_width)) {
             src = sv.b;
@@ -624,6 +639,14 @@ typedef struct {
 } vc_call_frame_t;
 
 typedef struct {
+   int32_t  sig_idx;
+   int32_t  net_id;
+   uint32_t bit_off;
+   uint32_t width;
+   uint32_t flags;
+} vc_ff_bind_t;
+
+typedef struct {
    core_region_t *r;
    tree_t         root_block;
    ident_t        root_name;
@@ -635,6 +658,8 @@ typedef struct {
 
    // Pending memory writes during clocked process lowering
    A(vc_memwr_rec_t) pending_memwrs;
+   A(vc_ff_bind_t) ff_binds;
+   bool           has_local_var_ff;
    bool           in_clk_body;
 
    // Block parent map inside region (for nested for-generate / generic resolution)
@@ -3708,6 +3733,18 @@ static bool vc_finalize_slice_drivers(vc_ctx_t *ctx)
    return true;
 }
 
+static uint32_t vc_state_flags(const vc_type_info_t *ti)
+{
+   uint32_t fl = 0;
+   if (ti->elem_kind == VISIG_STD_LOGIC)
+      fl |= CORE_VS_STD_LOGIC;
+   if (ti->is_scalar_int)
+      fl |= CORE_VS_SCALAR_INT;
+   if (ti->is_two_state)
+      fl |= CORE_VS_TWO_STATE;
+   return fl;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Clocked Process Edge Recognition
 
@@ -4010,6 +4047,23 @@ static void vc_obs_mat_visit(tree_t t, void *arg)
    }
 }
 
+static bool vc_vertex_referenced(const core_region_t *r, int32_t vid)
+{
+   for (unsigned i = 0; i < r->verts.count; i++) {
+      const core_vert_t *v = &(r->verts.items[i]);
+      if (v->id == vid)
+         continue;
+      if (v->a == vid || v->b == vid || v->c == vid)
+         return true;
+      if (v->nargs > 0 && v->arg_off + v->nargs <= r->arg_pool.count) {
+         for (uint32_t k = 0; k < v->nargs; k++)
+            if (r->arg_pool.items[v->arg_off + k] == vid)
+               return true;
+      }
+   }
+   return false;
+}
+
 static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
 {
    const int nstmts = tree_stmts(proc);
@@ -4132,6 +4186,12 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             int32_t q_rd = vc_net_rd(ctx->r, v->ff_nid);
             if (v->cur_v == q_rd && (var_rst[i] < 0 || var_rst[i] == q_rd))
                continue;
+            if (v->cur_v != q_rd && !vc_vertex_referenced(ctx->r, q_rd))
+               continue;   // variable is always assigned before any read
+            if ((var_rst[i] < 0 || var_rst[i] == q_rd)
+                && !vc_vertex_referenced(ctx->r, v->cur_v))
+               continue;   // final value only used as FF D: dead temporary
+            ctx->has_local_var_ff = true;
             int32_t rv = (rst_branch != NULL && var_rst[i] >= 0 && var_rst[i] != q_rd)
                ? var_rst[i] : -1;
             const int32_t fvid = vc_add_vert(ctx->r, CORE_OP_FF, v->ti.width,
@@ -4242,6 +4302,16 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
                ctx->r->verts.items[fvid].b = -1;
                ctx->r->verts.items[fvid].c = rv;
                APUSH(ctx->r->ffs, ff);
+               {
+                  vc_ff_bind_t fb = {
+                     .sig_idx = (int32_t)i,
+                     .net_id  = sub_nid,
+                     .bit_off = sg->ti.width - (lo + sw),
+                     .width   = sw,
+                     .flags   = vc_state_flags(&sg->ti),
+                  };
+                  APUSH(ctx->ff_binds, fb);
+               }
                if (!vc_attach_comb_driver(ctx, (int32_t)i,
                                           vc_net_rd(ctx->r, sub_nid),
                                           lo, hi, false)) {
@@ -4289,6 +4359,16 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             ctx->r->verts.items[fvid].b = -1;
             ctx->r->verts.items[fvid].c = rv;
             APUSH(ctx->r->ffs, ff);
+            {
+               vc_ff_bind_t fb = {
+                  .sig_idx = (int32_t)i,
+                  .net_id  = target_nid,
+                  .bit_off = 0,
+                  .width   = sg->ti.width,
+                  .flags   = vc_state_flags(&sg->ti),
+               };
+               APUSH(ctx->ff_binds, fb);
+            }
          }
 
          free(rst_vals);
@@ -5225,6 +5305,66 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    if (!vc_finalize_slice_drivers(&ctx))
       goto cleanup;
 
+   // 6. Record lossless state bindings for runtime Mode-B <-> core switching.
+   // Every FF must correspond to a VHDL signal leaf; process-local clocked
+   // variables have no rt_signal_t and make the region stay in Mode B.
+   r->flags |= CORE_REG_VHDL_PROMOTABLE;
+   for (unsigned bi = 0; bi < ctx.ff_binds.count; bi++) {
+      const vc_ff_bind_t *fb = &(ctx.ff_binds.items[bi]);
+      const vc_sig_t *sg = &(ctx.sigs.items[fb->sig_idx]);
+      core_vhdl_state_bind_t sb = { 0 };
+      sb.kind  = CORE_VHDL_STATE_FF;
+      sb.width = fb->width;
+      sb.nwords = core_nwords(fb->width);
+      sb.flags = fb->flags;
+      for (uint8_t k = 0; k < sg->path_len; k++)
+         if (sg->field_path[k] < 0)
+            sb.flags |= CORE_VS_ARRAY_ELEM;
+      sb.net_id = fb->net_id;
+      sb.mem_idx = -1;
+      sb.bind.decl = sg->decl;
+      sb.bind.owner_block = sg->owner_block;
+      sb.bind.path_len = sg->path_len;
+      for (uint8_t k = 0; k < sg->path_len; k++)
+         sb.bind.field_path[k] = sg->field_path[k];
+      sb.bind.bit_off = fb->bit_off;
+      APUSH(r->vhdl_state_binds, sb);
+   }
+   for (unsigned mi = 0; mi < r->memories.count; mi++) {
+      const int32_t nid = r->memories.items[mi];
+      const vc_decl_entry_t *found = NULL;
+      for (unsigned di = 0; di < ctx.sig_decls.count; di++) {
+         const vc_decl_entry_t *de = &(ctx.sig_decls.items[di]);
+         if (de->is_mem && core_net_find(r, de->mem_nid) == core_net_find(r, nid)) {
+            found = de;
+            break;
+         }
+      }
+      if (found == NULL) {
+         r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+         continue;
+      }
+      const vc_type_info_t *eti = &(found->mem_elem_ti);
+      core_vhdl_state_bind_t sb = { 0 };
+      sb.kind = CORE_VHDL_STATE_MEM;
+      sb.width = eti->width;
+      sb.nwords = core_nwords(eti->width);
+      sb.flags = CORE_VS_MEM | vc_state_flags(eti);
+      sb.net_id = -1;
+      sb.mem_idx = (int32_t)mi;
+      sb.elem_stride = (uint32_t)eti->byte_size * eti->width;
+      sb.depth = found->mem_depth;
+      sb.bind.decl = found->decl;
+      sb.bind.owner_block = found->owner_block;
+      APUSH(r->vhdl_state_binds, sb);
+   }
+   if (ctx.has_local_var_ff)
+      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   if (r->ffs.count != ctx.ff_binds.count)
+      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   if (r->latches.count != 0)
+      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+
 cleanup:
    free(ctx.sig_val);
    free(ctx.sig_written);
@@ -5234,6 +5374,7 @@ cleanup:
    ACLEAR(ctx.sigs);
    ACLEAR(ctx.sig_decls);
    ACLEAR(ctx.pending_memwrs);
+   ACLEAR(ctx.ff_binds);
    ACLEAR(ctx.vars);
    ACLEAR(ctx.gen_vals);
    if (ctx.gen_map != NULL)
@@ -5284,6 +5425,7 @@ cleanup:
       ACLEAR(r->vhdl_in_binds);
       ACLEAR(r->vhdl_out_binds);
       ACLEAR(r->vhdl_mat_binds);
+      ACLEAR(r->vhdl_state_binds);
       ACLEAR(r->vhdl_obs_procs);
       ACLEAR(r->cutouts);
       ACLEAR(r->cutout_shells);
@@ -5395,4 +5537,16 @@ void vhdl_core_build_regions(tree_t top, core_design_t **design_io)
       if (tree_kind(s) == T_BLOCK)
          vc_walk_blocks(s, min_procs, design_io, top, anc, 0);
    }
+}
+
+bool vhdl_core_block_is_cutout(tree_t block)
+{
+   return block != NULL && tree_kind(block) == T_BLOCK
+      && vc_block_is_readonly_cutout(block);
+}
+
+bool vhdl_core_proc_is_observer(tree_t proc)
+{
+   return proc != NULL && tree_kind(proc) == T_PROCESS
+      && vc_proc_is_readonly_observer(proc);
 }

@@ -90,6 +90,7 @@ typedef struct _rt_proc {
    uint32_t       wake_iter;
    uint32_t       scope_idx;   // Index in scope->procs of a forked process
    unsigned       poll_wake : 1;   // Queued by the poll at the end of a cycle
+   unsigned       vhdl_skip_queued : 1; // In the model's muted-skip list
    unsigned       verilog : 1;
    unsigned       comb : 1;    // always_comb or always_latch
    unsigned       ended : 1;   // Returned without waiting for anything
@@ -98,6 +99,7 @@ typedef struct _rt_proc {
    unsigned       regs : 16;   // Places that hold a pointer to this process
    struct _sv_watch *watch;   // Memory a polled condition depends on
    struct _sv_task *task;
+   uint8_t       *vhdl_core_mute; // Non-NULL while a VHDL core region owns it
    ffi_closure_t  closure;   // Has a flexible member
 } rt_proc_t;
 
@@ -353,6 +355,8 @@ typedef struct _rt_scope {
    rt_scope_t      *parent;
    scope_list_t     children;
    sv_sparse_t     *sparse;
+   uint8_t         *vhdl_core_mute;   // Mute flag for processes in a VHDL core region
+   hset_t          *vhdl_obs_procs;   // Read-only observers excluded from muting
 } rt_scope_t;
 
 typedef struct _rt_watch {

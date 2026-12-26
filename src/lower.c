@@ -12172,7 +12172,7 @@ void lower_finished(lower_unit_t *lu)
 
    lu->finished = true;
 
-   if (lu->name != NULL)
+   if (lu->name != NULL && !lu->preserve_mir)
       unit_registry_import(lu->registry, lu->vunit);
 }
 
@@ -15453,16 +15453,26 @@ static vcode_reg_t lower_get_island_leaf_sig(lower_unit_t *lu, tree_t decl,
    vcode_reg_t reg = (tree_kind(decl) == T_PORT_DECL)
       ? lower_port_ref(lu, decl)
       : lower_signal_ref(lu, decl);
+   type_t cur_type = tree_type(decl);
    for (uint8_t i = 0; i < len; i++) {
       if (vcode_reg_kind(reg) == VCODE_TYPE_POINTER
           && vtype_kind(vtype_pointed(vcode_reg_type(reg))) == VCODE_TYPE_UARRAY)
          reg = emit_load_indirect(reg);
       if (vtype_kind(vcode_reg_type(reg)) == VCODE_TYPE_UARRAY)
          reg = emit_unwrap(reg);
-      if (path[i] < 0)
-         reg = emit_array_ref(reg, emit_const(vtype_offset(), -(path[i] + 1)));
-      else
+      if (path[i] < 0) {
+         const vcode_reg_t voffset = vtype_offset();
+         const vcode_reg_t idx =
+            emit_const(voffset, -(path[i] + 1));
+         const vcode_reg_t stride = lower_array_stride(lu, cur_type, reg);
+         reg = emit_array_ref(reg, emit_mul(idx, stride));
+         cur_type = type_elem(cur_type);
+      }
+      else {
          reg = emit_record_ref(reg, path[i]);
+         type_t base = type_base_recur(cur_type);
+         cur_type = tree_type(type_field(base, path[i]));
+      }
    }
    vtype_kind_t vk = vcode_reg_kind(reg);
    if (vk == VCODE_TYPE_POINTER) {
@@ -15479,9 +15489,108 @@ static tree_global_flags_t unit_registry_global_flags(unit_registry_t *ur,
                                                       tree_t unit,
                                                       tree_t primary);
 
-lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
-                             cover_data_t *cover, cover_obj_t cscope,
-                             tree_t block)
+static void lower_emit_svcore_vhdl_binds(lower_unit_t *lu, tree_t block,
+                                         core_region_t *r, bool is_root,
+                                         bool is_shell)
+{
+   bool any_child = false;
+   if (!is_root && !is_shell) {
+      for (unsigned i = 0; i < r->vhdl_mat_binds.count; i++)
+         if (r->vhdl_mat_binds.items[i].owner_block == block) {
+            any_child = true;
+            break;
+         }
+      if (!any_child) {
+         for (unsigned i = 0; i < r->vhdl_state_binds.count; i++)
+            if (r->vhdl_state_binds.items[i].bind.owner_block == block) {
+               any_child = true;
+               break;
+            }
+      }
+      if (!any_child)
+         return;
+   }
+
+   vcode_type_t voffset = vtype_offset();
+   vcode_type_t vptr = vtype_pointer(vtype_int(0, 255));
+   ident_t bind_fn = ident_new("__svcore_bind");
+   vcode_reg_t reg;
+   if (is_root)
+      reg = emit_fcall(vhdl_core_reg_helper_sym(r->root_name), vptr,
+                       VCODE_INVALID_STAMP, NULL, 0);
+   else {
+      if (is_shell)
+         (void)emit_fcall(ident_new("__svcore_register_shell"), vptr,
+                          VCODE_INVALID_STAMP, NULL, 0);
+      reg = emit_fcall(vhdl_core_find_helper_sym(r->root_name), vptr,
+                       VCODE_INVALID_STAMP, NULL, 0);
+   }
+
+   const vcode_reg_t kind_mat   = emit_const(voffset, SVCORE_BIND_MAT);
+   const vcode_reg_t kind_in    = emit_const(voffset, SVCORE_BIND_INPUT);
+   const vcode_reg_t kind_out   = emit_const(voffset, SVCORE_BIND_OUTPUT);
+   const vcode_reg_t kind_state = emit_const(voffset, SVCORE_BIND_STATE);
+
+   if (is_root) {
+      for (unsigned i = 0; i < r->vhdl_in_binds.count; i++) {
+         const core_vhdl_bind_t *b = &(r->vhdl_in_binds.items[i]);
+         if (b->decl == NULL)
+            continue;
+         vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
+                                                     b->field_path, b->path_len);
+         vcode_reg_t args[5] = {
+            reg, kind_in, emit_const(voffset, (int64_t)i), sig,
+            emit_const(voffset, 0),
+         };
+         emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 5);
+      }
+      for (unsigned i = 0; i < r->vhdl_out_binds.count; i++) {
+         const core_vhdl_bind_t *b = &(r->vhdl_out_binds.items[i]);
+         if (b->decl == NULL)
+            continue;
+         vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
+                                                     b->field_path, b->path_len);
+         vcode_reg_t args[5] = {
+            reg, kind_out, emit_const(voffset, (int64_t)i), sig,
+            emit_const(voffset, 0),
+         };
+         emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 5);
+      }
+   }
+
+   for (unsigned i = 0; i < r->vhdl_mat_binds.count; i++) {
+      const core_vhdl_bind_t *b = &(r->vhdl_mat_binds.items[i]);
+      if (b->decl == NULL || b->owner_block != block)
+         continue;
+      vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
+                                                  b->field_path, b->path_len);
+      if (b->bit_off > 0)
+         sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+      vcode_reg_t args[5] = {
+         reg, kind_mat, emit_const(voffset, (int64_t)i), sig,
+         emit_const(voffset, 0),
+      };
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 5);
+   }
+
+   for (unsigned i = 0; i < r->vhdl_state_binds.count; i++) {
+      const core_vhdl_state_bind_t *sb = &(r->vhdl_state_binds.items[i]);
+      const core_vhdl_bind_t *b = &sb->bind;
+      if (b->decl == NULL || b->owner_block != block)
+         continue;
+      vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
+                                                  b->field_path, b->path_len);
+      vcode_reg_t args[5] = {
+         reg, kind_state, emit_const(voffset, (int64_t)i), sig,
+         emit_const(voffset, (int64_t)b->bit_off),
+      };
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 5);
+   }
+}
+
+static lower_unit_t *lower_instance_ex(unit_registry_t *ur, lower_unit_t *parent,
+                                       cover_data_t *cover, cover_obj_t cscope,
+                                       tree_t block, bool preserve_mir)
 {
    assert(tree_kind(block) == T_BLOCK);
 
@@ -15504,6 +15613,7 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
       primary = unit;
 
    lower_unit_t *lu = lower_unit_new(ur, parent, vu, cover, block);
+   lu->preserve_mir = preserve_mir;
    unit_registry_put(ur, lu);
 
    lu->cscope = cscope;
@@ -15551,6 +15661,12 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
    lower_ports(lu, block, primary, &gs);
    lower_decls(lu, block, &gs);
 
+   core_region_t *vcore = svcore_find_region_member(block);
+   if (vcore != NULL && (vcore->flags & CORE_REG_VHDL))
+      lower_emit_svcore_vhdl_binds(lu, block, vcore,
+                                   block == vcore->root_block,
+                                   svcore_is_cutout_shell(block));
+
    const bool use_mir = opt_get_int(OPT_LOWER_MIR);
    ident_t sym_prefix = tree_ident2(hier);
 
@@ -15584,6 +15700,20 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
 
    lower_finished(lu);
    return lu;
+}
+
+lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
+                             cover_data_t *cover, cover_obj_t cscope,
+                             tree_t block)
+{
+   return lower_instance_ex(ur, parent, cover, cscope, block, false);
+}
+
+lower_unit_t *lower_instance_preserve(unit_registry_t *ur, lower_unit_t *parent,
+                                      cover_data_t *cover, cover_obj_t cscope,
+                                      tree_t block)
+{
+   return lower_instance_ex(ur, parent, cover, cscope, block, true);
 }
 
 static void unit_registry_materialize_mir(unit_registry_t *ur, ident_t name);

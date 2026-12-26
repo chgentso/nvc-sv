@@ -126,6 +126,11 @@ void model_set_timeout_cb(rt_model_t *m, uint64_t when, rt_event_fn_t fn,
 
 void call_with_model(rt_model_t *m, void (*cb)(void *), void *arg);
 void model_run_island_init(rt_model_t *m, rt_scope_t *s, vcode_unit_t thunk);
+void rt_model_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
+                               uint8_t *flag, rt_scope_t **cutout_scopes,
+                               unsigned n_cutouts, tree_t *obs_procs,
+                               unsigned n_obs);
+void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag);
 
 rt_model_t *get_model(void);
 rt_model_t *get_model_or_null(void);

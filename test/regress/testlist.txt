@@ -4538,3 +4538,5 @@ mixed_real_comb1 shell
 vlog_sdf_svsim_ntf1 shell
 vhdl_island_unhold_dirty1 shell
 cover_lcov1      shell
+vhdl_svcore_u_prop1 shell
+vhdl_svcore_promote_demote1 shell
