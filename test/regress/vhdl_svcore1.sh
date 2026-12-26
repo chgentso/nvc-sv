@@ -7,7 +7,8 @@ nvc --std=2008 -a $TESTDIR/regress/vhdl_svcore1.vhd
 
 # Reference run with VHDL core engine disabled
 nvc --std=2008 --vhdl-engine=off -e vhdl_svcore1
-nvc --std=2008 -r vhdl_svcore1 > ref_out.txt 2> ref_err.txt
+nvc --std=2008 -r vhdl_svcore1 > ref_out.txt 2> raw_ref_err.txt
+grep -v '^\*\* Debug:' raw_ref_err.txt > ref_err.txt
 
 # Elaborate once with --vhdl-engine=core and verify DUT lowered to svcore
 NVC_VHDL_CORE_DUMP=1 nvc --std=2008 --vhdl-engine=core -e vhdl_svcore1 > elab.log 2>&1
