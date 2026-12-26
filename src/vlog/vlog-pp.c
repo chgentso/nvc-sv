@@ -1548,6 +1548,32 @@ static void p_include_compiler_directive(void)
          tb_free(expanded);
       }
       break;
+   case tMACROQUOTE:
+      {
+         // Macro-stringified filename: `"..."` inside a macro body
+         consume(tMACROQUOTE);
+         loc = state.last_loc;
+
+         text_buf_t *saved = output;
+         const bool saved_emit = emit_locs;
+         const bool saved_mq = in_macro_quote;
+         output = tb_new();
+         emit_locs = false;
+         in_macro_quote = true;
+         while (not_at_token(tMACROQUOTE, tNEWLINE, tEOF))
+            p_block_of_text();
+         if (optional(tMACROQUOTE))
+            file_name = xstrdup(tb_get(output));
+         else
+            parse_error(&loc, "unterminated `\" string in `include");
+         tb_free(output);
+         output = saved;
+         emit_locs = saved_emit;
+         in_macro_quote = saved_mq;
+         if (file_name == NULL)
+            return;
+      }
+      break;
    default:
       expect(tSTRING);
       return;

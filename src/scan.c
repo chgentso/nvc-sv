@@ -338,6 +338,17 @@ void push_file(const char *file, const loc_t *srcloc)
       else if (srcloc != NULL && !loc_invalid_p(srcloc)
                && loc_file_str(srcloc) != NULL)
          parent = file_directory(loc_file_str(srcloc));
+      else {
+         for (int i = (int)buf_stack.count - 1; i >= 0 && parent == NULL; i--) {
+            if (buf_stack.items[i].dir != NULL)
+               parent = xstrdup(buf_stack.items[i].dir);
+            else if (buf_stack.items[i].file_ref != FILE_INVALID) {
+               loc_t bl = { .file_ref = buf_stack.items[i].file_ref };
+               if (loc_file_str(&bl) != NULL)
+                  parent = file_directory(loc_file_str(&bl));
+            }
+         }
+      }
 
       if (parent != NULL) {
          checked_sprintf(actual, sizeof(actual), "%s" DIR_SEP "%s", parent,
