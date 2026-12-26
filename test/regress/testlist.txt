@@ -4112,8 +4112,6 @@ wavevlogport5 shell
 wavevlogport6 shell
 wavevlogport7 shell
 svcore_pubscan1 shell
-svcore_par1     shell
-vlog_skip_lower1 shell
 record40        normal,2008
 issue1792       normal,2008
 vpi_wdirect1    shell
@@ -4540,3 +4538,7 @@ mixed_real_comb1 shell
 vlog_sdf_svsim_ntf1 shell
 vhdl_island_unhold_dirty1 shell
 cover_lcov1      shell
+svcore_par1      shell
+vlog_skip_lower1 shell
+vlog_skip_lower_bind1 verilog
+mixed_skip_lower_ename1 shell

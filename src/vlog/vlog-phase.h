@@ -253,6 +253,7 @@ void vlog_lower_forget_context(void);
 void vlog_recover_scope(mir_context_t *mc, ident_t name);
 void vlog_lower_set_elaborating(bool on);
 void vlog_lower_set_elab_only(bool on);
+vlog_node_t vlog_nettype_of(vlog_node_t decl);
 
 typedef struct {
    ident_t     name;

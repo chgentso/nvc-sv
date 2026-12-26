@@ -544,9 +544,7 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
    assert(tree_kind(h) == T_HIER);
 
    rt_scope_t *rts = find_scope(get_model(), container);
-   assert(rts != NULL);
-
-   void *ctx = *mptr_get(rts->privdata);
+   void *ctx = rts != NULL ? *mptr_get(rts->privdata) : NULL;
    if (ctx == NULL)
       jit_msg(tree_loc(name), DIAG_FATAL, "%pI has not yet been elaborated",
               tree_ident(container));

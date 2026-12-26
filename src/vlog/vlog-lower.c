@@ -828,7 +828,6 @@ static void vlog_store_local_default(vlog_gen_t *g, vlog_node_t d,
                                      mir_value_t var);
 static void vlog_store_local_init(vlog_gen_t *g, vlog_node_t d, mir_value_t var);
 static void vlog_lower_spec_scope(mir_unit_t *mu, object_t *obj);
-static vlog_node_t vlog_nettype_of(vlog_node_t decl);
 static vlog_node_t vlog_struct_nettype_of(vlog_node_t decl);
 static bool vlog_lower_struct_net_driver(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_struct_net_process(vlog_gen_t *g, vlog_node_t v);
@@ -52988,7 +52987,7 @@ void vlog_set_interconnect_nettype(vlog_node_t decl, vlog_node_t nettype)
    hash_put(sv_ic_nettypes, decl, nettype);
 }
 
-static vlog_node_t vlog_nettype_of(vlog_node_t decl)
+vlog_node_t vlog_nettype_of(vlog_node_t decl)
 {
    // The user-defined net type of a net declaration with a resolution
    // function, following other names for the net type to the original
