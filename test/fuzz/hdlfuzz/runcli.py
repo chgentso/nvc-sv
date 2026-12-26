@@ -59,6 +59,10 @@ def generate_case(seed, tier, dest, sva=False):
         from . import gen_mx
         gen_mx.write_case(gen_mx.generate(seed), dest)
         return dest
+    if tier == "M2":
+        from . import gen_m2
+        gen_m2.write_case(gen_m2.generate(seed), dest)
+        return dest
     try:
         from . import casefile, gen
     except ImportError:
@@ -91,10 +95,7 @@ def make_tools(args, cache_root):
     b = run.Build(args.build, args.label)
     tools = run.Tools(b, cache_root=cache_root, timeout=args.timeout,
                       nvc_run_args=tuple(args.nvc_run_arg or ()))
-    g = args.ghdl
-    if g == "auto":
-        g = shutil.which("ghdl")
-    tools.ghdl = g if g and g != "none" else None
+    tools.ghdl = find_tool(args.ghdl, "ghdl")
     tools.iverilog = find_tool(args.icarus, "iverilog")
     tools.verilator = find_tool(args.verilator, "verilator")
     tools.verilator_every = args.verilator_every

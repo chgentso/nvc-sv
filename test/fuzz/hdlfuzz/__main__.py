@@ -26,6 +26,12 @@ def cmd_gen(args):
             if args.verbose:
                 print("%s seed=%d" % (out, seed))
             continue
+        if args.tier == "M2":
+            from . import gen_m2
+            gen_m2.write_case(gen_m2.generate(seed), out)
+            if args.verbose:
+                print("%s seed=%d" % (out, seed))
+            continue
         case = gen.generate(seed, args.tier, args.profile, sva=args.sva)
         casefile.write_case(case, out)
         if args.verbose:

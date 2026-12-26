@@ -56,15 +56,19 @@ MX_CONFIGS = {
     "mx_ref": ("mixed", ("--rtl-islands=off",), ("rtl_islands",)),
     "mx_default": ("mixed", (), ()),
     "mx_fast": ("mixed", ("--sv-engine=fast",), ("sv_engine",)),
+    "mx_core": ("mixed", ("--sv-engine=core",), ("sv_engine",)),
     "or_ref": ("oracle", ("--rtl-islands=off",), ("rtl_islands",)),
     "or_default": ("oracle", (), ()),
     "or_icarus": ("icarus", (), ()),
+    "or_ghdl": ("ghdl", (), ()),
 }
 DEFAULT_MX = ("mx_ref", "mx_default", "mx_fast", "or_ref", "or_icarus")
+DEFAULT_M2 = ("mx_ref", "mx_default", "mx_fast", "mx_core", "or_ref", "or_ghdl")
 ORACLE = "or_ref"
 BASE_DEFAULT = ("mx_ref", "mx_default", "mx_fast")
 
 FZS_RE = re.compile(r'^FZS (\d+) (\w+)((?: \S+)*)\s*$', re.M)
+FZM_RE = re.compile(r'^FZM (\d+) (\w+)((?: \S+)*)\s*$', re.M)
 STD_LETTERS = "UX01ZWLH-"
 
 
@@ -100,8 +104,58 @@ def parse_trace(text):
     return tr, hi
 
 
+def parse_trace_m2(text):
+    """{module: {time_ps: [canonical_tok, ...]}} for FZM traces."""
+    tr = {}
+    for m in FZM_RE.finditer(text):
+        toks = [t.upper() for t in m.group(3).split()]
+        tr.setdefault(m.group(2), {})[int(m.group(1))] = toks
+    return tr
+
+
 def probe_info(meta):
     return {mod: probes for mod, probes in meta.get("probes", [])}
+
+
+def compare_traces_m2(res, ref, meta, cfg, refname, limit=200):
+    """Token-by-token comparison for M2 (FZM) traces."""
+    info = probe_info(meta)
+    ta = parse_trace_m2(res.text)
+    tb = parse_trace_m2(ref.text)
+    out = {}
+    missing = False
+    end = meta.get("end_ps")
+    for mod, probes in info.items():
+        sa, sb = ta.get(mod, {}), tb.get(mod, {})
+        times = sorted(set(sa) | set(sb))
+        for t in times:
+            if end is not None and t > end:
+                continue
+            a, b = sa.get(t), sb.get(t)
+            if a is None or b is None or len(a) != len(b):
+                missing = True
+                continue
+            for i, (x, y) in enumerate(zip(a, b)):
+                if x == y:
+                    continue
+                sig, _, role, lang = probes[i] if i < len(probes) else \
+                    ("?", 0, "?", "?")
+                tlabel = "t0" if t <= 10 else "run"
+                key = ("%s.%s" % (lang, role), tlabel)
+                if key not in out:
+                    d = Difference("L1", "trace", cfg, refname, key[0],
+                                   key[1])
+                    d.detail = "first at %d ps %s.%s (%s): %s expected %s" % (
+                        t, mod, sig, role, x, y)
+                    out[key] = d
+                    if len(out) >= limit:
+                        break
+    diffs = list(out.values())
+    if missing:
+        d = Difference("L1", "trace", cfg, refname, "missing-samples")
+        d.detail = "sample lines differ in number"
+        diffs.append(d)
+    return diffs
 
 
 def compare_traces(res, ref, meta, cfg, refname, limit=200, alt=None):
@@ -179,6 +233,8 @@ def run_cfg(tools, case, name, workdir):
     res = run.RunResult(name)
     if which == "icarus":
         return run_icarus(tools, case, name, workdir)
+    if which == "ghdl":
+        return run_ghdl(tools, case, name, workdir)
     caps = run.probe_build(tools.build, run.worker_env(tools))
     missing = [c for c in needs if not caps.get(c)]
     if missing:
@@ -240,15 +296,51 @@ def run_icarus(tools, case, name, workdir):
     return res
 
 
-def config_names(names):
-    names = [n for n in (names or DEFAULT_MX) if n in MX_CONFIGS]
+def run_ghdl(tools, case, name, workdir):
+    res = run.RunResult(name)
+    if not tools.ghdl:
+        res.available, res.outcome, res.text = False, "unsupported", \
+            "no ghdl"
+        return res
+    d = os.path.join(workdir, name)
+    os.makedirs(d, exist_ok=True)
+    env = run.worker_env(tools)
+    t0 = time.monotonic()
+    vm = stage_vmem()
+    rc, text, to, _ = run.call(
+        [tools.ghdl, "-a", "--std=08", "--workdir=" + d] +
+        _files(case, "oracle"), d, env, tools.timeout, vm)
+    stage = "analyse"
+    if rc == 0 and not to:
+        rc, text, to, _ = run.call(
+            [tools.ghdl, "-e", "--std=08", "--workdir=" + d,
+             "-o", os.path.join(d, "sim"), case.top],
+            d, env, tools.timeout, vm)
+        stage = "elab"
+    if rc == 0 and not to:
+        rc, text, to, _ = run.call(
+            [os.path.join(d, "sim"), "--stop-time=" + case.stop_time],
+            d, env, tools.timeout, vm)
+        stage = "run"
+    res.stage, res.rc, res.text = stage, rc, text
+    res.wall = time.monotonic() - t0
+    if stage != "run":
+        res.outcome = run._stage_fail(rc, text, to)
+    else:
+        res.outcome = run.finished(case, run.classify(rc, text, to), text)
+    return res
+
+
+def config_names(names, tier="M1"):
+    defaults = DEFAULT_M2 if tier == "M2" else DEFAULT_MX
+    names = [n for n in (names or defaults) if n in MX_CONFIGS]
     if ORACLE not in names:
         names.append(ORACLE)
     return names
 
 
 def run_case(tools, case, names=None, workdir=None):
-    names = config_names(names)
+    names = config_names(names, case.meta.get("tier", "M1"))
     workdir = workdir or os.path.join(tools.cache_root or ".",
                                       "case-" + case.name)
     os.makedirs(workdir, exist_ok=True)
@@ -277,6 +369,7 @@ def compare_case(results, meta):
     """A compare.Verdict for the results of run_case."""
     from .compare import Verdict
     v = Verdict()
+    is_m2 = meta.get("sample_prefix") == "FZM" or meta.get("tier") == "M2"
     for name, r in results.items():
         if not r.available:
             v.notes.append("%s unavailable: %s" % (name, r.outcome))
@@ -284,15 +377,17 @@ def compare_case(results, meta):
         d = single_difference(r)
         if d:
             v.diffs.append(d)
-        _, hi = parse_trace(r.text)
-        if hi:
-            v.info["%s.hi_strength_tokens" % name] = hi
+        if not is_m2:
+            _, hi = parse_trace(r.text)
+            if hi:
+                v.info["%s.hi_strength_tokens" % name] = hi
     ref = results.get(ORACLE)
     refname = ORACLE
-    if not _ok(ref) and _ok(results.get("or_icarus")):
-        ref, refname = results["or_icarus"], "or_icarus"
-        v.notes.append("reference is or_icarus (or_ref: %s)" %
-                       results[ORACLE].outcome)
+    ext_orc = "or_ghdl" if is_m2 else "or_icarus"
+    if not _ok(ref) and _ok(results.get(ext_orc)):
+        ref, refname = results[ext_orc], ext_orc
+        v.notes.append("reference is %s (or_ref: %s)" %
+                       (ext_orc, results[ORACLE].outcome))
     for name, r in results.items():
         if name.startswith("base.") or name == refname or not r.available:
             continue
@@ -304,10 +399,13 @@ def compare_case(results, meta):
             continue
         if not _ok(r):
             continue
-        alt = results.get("or_icarus")
-        if name == "or_icarus" or refname != ORACLE or not _ok(alt):
-            alt = None
-        v.diffs += compare_traces(r, ref, meta, name, refname, alt=alt)
+        if is_m2:
+            v.diffs += compare_traces_m2(r, ref, meta, name, refname)
+        else:
+            alt = results.get("or_icarus")
+            if name == "or_icarus" or refname != ORACLE or not _ok(alt):
+                alt = None
+            v.diffs += compare_traces(r, ref, meta, name, refname, alt=alt)
     for name, b in results.items():
         if not name.startswith("base.") or not b.available:
             continue
@@ -319,7 +417,10 @@ def compare_case(results, meta):
                                       "%s-%s" % (cur.outcome, b.outcome)))
             continue
         if _ok(cur):
-            v.diffs += compare_traces(cur, b, meta, cur.config, name)
+            if is_m2:
+                v.diffs += compare_traces_m2(cur, b, meta, cur.config, name)
+            else:
+                v.diffs += compare_traces(cur, b, meta, cur.config, name)
     if "vecfb" in meta.get("features", ()):
         # a known hang (gen_mx.vector_feedback): outcome differences of
         # the mixed design get a hint, trace differences stay as they are
