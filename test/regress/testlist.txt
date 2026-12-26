@@ -4530,3 +4530,6 @@ vlog_island_task_read1 verilog
 vlog_program_spec1 verilog
 vlog_virt_override_const1 verilog
 mixed_port_types1 shell
+mixed_kwports1 shell
+mixed_direct_param1 shell
+mixed_passthrough_reg1 shell

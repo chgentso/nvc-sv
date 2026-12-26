@@ -31416,7 +31416,7 @@ static void p_port_conn_flags(vlog_node_t v)
    vlog_version_t vers;
    (void)get_verilog_keywords(&vers);
 
-   if (vers >= VLOG_1800_2005)
+   if (vers >= VLOG_1800_2005 || relaxed_rules())
       vlog_set_flags(v, VLOG_F_SYSTEMVERILOG);
 }
 
