@@ -1337,6 +1337,8 @@ static vlog_node_t vlog_unpacked_element(vlog_node_t v)
    return unpacked ? type : NULL;
 }
 
+static uint64_t vlog_eval_size(vlog_node_t v);
+
 static bool vlog_equivalent_elements(vlog_node_t a, vlog_node_t b)
 {
    // Packed and built-in integral types are equivalent if they have the
@@ -1347,7 +1349,7 @@ static bool vlog_equivalent_elements(vlog_node_t a, vlog_node_t b)
    const bool ib = (mb & TM_INTEGRAL) && !(mb & TM_ENUM);
 
    if (ia && ib)
-      return vlog_size(a) == vlog_size(b)
+      return vlog_eval_size(a) == vlog_eval_size(b)
          && vlog_is_signed(a) == vlog_is_signed(b)
          && vlog_is_two_state(a) == vlog_is_two_state(b);
    else if (ia || ib)
@@ -1467,26 +1469,92 @@ static bool vlog_eval_const(vlog_node_t v, int64_t *value)
    if (vlog_get_const(v, value))
       return true;
 
-   if (v != NULL && vlog_kind(v) == V_BINARY) {
-      int64_t l, r;
-      if (vlog_eval_const(vlog_left(v), &l)
-          && vlog_eval_const(vlog_right(v), &r)) {
-         switch (vlog_subkind(v)) {
-         case V_BINARY_PLUS:  *value = l + r; return true;
-         case V_BINARY_MINUS: *value = l - r; return true;
-         case V_BINARY_TIMES: *value = l * r; return true;
-         default: return false;
+   if (v == NULL)
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_BINARY:
+      {
+         int64_t l, r;
+         if (vlog_eval_const(vlog_left(v), &l)
+             && vlog_eval_const(vlog_right(v), &r)) {
+            switch (vlog_subkind(v)) {
+            case V_BINARY_PLUS:     *value = l + r; return true;
+            case V_BINARY_MINUS:    *value = l - r; return true;
+            case V_BINARY_TIMES:    *value = l * r; return true;
+            case V_BINARY_DIVIDE:   if (r != 0) { *value = l / r; return true; } return false;
+            case V_BINARY_MOD:      if (r != 0) { *value = l % r; return true; } return false;
+            case V_BINARY_SHIFT_LL: *value = l << r; return true;
+            case V_BINARY_SHIFT_RL: *value = (uint64_t)l >> r; return true;
+            default: return false;
+            }
          }
       }
+      return false;
+   case V_UNARY:
+      {
+         int64_t r;
+         if (vlog_eval_const(vlog_value(v), &r)) {
+            switch (vlog_subkind(v)) {
+            case V_UNARY_NEG:      *value = -r; return true;
+            case V_UNARY_IDENTITY: *value = r; return true;
+            default: return false;
+            }
+         }
+      }
+      return false;
+   case V_REF:
+      return vlog_has_ref(v) && vlog_eval_const(vlog_ref(v), value);
+   case V_LOCALPARAM:
+   case V_PARAM_DECL:
+      return vlog_has_value(v) && vlog_eval_const(vlog_value(v), value);
+   default:
+      return false;
    }
-
-   return false;
 }
 
 static bool vlog_eval_bounds(vlog_node_t dim, int64_t *left, int64_t *right)
 {
    return vlog_eval_const(vlog_left(dim), left)
       && vlog_eval_const(vlog_right(dim), right);
+}
+
+static uint64_t vlog_eval_size(vlog_node_t v)
+{
+   if (v == NULL)
+      return 0;
+
+   const uint64_t sz = vlog_size64(v);
+   if (sz > 0)
+      return sz;
+
+   switch (vlog_kind(v)) {
+   case V_DATA_TYPE:
+      {
+         uint64_t size = 1;
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++) {
+            vlog_node_t dim = vlog_range(v, i);
+            int64_t left, right;
+            if (!vlog_eval_bounds(dim, &left, &right))
+               return 0;
+            const uint64_t span = left < right
+               ? (uint64_t)right - (uint64_t)left
+               : (uint64_t)left - (uint64_t)right;
+            size *= (span + 1);
+         }
+         if (vlog_has_type(v) && !vlog_is_dynamic_type(v))
+            size *= vlog_eval_size(vlog_type(v));
+         return size;
+      }
+   case V_TYPE_DECL:
+   case V_ENUM_DECL:
+      return vlog_eval_size(vlog_type(v));
+   case V_REF:
+      return vlog_has_ref(v) ? vlog_eval_size(vlog_ref(v)) : 0;
+   default:
+      return 0;
+   }
 }
 
 static int vlog_target_unpacked_dims(vlog_node_t target)
@@ -9767,7 +9835,7 @@ static bool vlog_same_result(vlog_node_t a, vlog_node_t b)
       return vlog_class_derives(ta, tb);
 
    return get_type_mask(ta) == get_type_mask(tb)
-      && vlog_size(ta) == vlog_size(tb)
+      && vlog_eval_size(ta) == vlog_eval_size(tb)
       && vlog_is_signed(ta) == vlog_is_signed(tb);
 }
 
@@ -9969,12 +10037,14 @@ static void vlog_check_virtual_override(vlog_node_t class, vlog_node_t d)
 
          if ((vlog_flags(d) & (VLOG_F_LOCAL | VLOG_F_PROTECTED))
              != (vlog_flags(b) & (VLOG_F_LOCAL | VLOG_F_PROTECTED))) {
-            diag_t *dg = diag_new(DIAG_ERROR, vlog_loc(d));
+            diag_t *dg = diag_new(relaxed_rules() ? DIAG_WARN : DIAG_ERROR,
+                                  vlog_loc(d));
             diag_printf(dg, "virtual method %pQ visibility does not match "
                         "superclass %pQ", vlog_ident(d), vlog_ident(c));
             diag_hint(dg, vlog_loc(b), "declared here");
             diag_emit(dg);
-            return;
+            if (!relaxed_rules())
+               return;
          }
          else if (vlog_kind(b) != vlog_kind(d)) {
             diag_t *dg = diag_new(DIAG_ERROR, vlog_loc(d));
