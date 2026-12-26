@@ -62,7 +62,8 @@ void mir_unit_free_memory(mir_unit_t *mu)
 #endif
 
    for (int i = 0; i < mu->blocks.count; i++)
-      free(mu->blocks.items[i].nodes);
+      mir_node_array_free(mu->blocks.items[i].nodes,
+                          mu->blocks.items[i].max_nodes, sizeof(node_id_t));
 
    ACLEAR(mu->blocks);
    ACLEAR(mu->params);
@@ -84,9 +85,83 @@ void mir_unit_free_memory(mir_unit_t *mu)
    hash_free(mu->objmap);
    hash_free(mu->privmap);
    free(mu->vregs);
-   free(mu->nodes);
+   mir_node_array_free(mu->nodes, mu->max_nodes, sizeof(node_data_t));
    free(mu->argspill);
    free(mu);
+}
+
+void mir_unit_free_arrays(mir_unit_t *mu)
+{
+#ifdef DEBUG
+   if (mu->comments != NULL) {
+      tb_free(mu->comments);
+      mu->comments = NULL;
+   }
+#endif
+
+   for (int i = 0; i < mu->blocks.count; i++)
+      mir_node_array_free(mu->blocks.items[i].nodes,
+                          mu->blocks.items[i].max_nodes, sizeof(node_id_t));
+   ACLEAR(mu->blocks);
+   ACLEAR(mu->params);
+   ACLEAR(mu->vars);
+   ACLEAR(mu->stamps);
+   free(mu->stamp_hash);
+   mu->stamp_hash = NULL;
+   mu->stamp_hash_cap = 0;
+   ACLEAR(mu->linkage);
+   ACLEAR(mu->extvars);
+
+   pool_free(mu->pool);
+   mu->pool = NULL;
+
+   hash_free(mu->objmap);
+   mu->objmap = NULL;
+   hash_free(mu->privmap);
+   mu->privmap = NULL;
+
+   free(mu->vregs);
+   mu->vregs = NULL;
+   mu->num_vregs = 0;
+   mir_node_array_free(mu->nodes, mu->max_nodes, sizeof(node_data_t));
+   mu->nodes = NULL;
+   mu->num_nodes = 0;
+   mu->max_nodes = 0;
+   free(mu->argspill);
+   mu->argspill = NULL;
+   mu->num_argspill = 0;
+   mu->max_argspill = 0;
+}
+
+void mir_unit_shrink(mir_unit_t *mu)
+{
+   if (mu->max_nodes > mu->num_nodes) {
+      mu->nodes = mir_node_array_realloc(mu->nodes, mu->max_nodes,
+                                         mu->num_nodes,
+                                         sizeof(node_data_t));
+      mu->max_nodes = mu->num_nodes;
+   }
+
+   for (int i = 0; i < mu->blocks.count; i++) {
+      block_data_t *bd = &(mu->blocks.items[i]);
+      if (bd->max_nodes > bd->num_nodes) {
+         bd->nodes = mir_node_array_realloc(bd->nodes, bd->max_nodes,
+                                            bd->num_nodes,
+                                            sizeof(node_id_t));
+         bd->max_nodes = bd->num_nodes;
+      }
+   }
+
+   if (mu->max_argspill > mu->num_argspill) {
+      if (mu->num_argspill == 0) {
+         free(mu->argspill);
+         mu->argspill = NULL;
+      }
+      else
+         mu->argspill = xrealloc_array(mu->argspill, mu->num_argspill,
+                                       sizeof(mir_value_t));
+      mu->max_argspill = mu->num_argspill;
+   }
 }
 
 static void mir_free_unit_cb(const void *key, void *value)
@@ -99,11 +174,19 @@ static void mir_free_unit_cb(const void *key, void *value)
       {
          mir_shape_t *s = untag_pointer(value, mir_shape_t);
          hash_free(s->objmap);
+         s->objmap = NULL;
       }
       break;
    case UNIT_LAZY_PERSIST:
       break;
    }
+}
+
+void mir_context_drop_units(mir_context_t *mc)
+{
+   chash_iter(mc->map, mir_free_unit_cb);
+   chash_free(mc->map);
+   mc->map = chash_new(32);
 }
 
 void mir_context_on_free(mir_context_t *mc, mir_cleanup_fn_t fn, void *arg)

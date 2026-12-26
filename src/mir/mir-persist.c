@@ -62,7 +62,7 @@
 #endif
 
 #define MIR_PERSIST_MAGIC "NVCM"
-#define MIR_PERSIST_ZSTD_LEVEL 1
+#define MIR_PERSIST_ZSTD_LEVEL -1
 
 struct _mir_elab_meta {
    mir_persist_fp_t        fp;
@@ -405,48 +405,80 @@ static inline void pb_wr_bytes(pb_wr_t *w, const void *src, size_t n)
 {
    if (n == 0)
       return;
-   pb_wr_reserve(w, n);
+   if (unlikely(w->len + n > w->cap))
+      pb_wr_reserve(w, n);
    memcpy(w->data + w->len, src, n);
    w->len += n;
 }
 
 static inline void pb_wr_u8(pb_wr_t *w, uint8_t v)
 {
-   pb_wr_bytes(w, &v, 1);
+   if (unlikely(w->len >= w->cap))
+      pb_wr_reserve(w, 1);
+   w->data[w->len++] = v;
 }
 
 static inline void pb_wr_u16(pb_wr_t *w, uint16_t v)
 {
-   pb_wr_bytes(w, &v, sizeof(v));
+   if (unlikely(w->len + 2 > w->cap))
+      pb_wr_reserve(w, 2);
+   memcpy(w->data + w->len, &v, 2);
+   w->len += 2;
 }
 
 static inline void pb_wr_u32(pb_wr_t *w, uint32_t v)
 {
-   pb_wr_bytes(w, &v, sizeof(v));
+   if (unlikely(w->len + 4 > w->cap))
+      pb_wr_reserve(w, 4);
+   memcpy(w->data + w->len, &v, 4);
+   w->len += 4;
 }
 
 static inline void pb_wr_u64(pb_wr_t *w, uint64_t v)
 {
-   pb_wr_bytes(w, &v, sizeof(v));
+   if (unlikely(w->len + 8 > w->cap))
+      pb_wr_reserve(w, 8);
+   memcpy(w->data + w->len, &v, 8);
+   w->len += 8;
 }
 
-static void pb_wr_uint(pb_wr_t *w, uint64_t v)
+static inline void pb_wr_uint(pb_wr_t *w, uint64_t v)
 {
-   uint8_t buf[10];
-   unsigned n = 0;
-   do {
-      uint8_t b = (uint8_t)(v & 0x7fu);
-      v >>= 7;
-      if (v != 0)
-         b |= 0x80u;
-      buf[n++] = b;
-   } while (v != 0);
-   pb_wr_bytes(w, buf, n);
+   if (unlikely(w->len + 10 > w->cap))
+      pb_wr_reserve(w, 10);
+   uint8_t *p = w->data + w->len;
+   if (likely(v < 128u)) {
+      p[0] = (uint8_t)v;
+      w->len += 1;
+   }
+   else if (likely(v < 16384u)) {
+      p[0] = (uint8_t)(v | 0x80u);
+      p[1] = (uint8_t)(v >> 7);
+      w->len += 2;
+   }
+   else {
+      unsigned n = 0;
+      do {
+         uint8_t b = (uint8_t)(v & 0x7fu);
+         v >>= 7;
+         if (v != 0)
+            b |= 0x80u;
+         p[n++] = b;
+      } while (v != 0);
+      w->len += n;
+   }
 }
 
-static void pb_wr_int(pb_wr_t *w, int64_t v)
+static inline void pb_wr_int(pb_wr_t *w, int64_t v)
 {
-   uint8_t buf[10];
+   if (unlikely(w->len + 10 > w->cap))
+      pb_wr_reserve(w, 10);
+   uint8_t *p = w->data + w->len;
+   if (likely(v >= -64 && v < 64)) {
+      p[0] = (uint8_t)(v & 0x7f);
+      w->len += 1;
+      return;
+   }
    unsigned n = 0;
    bool more = true;
    while (more) {
@@ -456,9 +488,9 @@ static void pb_wr_int(pb_wr_t *w, int64_t v)
          more = false;
       else
          b |= 0x80u;
-      buf[n++] = b;
+      p[n++] = b;
    }
-   pb_wr_bytes(w, buf, n);
+   w->len += n;
 }
 
 typedef struct {
@@ -601,6 +633,32 @@ static bool persist_pread_all(int fd, void *buf, size_t len, uint64_t off)
       const int n = _read(fd, dst + done, (unsigned)(len - done));
 #else
       const ssize_t n = pread(fd, dst + done, len - done, (off_t)(off + done));
+#endif
+      if (n < 0) {
+         if (errno == EINTR)
+            continue;
+         return false;
+      }
+      if (n == 0)
+         return false;
+      done += (size_t)n;
+   }
+   return true;
+}
+
+static bool persist_pwrite_all(int fd, const void *buf, size_t len,
+                               uint64_t off)
+{
+   const uint8_t *src = buf;
+   size_t done = 0;
+   while (done < len) {
+#ifdef __MINGW32__
+      if (_lseeki64(fd, (int64_t)(off + done), SEEK_SET) < 0)
+         return false;
+      const int n = _write(fd, src + done, (unsigned)(len - done));
+#else
+      const ssize_t n = pwrite(fd, src + done, len - done,
+                               (off_t)(off + done));
 #endif
       if (n < 0) {
          if (errno == EINTR)
@@ -903,6 +961,7 @@ typedef struct {
    void                *comp_buf;
    size_t               comp_len;
    size_t               raw_len;
+   uint64_t             tmp_off;
    uint32_t             adler32;
    uint32_t             shape_obj_idx;
    uint8_t              unit_kind;
@@ -1179,17 +1238,47 @@ static void wr_scan_vlog_state(write_tabs_t *t, const vlog_persist_state_t *vs)
    }
 }
 
-static void wr_emit_loc(const write_tabs_t *t, pb_wr_t *w, const loc_t *loc)
+#define LOC_CACHE_SIZE 256
+
+typedef struct {
+   uint32_t file_ref;
+   uint32_t first_line;
+   uint32_t first_column;
+   uint8_t  line_delta;
+   uint8_t  column_delta;
+   bool     is_protected;
+   bool     valid;
+   uint8_t  len;
+   uint8_t  bytes[32];
+} loc_cache_entry_t;
+
+static void wr_emit_loc(const write_tabs_t *t, pb_wr_t *w, const loc_t *loc,
+                        loc_cache_entry_t *cache)
 {
    if (loc->file_ref == FILE_INVALID) {
       pb_wr_uint(w, 0);
       return;
    }
+   const bool prot = loc_is_protected(loc);
+   const loc_t outer = prot ? loc_outer_loc(loc) : *loc;
+   const uint32_t hash = (loc->file_ref * 2654435761u)
+      ^ (outer.first_line * 40503u) ^ (outer.first_column * 17u)
+      ^ (loc->line_delta << 8) ^ loc->column_delta ^ (prot ? 0x5a5a0000u : 0);
+   loc_cache_entry_t *e = &(cache[hash & (LOC_CACHE_SIZE - 1u)]);
+   if (likely(e->valid && e->file_ref == loc->file_ref
+              && e->first_line == outer.first_line
+              && e->first_column == outer.first_column
+              && e->line_delta == loc->line_delta
+              && e->column_delta == loc->column_delta
+              && e->is_protected == prot)) {
+      pb_wr_bytes(w, e->bytes, e->len);
+      return;
+   }
+   const size_t start = w->len;
    const uint32_t fidx = wr_file_ro(t, loc);
    pb_wr_uint(w, fidx);
    if (fidx != 0) {
-      if (loc_is_protected(loc)) {
-         const loc_t outer = loc_outer_loc(loc);
+      if (prot) {
          pb_wr_uint(w, outer.first_line);
          pb_wr_uint(w, 0);
          pb_wr_u8(w, 0);
@@ -1201,6 +1290,18 @@ static void wr_emit_loc(const write_tabs_t *t, pb_wr_t *w, const loc_t *loc)
          pb_wr_u8(w, (uint8_t)loc->line_delta);
          pb_wr_u8(w, (uint8_t)loc->column_delta);
       }
+   }
+   const size_t n = w->len - start;
+   if (n <= sizeof(e->bytes)) {
+      e->file_ref = loc->file_ref;
+      e->first_line = outer.first_line;
+      e->first_column = outer.first_column;
+      e->line_delta = loc->line_delta;
+      e->column_delta = loc->column_delta;
+      e->is_protected = prot;
+      e->valid = true;
+      e->len = (uint8_t)n;
+      memcpy(e->bytes, w->data + start, n);
    }
 }
 
@@ -1268,6 +1369,8 @@ static void wr_emit_shape(const write_tabs_t *t, pb_wr_t *w,
 static void wr_emit_unit_payload(const write_tabs_t *t, pb_wr_t *w,
                                  const mir_unit_t *mu)
 {
+   loc_cache_entry_t loc_cache[LOC_CACHE_SIZE];
+   memset(loc_cache, 0, sizeof(loc_cache));
    pb_wr_u8(w, (uint8_t)mu->kind);
    uint8_t uflags = 0;
    if (mu->vregs != NULL)
@@ -1340,7 +1443,7 @@ static void wr_emit_unit_payload(const write_tabs_t *t, pb_wr_t *w,
       const block_data_t *bd = &(mu->blocks.items[b]);
       pb_wr_uint(w, bd->num_nodes);
       pb_wr_int(w, bd->gap_pos);
-      wr_emit_loc(t, w, &(bd->last_loc));
+      wr_emit_loc(t, w, &(bd->last_loc), loc_cache);
       for (unsigned i = 0; i < bd->num_nodes; i++)
          pb_wr_uint(w, bd->nodes[i]);
    }
@@ -1355,7 +1458,7 @@ static void wr_emit_unit_payload(const write_tabs_t *t, pb_wr_t *w,
       pb_wr_uint(w, wr_type_ro(t, nd->type));
       pb_wr_uint(w, nd->stamp.bits);
       pb_wr_uint(w, nd->nargs);
-      wr_emit_loc(t, w, &(nd->loc));
+      wr_emit_loc(t, w, &(nd->loc), loc_cache);
 
       if (nd->nargs > 0) {
          const mir_value_t *args = (nd->nargs <= MIR_INLINE_ARGS)
@@ -1424,6 +1527,10 @@ typedef struct {
    unsigned            nlazy;
    unsigned            next_idx;
    bool                failed;
+   bool                release;
+   int                 lazy_fd;
+   uint64_t            lazy_off;
+   nvc_lock_t          lazy_mtx;
 } lazy_prep_state_t;
 
 static void *lazy_prep_worker(void *arg)
@@ -1462,15 +1569,34 @@ static void *lazy_prep_worker(void *arg)
       u->raw_len = raw.len;
       u->adler32 = fbuf_adler32(raw.data, raw.len);
 
-      if (!zstd_compress_buf(cctx, raw.data, raw.len, &u->comp_buf, &u->comp_len)) {
+      void *comp = NULL;
+      size_t comp_len = 0;
+      if (!zstd_compress_buf(cctx, raw.data, raw.len, &comp, &comp_len)) {
          atomic_store(&st->failed, true);
          break;
       }
 
+      nvc_lock(&st->lazy_mtx);
+      const uint64_t off = st->lazy_off;
+      const bool wrote = persist_pwrite_all(st->lazy_fd, comp, comp_len, off);
+      if (wrote)
+         st->lazy_off += comp_len;
+      nvc_unlock(&st->lazy_mtx);
+      free(comp);
+      if (!wrote) {
+         atomic_store(&st->failed, true);
+         break;
+      }
+
+      u->comp_len = (uint32_t)comp_len;
+      u->tmp_off = off;
       u->state = PERSIST_UNIT_LAZY;
       u->unit_flags = MIR_PERSIST_HASH_VALID
          | (mu->vregs != NULL ? MIR_PERSIST_HAS_VREGS : 0);
       u->shape_obj_idx = wr_obj_ro(st->tabs, mu->object);
+
+      if (st->release)
+         mir_unit_free_arrays(mu);
    }
 
    free(raw.data);
@@ -1520,9 +1646,11 @@ static void topo_visit(topo_state_t *ts, unsigned idx)
    ts->order[ts->nout++] = idx;
 }
 
-bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
-                            const mir_persist_fp_t *fp,
-                            const uint8_t fp_digest[32])
+static bool mir_persist_write_file_ex(const char *path, tree_t top,
+                                      mir_context_t *mc,
+                                      const mir_persist_fp_t *fp,
+                                      const uint8_t fp_digest[32],
+                                      bool release)
 {
    if (path == NULL || mc == NULL || fp == NULL || fp_digest == NULL)
       return false;
@@ -1590,6 +1718,8 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
    void *toc_comp = NULL;
    ZSTD_CCtx *cctx = NULL;
    char *tmp_path = NULL;
+   char *lazy_tmp_path = NULL;
+   int lazy_fd = -1;
    pb_wr_t eager_buf = {};
    pb_wr_t toc_buf = {};
 
@@ -1610,7 +1740,8 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
       wr_unit_t *u = &(col.units.items[i]);
       (void)wr_str(&tabs, u->name);
       if (u->state == PERSIST_UNIT_GENERATED) {
-         const mir_unit_t *mu = untag_pointer(u->tagged, mir_unit_t);
+         mir_unit_t *mu = untag_pointer(u->tagged, mir_unit_t);
+         mir_unit_shrink(mu);
          wr_scan_unit(&tabs, mu);
          if (mu->kind == MIR_UNIT_FUNCTION && mu->shape == NULL
              && mu->objmap == NULL && mu->deferred_parent == NULL)
@@ -1666,11 +1797,20 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
    }
 
    if (nlazy_cand > 0) {
+      lazy_tmp_path = xasprintf("%s.lazy.%d", path, (int)getpid());
+      lazy_fd = open(lazy_tmp_path, O_RDWR | O_CREAT | O_TRUNC | O_BINARY,
+                     0600);
+      if (lazy_fd < 0) {
+         ok = false;
+         goto cleanup;
+      }
       lazy_prep_state_t lps = {
          .tabs         = &tabs,
          .units        = col.units.items,
          .lazy_indices = lazy_indices,
          .nlazy        = nlazy_cand,
+         .release      = release,
+         .lazy_fd      = lazy_fd,
       };
       const int max_threads = MAX(1, opt_get_int(OPT_LOWER_THREADS));
       const unsigned nw = (nlazy_cand >= 8 && max_threads > 1)
@@ -2088,10 +2228,29 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
       && persist_fwrite_all(fp_out, toc_comp, toc_comp_len)
       && persist_fwrite_all(fp_out, eager_comp, eager_comp_len);
 
-   for (unsigned i = 0; io_ok && i < col.units.count; i++) {
-      const wr_unit_t *u = &(col.units.items[i]);
-      if (u->state == PERSIST_UNIT_LAZY)
-         io_ok = persist_fwrite_all(fp_out, u->comp_buf, u->comp_len);
+   if (io_ok) {
+      uint8_t *copybuf = xmalloc(65536);
+      for (unsigned i = 0; io_ok && i < col.units.count; i++) {
+         const wr_unit_t *u = &(col.units.items[i]);
+         if (u->state != PERSIST_UNIT_LAZY)
+            continue;
+         uint64_t soff = u->tmp_off;
+         size_t rem = u->comp_len;
+         while (io_ok && rem > 0) {
+            const size_t chunk = MIN(rem, (size_t)65536);
+            if (!persist_pread_all(lazy_fd, copybuf, chunk, soff)) {
+               io_ok = false;
+               break;
+            }
+            if (!persist_fwrite_all(fp_out, copybuf, chunk)) {
+               io_ok = false;
+               break;
+            }
+            soff += chunk;
+            rem -= chunk;
+         }
+      }
+      free(copybuf);
    }
 
    if (io_ok && fflush(fp_out) != 0)
@@ -2105,8 +2264,16 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
       remove(tmp_path);
       ok = false;
    }
+   if (ok && release)
+      mir_context_drop_units(mc);
 
  cleanup:
+   if (lazy_fd >= 0)
+      close(lazy_fd);
+   if (lazy_tmp_path != NULL) {
+      remove(lazy_tmp_path);
+      free(lazy_tmp_path);
+   }
    if (cctx != NULL)
       ZSTD_freeCCtx(cctx);
    free(tmp_path);
@@ -2138,6 +2305,13 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
 
    mir_unit_free(tmp_mu);
    return ok;
+}
+
+bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
+                            const mir_persist_fp_t *fp,
+                            const uint8_t fp_digest[32])
+{
+   return mir_persist_write_file_ex(path, top, mc, fp, fp_digest, false);
 }
 
 void mir_persist_unlink(lib_t work, tree_t top)
@@ -2363,7 +2537,8 @@ bool mir_persist_write_variant(lib_t work, tree_t top, mir_context_t *mc)
    return true;
 }
 
-bool mir_persist_write(lib_t work, tree_t top, mir_context_t *mc)
+static bool mir_persist_write_common(lib_t work, tree_t top,
+                                     mir_context_t *mc, bool release)
 {
    if (!mir_persist_enabled() || error_count() > 0
        || work == NULL || top == NULL || mc == NULL || mc->elab_meta == NULL) {
@@ -2376,13 +2551,23 @@ bool mir_persist_write(lib_t work, tree_t top, mir_context_t *mc)
    if (!lib_mir_path(work, tree_ident(top), path))
       return false;
 
-   if (!mir_persist_write_file(tb_get(path), top, mc, &mc->elab_meta->fp,
-                               mc->elab_meta->fp_digest)) {
+   if (!mir_persist_write_file_ex(tb_get(path), top, mc, &mc->elab_meta->fp,
+                                  mc->elab_meta->fp_digest, release)) {
       remove(tb_get(path));
       return false;
    }
 
    return true;
+}
+
+bool mir_persist_write(lib_t work, tree_t top, mir_context_t *mc)
+{
+   return mir_persist_write_common(work, top, mc, false);
+}
+
+bool mir_persist_write_release(lib_t work, tree_t top, mir_context_t *mc)
+{
+   return mir_persist_write_common(work, top, mc, true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2662,7 +2847,8 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
          bd->gap_pos   = (int)pb_rd_int(r);
          bd->last_loc  = rd_loc(p, r);
          if (!r->err && bd->num_nodes > 0) {
-            bd->nodes = xmalloc_array(bd->num_nodes, sizeof(node_id_t));
+            bd->nodes = mir_node_array_alloc(bd->num_nodes,
+                                             sizeof(node_id_t));
             for (unsigned i = 0; i < bd->num_nodes && !r->err; i++)
                bd->nodes[i] = (node_id_t)pb_rd_uint(r);
          }
@@ -2673,7 +2859,7 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
    if (!r->err && nnodes > 0) {
       mu->num_nodes = nnodes;
       mu->max_nodes = nnodes;
-      mu->nodes = xmalloc_array(nnodes, sizeof(node_data_t));
+      mu->nodes = mir_node_array_alloc(nnodes, sizeof(node_data_t));
 
       for (unsigned i = 0; i < nnodes && !r->err; i++) {
          node_data_t *nd = &(mu->nodes[i]);
@@ -2790,7 +2976,9 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
 
    if (r->err) {
       for (unsigned i = 0; i < mu->blocks.count; i++)
-         free(mu->blocks.items[i].nodes);
+         mir_node_array_free(mu->blocks.items[i].nodes,
+                             mu->blocks.items[i].max_nodes,
+                             sizeof(node_id_t));
       ACLEAR(mu->blocks);
       ACLEAR(mu->params);
       ACLEAR(mu->vars);
@@ -2804,7 +2992,7 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
          hash_free(mu->shape->objmap);
       hash_free(mu->objmap);
       free(mu->vregs);
-      free(mu->nodes);
+      mir_node_array_free(mu->nodes, mu->max_nodes, sizeof(node_data_t));
       free(mu->argspill);
 #ifdef DEBUG
       if (mu->comments != NULL)

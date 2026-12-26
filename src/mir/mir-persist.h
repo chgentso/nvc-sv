@@ -90,6 +90,7 @@ void mir_replay_svsim_plan(mir_context_t *mc, svsim_plan_t *plan);
 // Returns true on success (false if ineligible, disabled, or non-persistent
 // object encountered — caller continues cleanly).
 bool mir_persist_write(lib_t work, tree_t top, mir_context_t *mc);
+bool mir_persist_write_release(lib_t work, tree_t top, mir_context_t *mc);
 
 // Remove any stale <WORK>.<TOP>.elab.mir companion file
 void mir_persist_unlink(lib_t work, tree_t top);

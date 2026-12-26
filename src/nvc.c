@@ -2441,7 +2441,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       bool persisted = false;
       if (!check_crv && error_count() == 0
           && mir_persist_has_elab_meta(state->mir)) {
-         persisted = mir_persist_write(state->work, e, state->mir);
+         const bool release = next_cmd >= argc;
+         if (release)
+            svcore_run_deferred_precompile(state->mir);
+         persisted = release
+            ? mir_persist_write_release(state->work, e, state->mir)
+            : mir_persist_write(state->work, e, state->mir);
          if (persisted)
             progress("persisting lowered MIR");
       }

@@ -4112,6 +4112,7 @@ wavevlogport5 shell
 wavevlogport6 shell
 wavevlogport7 shell
 svcore_pubscan1 shell
+svcore_par1     shell
 vlog_skip_lower1 shell
 record40        normal,2008
 issue1792       normal,2008
