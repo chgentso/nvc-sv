@@ -155,14 +155,20 @@ typedef struct _svcore_mt_reg {
    uint8_t             *presample_has_x;   // [n_ff_banks]
    uint8_t             *ff_presample_elig; // [n_ff_banks]
 
-   // Adaptive EWMA granularity guard
+   // Adaptive ST-vs-MT runtime self-calibration guard
+   // cal_phase: 0 = ST warmup (0..31), 1 = timed ST probe (32..95),
+   //            2 = timed MT probe (96..159), 3 = calibrated
    uint64_t             ewma_nba_ns;
+   uint64_t             st_probe_ns;
+   uint64_t             mt_probe_ns;
    uint64_t             epoch_count;
    uint64_t             mt_epochs;
    uint64_t             presample_hits;
    uint64_t             presample_misses;
    uint64_t             total_steals;
-   bool                 mt_bypass;         // Auto-true if region < 12 us/clk
+   uint32_t             cal_samples;
+   uint8_t              cal_phase;
+   bool                 mt_bypass;         // Auto-true if ST beats MT or < min_ns
    bool                 ewma_calibrated;
 } svcore_mt_reg_t;
 
@@ -244,9 +250,10 @@ void svcore_mt_reg_free(svcore_mt_reg_t *mt);
 void svcore_mt_reg_reset(svcore_mt_reg_t *mt);
 void svcore_mt_invalidate_presample(svcore_mt_reg_t *mt);
 
-// Adaptive ST warmup check: returns true if region should run MT this epoch
+// Adaptive ST-vs-MT runtime self-calibration guard
 bool svcore_mt_should_run(svcore_mt_reg_t *mt);
 void svcore_mt_record_st_sample(svcore_mt_reg_t *mt, uint64_t dt_ns);
+void svcore_mt_record_mt_sample(svcore_mt_reg_t *mt, uint64_t dt_ns);
 
 // Epoch execution (called from core-rt.c on thread 0)
 bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,

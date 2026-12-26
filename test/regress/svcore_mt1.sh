@@ -11,7 +11,7 @@ NVC_SV_ENGINE=core NVC_SV_CORE_DUMP=1 nvc -e svcore_mt1 > elab.log 2>&1
 grep -q 'SVCORE-SCHED: 1/1 regions ok' elab.log
 
 for t in 1 2 4 8; do
-  NVC_SV_ENGINE=core NVC_SV_CORE_STATS=1 NVC_SV_CORE_MT_MIN_NS=0 \
+  NVC_SV_ENGINE=core NVC_SV_CORE_STATS=1 NVC_SV_CORE_MT_FORCE=1 NVC_SV_CORE_MT_MIN_NS=0 \
     nvc -r --threads=$t svcore_mt1 > raw_t${t}.txt 2> err_t${t}.txt
   if grep -q 'not used' err_t${t}.txt; then
     echo "FAIL: .elab.mir was not reused at --threads=$t"
@@ -26,7 +26,7 @@ for t in 1 2 4 8; do
 done
 
 # Verify --wave (FST) works cleanly under --threads=4
-NVC_SV_ENGINE=core NVC_SV_CORE_MT_MIN_NS=0 \
+NVC_SV_ENGINE=core NVC_SV_CORE_MT_FORCE=1 NVC_SV_CORE_MT_MIN_NS=0 \
   nvc -r --threads=4 --wave=wave_t4.fst --format=fst svcore_mt1 > raw_wave.txt 2> err_wave.txt
 grep -v -E '^(SVCORE|SVSIM)' raw_wave.txt > out_wave.txt
 diff -u out_t1.txt out_wave.txt

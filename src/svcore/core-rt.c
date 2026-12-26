@@ -4532,7 +4532,7 @@ static void sample_triggered_clks(core_rt_region_t *reg)
          uint32_t mt_miss_buf[256];
          uint32_t n_mt_miss = 0;
          const bool use_mt_sample = (mt != NULL && mt_pool != NULL
-                                  && mt->ewma_calibrated && !mt->mt_bypass);
+                                  && (mt->ewma_calibrated || mt->cal_phase == 2u) && !mt->mt_bypass);
          for (unsigned w = 0; w < 4; w++) {
             const uint64_t dom_m = cm[w];
             if (dom_m == 0)
@@ -4630,7 +4630,7 @@ static void sample_triggered_clks(core_rt_region_t *reg)
          const uint64_t *src = reg->bank_mask_pool + cm.off;
          const bool has_pre = unlikely(mt != NULL && mt->has_presampled && !f4);
          const bool use_mt_sample = (mt != NULL && mt_pool != NULL
-                                  && mt->ewma_calibrated && !mt->mt_bypass);
+                                  && (mt->ewma_calibrated || mt->cal_phase == 2u) && !mt->mt_bypass);
          uint32_t sbuf_miss[256];
          uint32_t *miss_buf = use_mt_sample
             ? (d->hdr->n_ff_banks <= 256u ? sbuf_miss
@@ -8687,6 +8687,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          reg->pending_mw_banks.count = 0;
 
          // 2. Fused 1-epoch parallel FF commit + MTask DAG + hot FF presample
+         const bool mt_probing = unlikely(reg->mt->cal_phase == 2u);
+         const uint64_t mt_t0 = mt_probing ? get_timestamp_ns() : 0;
          bool mt_st = false, mt_step = false;
          (void)svcore_mt_run_nba_fused(mgr->mt_pool, reg->mt,
                                        reg->force_4s,
@@ -8696,6 +8698,9 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          any_state_changed |= mt_st;
          ran_steps |= mt_step;
          reg->pending_ff_banks.count = 0;
+
+         if (unlikely(mt_probing && n_clk_bks >= 16u && any_state_changed))
+            svcore_mt_record_mt_sample(reg->mt, get_timestamp_ns() - mt_t0);
 
          if (unlikely(reg->dirty_astars.count > 0)) {
             if (check_unfired_astars(reg, reg->pending_ff_banks.items, n_clk_bks)) {

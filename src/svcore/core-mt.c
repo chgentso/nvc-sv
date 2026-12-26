@@ -86,6 +86,16 @@ static inline void svcore_futex_wake_all(uint32_t *addr)
 }
 #endif
 
+static bool svcore_mt_force(void)
+{
+   static int cached = -1;
+   if (unlikely(cached < 0)) {
+      const char *env = getenv("NVC_SV_CORE_MT_FORCE");
+      cached = (env != NULL && *env != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
+   }
+   return cached != 0;
+}
+
 static uint64_t svcore_mt_min_nba_ns(void)
 {
    static int64_t cached = -1;
@@ -759,7 +769,11 @@ void svcore_mt_reg_reset(svcore_mt_reg_t *mt)
    if (mt->n_ff_banks > 0)
       memset(mt->ff_prev_x, 0, mt->n_ff_banks);
    mt->ewma_nba_ns     = 0;
+   mt->st_probe_ns     = 0;
+   mt->mt_probe_ns     = 0;
    mt->epoch_count     = 0;
+   mt->cal_samples     = 0;
+   mt->cal_phase       = 0;
    mt->mt_bypass       = false;
    mt->ewma_calibrated = false;
 }
@@ -1137,29 +1151,63 @@ bool svcore_mt_should_run(svcore_mt_reg_t *mt)
       return false;
    if (mt->ewma_calibrated)
       return true;
-   if (svcore_mt_min_nba_ns() == 0u) {
+   if (svcore_mt_force() || svcore_mt_min_nba_ns() == 0u) {
+      mt->cal_phase       = 3u;
       mt->ewma_calibrated = true;
       return true;
    }
-   // Warm up first 32 epochs on thread 0 so hot JIT units compile without
-   // j->mir_lock contention and we measure true single-thread cycle cost.
-   return false;
+   // Phase 0 (warmup 0..31) & Phase 1 (timed ST probe 32..95): run ST.
+   // Phase 2 (timed MT probe 96..159): run MT and compare against ST.
+   return mt->cal_phase == 2u;
 }
 
 void svcore_mt_record_st_sample(svcore_mt_reg_t *mt, uint64_t dt_ns)
 {
-   if (mt == NULL || mt->ewma_calibrated)
+   if (mt == NULL || mt->ewma_calibrated || mt->cal_phase >= 2u)
       return;
    mt->epoch_count++;
-   if (mt->epoch_count >= 16u) {
-      mt->ewma_nba_ns = (mt->ewma_nba_ns == 0u)
-         ? dt_ns : ((mt->ewma_nba_ns * 3u + dt_ns) >> 2);
+   if (mt->cal_phase == 0u) {
+      if (mt->epoch_count >= 32u) {
+         mt->cal_phase   = 1u;
+         mt->cal_samples = 0;
+         mt->st_probe_ns = 0;
+      }
+      return;
    }
-   if (mt->epoch_count >= 32u) {
-      mt->ewma_calibrated = true;
+   mt->st_probe_ns += dt_ns;
+   mt->cal_samples++;
+   if (mt->cal_samples >= 64u) {
+      mt->ewma_nba_ns = mt->st_probe_ns / 64u;
       const uint64_t min_ns = svcore_mt_min_nba_ns();
-      if (min_ns > 0u && mt->ewma_nba_ns < min_ns)
+      if (min_ns > 0u && mt->ewma_nba_ns < min_ns) {
+         mt->mt_bypass       = true;
+         mt->cal_phase       = 3u;
+         mt->ewma_calibrated = true;
+      }
+      else {
+         mt->cal_phase   = 2u;
+         mt->cal_samples = 0;
+         mt->mt_probe_ns = 0;
+      }
+   }
+}
+
+void svcore_mt_record_mt_sample(svcore_mt_reg_t *mt, uint64_t dt_ns)
+{
+   if (mt == NULL || mt->ewma_calibrated || mt->cal_phase != 2u)
+      return;
+   mt->mt_probe_ns += dt_ns;
+   mt->cal_samples++;
+   if (mt->cal_samples >= 64u) {
+      mt->cal_phase       = 3u;
+      mt->ewma_calibrated = true;
+      // Require MT to beat ST by at least 3% (mt_ns < st_ns * 0.97) to keep
+      // running multi-threaded; otherwise auto-demote to single-thread so
+      // --threads > 1 never slows down a region below 1.00x.
+      if (mt->mt_probe_ns * 100u >= mt->st_probe_ns * 97u) {
+         svcore_mt_invalidate_presample(mt);
          mt->mt_bypass = true;
+      }
    }
 }
 
