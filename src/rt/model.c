@@ -393,6 +393,7 @@ typedef struct _rt_model {
    deferq_t           next_procq;
    deferq_t           driverq;
    deferq_t           next_driverq;
+   deferq_t           tcheckq;
    deferq_t           postponedq;
    deferq_t           observedq;
    deferq_t           reactiveq;
@@ -1504,6 +1505,7 @@ void model_free(rt_model_t *m)
    free(m->procq.tasks);
    free(m->spawnq.tasks);
    free(m->next_procq.tasks);
+   free(m->tcheckq.tasks);
    free(m->postponedq.tasks);
    free(m->observedq.tasks);
    free(m->reactiveq.tasks);
@@ -5816,7 +5818,8 @@ static void procq_do(rt_model_t *m, rt_wakeable_t *obj, defer_fn_t fn,
       if (obj->postponed && obj->latepost)
          deferq_do(&m->latepostq, fn, arg);
       else if (obj->postponed)
-         deferq_do(&m->postponedq, fn, arg);
+         deferq_do(obj->kind == W_WATCH ? &m->tcheckq : &m->postponedq,
+                   fn, arg);
       else if (obj->reschedule)
          deferq_do(&m->reschedq, fn, arg);
       else if (obj->observed) {
@@ -7621,11 +7624,13 @@ static void model_cycle_body(rt_model_t *m)
 
       // Run all postponed processes and event callbacks
       (void)mtp_enter(MTP_TASKQ);
-      if (unlikely(m->svsim != NULL)) {
+      if (unlikely(m->svsim != NULL))
          rt_svsim_eval_tchecks(m, m->svsim, m->now, m->iteration);
-         if (unlikely(m->reschedq.count > 0 && m->postponedq.count == 0))
-            deferq_swap(&m->reschedq, &m->postponedq);
-      }
+      if (unlikely(m->tcheckq.count > 0))
+         deferq_run_procs(m, &m->tcheckq);
+      if (unlikely(m->svsim != NULL && m->reschedq.count > 0
+                   && m->postponedq.count == 0))
+         deferq_swap(&m->reschedq, &m->postponedq);
       deferq_run_procs(m, &m->postponedq);
       deferq_run_procs(m, &m->latepostq);
       (void)mtp_enter(MTP_OTHER);
