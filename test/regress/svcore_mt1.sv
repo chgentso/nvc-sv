@@ -63,8 +63,8 @@ module svcore_mt1_dut (
 );
    localparam int NLANES = 96;
 
-   logic [31:0] lane_out [0:NLANES-1];
-   logic [31:0] lane_in  [0:NLANES-1];
+   logic [NLANES-1:0][31:0] lane_out;
+   logic [NLANES-1:0][31:0] lane_in;
 
    genvar i;
    generate
