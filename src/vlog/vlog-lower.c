@@ -854,6 +854,19 @@ static nvc_lock_t sv_fork_lock = 0;
 
 static hash_t *sv_iface_bodies = NULL;   // Interface to its first instance
 
+typedef struct {
+   vlog_node_t port;
+   int         idx;
+} vlog_port_cache_entry_t;
+
+typedef struct {
+   hash_t  *by_name;
+   A(vlog_port_cache_entry_t) entries;
+   bool     has_iface;
+} vlog_port_cache_t;
+
+static hash_t *sv_port_cache = NULL;   // Module node -> vlog_port_cache_t*
+
 static nvc_lock_t sv_meta_lock = 0;
 static int        sv_meta_owner = -1;
 static int        sv_meta_depth = 0;
@@ -44559,6 +44572,19 @@ void vlog_lower_forget_context(void)
       }
       sv_const_mc = NULL;
    }
+   if (sv_port_cache != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *val;
+      while (hash_iter(sv_port_cache, &it, &key, &val)) {
+         vlog_port_cache_t *pc = val;
+         hash_free(pc->by_name);
+         ACLEAR(pc->entries);
+         free(pc);
+      }
+      hash_free(sv_port_cache);
+      sv_port_cache = NULL;
+   }
    vlog_island_lower_forget();
 }
 
@@ -51161,17 +51187,45 @@ static bool vlog_is_driver_switch_gate(vlog_gate_kind_t k)
    }
 }
 
-static bool vlog_has_iface_port(vlog_node_t mod)
+static vlog_port_cache_t *vlog_get_port_cache(vlog_node_t mod, int nports,
+                                             int ndecls)
 {
    if (mod == NULL)
-      return false;
-
-   const int ndecls = vlog_decls(mod);
-   for (int d = 0; d < ndecls; d++) {
-      if (vlog_kind(vlog_decl(mod, d)) == V_IFACE_PORT)
-         return true;
+      return NULL;
+   if (sv_port_cache == NULL)
+      sv_port_cache = hash_new(64);
+   vlog_port_cache_t *pc = hash_get(sv_port_cache, mod);
+   if (pc != NULL)
+      return pc;
+   pc = xcalloc(sizeof(vlog_port_cache_t));
+   pc->by_name = hash_new(MAX(16, nports * 2));
+   for (int k = 0; k < nports; k++) {
+      vlog_node_t pr = vlog_port(mod, k);
+      vlog_node_t p = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
+         ? vlog_ref(pr) : pr;
+      if (p == NULL || vlog_kind(p) != V_PORT_DECL)
+         continue;
+      ident_t name = vlog_ident(p);
+      if (hash_get(pc->by_name, name) != NULL)
+         continue;
+      vlog_port_cache_entry_t e = { .port = p, .idx = k };
+      APUSH(pc->entries, e);
+      hash_put(pc->by_name, name,
+               (void *)(uintptr_t)(pc->entries.count));
    }
-   return false;
+   for (int d = 0; d < ndecls; d++)
+      if (vlog_kind(vlog_decl(mod, d)) == V_IFACE_PORT) {
+         pc->has_iface = true;
+         break;
+      }
+   hash_put(sv_port_cache, mod, pc);
+   return pc;
+}
+
+static bool vlog_mod_has_iface_port(vlog_node_t mod, int nports, int ndecls)
+{
+   vlog_port_cache_t *pc = vlog_get_port_cache(mod, nports, ndecls);
+   return pc != NULL && pc->has_iface;
 }
 
 static vlog_node_t vlog_resolve_inst_conn_port(vlog_node_t mod, int nports,
@@ -51182,18 +51236,18 @@ static vlog_node_t vlog_resolve_inst_conn_port(vlog_node_t mod, int nports,
 {
    *matched_idx = -1;
 
+   if (mod == NULL)
+      return NULL;
+
    if (vlog_has_ident(conn)) {
       *seen_named = true;
       ident_t cname = vlog_ident(conn);
-      for (int k = 0; k < nports; k++) {
-         vlog_node_t pr = vlog_port(mod, k);
-         vlog_node_t p = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
-            ? vlog_ref(pr) : pr;
-         if (p != NULL && vlog_kind(p) == V_PORT_DECL
-             && vlog_ident(p) == cname) {
-            *matched_idx = k;
-            return p;
-         }
+      vlog_port_cache_t *pc = vlog_get_port_cache(mod, nports, ndecls);
+      const uintptr_t ent = (uintptr_t)hash_get(pc->by_name, cname);
+      if (ent != 0) {
+         const vlog_port_cache_entry_t *e = &(pc->entries.items[ent - 1]);
+         *matched_idx = e->idx;
+         return e->port;
       }
       return NULL;
    }
@@ -51358,7 +51412,7 @@ static void vlog_scan_stmt_driven_inputs(vlog_node_t mod, vlog_node_t scope,
 
             const int nports = vlog_ports(sub_mod);
             const int ndecls = vlog_decls(sub_mod);
-            const bool has_iface = vlog_has_iface_port(sub_mod);
+            const bool has_iface = vlog_mod_has_iface_port(sub_mod, nports, ndecls);
             bool *covered LOCAL =
                nports > 0 ? xcalloc_array(nports, sizeof(bool)) : NULL;
 
@@ -51541,7 +51595,7 @@ static void vlog_count_inst_list_drivers(driver_count_t *c, vlog_node_t scope,
 
       const int nports = vlog_ports(mod);
       const int ndecls = vlog_decls(mod);
-      const bool has_iface = vlog_has_iface_port(mod);
+      const bool has_iface = vlog_mod_has_iface_port(mod, nports, ndecls);
       bool *covered LOCAL =
          nports > 0 ? xcalloc_array(nports, sizeof(bool)) : NULL;
 
@@ -51845,7 +51899,7 @@ static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
                continue;   // Interfaces are modules with VLOG_F_INTERFACE
             const int nports = vlog_ports(mod);
             const int ndecls = vlog_decls(mod);
-            const bool has_iface = vlog_has_iface_port(mod);
+            const bool has_iface = vlog_mod_has_iface_port(mod, nports, ndecls);
             const int nconns = vlog_params(inst);
             bool named = false;
             int pos = 0;
@@ -51919,7 +51973,7 @@ static void vlog_walk_watchers_stmt(vlog_node_t s, const watch_walk_t *w)
 
             const int nports = mod != NULL ? vlog_ports(mod) : 0;
             const int ndecls = mod != NULL ? vlog_decls(mod) : 0;
-            const bool has_iface = vlog_has_iface_port(mod);
+            const bool has_iface = vlog_mod_has_iface_port(mod, nports, ndecls);
 
             bool named = false;
             int pos = 0;
@@ -52110,14 +52164,23 @@ static void vlog_href_watch_event(vlog_node_t value, void *ctx)
    vlog_visit(value, vlog_href_watched_cb, NULL);
 }
 
+static void vlog_href_present_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_HIER_REF)
+      *(bool *)ctx = true;
+}
+
 static void vlog_href_watch_conn(vlog_node_t value, vlog_node_t mod,
                                  vlog_node_t port, void *ctx)
 {
    if (port == NULL || vlog_kind(port) != V_PORT_DECL)
       vlog_visit(value, vlog_href_watched_cb, NULL);   // Not known
-   else if (vlog_subkind(port) != V_PORT_OUTPUT
-            && vlog_mod_port_watched(mod, port, 0))
-      vlog_visit(value, vlog_href_watched_cb, NULL);
+   else if (vlog_subkind(port) != V_PORT_OUTPUT) {
+      bool has_href = false;
+      vlog_visit(value, vlog_href_present_cb, &has_href);
+      if (has_href && vlog_mod_port_watched(mod, port, 0))
+         vlog_visit(value, vlog_href_watched_cb, NULL);
+   }
 }
 
 static void vlog_href_inout_cb(vlog_node_t v, void *ctx)

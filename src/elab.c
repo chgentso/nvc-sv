@@ -7704,6 +7704,90 @@ static bool elab_inside_interface(const elab_ctx_t *ctx)
    return false;
 }
 
+static hash_t *elab_skip_lower_cache = NULL;
+
+static void elab_skip_lower_sdf_cb(vlog_node_t v, void *arg)
+{
+   bool *bad = arg;
+   if (vlog_kind(v) == V_SYS_TCALL && vlog_has_ident(v)
+       && vlog_ident(v) == ident_new("$sdf_annotate"))
+      *bad = true;
+}
+
+static bool elab_vlog_can_skip_lower(vlog_node_t mod, vlog_node_t body,
+                                     tree_t entity, tree_t comp,
+                                     const elab_ctx_t *ctx)
+{
+   if (entity != NULL || comp != NULL)
+      return false;
+   if (!elab_sv_only_mode
+       || (ctx->stats != NULL && ctx->stats->vhdl_procs > 0))
+      return false;
+   if (mod == NULL || vlog_kind(mod) != V_MODULE)
+      return false;
+   if (vlog_flags(mod) & (VLOG_F_INTERFACE | VLOG_F_CHECKER | VLOG_F_BLACKBOX))
+      return false;
+   if (elab_skip_lower_cache == NULL)
+      elab_skip_lower_cache = hash_new(64);
+   void *cached = hash_get(elab_skip_lower_cache, mod);
+   if (cached != NULL)
+      return cached == (void *)1;
+
+   bool bad = false;
+   if (vlog_module_runtime_params(mod) != 0)
+      bad = true;
+   const int ndecls = vlog_decls(mod);
+   for (int d = 0; !bad && d < ndecls; d++) {
+      vlog_node_t dcl = vlog_decl(mod, d);
+      if (vlog_kind(dcl) == V_IFACE_PORT)
+         bad = true;
+   }
+   const int nports = vlog_ports(mod);
+   for (int i = 0; !bad && i < nports; i++) {
+      vlog_node_t pr = vlog_port(mod, i);
+      vlog_node_t p = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
+         ? vlog_ref(pr) : pr;
+      if (p != NULL && vlog_kind(p) == V_PORT_DECL
+          && vlog_subkind(p) == V_PORT_INOUT)
+         bad = true;
+   }
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; !bad && i < nstmts; i++) {
+      vlog_node_t st = vlog_stmt(mod, i);
+      switch (vlog_kind(st)) {
+      case V_IF_GENERATE:
+      case V_FOR_GENERATE:
+      case V_GEN_BLOCK:
+      case V_INST_LIST:
+         bad = true;
+         break;
+      case V_GATE_INST:
+         switch (vlog_subkind(st)) {
+         case V_GATE_TRAN:
+         case V_GATE_TRANIF0:
+         case V_GATE_TRANIF1:
+         case V_GATE_RTRAN:
+         case V_GATE_RTRANIF0:
+         case V_GATE_RTRANIF1:
+         case V_GATE_ALIAS:
+            bad = true;
+            break;
+         default:
+            break;
+         }
+         break;
+      default:
+         break;
+      }
+      if (!bad)
+         vlog_visit_only(st, elab_skip_lower_sdf_cb, &bad, V_SYS_TCALL);
+   }
+   if (body != NULL && (vlog_flags(body) & VLOG_F_SDF_TCHECK) != 0)
+      bad = true;
+   hash_put(elab_skip_lower_cache, mod, (void *)(uintptr_t)(bad ? 2 : 1));
+   return !bad;
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst,
                                 tree_t entity, const elab_ctx_t *ctx)
@@ -8152,7 +8236,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       elab_verilog_processes(ei->body, &new_ctx);
    }
 
-   if (elab_new_errors(&new_ctx) == 0)
+   if (elab_new_errors(&new_ctx) == 0
+       && !elab_vlog_can_skip_lower(mod, ei->body, entity, comp, &new_ctx))
       elab_lower(b, &new_ctx);
 
    if (elab_new_errors(&new_ctx) == 0) {
@@ -17415,6 +17500,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       hash_free(elab_mod_d0_cache);
       elab_mod_d0_cache = NULL;
    }
+   if (elab_skip_lower_cache != NULL) {
+      hash_free(elab_skip_lower_cache);
+      elab_skip_lower_cache = NULL;
+   }
 
    if (error_count() > 0) {
       if (has_vlog_root) {
@@ -17483,8 +17572,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (sv_auto)
       reheat_sv_auto(e, true);
 
-   // --sv-engine=core: flatten eligible Verilog subtrees into word-level DFG
-   if (!reheat_skip_elab_lower() && !want_vhdl_core)
+   // A Verilog root is flattened by reheat_lower_at_elab after the temporary
+   // elaboration context and arena are released; a VHDL root with Verilog
+   // components still needs the design here for a later reheat run
+   if (!reheat_skip_elab_lower() && !want_vhdl_core && !has_vlog_root)
       svcore_prepare_design(e, mc, cover, true);
 
    if (elab_sparse != NULL && !sparse_owned_by_mc) {
