@@ -1668,8 +1668,26 @@ static void prescan_external_and_drivers(analyze_ctx_t *ctx)
    const int ndecls = vlog_decls(ctx->body);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(ctx->body, i);
-      if (vlog_kind(d) == V_CLASS_DECL)
+      switch (vlog_kind(d)) {
+      case V_CLASS_DECL:
          prescan_class_decl(ctx, d);
+         break;
+      case V_TASK_DECL:
+      case V_FUNC_DECL:
+         {
+            ref_scan_t rs = {
+               .ctx           = ctx,
+               .mark_ext_read = true,
+            };
+            vlog_visit(d, scan_refs_cb, &rs);
+            vlog_visit_only(d, scan_level_watch_cb, ctx, V_EVENT);
+            for (unsigned j = 0; j < vlog_stmts(d); j++)
+               collect_stmt_writes_ext(ctx, vlog_stmt(d, j));
+         }
+         break;
+      default:
+         break;
+      }
    }
 
    const int nstmts = vlog_stmts(ctx->body);
