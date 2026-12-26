@@ -885,7 +885,7 @@ static bool sem_check_type_decl(tree_t t, nametab_t *tab)
             ident_t f_name = tree_ident(f);
             for (int j = 0; j < i; j++) {
                tree_t fj = type_field(type, j);
-               if (ident_casecmp(f_name, tree_ident(fj))) {
+               if (ident_vhdl_eq(f_name, tree_ident(fj))) {
                   diag_t *d = diag_new(DIAG_ERROR, tree_loc(f));
                   diag_printf(d, "duplicate field name %pI", f_name);
                   diag_hint(d, tree_loc(fj), "previously declared here");
@@ -7434,7 +7434,7 @@ static bool sem_check_spec(tree_t t, nametab_t *tab)
          tree_t match = NULL;
          for (; epos < e_ngenerics; epos++) {
             tree_t eg = tree_generic(entity, epos);
-            if (ident_casecmp(tree_ident(eg), tree_ident(cg))) {
+            if (ident_vhdl_eq(tree_ident(eg), tree_ident(cg))) {
                match = eg;
                mask_set(&have, epos);
                break;
@@ -7545,7 +7545,7 @@ static bool sem_check_spec(tree_t t, nametab_t *tab)
          tree_t match = NULL;
          for (; match == NULL && epos < e_nports; epos++) {
             tree_t ep = tree_port(entity, epos);
-            if (ident_casecmp(tree_ident(ep), tree_ident(cp))) {
+            if (ident_vhdl_eq(tree_ident(ep), tree_ident(cp))) {
                match = ep;
                mask_set(&have, epos);
                break;

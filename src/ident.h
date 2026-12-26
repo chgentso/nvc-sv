@@ -74,6 +74,17 @@ uint32_t ident_hash(ident_t i);
 
 bool ident_casecmp(ident_t a, ident_t b);
 
+// Compare two VHDL identifiers per IEEE 1076-2008 §15.4.3:
+// extended identifiers (\...\) are case-sensitive and distinct from basic ids.
+static inline bool ident_vhdl_eq(ident_t a, ident_t b)
+{
+   if (a == b)
+      return true;
+   if (ident_char(a, 0) == '\\' || ident_char(b, 0) == '\\')
+      return false;
+   return ident_casecmp(a, b);
+}
+
 ident_t ident_intern(uint16_t key, const char *str);
 uint16_t ident_key(ident_t i);
 

@@ -1290,7 +1290,7 @@ static tree_t elab_default_binding(tree_t inst, const elab_ctx_t *ctx)
       int j = 0;
       for (; j < c_ngenerics; j++) {
          tree_t cg = tree_generic(comp, j);
-         if (!ident_casecmp(tree_ident(eg), tree_ident(cg)))
+         if (!ident_vhdl_eq(tree_ident(eg), tree_ident(cg)))
             continue;
          else if ((tree_flags(eg) & TREE_F_PREDEFINED)
                   && (!mask_test(&ghave, j)
@@ -1429,7 +1429,7 @@ static tree_t elab_default_binding(tree_t inst, const elab_ctx_t *ctx)
       tree_t match = NULL;
       for (int j = 0; j < c_nports; j++) {
          tree_t cp = tree_port(comp, j);
-         if (ident_casecmp(tree_ident(ep), tree_ident(cp))) {
+         if (ident_vhdl_eq(tree_ident(ep), tree_ident(cp))) {
             match = cp;
             mask_clear(&phave, j);
             break;
@@ -1788,8 +1788,22 @@ static void elab_ports(tree_t entity, tree_t bind, const elab_ctx_t *ctx)
                }
                assert(ref != NULL);
 
-               if (!ident_casecmp(tree_ident(ref), pname))
-                  continue;
+               if (!(tree_has_ref(ref) && tree_ref(ref) == p)) {
+                  if (tree_has_ref(ref)
+                      && tree_kind(tree_ref(ref)) == T_PORT_DECL) {
+                     bool ref_in_entity = false;
+                     for (int k = 0; k < nports; k++) {
+                        if (tree_port(entity, k) == tree_ref(ref)) {
+                           ref_in_entity = true;
+                           break;
+                        }
+                     }
+                     if (ref_in_entity)
+                        continue;
+                  }
+                  if (!ident_vhdl_eq(tree_ident(ref), pname))
+                     continue;
+               }
 
                if (!is_conv && partial_ok)
                   partial_ok = elab_check_partial_formal(p, name);
