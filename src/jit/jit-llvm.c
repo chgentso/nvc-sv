@@ -2785,7 +2785,13 @@ static void cgen_macro_trim(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    }
    LLVMValueRef alloc_ptr = LLVMBuildStructGEP2(obj->builder,
                                                 obj->types[LLVM_TLAB],
-                                                cgb->func->tlab, 2, "");
+                                                cgb->func->tlab, 1, "");
+   if (ir->arg1.kind != JIT_VALUE_INVALID) {
+      LLVMValueRef cur = LLVMBuildLoad2(obj->builder, obj->types[LLVM_INT32],
+                                        alloc_ptr, "");
+      LLVMValueRef lt = LLVMBuildICmp(obj->builder, LLVMIntULT, watermark, cur, "");
+      watermark = LLVMBuildSelect(obj->builder, lt, watermark, cur, "");
+   }
    LLVMBuildStore(obj->builder, watermark, alloc_ptr);
 }
 
@@ -3727,7 +3733,7 @@ static void cgen_frame_anchor(llvm_obj_t *obj, cgen_func_t *func)
                                                     func->anchor, 3, "");
    LLVMValueRef alloc_ptr = LLVMBuildStructGEP2(obj->builder,
                                                 obj->types[LLVM_TLAB],
-                                                func->tlab, 2, "");
+                                                func->tlab, 1, "");
    LLVMValueRef alloc = LLVMBuildLoad2(obj->builder, obj->types[LLVM_INT32],
                                        alloc_ptr, "");
    LLVMBuildStore(obj->builder, alloc, watermark_ptr);

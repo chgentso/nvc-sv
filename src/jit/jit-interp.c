@@ -931,7 +931,9 @@ static void interp_trim(jit_interp_t *state, jit_ir_t *ir)
       return;
    }
    if (ir->arg1.kind != JIT_VALUE_INVALID) {
-      state->tlab->alloc = (uint32_t)interp_get_int(state, ir->arg1);
+      const uint32_t wm = (uint32_t)interp_get_int(state, ir->arg1);
+      if (wm < state->tlab->alloc)
+         state->tlab->alloc = wm;
    }
    else {
       assert(state->tlab->alloc >= state->anchor->watermark);

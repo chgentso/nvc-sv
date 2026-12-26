@@ -2085,6 +2085,9 @@ static void jit_x86_macro_trim(code_blob_t *blob, jit_ir_t *ir,
    }
    if (ir->arg1.kind != JIT_VALUE_INVALID) {
       jit_x86_get_copy(blob, __EAX, ir->arg1, slots);
+      MOV(__ECX, ADDR(TLAB_REG, offsetof(tlab_t, alloc)), __DWORD);
+      CMP(__ECX, __EAX, __DWORD);
+      asm_cmovcc(blob, __EAX, __ECX, __DWORD, X86_CMP_C);
       MOV(ADDR(TLAB_REG, offsetof(tlab_t, alloc)), __EAX, __DWORD);
       return;
    }
