@@ -1456,8 +1456,6 @@ START_TEST(test_mixed1)
       { 23, "missing matching VHDL port declaration for Verilog input port "
         "'two' in component MOD1 which has no default value" },
       { 37, "port FOUR not found in Verilog module 'mod1'" },
-      { 48, "cannot connect VHDL signal with type BIT to Verilog output "
-        "port 'three'" },
       { 56, "missing matching VHDL generic declaration for Verilog parameter "
         "'g1' with no default value in component MOD1" },
       { 67, "generic G1 should have type INTEGER, BOOLEAN, REAL, an "
@@ -1474,8 +1472,6 @@ START_TEST(test_mixed1)
         "output port 'three'" },
       { 142, "cannot connect VHDL signal with type INTEGER to Verilog "
         "input port 'one'" },
-      { 155, "cannot connect VHDL signal with type BIT to Verilog input "
-        "port 'one'" },
       { -1, NULL }
    };
    expect_errors(expect);

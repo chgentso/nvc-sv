@@ -6285,7 +6285,8 @@ static inline void update_driving_outputs(rt_model_t *m, rt_nexus_t *n)
    // Update output ports if the effective value must be calculated
    // separately or there was an event on this signal
    const bool update_output_ports = !!(n->flags & NET_F_EFFECTIVE)
-      || (n->event_delta == m->iteration && n->last_event == m->now);
+      || (n->event_delta == m->iteration && n->last_event == m->now)
+      || m->in_reset;
 
    for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
       switch (o->tag) {

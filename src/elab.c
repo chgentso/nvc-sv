@@ -790,11 +790,10 @@ static tree_t elab_std_conv(const char *func, std_type_t std, type_t actual)
 
 static tree_t elab_to_vhdl(type_t from, type_t to, bool shim)
 {
+   (void)shim;
    to = elab_std_ulogic_equiv(to);
 
-   // The BIT, BIT_VECTOR, and INTEGER conversions are only for ports
-   // of the generated shim, not component ports bound to a Verilog module
-   if (shim && type_eq(from, verilog_type(VERILOG_NET_VALUE))) {
+   if (type_eq(from, verilog_type(VERILOG_NET_VALUE))) {
       tree_t f = elab_std_conv("NVC.VERILOG.TO_VHDL_BIT(" T_NET_VALUE ")J",
                                STD_BIT, to);
       if (f == NULL)
@@ -803,11 +802,29 @@ static tree_t elab_to_vhdl(type_t from, type_t to, bool shim)
       if (f != NULL)
          return f;
    }
-   else if (shim && type_eq(from, verilog_type(VERILOG_WIRE_ARRAY))) {
+   else if (type_eq(from, verilog_type(VERILOG_LOGIC))) {
+      tree_t f = elab_std_conv("NVC.VERILOG.TO_VHDL_BIT(" T_LOGIC ")J",
+                               STD_BIT, to);
+      if (f == NULL)
+         f = elab_std_conv("NVC.VERILOG.TO_VHDL_BOOLEAN(" T_LOGIC ")B",
+                           STD_BOOLEAN, to);
+      if (f != NULL)
+         return f;
+   }
+   else if (type_eq(from, verilog_type(VERILOG_WIRE_ARRAY))) {
       tree_t f = elab_std_conv("NVC.VERILOG.TO_VHDL_BIT_VECTOR("
                                T_WIRE_ARRAY ")Q", STD_BIT_VECTOR, to);
       if (f == NULL)
          f = elab_std_conv("NVC.VERILOG.TO_VHDL_INTEGER(" T_WIRE_ARRAY ")I",
+                           STD_INTEGER, to);
+      if (f != NULL)
+         return f;
+   }
+   else if (type_eq(from, verilog_type(VERILOG_LOGIC_ARRAY))) {
+      tree_t f = elab_std_conv("NVC.VERILOG.TO_VHDL_BIT_VECTOR("
+                               T_LOGIC_ARRAY ")Q", STD_BIT_VECTOR, to);
+      if (f == NULL)
+         f = elab_std_conv("NVC.VERILOG.TO_VHDL_INTEGER(" T_LOGIC_ARRAY ")I",
                            STD_INTEGER, to);
       if (f != NULL)
          return f;
@@ -852,9 +869,10 @@ static tree_t elab_to_vhdl(type_t from, type_t to, bool shim)
 
 static tree_t elab_to_verilog(type_t from, type_t to, bool shim)
 {
+   (void)shim;
    from = elab_std_ulogic_equiv(from);
 
-   if (shim && type_eq(to, verilog_type(VERILOG_NET_VALUE))) {
+   if (type_eq(to, verilog_type(VERILOG_NET_VALUE))) {
       tree_t f = elab_std_conv("NVC.VERILOG.TO_VERILOG_BIT(J)" T_NET_VALUE,
                                STD_BIT, from);
       if (f == NULL)
@@ -863,11 +881,29 @@ static tree_t elab_to_verilog(type_t from, type_t to, bool shim)
       if (f != NULL)
          return f;
    }
-   else if (shim && type_eq(to, verilog_type(VERILOG_WIRE_ARRAY))) {
+   else if (type_eq(to, verilog_type(VERILOG_LOGIC))) {
+      tree_t f = elab_std_conv("NVC.VERILOG.TO_VERILOG_BIT(J)" T_LOGIC,
+                               STD_BIT, from);
+      if (f == NULL)
+         f = elab_std_conv("NVC.VERILOG.TO_VERILOG_BOOLEAN(B)" T_LOGIC,
+                           STD_BOOLEAN, from);
+      if (f != NULL)
+         return f;
+   }
+   else if (type_eq(to, verilog_type(VERILOG_WIRE_ARRAY))) {
       tree_t f = elab_std_conv("NVC.VERILOG.TO_VERILOG_BIT_VECTOR(Q)"
                                T_NET_ARRAY, STD_BIT_VECTOR, from);
       if (f == NULL)
          f = elab_std_conv("NVC.VERILOG.TO_VERILOG_INTEGER(I)" T_NET_ARRAY,
+                           STD_INTEGER, from);
+      if (f != NULL)
+         return f;
+   }
+   else if (type_eq(to, verilog_type(VERILOG_LOGIC_ARRAY))) {
+      tree_t f = elab_std_conv("NVC.VERILOG.TO_VERILOG_BIT_VECTOR(Q)"
+                               T_LOGIC_ARRAY, STD_BIT_VECTOR, from);
+      if (f == NULL)
+         f = elab_std_conv("NVC.VERILOG.TO_VERILOG_INTEGER(I)" T_LOGIC_ARRAY,
                            STD_INTEGER, from);
       if (f != NULL)
          return f;

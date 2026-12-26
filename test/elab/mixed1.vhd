@@ -49,7 +49,7 @@ begin
         end component;
     begin
         u: component mod1
-            port map ( x, y, open );       -- Error
+            port map ( x, y, open );       -- OK
     end block;
 
     b5: block is
@@ -159,7 +159,7 @@ begin
         signal s : bit;
     begin
         u: component mod1
-            port map ( s, y, z );       -- Error
+            port map ( s, y, z );       -- OK
     end block;
 
 end architecture;

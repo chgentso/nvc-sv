@@ -54892,6 +54892,12 @@ static mir_type_t vlog_lower_vhdl_type(mir_unit_t *mu, type_t type)
 {
    if (type_eq(type, ieee_type(IEEE_STD_ULOGIC)))
       return mir_int_type(mu, 0, 8);
+   else if (type_eq(type, std_type(NULL, STD_BIT)))
+      return mir_int_type(mu, 0, 1);
+   else if (type_eq(type, std_type(NULL, STD_BOOLEAN)))
+      return mir_int_type(mu, 0, 1);
+   else if (type_eq(type, std_type(NULL, STD_INTEGER)))
+      return mir_int_type(mu, INT32_MIN, INT32_MAX);
    else if (type_eq(type, verilog_type(VERILOG_NET_VALUE)))
       return mir_int_type(mu, 0, 255);
    else if (type_eq(type, verilog_type(VERILOG_LOGIC)))
@@ -55015,13 +55021,16 @@ static void vlog_lower_converter(mir_unit_t *mu, tree_t cf,
    if (mir_is(mu, result, MIR_TYPE_UARRAY))
       result = mir_build_unwrap(mu, result);
 
-   if (mir_is(mu, out, MIR_TYPE_UARRAY))
+   mir_value_t out_count = mir_const(mu, t_offset, 1);
+   if (mir_is(mu, out, MIR_TYPE_UARRAY)) {
+      out_count = mir_build_uarray_len(mu, out, 0);
       out = mir_build_unwrap(mu, out);
+   }
 
    if (mode == CONV_INOUT_IN)
-      mir_build_deposit_signal(mu, out, count, result);
+      mir_build_deposit_signal(mu, out, out_count, result);
    else
-      mir_build_put_driver(mu, out, count, result);
+      mir_build_put_driver(mu, out, out_count, result);
 
    mir_build_wait(mu, start_bb);
 
@@ -64256,8 +64265,10 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             mir_build_map_signal(mu, src_nets, dst_nets, src_count);
       }
 
-      mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(map));
-      mir_build_length_check(mu, src_count, dst_count, locus, MIR_NULL_VALUE);
+      if (mir_is(mu, src, MIR_TYPE_UARRAY) == mir_is(mu, dst, MIR_TYPE_UARRAY)) {
+         mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(map));
+         mir_build_length_check(mu, src_count, dst_count, locus, MIR_NULL_VALUE);
+      }
    }
 
    mir_build_return(mu, inst);

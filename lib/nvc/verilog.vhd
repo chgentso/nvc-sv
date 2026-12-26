@@ -75,14 +75,22 @@ package verilog is
     function to_verilog (value : std_ulogic_vector) return t_net_array;
 
     function to_vhdl_bit (value : t_net_value) return bit;
+    function to_vhdl_bit (value : t_logic) return bit;
     function to_vhdl_boolean (value : t_net_value) return boolean;
+    function to_vhdl_boolean (value : t_logic) return boolean;
     function to_vhdl_bit_vector (value : t_wire_array) return bit_vector;
+    function to_vhdl_bit_vector (value : t_logic_array) return bit_vector;
     function to_vhdl_integer (value : t_wire_array) return integer;
+    function to_vhdl_integer (value : t_logic_array) return integer;
 
     function to_verilog_bit (value : bit) return t_net_value;
+    function to_verilog_bit (value : bit) return t_logic;
     function to_verilog_boolean (value : boolean) return t_net_value;
+    function to_verilog_boolean (value : boolean) return t_logic;
     function to_verilog_bit_vector (value : bit_vector) return t_net_array;
+    function to_verilog_bit_vector (value : bit_vector) return t_logic_array;
     function to_verilog_integer (value : integer) return t_net_array;
+    function to_verilog_integer (value : integer) return t_logic_array;
 
     function to_string (value : t_logic_array) return string;
 
