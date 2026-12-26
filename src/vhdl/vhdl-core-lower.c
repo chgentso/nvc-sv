@@ -54,7 +54,9 @@ bool vhdl_core_is_enabled(cover_data_t *cover)
       && opt_get_int(OPT_ISLAND_FAST)
       && cover == NULL
       && !opt_get_int(OPT_DEBUG_STMTS)
-      && !access_is_full(NULL);
+      && !access_is_full(NULL)
+      && !access_has_wave_specs()
+      && !access_has_implied_full();
 }
 
 ident_t vhdl_core_reg_helper_sym(ident_t root_name)
