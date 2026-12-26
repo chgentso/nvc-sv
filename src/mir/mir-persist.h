@@ -109,6 +109,10 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
 bool mir_persist_try_load(lib_t work, tree_t top, mir_context_t *mc,
                           cover_data_t *cover);
 
+// Reopen a freshly persisted <WORK>.<TOP>.elab.mir into a released MIR
+// context so deferred precompile can materialize only hinted hot units.
+bool mir_persist_open(lib_t work, tree_t top, mir_context_t *mc);
+
 // The lowering of a run whose options differ from the elaboration (--wave
 // with the static engine, NVC_2STATE, --load, --access, ...) is kept next
 // to <WORK>.<TOP>.elab.mir as <WORK>.<TOP>.elab.mir.v<hash> so that the

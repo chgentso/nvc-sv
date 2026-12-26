@@ -1537,6 +1537,10 @@ static void *lazy_prep_worker(void *arg)
 {
    lazy_prep_state_t *st = arg;
    ZSTD_CCtx *cctx = ZSTD_createCCtx();
+   if (cctx == NULL) {
+      atomic_store(&st->failed, true);
+      return NULL;
+   }
    pb_wr_t raw = {};
 
    for (;;) {
@@ -2264,10 +2268,10 @@ static bool mir_persist_write_file_ex(const char *path, tree_t top,
       remove(tmp_path);
       ok = false;
    }
-   if (ok && release)
-      mir_context_drop_units(mc);
 
  cleanup:
+   if (release)
+      mir_context_drop_units(mc);
    if (lazy_fd >= 0)
       close(lazy_fd);
    if (lazy_tmp_path != NULL) {
@@ -3991,6 +3995,19 @@ bool mir_persist_try_load(lib_t work, tree_t top, mir_context_t *mc,
    // The least recently used variant is the first to go
    (void)utime(tb_get(vpath), NULL);
    return true;
+}
+
+bool mir_persist_open(lib_t work, tree_t top, mir_context_t *mc)
+{
+   if (work == NULL || top == NULL || mc == NULL)
+      return false;
+
+   LOCAL_TEXT_BUF path = tb_new();
+   if (!lib_mir_path(work, tree_ident(top), path))
+      return false;
+
+   return mir_persist_load_file(tb_get(path), mc, top, NULL, NULL,
+                                false, false);
 }
 
 void mir_persist_get_stats(mir_context_t *mc, mir_persist_stats_t *out)

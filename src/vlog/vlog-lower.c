@@ -44571,19 +44571,6 @@ void vlog_lower_forget_context(void)
       }
       sv_const_mc = NULL;
    }
-   if (sv_port_cache != NULL) {
-      hash_iter_t it = HASH_BEGIN;
-      const void *key;
-      void *val;
-      while (hash_iter(sv_port_cache, &it, &key, &val)) {
-         vlog_port_cache_t *pc = val;
-         hash_free(pc->by_name);
-         ACLEAR(pc->entries);
-         free(pc);
-      }
-      hash_free(sv_port_cache);
-      sv_port_cache = NULL;
-   }
    vlog_island_lower_forget();
 }
 
@@ -50527,6 +50514,19 @@ static void vlog_reset_driver_sets(void)
    if (sv_watched_nets != NULL) {
       hset_free(sv_watched_nets);
       sv_watched_nets = NULL;
+   }
+   if (sv_port_cache != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *val;
+      while (hash_iter(sv_port_cache, &it, &key, &val)) {
+         vlog_port_cache_t *pc = val;
+         hash_free(pc->by_name);
+         ACLEAR(pc->entries);
+         free(pc);
+      }
+      hash_free(sv_port_cache);
+      sv_port_cache = NULL;
    }
    sv_href_top = NULL;
    sv_driver_mc = NULL;

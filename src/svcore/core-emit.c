@@ -4577,6 +4577,11 @@ void svcore_queue_precompile_design(core_design_t *d)
    pending_precompile_mode = mode;
 }
 
+bool svcore_has_pending_precompile(void)
+{
+   return pending_precompile.count > 0 && pending_precompile_mode != 0;
+}
+
 void svcore_run_deferred_precompile(mir_context_t *mc)
 {
    if (pending_precompile.count == 0 || pending_precompile_mode == 0) {
