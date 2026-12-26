@@ -27,7 +27,9 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
+#if defined(__linux__)
 #include <sys/mman.h>
+#endif
 
 #define MIR_MMAP_THRESHOLD (64u * 1024u)
 
@@ -67,6 +69,13 @@ void *mir_node_array_realloc(void *ptr, size_t old_count, size_t new_count,
       void *np = mremap(ptr, old_bytes, new_bytes, MREMAP_MAYMOVE);
       if (np != MAP_FAILED)
          return np;
+      np = mmap(NULL, new_bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (np == MAP_FAILED)
+         fatal("out of memory allocating %zu bytes", new_bytes);
+      memcpy(np, ptr, MIN(old_bytes, new_bytes));
+      munmap(ptr, old_bytes);
+      return np;
    }
    if (old_mm && !new_mm) {
       void *np = xmalloc(new_bytes);
