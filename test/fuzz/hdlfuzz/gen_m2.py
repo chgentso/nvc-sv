@@ -259,11 +259,36 @@ class GenM2:
                 chosen.pop()
                 chosen.insert(0, m)
 
-        kw_used = set()
+        used_vhdl = {("basic", x) for x in ("clk", "rst", "io_en", "io_drv", "io_bus")}
+        used_sv = {"clk", "rst", "io_en", "io_drv", "io_bus"}
+
+        def _port_key(name, esc):
+            return ("esc", name) if esc else ("basic", name.lower())
+
+        def _can_use(name, esc):
+            return _port_key(name, esc) not in used_vhdl and name not in used_sv
+
+        def _claim(name, esc):
+            used_vhdl.add(_port_key(name, esc))
+            used_sv.add(name)
+
+        def _claim_basic(base):
+            cand = base
+            n = 0
+            while not _can_use(cand, False):
+                n += 1
+                cand = "%s_%d" % (base, n)
+            _claim(cand, False)
+            return cand
+
         kw_avail = list(KW_POOL)
         r.shuffle(kw_avail)
         # Occasionally include both "In" and "in" on the same boundary!
+        # Reserve both up front so idx==0's output port cannot collide with idx==1's "in".
         pair_kw = allow_kw and r.chance(40) and len(chosen) >= 2
+        if pair_kw:
+            _claim("In", True)
+            _claim("in", True)
 
         channels = []
         for idx, t in enumerate(chosen):
@@ -274,44 +299,42 @@ class GenM2:
             use_kw_out = allow_kw and r.chance(35)
             if pair_kw and idx == 0:
                 in_name, in_esc = "In", True
-                kw_used.add("In")
                 self.features.add("kw:case_pair")
             elif pair_kw and idx == 1:
                 in_name, in_esc = "in", True
-                kw_used.add("in")
             elif use_kw_in and kw_avail:
                 cand = None
                 while kw_avail:
                     c = kw_avail.pop()
-                    if c not in kw_used:
+                    if _can_use(c, True):
                         cand = c
                         break
                 if cand:
                     in_name, in_esc = cand, True
-                    kw_used.add(cand)
+                    _claim(cand, True)
                     self.features.add("kw:escaped")
                 else:
-                    in_name, in_esc = "pi%d" % idx, False
+                    in_name, in_esc = _claim_basic("pi%d" % idx), False
             else:
-                in_name, in_esc = "pi%d" % idx, False
+                in_name, in_esc = _claim_basic("pi%d" % idx), False
 
             if use_kw_out and kw_avail:
                 cand = None
                 while kw_avail:
                     c = kw_avail.pop()
-                    if c not in kw_used:
+                    if _can_use(c, True):
                         cand = c
                         break
                 if cand:
                     co_name, co_esc = cand, True
-                    kw_used.add(cand)
+                    _claim(cand, True)
                     self.features.add("kw:escaped")
                 else:
-                    co_name, co_esc = "po%d" % idx, False
+                    co_name, co_esc = _claim_basic("po%d" % idx), False
             else:
-                co_name, co_esc = "po%d" % idx, False
+                co_name, co_esc = _claim_basic("po%d" % idx), False
 
-            ro_name = "pr%d" % idx
+            ro_name = _claim_basic("pr%d" % idx)
             # Pick deterministic operation for comb and reg
             op = self._pick_op(r, t, w)
             reg_edge = r.choice(["pos", "neg"])
