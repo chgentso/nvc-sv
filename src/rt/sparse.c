@@ -75,8 +75,11 @@ typedef struct {
    void    *page;
 } sparse_mru_t;
 
+#define SPARSE_MRU_SIZE 64u
+#define SPARSE_MRU_MASK (SPARSE_MRU_SIZE - 1u)
+
 static uint64_t next_sparse_id = 1;
-static __thread sparse_mru_t tls_mru = { 0, -1, NULL };
+static __thread sparse_mru_t tls_mru[SPARSE_MRU_SIZE];
 static __thread uint64_t tls_sink[8];
 
 static uint32_t sparse_key_hash(const void *p)
@@ -356,8 +359,9 @@ void *x_sv_sparse_ref(sv_sparse_t *s, int64_t index, int32_t for_write)
    const int64_t page_idx = index >> SV_SPARSE_PAGE_SHIFT;
    const uint32_t elem_off = (uint32_t)(index & SV_SPARSE_PAGE_MASK);
 
-   if (likely(tls_mru.id == s->id && tls_mru.page_idx == page_idx))
-      return (uint8_t *)tls_mru.page + (size_t)elem_off * s->cell_bytes;
+   sparse_mru_t *mru = &tls_mru[s->id & SPARSE_MRU_MASK];
+   if (likely(mru->id == s->id && mru->page_idx == page_idx))
+      return (uint8_t *)mru->page + (size_t)elem_off * s->cell_bytes;
 
    void *page = NULL;
    if (likely(s->use_flat)) {
@@ -431,9 +435,9 @@ void *x_sv_sparse_ref(sv_sparse_t *s, int64_t index, int32_t for_write)
       }
    }
 
-   tls_mru.id       = s->id;
-   tls_mru.page_idx = page_idx;
-   tls_mru.page     = page;
+   mru->id       = s->id;
+   mru->page_idx = page_idx;
+   mru->page     = page;
 
    return (uint8_t *)page + (size_t)elem_off * s->cell_bytes;
 }

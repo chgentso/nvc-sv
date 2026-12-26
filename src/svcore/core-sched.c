@@ -2598,12 +2598,16 @@ bool svcore_schedule_region(core_region_t *r)
       }
    }
 
-   // 6b. FF banks (strictly contiguous per bank in state_a/b and next_a/b,
-   //     64-byte / 8-word aligned per bank for zero false sharing in MT!)
+   // 6b. FF banks (strictly contiguous per bank in state_a/b and next_a/b;
+   //     64-byte / 8-word aligned per bank when --threads > 1 to avoid
+   //     cross-tile false sharing, dense 1-word packed at --threads=1)
+   const bool mt_pad = opt_get_int(OPT_SIM_THREADS) > 1;
    for (unsigned b = 0; b < s->ff_banks.count; b++) {
       core_ff_bank_t *bk = &(s->ff_banks.items[b]);
-      s->n_state_words = ALIGN_UP(s->n_state_words, 8u);
-      s->n_next_words  = ALIGN_UP(s->n_next_words, 8u);
+      if (mt_pad) {
+         s->n_state_words = ALIGN_UP(s->n_state_words, 8u);
+         s->n_next_words  = ALIGN_UP(s->n_next_words, 8u);
+      }
       bk->state_off = s->n_state_words;
       bk->next_off = s->n_next_words;
       for (unsigned i = 0; i < bk->ff_ids.count; i++) {
@@ -2622,16 +2626,18 @@ bool svcore_schedule_region(core_region_t *r)
       bk->nwords = s->n_next_words - bk->next_off;
    }
 
-   // 6c. Latches (64-byte / 8-word aligned to avoid false sharing across steps)
+   // 6c. Latches (64-byte aligned when --threads > 1)
    for (unsigned i = 0; i < r->latches.count; i++) {
       const int32_t nid = r->latches.items[i].net_id;
       if (s->net_slot[nid] == CORE_NO_SLOT) {
-         s->n_state_words = ALIGN_UP(s->n_state_words, 8u);
+         if (mt_pad)
+            s->n_state_words = ALIGN_UP(s->n_state_words, 8u);
          s->net_slot[nid] = s->n_state_words;
          s->n_state_words += core_nwords(r->nets.items[nid].width);
       }
    }
-   s->n_state_words = ALIGN_UP(s->n_state_words, 8u);
+   if (mt_pad)
+      s->n_state_words = ALIGN_UP(s->n_state_words, 8u);
 
    // 6d. Outputs, Materialised, Clocks, Async Resets, SCC-breaking nets,
    //     and undriven non-mem nets read by live NET_RD vertices.
@@ -2679,13 +2685,15 @@ bool svcore_schedule_region(core_region_t *r)
       }
    }
 
-   // 6e. Memwr latch buffer slots in next_a[] / next_b[] (64B aligned)
+   // 6e. Memwr latch buffer slots in next_a[] / next_b[] (64B aligned when MT)
    for (unsigned i = 0; i < r->memwrs.count; i++) {
-      s->n_next_words = ALIGN_UP(s->n_next_words, 8u);
+      if (mt_pad)
+         s->n_next_words = ALIGN_UP(s->n_next_words, 8u);
       s->memwr_next_off[i] = s->n_next_words;
       s->n_next_words += 2u + core_nwords(r->memwrs.items[i].bit_width);
    }
-   s->n_next_words = ALIGN_UP(s->n_next_words, 8u);
+   if (mt_pad)
+      s->n_next_words = ALIGN_UP(s->n_next_words, 8u);
 
    // 6f. Attach slotted combinational nets to the partition that writes them
    for (uint32_t nid = 0; nid < nnets; nid++) {
@@ -2844,9 +2852,10 @@ bool svcore_schedule_region(core_region_t *r)
 
    // Allocate state slots for each partition's out_nets and cross-partition/sink
    // vertices contiguously in schedule order (64B / 8-word aligned per partition
-   // to eliminate cross-tile cache-line false sharing).
+   // when --threads > 1 to eliminate cross-tile cache-line false sharing).
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
-      s->n_state_words = ALIGN_UP(s->n_state_words, 8u);
+      if (mt_pad)
+         s->n_state_words = ALIGN_UP(s->n_state_words, 8u);
       core_comb_part_t *cp = &(s->comb_parts.items[p]);
       for (unsigned i = 0; i < cp->out_nets.count; i++) {
          const int32_t nid = cp->out_nets.items[i];

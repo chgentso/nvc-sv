@@ -35,6 +35,9 @@
 #include <strings.h>
 
 #define SPARSE_MIN_ARRAY_BITS (1ULL << 19)   // 512 Kbit per-array floor
+// Banked aggregate promotion requires a higher total footprint than a single
+// array because sparse storage ejects the owning process from RTL islands.
+#define SPARSE_AGG_MULTIPLIER 16ULL          // 256 Mbit aggregate at 16 Mbit default
 
 typedef struct {
    vlog_node_t  decl;
@@ -445,10 +448,11 @@ static void try_add_cand(vlog_sparse_plan_t *p, vlog_node_t scope,
 
    const uint64_t total_bits = sat_mul_u64(count, eff_bits);
    const uint64_t scalar_total = sat_mul_u64(count, elem_bits);
+   const uint64_t agg_threshold = sat_mul_u64(p->threshold, SPARSE_AGG_MULTIPLIER);
    const bool meets_threshold =
       total_bits >= p->threshold
       || (inst_count > 1 && total_bits >= SPARSE_MIN_ARRAY_BITS
-          && sat_mul_u64(total_bits, inst_count) >= p->threshold);
+          && sat_mul_u64(total_bits, inst_count) >= agg_threshold);
    if (!meets_threshold && scalar_total <= (uint64_t)INT32_MAX)
       return;
 
