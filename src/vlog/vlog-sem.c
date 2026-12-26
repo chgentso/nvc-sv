@@ -6302,9 +6302,14 @@ static void vlog_record_driver(hash_t *map, vlog_node_t target, bool cont)
             error_at(vlog_loc(target), "variable %pQ cannot be written by "
                      "both a continuous assignment and a procedural "
                      "assignment", vlog_ident(decl));
-         else if (old == 1 && cont)
-            error_at(vlog_loc(target), "variable %pQ cannot be driven by "
-                     "more than one continuous assignment", vlog_ident(decl));
+         else if (old == 1 && cont) {
+            if (opt_get_int(OPT_RELAXED))
+               warn_at(vlog_loc(target), "variable %pQ is driven by "
+                       "more than one continuous assignment", vlog_ident(decl));
+            else
+               error_at(vlog_loc(target), "variable %pQ cannot be driven by "
+                        "more than one continuous assignment", vlog_ident(decl));
+         }
 
          hash_put(map, decl, (void *)(old | mask));
       }
