@@ -4,6 +4,8 @@ lib_libnvc_a_SOURCES += \
 	src/rt/wave.c \
 	src/rt/mtprof.c \
 	src/rt/mtprof.h \
+	src/rt/prof.c \
+	src/rt/prof.h \
 	src/rt/wave.h \
 	src/rt/defs.h \
 	src/rt/heap.h \

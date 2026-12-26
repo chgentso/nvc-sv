@@ -26,6 +26,7 @@
 #include "ident.h"
 #include "jit/jit-cache.h"
 #include "jit/jit-dpi.h"
+#include "jit/jit-priv.h"
 #include "jit/jit.h"
 #include "lib.h"
 #include "lint.h"
@@ -43,6 +44,7 @@
 #include "rt/defs.h"
 #include "rt/model.h"
 #include "rt/mspace.h"
+#include "rt/prof.h"
 #include "rt/rorder.h"
 #include "rt/status.h"
 #include "rt/wave.h"
@@ -2671,7 +2673,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    static struct option long_options[] = {
       { "trace",         no_argument,       0, 't' },
-      { "profile",       no_argument,       0, 'p' },   // DEPRECATED 1.14
+      { "profile",       optional_argument, 0, 'p' },
       { "stop-time",     required_argument, 0, 's' },
       { "status-file",   required_argument, 0, OPT_CLI_STATUS_FILE },
       { "stats",         no_argument,       0, 'S' },
@@ -2717,6 +2719,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    const char   *gtkw_fname = NULL;
    char         *pli_plugins LOCAL = NULL;
    const char   *status_fname = NULL;
+   const char   *prof_fname = NULL;
    bool          clear_jit_cache = false;
    bool          dump_arrays_unbounded = false;
    bool          dump_arrays_bits_set = false;
@@ -2744,7 +2747,10 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          opt_set_int(OPT_RT_TRACE, 1);
          break;
       case 'p':
-         warnf("the $bold$--profile$$ option is deprecated and has no effect");
+         if (optarg == NULL)
+            prof_fname = "";
+         else
+            prof_fname = optarg;
          break;
       case 'T':
          opt_set_str(OPT_PLI_TRACE, "1");
@@ -3028,6 +3034,11 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       access_imply_read_all("--cover");
    access_finalise();
 
+   if (prof_fname != NULL) {
+      rt_prof_enable(prof_fname);
+      code_cache_prof_register_all();
+   }
+
    if (state->mir == NULL)
       state->mir = mir_context_new();
 
@@ -3090,6 +3101,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    set_ctrl_c_handler(ctrl_c_handler, state->model);
 
+   if (prof_fname != NULL)
+      rt_prof_start();
+
    model_reset(state->model);
 
    if (pli_plugins == NULL && state->plugins == NULL && !dpi_has_libs()
@@ -3109,9 +3123,15 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    model_run(state->model, stop_time);
 
+   if (prof_fname != NULL)
+      rt_prof_stop();
+
    set_ctrl_c_handler(NULL, NULL);
 
    jit_ieee_warn_summary();
+
+   if (prof_fname != NULL)
+      rt_prof_report();
 
    const int rc = model_exit_status(state->model);
 
@@ -4589,6 +4609,8 @@ static void usage(void)
              "Store qualifying SystemVerilog unpacked arrays of at least BITS "
              "bits sparsely (default 16M; 0 to disable; override with "
              "NVC_SPARSE_THRESHOLD)" },
+           { "--profile[=FILE]",
+             "Sample simulation hotspots at 1 kHz (text, .json, or .folded)" },
            { "--stats", "Print time and memory usage at end of run" },
            { "--stop-delta=N", "Stop after N delta cycles (default 10000)" },
            { "--stop-time=T", "Stop after simulation time T (e.g. 5ns)" },

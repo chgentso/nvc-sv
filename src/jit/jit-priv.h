@@ -497,6 +497,7 @@ int jit_do_lscan(jit_func_t *f, phys_slot_t *slots, uint64_t badmask);
 
 code_cache_t *code_cache_new(void);
 void code_cache_free(code_cache_t *code);
+void code_cache_prof_register_all(void);
 
 typedef void (*code_patch_fn_t)(code_blob_t *, jit_label_t, uint8_t *,
                                 const uint8_t *);

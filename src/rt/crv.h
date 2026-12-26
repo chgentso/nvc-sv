@@ -274,6 +274,8 @@ void crv_stats_site(const char *site);         // Label for the next solve
 const crv_call_stat_t *crv_stats_last(void);   // Most recent solve, this thread
 void crv_stats_reset(void);                    // Forget the sites
 void crv_stats_write(void);                    // Write and forget them
+bool crv_stats_get_summary(uint64_t *calls, uint64_t *fails,
+                           uint64_t *solve_us);
 void crv_stats_record(const crv_call_stat_t *s);   // Used by crv_solve
 const char *crv_stage_name(crv_stage_t stage);
 const char *crv_bdd_reason_name(crv_bdd_reason_t reason);
