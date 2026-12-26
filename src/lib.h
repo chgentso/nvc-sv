@@ -40,6 +40,7 @@ typedef struct {
    bool     no_timing_checks;   // Elaborated with --no-timing-checks
    uint8_t  delay_select;  // Elaborated with --delay=min (1) or max (2)
    bool     sv_core;       // Elaborated with --sv-engine=core
+   uint8_t  vhdl_engine;   // vhdl_engine_mode_t used at elaboration
 } unit_meta_t;
 
 lib_t lib_find(ident_t name);

@@ -41,6 +41,8 @@ typedef enum {
    CORE_NET_DIRECT_SLICE  = (1u << 12), // Synthetic $astar_sl_* or direct port-slice alias
    CORE_NET_PORT_COPY     = (1u << 13), // Whole net fed by an output port of a cutout
    CORE_NET_SVA_HIST      = (1u << 14), // Synthetic $past/$rose/... history output net
+   CORE_NET_INIT_STD_U    = (1u << 15), // Uninitialized VHDL std_logic ('U' at t=0)
+   CORE_NET_SCALAR_INT    = (1u << 16), // VHDL scalar integer/enum rt_signal_t
 } core_net_flags_t;
 
 typedef enum {
@@ -57,7 +59,23 @@ typedef enum {
    CORE_CLK_T0_COMB = (1u << 0),   // Original clock was a derived comb net
    CORE_CLK_T0_INV  = (1u << 1),   // Odd number of inversions to the source
    CORE_CLK_T0_2S   = (1u << 2),   // Original clock net is two-state
+   CORE_CLK_VHDL_RISING = (1u << 3), // IEEE 1164 rising_edge / falling_edge
+   CORE_CLK_VHDL_EVENT1 = (1u << 4), // clk'event and clk='1' (or '0' for NEG)
 } core_clk_t0_t;
+
+typedef enum {
+   CORE_REG_VHDL    = (1u << 0),   // VHDL RTL region (next-delta publish, skip UPDATE slot)
+} core_reg_flags_t;
+
+#define CORE_VHDL_BIND_MAX_DEPTH 8
+
+typedef struct {
+   tree_t   decl;
+   tree_t   owner_block;
+   int      field_path[CORE_VHDL_BIND_MAX_DEPTH];
+   uint8_t  path_len;
+   uint32_t bit_off;
+} core_vhdl_bind_t;
 
 typedef enum {
    CORE_OP_CONST,
@@ -376,6 +394,7 @@ typedef struct {
    int32_t          id;
    tree_t           root_block;
    ident_t          root_name;
+   uint32_t         flags;          // core_reg_flags_t (CORE_REG_VHDL)
    bool             two_state_mode;
    A(tree_t)        blocks;
    A(core_net_t)    nets;
@@ -404,6 +423,12 @@ typedef struct {
    A(ident_t)            init_pkgs;    // Packages requiring $__init:<pkg> at t=0
    A(core_obs_block_t)   obs_blocks;   // Absorbed blocks with coexisting observer procs
    A(core_writable_t)    writables;    // Writable cut points (force/release/uvm_hdl/VHDL)
+
+   // VHDL region bindings (populated when flags & CORE_REG_VHDL)
+   A(core_vhdl_bind_t)   vhdl_in_binds;
+   A(core_vhdl_bind_t)   vhdl_out_binds;
+   A(core_vhdl_bind_t)   vhdl_mat_binds;
+   A(tree_t)             vhdl_obs_procs;
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;
@@ -858,7 +883,9 @@ const char *core_op_name(core_op_t op);
 bool svcore_is_enabled(cover_data_t *cover);
 bool svcore_region_is_active(const core_region_t *r);
 core_region_t *svcore_find_region_by_root(tree_t block);
+core_region_t *svcore_find_region_by_shell(tree_t block);
 bool svcore_is_region_root(tree_t block);
+void svcore_note_region_root(tree_t block);
 bool svcore_region_has_cutouts(tree_t block);
 bool svcore_is_cutout_shell(tree_t block);
 bool svcore_is_cutout_root(tree_t block);

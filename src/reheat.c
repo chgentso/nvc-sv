@@ -48,6 +48,7 @@
 #include "vlog/vlog-util.h"
 #include "vhdl/vhdl-island.h"
 #include "vhdl/vhdl-island-lower.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "vhdl/vhdl-phase.h"
 
 #include <assert.h>
@@ -831,13 +832,22 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    else {
       cover_obj_t scope = reheat_cover_scope(ctx.cover, ctx.dotted);
 
-      ctx.lowered = lower_instance(ctx.registry, parent->lowered, ctx.cover,
-                                   scope, b);
+      if (svcore_is_region_root(b) || svcore_is_cutout_shell(b))
+         ctx.lowered = lower_vhdl_svcore_shell(ctx.registry, parent->lowered,
+                                               ctx.cover, scope, b);
+      else if ((mir_contains_unit(ctx.mir, vhdl_core_reg_helper_sym(ctx.dotted))
+                || parent->in_core_cutout_walk)
+               && mir_contains_unit(ctx.mir, ctx.dotted))
+         ctx.lowered = NULL;   // Persisted VHDL svcore region root/shell/cutout in .elab.mir
+      else
+         ctx.lowered = lower_instance(ctx.registry, parent->lowered, ctx.cover,
+                                      scope, b);
    }
 
    ctx.scope = create_scope(ctx.model, b, parent->scope);
 
    if (rt_svcore_is_root_scope(ctx.model, ctx.scope)) {
+      svcore_note_region_root(b);
       if (!rt_svcore_scope_has_cutouts(ctx.model, ctx.scope))
          return;
       ctx.in_core_cutout_walk = true;
@@ -865,7 +875,8 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
       }
    }
 
-   if (ctx.lowered != NULL && ctx.scope != NULL && tree_subkind(hier) != T_VERILOG) {
+   if (ctx.lowered != NULL && ctx.scope != NULL && tree_subkind(hier) != T_VERILOG
+       && !svcore_is_region_root(b) && !svcore_is_cutout_shell(b)) {
       tree_t unit = tree_ref(hier);
       if (unit != NULL && (is_design_unit(unit)
                            || vhdl_island_gen_block_eligible(b))) {

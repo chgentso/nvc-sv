@@ -157,13 +157,21 @@ static void import_fcall(mir_unit_t *mu, mir_import_t *imp, int op)
 
    ident_t func = vcode_get_func(op);
    vcode_reg_t result = vcode_get_result(op);
-   if (result == VCODE_INVALID_REG)
-      mir_build_fcall(mu, func, MIR_NULL_TYPE, MIR_NULL_STAMP, args, nargs);
+   if (result == VCODE_INVALID_REG) {
+      if (strncmp(istr(func), "__svcore_", 9) == 0) {
+         mir_value_t r = mir_build_fcall(mu, func, mir_offset_type(mu),
+                                         MIR_NULL_STAMP, args, nargs);
+         mir_build_consume(mu, r);
+      }
+      else
+         mir_build_fcall(mu, func, MIR_NULL_TYPE, MIR_NULL_STAMP, args, nargs);
+   }
    else {
       mir_type_t type = import_type(mu, imp, vcode_reg_type(result));
       imp->map[result] = mir_build_fcall(mu, func, type, MIR_NULL_STAMP,
                                          args, nargs);
-      if (strncmp(istr(func), "__sv_island_", 12) == 0)
+      if (strncmp(istr(func), "__sv_island_", 12) == 0
+          || strncmp(istr(func), "__svcore_", 9) == 0)
          mir_build_consume(mu, imp->map[result]);
    }
 }

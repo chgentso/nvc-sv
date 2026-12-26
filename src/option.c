@@ -182,6 +182,22 @@ static int get_sv_engine_env(void)
             "(expected islands, fast, auto, or core)", env);
 }
 
+static int get_vhdl_engine_env(void)
+{
+   const char *env = getenv("NVC_VHDL_ENGINE");
+   if (env == NULL || *env == '\0' || strcasecmp(env, "auto") == 0)
+      return VHDL_ENGINE_AUTO;
+   else if (strcasecmp(env, "core") == 0)
+      return VHDL_ENGINE_CORE;
+   else if (strcasecmp(env, "islands") == 0)
+      return VHDL_ENGINE_ISLANDS;
+   else if (strcasecmp(env, "off") == 0)
+      return VHDL_ENGINE_OFF;
+   else
+      fatal("invalid value '%s' for NVC_VHDL_ENGINE "
+            "(expected auto, core, islands, or off)", env);
+}
+
 static int get_report_order_env(void)
 {
    // Values of report_order_t
@@ -400,6 +416,7 @@ void set_default_options(void)
    opt_set_int(OPT_JIT_WORKERS, get_jit_workers_env());
    opt_set_int(OPT_REPORT_ORDER, get_report_order_env());
    opt_set_int(OPT_SV_ENGINE, get_sv_engine_env());
+   opt_set_int(OPT_VHDL_ENGINE, get_vhdl_engine_env());
    opt_set_int(OPT_LOWER_THREADS, get_lower_threads_env());
 }
 

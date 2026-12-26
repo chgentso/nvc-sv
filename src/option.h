@@ -101,6 +101,7 @@ typedef enum {
    OPT_SIM_THREADS,
    OPT_REPORT_ORDER,
    OPT_SV_ENGINE,
+   OPT_VHDL_ENGINE,
    OPT_LOWER_THREADS,
    OPT_TWO_STATE_TIME0,
    OPT_NO_SPECIFY,
@@ -132,6 +133,13 @@ typedef enum {
    SV_ENGINE_AUTO = 2,      // svsim or islands per Verilog subtree
    SV_ENGINE_CORE = 3,      // flat word-level 4-state core engine
 } sv_engine_t;
+
+typedef enum {
+   VHDL_ENGINE_OFF     = 0,
+   VHDL_ENGINE_ISLANDS = 1,
+   VHDL_ENGINE_AUTO    = 2,   // core for >= 64 RTL processes, else islands
+   VHDL_ENGINE_CORE    = 3,   // forced core engine (threshold = 1)
+} vhdl_engine_t;
 
 typedef enum {
    TWO_STATE_OFF = 0,
