@@ -832,12 +832,13 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    else {
       cover_obj_t scope = reheat_cover_scope(ctx.cover, ctx.dotted);
 
-      if (svcore_is_region_root(b))
+      if (svcore_is_region_root(b) || svcore_is_cutout_shell(b))
          ctx.lowered = lower_vhdl_svcore_shell(ctx.registry, parent->lowered,
                                                ctx.cover, scope, b);
-      else if (mir_contains_unit(ctx.mir, vhdl_core_reg_helper_sym(ctx.dotted))
+      else if ((mir_contains_unit(ctx.mir, vhdl_core_reg_helper_sym(ctx.dotted))
+                || parent->in_core_cutout_walk)
                && mir_contains_unit(ctx.mir, ctx.dotted))
-         ctx.lowered = NULL;   // Persisted VHDL svcore region root in .elab.mir
+         ctx.lowered = NULL;   // Persisted VHDL svcore region root/shell/cutout in .elab.mir
       else
          ctx.lowered = lower_instance(ctx.registry, parent->lowered, ctx.cover,
                                       scope, b);

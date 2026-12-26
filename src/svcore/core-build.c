@@ -322,6 +322,14 @@ core_region_t *svcore_find_region_by_root(tree_t block)
    return hash_get(current_design->root_map, block);
 }
 
+core_region_t *svcore_find_region_by_shell(tree_t block)
+{
+   if (current_design == NULL || block == NULL)
+      return NULL;
+   svcore_ensure_active_maps(current_design);
+   return hash_get(current_design->shell_map, block);
+}
+
 static hset_t *reheated_region_roots = NULL;
 
 void svcore_note_region_root(tree_t block)

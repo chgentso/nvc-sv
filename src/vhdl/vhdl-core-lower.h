@@ -32,6 +32,7 @@
 bool vhdl_core_is_enabled(cover_data_t *cover);
 void vhdl_core_build_regions(tree_t top, core_design_t **design_io);
 ident_t vhdl_core_reg_helper_sym(ident_t root_name);
+ident_t vhdl_core_find_helper_sym(ident_t root_name);
 void vhdl_core_emit_reg_helper(core_region_t *r, mir_context_t *mc);
 
 #endif  // _VHDL_CORE_LOWER_H

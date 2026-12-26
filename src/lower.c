@@ -15594,7 +15594,12 @@ lower_unit_t *lower_vhdl_svcore_shell(unit_registry_t *ur, lower_unit_t *parent,
 {
    assert(tree_kind(block) == T_BLOCK);
 
+   bool is_shell = false;
    core_region_t *r = svcore_find_region_by_root(block);
+   if (r == NULL) {
+      r = svcore_find_region_by_shell(block);
+      is_shell = (r != NULL);
+   }
    if (r == NULL || (r->flags & CORE_REG_VHDL) == 0)
       return lower_instance(ur, parent, cover, cscope, block);
 
@@ -15631,15 +15636,51 @@ lower_unit_t *lower_vhdl_svcore_shell(unit_registry_t *ur, lower_unit_t *parent,
 
    lower_generics(lu, block, primary);
    lower_ports(lu, block, primary, &gs);
-   if (r->vhdl_mat_binds.count > 0 || r->vhdl_obs_procs.count > 0)
+   if (is_shell || r->vhdl_mat_binds.count > 0 || r->vhdl_obs_procs.count > 0)
       lower_decls(lu, block, &gs);
 
    vcode_type_t voffset = vtype_offset();
    vcode_type_t vptr = vtype_pointer(vtype_int(0, 255));
+   ident_t bind_fn = ident_new("__svcore_bind");
+
+   if (is_shell) {
+      (void)emit_fcall(ident_new("__svcore_register_shell"), vptr,
+                       VCODE_INVALID_STAMP, NULL, 0);
+      bool has_mat = false;
+      for (unsigned i = 0; i < r->vhdl_mat_binds.count; i++) {
+         if (r->vhdl_mat_binds.items[i].decl != NULL
+             && r->vhdl_mat_binds.items[i].owner_block == block) {
+            has_mat = true;
+            break;
+         }
+      }
+      if (has_mat) {
+         ident_t find_sym = vhdl_core_find_helper_sym(r->root_name);
+         vcode_reg_t reg = emit_fcall(find_sym, vptr, VCODE_INVALID_STAMP, NULL, 0);
+         for (unsigned i = 0; i < r->vhdl_mat_binds.count; i++) {
+            const core_vhdl_bind_t *b = &(r->vhdl_mat_binds.items[i]);
+            if (b->decl == NULL || b->owner_block != block)
+               continue;
+            vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl, b->field_path,
+                                                        b->path_len);
+            if (b->bit_off > 0)
+               sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+            vcode_reg_t args[4] = {
+               reg,
+               emit_const(voffset, SVCORE_BIND_MAT),
+               emit_const(voffset, (int64_t)i),
+               sig,
+            };
+            emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
+         }
+      }
+      emit_return(VCODE_INVALID_REG);
+      lower_finished(lu);
+      return lu;
+   }
+
    ident_t reg_sym = vhdl_core_reg_helper_sym(r->root_name);
    vcode_reg_t reg = emit_fcall(reg_sym, vptr, VCODE_INVALID_STAMP, NULL, 0);
-
-   ident_t bind_fn = ident_new("__svcore_bind");
 
    for (unsigned i = 0; i < r->vhdl_in_binds.count; i++) {
       const core_vhdl_bind_t *b = &(r->vhdl_in_binds.items[i]);
