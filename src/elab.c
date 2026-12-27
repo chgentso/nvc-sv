@@ -7775,7 +7775,7 @@ static bool elab_vlog_can_skip_lower(vlog_node_t mod, vlog_node_t body,
       vlog_node_t dcl = vlog_decl(body, d);
       const vlog_kind_t dk = vlog_kind(dcl);
       if (dk == V_IFACE_PORT
-          || ((dk == V_NET_DECL || dk == V_PORT_DECL)
+          || ((dk == V_NET_DECL || dk == V_VAR_DECL || dk == V_PORT_DECL)
               && vlog_nettype_of(dcl) != NULL))
          bad = true;
    }
