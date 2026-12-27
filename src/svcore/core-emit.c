@@ -3131,7 +3131,9 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
    mir_set_result(mu, ec->t_offset);
 
    ec->p_state_a = mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("state_a"));
-   ec->p_state_b = mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("state_b"));
+   ec->p_state_b = is_4s
+      ? mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("state_b"))
+      : MIR_NULL_VALUE;
    ec->p_next_a = has_next
       ? mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("next_a"))
       : MIR_NULL_VALUE;

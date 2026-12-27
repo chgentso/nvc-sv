@@ -2494,11 +2494,10 @@ static inline int64_t call_unit_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
                                       jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->state_b;
-   args[2].pointer = reg->mem_a;
-   args[3].pointer = reg->mem_b;
-   args[4].pointer = reg->mem_clean;
-   args[5].pointer = (void *)jf->smap;
+   args[1].pointer = reg->mem_a;
+   args[2].pointer = reg->mem_b;
+   args[3].pointer = reg->mem_clean;
+   args[4].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2517,13 +2516,12 @@ static inline int64_t call_unit_2s_wd_at(core_rt_region_t *reg, core_jit_fn_t *j
                                          jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->state_b;
-   args[2].pointer = reg->mem_a;
-   args[3].pointer = reg->mem_b;
-   args[4].pointer = reg->mem_clean;
-   args[5].pointer = reg->wdirty_bmap;
-   args[6].pointer = reg->wdirty_list;
-   args[7].pointer = (void *)jf->smap;
+   args[1].pointer = reg->mem_a;
+   args[2].pointer = reg->mem_b;
+   args[3].pointer = reg->mem_clean;
+   args[4].pointer = reg->wdirty_bmap;
+   args[5].pointer = reg->wdirty_list;
+   args[6].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2559,12 +2557,11 @@ static inline int64_t call_ff_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
                                     jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->state_b;
-   args[2].pointer = reg->next_a;
-   args[3].pointer = reg->mem_a;
-   args[4].pointer = reg->mem_b;
-   args[5].pointer = reg->mem_clean;
-   args[6].pointer = (void *)jf->smap;
+   args[1].pointer = reg->next_a;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   args[4].pointer = reg->mem_clean;
+   args[5].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -3937,15 +3934,14 @@ static inline int64_t call_tier2_sb(core_rt_region_t *reg, core_tier2_sb_t *sb,
                                     tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->state_b;
-   args[2].pointer = reg->mem_a;
-   args[3].pointer = reg->mem_b;
-   args[4].pointer = reg->mem_clean;
-   args[5].pointer = todo;
-   args[6].pointer = fd;
-   args[7].pointer = reg->ran_steps;
-   args[8].pointer = mwd_ptr;
-   args[9].pointer = (void *)sb->smaps;
+   args[1].pointer = reg->mem_a;
+   args[2].pointer = reg->mem_b;
+   args[3].pointer = reg->mem_clean;
+   args[4].pointer = todo;
+   args[5].pointer = fd;
+   args[6].pointer = reg->ran_steps;
+   args[7].pointer = mwd_ptr;
+   args[8].pointer = (void *)sb->smaps;
    jit_fast_entry_fn_t jfn = load_acquire(&sb->fn.native_fn);
    (*jfn)(sb->fn.native_func, NULL, args, tlab);
    return args[0].integer;
@@ -3988,7 +3984,6 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
    mir_set_result(mu, t_off);
 
    mir_value_t p_sa     = mir_add_param(mu, t_u64p,  MIR_NULL_STAMP, ident_new("state_a"));
-   mir_value_t p_sb     = mir_add_param(mu, t_u64p,  MIR_NULL_STAMP, ident_new("state_b"));
    mir_value_t p_ma     = mir_add_param(mu, t_u64pp, MIR_NULL_STAMP, ident_new("mem_a"));
    mir_value_t p_mb     = mir_add_param(mu, t_u64pp, MIR_NULL_STAMP, ident_new("mem_b"));
    mir_value_t p_mc     = mir_add_param(mu, t_u64pp, MIR_NULL_STAMP, ident_new("mem_clean"));
@@ -4026,14 +4021,14 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
       mir_build_store(mu, tw_ptr,
                       mir_build_and(mu, tw, mir_const_vec(mu, t_u64, ~bmask, 0)));
 
-      mir_value_t call_args[6] = { p_sa, p_sb, p_ma, p_mb, p_mc, MIR_NULL_VALUE };
-      unsigned nargs = 5;
+      mir_value_t call_args[5] = { p_sa, p_ma, p_mb, p_mc, MIR_NULL_VALUE };
+      unsigned nargs = 4;
       if (reg->comb_2s[st->idx].smap != NULL) {
          const uint32_t rel = si - sb->start_si;
          mir_value_t sp_ptr = rel == 0 ? p_smaps
             : mir_build_array_ref(mu, p_smaps, mir_const(mu, t_off, rel));
-         call_args[5] = mir_build_load(mu, sp_ptr);
-         nargs = 6;
+         call_args[4] = mir_build_load(mu, sp_ptr);
+         nargs = 5;
       }
       ident_t step_sym = ident_new(desc_str(d, cp->sym_2s_str));
       mir_value_t ret_off = mir_build_fcall(mu, step_sym, t_off, MIR_NULL_STAMP,
@@ -11101,13 +11096,12 @@ static inline int64_t call_unit_2s_wd_mt(core_rt_region_t *reg,
                                          jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->state_b;
-   args[2].pointer = reg->mem_a;
-   args[3].pointer = reg->mem_b;
-   args[4].pointer = reg->mem_clean;
-   args[5].pointer = w->wdirty_bmap;
-   args[6].pointer = w->wdirty_list;
-   args[7].pointer = (void *)jf->smap;
+   args[1].pointer = reg->mem_a;
+   args[2].pointer = reg->mem_b;
+   args[3].pointer = reg->mem_clean;
+   args[4].pointer = w->wdirty_bmap;
+   args[5].pointer = w->wdirty_list;
+   args[6].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 

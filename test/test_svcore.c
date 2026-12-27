@@ -455,8 +455,7 @@ static int64_t call_core_2s_raw(jit_t *jit, ident_t sym, uint64_t *sa,
 {
    jit_handle_t h = jit_compile(jit, sym);
    jit_scalar_t res = {};
-   ck_assert(jit_try_call(jit, h, &res, sa, test_zero_words, ma, mb,
-                          test_zero_mclean, NULL));
+   ck_assert(jit_try_call(jit, h, &res, sa, ma, mb, test_zero_mclean, NULL));
    return res.integer;
 }
 
@@ -486,8 +485,7 @@ static int64_t call_core_ff_2s(jit_t *jit, ident_t sym, uint64_t *sa,
 {
    jit_handle_t h = jit_compile(jit, sym);
    jit_scalar_t res = {};
-   ck_assert(jit_try_call(jit, h, &res, sa, test_zero_words, na, ma, mb,
-                          test_zero_mclean, NULL));
+   ck_assert(jit_try_call(jit, h, &res, sa, na, ma, mb, test_zero_mclean, NULL));
    return res.integer;
 }
 
