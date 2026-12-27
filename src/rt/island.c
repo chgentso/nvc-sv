@@ -436,6 +436,7 @@ struct _rt_island_mgr {
    uint32_t                mt_wave_tag;
    uint32_t                eval_epoch;     // rt_island_eval_dirty calls
    uint32_t                n_forced_islands;
+   uint32_t                n_vhdl_muted;
    uint32_t                dom_prog_gen;   // Bumped when a commit program
                                            // may be stale (rt_sdom_prog_t)
    bool                    hier_built;
@@ -1226,10 +1227,16 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || flag == NULL)
       return;
+   uint32_t n_muted = 0;
    for (unsigned i = 0; i < mgr->islands.count; i++) {
       rt_island_t *isl = mgr->islands.items[i];
-      if (isl->vhdl_core_mute != flag)
+      if (isl->vhdl_core_mute != flag) {
+         if (island_vhdl_muted(isl))
+            n_muted++;
          continue;
+      }
+      if (mute)
+         n_muted++;
       if (mute) {
          island_clear_dirty(isl);
          isl->in_dirty_list = false;
@@ -1334,6 +1341,7 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
          island_mark_dirty(isl);
       }
    }
+   mgr->n_vhdl_muted = n_muted;
 }
 
 static inline bool island_vhdl_clk_match(uint8_t old_v, uint8_t new_v,
@@ -16442,12 +16450,13 @@ static void island_commit_vhdl_domain(rt_model_t *m, rt_island_domain_t *dom,
 static void island_commit_vhdl_ff_domains(rt_model_t *m, rt_island_mgr_t *mgr)
 {
    const bool any_forces = (mgr->n_forced_islands != 0);
+   const bool check_mute = unlikely(mgr->n_vhdl_muted != 0);
    unsigned keep_ff = 0;
    for (unsigned i = 0; i < mgr->ff_commit_q.count; i++) {
       rt_island_domain_t *dom = mgr->ff_commit_q.items[i];
       if (island_edge_is_vhdl(dom->edge_flags)) {
          dom->in_commit_q = false;
-         if (unlikely(island_vhdl_muted(dom->isl))) {
+         if (unlikely(check_mute && island_vhdl_muted(dom->isl))) {
             dom->ff_dirty_mask = 0;
             continue;
          }
@@ -16470,7 +16479,7 @@ static void island_commit_vhdl_ff_domains(rt_model_t *m, rt_island_mgr_t *mgr)
             for (uint32_t d = 0; d < n_doms; d++) {
                const uint64_t dmask = entries[d].dirty_mask;
                entries[d].dirty_mask = 0;
-               if (unlikely(island_vhdl_muted(entries[d].dom->isl)))
+               if (unlikely(check_mute && island_vhdl_muted(entries[d].dom->isl)))
                   continue;
                if (dmask == (UINT64_C(1) << 63) && !entries[d].dom->spec_held_w
                    && !any_forces)
@@ -16482,7 +16491,7 @@ static void island_commit_vhdl_ff_domains(rt_model_t *m, rt_island_mgr_t *mgr)
          else {
             for (uint32_t d = 0; d < sd->n_doms; d++) {
                rt_island_domain_t *dom = sd->doms[d];
-               if (unlikely(island_vhdl_muted(dom->isl))) {
+               if (unlikely(check_mute && island_vhdl_muted(dom->isl))) {
                   dom->ff_dirty_mask = 0;
                   continue;
                }
@@ -16688,9 +16697,10 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
                }
                rt_sdom_ff_entry_t *entries = sd->ff_entries;
                const uint32_t n_doms = sd->n_doms;
+               const bool check_mute = unlikely(mgr->n_vhdl_muted != 0);
                for (uint32_t d = 0; d < n_doms; d++) {
                   rt_sdom_ff_entry_t *e = &(entries[d]);
-                  if (unlikely(island_vhdl_muted(e->dom->isl)))
+                  if (unlikely(check_mute && island_vhdl_muted(e->dom->isl)))
                      continue;
                   if (likely(e->ff_fn != NULL)) {
                      args[0].pointer = e->inst_ctx;
@@ -16733,8 +16743,9 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
             }
             else {
                sd->used_fast_sample = false;
+               const bool check_mute = unlikely(mgr->n_vhdl_muted != 0);
                for (uint32_t d = 0; d < sd->n_doms; d++) {
-                  if (unlikely(island_vhdl_muted(sd->doms[d]->isl)))
+                  if (unlikely(check_mute && island_vhdl_muted(sd->doms[d]->isl)))
                      continue;
                   if (!island_sample_domain(jit, sd->doms[d], tlab)) {
                      ok = false;
