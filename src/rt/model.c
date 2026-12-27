@@ -16403,7 +16403,6 @@ void *x_sv_island_begin(struct _ffi_closure *closure, uint32_t state_bytes,
                         uint32_t nsigs, uint32_t ndomains)
 {
    rt_model_t *m = get_model();
-   m->has_verilog = true;
    ffi_closure_t *c = (ffi_closure_t *)closure;
    jit_handle_t eval_handle = c != NULL ? c->handle : JIT_HANDLE_INVALID;
    void *inst_ctx = (c != NULL && c->nargs > 0) ? c->args[0].pointer : NULL;
@@ -16685,6 +16684,8 @@ void x_sv_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
 void x_sv_island_finish(void *handle)
 {
    rt_island_finish(handle);
+   if (!rt_island_is_vhdl(handle))
+      get_model()->has_verilog = true;
 }
 
 void x_sv_island_set_variant_a(void *handle, struct _ffi_closure *closure,

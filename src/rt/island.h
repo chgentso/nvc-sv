@@ -916,6 +916,7 @@ void rt_island_set_ccone_dis_eval(void *handle, uint32_t cc_idx,
 void rt_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
                                  uint32_t sig_idx);
 void rt_island_finish(void *handle);
+bool rt_island_is_vhdl(const void *handle);
 void rt_island_set_variant_a(void *handle, jit_handle_t eval_handle,
                              jit_handle_t eval_handle_h,
                              uint32_t state_bytes, uint32_t hdr_bytes,

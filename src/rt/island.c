@@ -3983,6 +3983,11 @@ static void island_register_port_mirrors(rt_island_t *isl)
    }
 }
 
+bool rt_island_is_vhdl(const void *handle)
+{
+   return ((const rt_island_t *)handle)->is_vhdl;
+}
+
 void rt_island_finish(void *handle)
 {
    rt_island_t *isl = handle;
