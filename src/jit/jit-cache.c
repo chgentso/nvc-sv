@@ -136,6 +136,8 @@ struct _jit_cache {
    size_t             hint_tabsz;
    size_t             hint_count;
    A(uint64_t)        hint_new;
+   bool               env_digest_ok;
+   uint8_t            env_digest[32];
 };
 
 void jit_cache_sha256(const void *data, size_t len, uint8_t out[32])
@@ -1339,6 +1341,72 @@ void jit_cache_mir_key(jit_cache_t *cache, bool is_island,
    sha256_final(&ctx, key_out->bytes);
 }
 
+void jit_cache_target_info(const jit_cache_t *cache, const char **triple_out,
+                           const char **cpu_out, const char **features_out)
+{
+   if (triple_out != NULL)   *triple_out   = cache ? cache->triple : NULL;
+   if (cpu_out != NULL)      *cpu_out      = cache ? cache->cpu : NULL;
+   if (features_out != NULL) *features_out = cache ? cache->features : NULL;
+}
+
+static void cache_ensure_env_digest(jit_cache_t *cache)
+{
+   if (likely(load_acquire(&cache->env_digest_ok)))
+      return;
+   SCOPED_LOCK(cache->lock);
+   if (cache->env_digest_ok)
+      return;
+   sha256_t ctx;
+   sha256_init(&ctx);
+   hash_common_env(&ctx, cache);
+   sha256_final(&ctx, cache->env_digest);
+   store_release(&cache->env_digest_ok, true);
+}
+
+void jit_cache_svcore_key(jit_cache_t *cache, uint32_t abi_ver,
+                          uint32_t code_model, uint32_t reloc_mode,
+                          uint8_t preserve_fp, const char *pipeline,
+                          uint8_t spec_byte, uint8_t kind,
+                          const uint8_t digest[32], jit_cache_key_t *key_out)
+{
+   cache_ensure_env_digest(cache);
+   sha256_t ctx;
+   sha256_init(&ctx);
+   static const char domain[] = "NVC_SVCORE_LLVM_V2";
+   sha256_update(&ctx, domain, sizeof(domain) - 1);
+   sha256_update(&ctx, cache->env_digest, 32);
+   hash_u32(&ctx, abi_ver);
+   hash_u32(&ctx, code_model);
+   hash_u32(&ctx, reloc_mode);
+   hash_u8(&ctx, preserve_fp);
+   hash_str(&ctx, pipeline);
+   hash_u8(&ctx, spec_byte);
+   hash_u8(&ctx, kind);
+   sha256_update(&ctx, digest, 32);
+   sha256_final(&ctx, key_out->bytes);
+}
+
+void jit_cache_svcore_sb_key(jit_cache_t *cache, uint32_t abi_ver,
+                             uint32_t code_model, uint32_t reloc_mode,
+                             uint8_t preserve_fp, const char *pipeline,
+                             const uint8_t desc_digest[32],
+                             jit_cache_key_t *key_out)
+{
+   cache_ensure_env_digest(cache);
+   sha256_t ctx;
+   sha256_init(&ctx);
+   static const char domain[] = "NVC_SVCORE_T2SB_V1";
+   sha256_update(&ctx, domain, sizeof(domain) - 1);
+   sha256_update(&ctx, cache->env_digest, 32);
+   hash_u32(&ctx, abi_ver);
+   hash_u32(&ctx, code_model);
+   hash_u32(&ctx, reloc_mode);
+   hash_u8(&ctx, preserve_fp);
+   hash_str(&ctx, pipeline);
+   sha256_update(&ctx, desc_digest, 32);
+   sha256_final(&ctx, key_out->bytes);
+}
+
 void *jit_cache_pack_mir(const jit_func_t *f, bool arm_reopt,
                          const void *sym_relocs, size_t sym_bytes,
                          unsigned nrelocs, const void *elf, size_t elf_size,
@@ -1789,7 +1857,7 @@ bool jit_cache_lookup_or_claim(jit_cache_t *cache, const jit_cache_key_t *key,
       }
       cache_mutex_unlock(&cache->inflight_mtx);
 
-      if (jit_is_shutdown(jit))
+      if (jit != NULL && jit_is_shutdown(jit))
          return false;
 
       if (waited) {

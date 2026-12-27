@@ -106,6 +106,21 @@ void jit_cache_prepare_slots_sym(jit_cache_t *cache, jit_func_t *f, bool huge,
 void jit_cache_mir_key(jit_cache_t *cache, bool is_island,
                        const uint8_t mir_digest[32], jit_cache_key_t *key_out);
 
+void jit_cache_target_info(const jit_cache_t *cache, const char **triple_out,
+                           const char **cpu_out, const char **features_out);
+
+void jit_cache_svcore_key(jit_cache_t *cache, uint32_t abi_ver,
+                          uint32_t code_model, uint32_t reloc_mode,
+                          uint8_t preserve_fp, const char *pipeline,
+                          uint8_t spec_byte, uint8_t kind,
+                          const uint8_t digest[32], jit_cache_key_t *key_out);
+
+void jit_cache_svcore_sb_key(jit_cache_t *cache, uint32_t abi_ver,
+                             uint32_t code_model, uint32_t reloc_mode,
+                             uint8_t preserve_fp, const char *pipeline,
+                             const uint8_t desc_digest[32],
+                             jit_cache_key_t *key_out);
+
 void *jit_cache_pack_mir(const jit_func_t *f, bool arm_reopt,
                          const void *sym_relocs, size_t sym_bytes,
                          unsigned nrelocs, const void *elf, size_t elf_size,

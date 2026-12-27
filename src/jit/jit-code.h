@@ -42,8 +42,22 @@ code_blob_t *code_blob_new(code_cache_t *code, ident_t name, size_t hint);
 void code_load_object(code_blob_t *blob, const void *data, size_t size);
 void code_blob_finalise_raw(code_blob_t *blob, void **entry);
 
+#ifdef ENABLE_LLVM
 void jit_llvm_native_setup(void);
 code_cache_t *jit_get_code_cache(jit_t *j);
 jit_cache_t *jit_get_jit_cache(jit_t *j);
+#else
+static inline void jit_llvm_native_setup(void) {}
+static inline code_cache_t *jit_get_code_cache(jit_t *j)
+{
+   (void)j;
+   return NULL;
+}
+static inline jit_cache_t *jit_get_jit_cache(jit_t *j)
+{
+   (void)j;
+   return NULL;
+}
+#endif
 
 #endif  // _JIT_CODE_H

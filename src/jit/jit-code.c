@@ -74,6 +74,34 @@
 #define R_AARCH64_MOVW_UABS_G3 269
 #endif
 
+#ifndef R_AARCH64_ADR_PREL_PG_HI21
+#define R_AARCH64_ADR_PREL_PG_HI21 275
+#endif
+
+#ifndef R_AARCH64_ADD_ABS_LO12_NC
+#define R_AARCH64_ADD_ABS_LO12_NC 277
+#endif
+
+#ifndef R_AARCH64_LDST8_ABS_LO12_NC
+#define R_AARCH64_LDST8_ABS_LO12_NC 278
+#endif
+
+#ifndef R_AARCH64_LDST16_ABS_LO12_NC
+#define R_AARCH64_LDST16_ABS_LO12_NC 284
+#endif
+
+#ifndef R_AARCH64_LDST32_ABS_LO12_NC
+#define R_AARCH64_LDST32_ABS_LO12_NC 285
+#endif
+
+#ifndef R_AARCH64_LDST64_ABS_LO12_NC
+#define R_AARCH64_LDST64_ABS_LO12_NC 286
+#endif
+
+#ifndef R_AARCH64_LDST128_ABS_LO12_NC
+#define R_AARCH64_LDST128_ABS_LO12_NC 299
+#endif
+
 #ifndef SHT_X86_64_UNWIND
 #define SHT_X86_64_UNWIND 0x70000001
 #endif
@@ -1120,18 +1148,32 @@ static void debug_reloc(code_blob_t *blob, void *patch, const char *fmt, ...)
 #endif   // DEBUG
 
 #ifdef ARCH_ARM64
+static unsigned arm64_ldst_scale(uint32_t insn)
+{
+   if ((insn & 0x04800000u) == 0x04800000u)
+      return 4u;   // 128-bit SIMD&FP (Q register)
+   return (insn >> 30) & 3u;
+}
+
 static void arm64_patch_page_offset21(code_blob_t *blob, uint32_t *patch,
                                       void *ptr)
 {
+   const uintptr_t target = (uintptr_t)ptr;
    switch ((*patch >> 23) & 0x7f) {
-   case 0b1111010:   // LDR (immediate, SIMD&FP)
-   case 0b1110010:   // LDR (immediate)
-      assert(*patch & (1 << 30));  // Quadword
-      assert(((uintptr_t)ptr & 7) == 0);
-      *patch |= (((uintptr_t)ptr & 0xfff) >> 3) << 10;
+   case 0b1111010:   // LDR/STR (immediate, SIMD&FP B/H/S/D)
+   case 0b1111011:   // LDR/STR (immediate, SIMD&FP Q)
+   case 0b1110010:   // LDR/STR (immediate, unsigned)
+   case 0b1110011:   // LDRSB/LDRSH/LDRSW (immediate, unsigned)
+      {
+         const unsigned scale = arm64_ldst_scale(*patch);
+         assert((target & ((1u << scale) - 1u)) == 0);
+         *patch &= ~(0xfffu << 10);
+         *patch |= (uint32_t)(((target & 0xfffu) >> scale) << 10);
+      }
       break;
    case 0b0100010:   // ADD (immediate)
-      *patch |= ((uintptr_t)ptr & 0xfff) << 10;
+      *patch &= ~(0xfffu << 10);
+      *patch |= (uint32_t)((target & 0xfffu) << 10);
       break;
    default:
       blob->span->size = blob->wptr - blob->span->base;
@@ -1301,7 +1343,7 @@ static void code_load_pe(code_blob_t *blob, const void *data, size_t size)
             *(uint64_t *)patch += (uint64_t)ptr;
             break;
          case IMAGE_REL_AMD64_ADDR32NB:
-            *(uint32_t *)patch += (uint32_t)(ptr - (void *)blob->span->base);
+            *(uint32_t *)patch += (uint32_t)((uint8_t *)ptr - blob->span->base);
             break;
          case IMAGE_REL_AMD64_REL32:
          case IMAGE_REL_AMD64_REL32_1:
@@ -1329,11 +1371,28 @@ static void code_load_pe(code_blob_t *blob, const void *data, size_t size)
             *(uint32_t *)patch += (uint32_t)(ptr - (void *)blob->span->base);
             break;
          case IMAGE_REL_ARM64_PAGEBASE_REL21:
-            arm64_patch_page_base_rel21(patch, ptr);
+            {
+               const uint32_t insn = *(uint32_t *)patch;
+               int64_t addend = (int64_t)((((insn >> 5) & 0x7ffffu) << 2)
+                                          | ((insn >> 29) & 3u));
+               if (addend & (1 << 20))
+                  addend -= (1 << 21);
+               arm64_patch_page_base_rel21(patch, (uint8_t *)ptr + addend);
+            }
             break;
          case IMAGE_REL_ARM64_PAGEOFFSET_12A:
+            {
+               const uint32_t addend = (*(uint32_t *)patch >> 10) & 0xfffu;
+               arm64_patch_page_offset21(blob, patch, (uint8_t *)ptr + addend);
+            }
+            break;
          case IMAGE_REL_ARM64_PAGEOFFSET_12L:
-            arm64_patch_page_offset21(blob, patch, ptr);
+            {
+               const uint32_t insn = *(uint32_t *)patch;
+               const unsigned scale = arm64_ldst_scale(insn);
+               const uint32_t addend = ((insn >> 10) & 0xfffu) << scale;
+               arm64_patch_page_offset21(blob, patch, (uint8_t *)ptr + addend);
+            }
             break;
 #endif
          default:
@@ -1432,10 +1491,11 @@ static void code_load_macho(code_blob_t *blob, const void *data, size_t size)
 
    shash_t *external = load_acquire(&blob->span->owner->symbols);
 
+   const struct section_64 *sections =
+      (void *)seg + sizeof(struct segment_command_64);
+
    for (int i = 0; i < seg->nsects; i++) {
-      const struct section_64 *sec =
-         (void *)seg + sizeof(struct segment_command_64)
-         + i * sizeof(struct section_64);
+      const struct section_64 *sec = &sections[i];
 
       uint32_t addend = 0;
       for (int j = 0; j < sec->nreloc; j++) {
@@ -1456,8 +1516,11 @@ static void code_load_macho(code_blob_t *blob, const void *data, size_t size)
                else if ((ptr = shash_get(external, name + 1)) == NULL)
                   fatal_trace("failed to resolve symbol %s", name + 1);
             }
-            else if (nl->n_sect != NO_SECT)
-               ptr = blob->span->base + nl->n_value;
+            else if (nl->n_sect != NO_SECT) {
+               assert(nl->n_sect >= 1 && nl->n_sect <= seg->nsects);
+               ptr = (uint8_t *)load_addr[nl->n_sect - 1]
+                  + (nl->n_value - sections[nl->n_sect - 1].addr);
+            }
          }
          else
             ptr = blob->span->base;
@@ -1514,9 +1577,21 @@ static void code_load_macho(code_blob_t *blob, const void *data, size_t size)
                if (rel->r_type == X86_64_RELOC_SIGNED_1) adj = 1;
                else if (rel->r_type == X86_64_RELOC_SIGNED_2) adj = 2;
                else if (rel->r_type == X86_64_RELOC_SIGNED_4) adj = 4;
-               const ptrdiff_t pcrel = (uint8_t *)ptr - ((uint8_t *)patch + 4 + adj);
+               uint8_t *target_ptr = ptr;
+               if (!rel->r_extern) {
+                  assert(rel->r_symbolnum >= 1 && rel->r_symbolnum <= seg->nsects);
+                  const int32_t orig_disp = *(int32_t *)patch;
+                  const uint64_t target_vma =
+                     (uint64_t)((int64_t)(sec->addr + rel->r_address + 4 + adj)
+                                + orig_disp);
+                  target_ptr = (uint8_t *)load_addr[rel->r_symbolnum - 1]
+                     + (target_vma - sections[rel->r_symbolnum - 1].addr);
+               }
+               const ptrdiff_t pcrel = target_ptr - ((uint8_t *)patch + 4 + adj);
                assert(pcrel >= INT32_MIN && pcrel <= INT32_MAX);
-               *(uint32_t *)patch += (uint32_t)pcrel;
+               *(int32_t *)patch = rel->r_extern
+                  ? (int32_t)(*(int32_t *)patch + pcrel)
+                  : (int32_t)pcrel;
             }
             break;
 #endif
@@ -1756,6 +1831,19 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
             *(uint32_t *)patch |=
                ((((uintptr_t)ptr + r->r_addend) >> 48) & 0xffff) << 5;
             break;
+#ifdef ARCH_ARM64
+         case R_AARCH64_ADR_PREL_PG_HI21:
+            arm64_patch_page_base_rel21(patch, (uint8_t *)ptr + r->r_addend);
+            break;
+         case R_AARCH64_ADD_ABS_LO12_NC:
+         case R_AARCH64_LDST8_ABS_LO12_NC:
+         case R_AARCH64_LDST16_ABS_LO12_NC:
+         case R_AARCH64_LDST32_ABS_LO12_NC:
+         case R_AARCH64_LDST64_ABS_LO12_NC:
+         case R_AARCH64_LDST128_ABS_LO12_NC:
+            arm64_patch_page_offset21(blob, patch, (uint8_t *)ptr + r->r_addend);
+            break;
+#endif
 #ifdef ARCH_PPC64
          case R_PPC64_ADDR64:
             debug_reloc(blob, patch, "R_PPC64_ADDR64 %s",
