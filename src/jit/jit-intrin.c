@@ -5345,6 +5345,21 @@ static void svsim_link_const(jit_func_t *func, jit_anchor_t *caller,
                                         (uint64_t)args[5].integer);
 }
 
+static void svsim_link_xform(jit_func_t *func, jit_anchor_t *caller,
+                             jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].pointer = x_svsim_link_xform((uint32_t)args[0].integer,
+                                        (uint32_t)args[1].integer,
+                                        (uint64_t)args[2].integer,
+                                        (uint64_t)args[3].integer,
+                                        (uint64_t)args[4].integer,
+                                        (uint64_t)args[5].integer,
+                                        (uint64_t)args[6].integer,
+                                        (uint64_t)args[7].integer,
+                                        (uint64_t)args[8].integer,
+                                        (uint64_t)args[9].integer);
+}
+
 static void svsim_nba_delay(jit_func_t *func, jit_anchor_t *caller,
                             jit_scalar_t *args, tlab_t *tlab)
 {
@@ -8386,6 +8401,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       svsim_mark_i = NULL, svsim_inst_new_i = NULL, svsim_bind_i = NULL,
       svsim_chunk_i = NULL, svsim_touch_i = NULL, svsim_glitch_i = NULL,
       svsim_delay_i = NULL, svsim_link_i = NULL, svsim_link_const_i = NULL,
+      svsim_link_xform_i = NULL,
       svsim_nba_delay_i = NULL,
       svcore_register_i = NULL, svcore_bind_i = NULL, svcore_bind_sva_i = NULL,
       svcore_find_region_i = NULL, svcore_register_shell_i = NULL,
@@ -8467,6 +8483,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svsim_nba_delay_i  = ident_new("__svsim_nba_delay");
          svsim_link_i       = ident_new("__svsim_link");
          svsim_link_const_i = ident_new("__svsim_link_const");
+         svsim_link_xform_i = ident_new("__svsim_link_xform");
          svcore_register_i        = ident_new("__svcore_register");
          svcore_bind_i            = ident_new("__svcore_bind");
          svcore_bind_sva_i        = ident_new("__svcore_bind_sva");
@@ -8563,6 +8580,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svsim_link;
    else if (name == svsim_link_const_i)
       return svsim_link_const;
+   else if (name == svsim_link_xform_i)
+      return svsim_link_xform;
    else if (name == svcore_register_i)
       return svcore_register;
    else if (name == svcore_bind_i)

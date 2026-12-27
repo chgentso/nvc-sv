@@ -26,6 +26,7 @@
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
+#include "vlog/vlog-util.h"
 #include "vlog/vlog-sparse.h"
 #include "vlog/vlog-util.h"
 
@@ -599,6 +600,64 @@ static void collect_cond_dv_cb(vlog_node_t v, void *arg)
    }
 }
 
+static void scan_mark(mark_ctx_t *mc, vlog_node_t v)
+{
+   if (v == NULL)
+      return;
+
+   switch (vlog_kind(v)) {
+   case V_IF:
+      for (unsigned i = 0; i < vlog_conds(v); i++) {
+         vlog_node_t c = vlog_cond(v, i);
+         if (vlog_has_value(c)) {
+            vlog_visit(vlog_value(c), mark_cb, mc);
+            bool ct = false;
+            if (vlog_eval_const_truth(vlog_value(c), &ct)) {
+               if (!ct)
+                  continue;
+               for (unsigned j = 0; j < vlog_stmts(c); j++)
+                  scan_mark(mc, vlog_stmt(c, j));
+               break;
+            }
+            for (unsigned j = 0; j < vlog_stmts(c); j++)
+               scan_mark(mc, vlog_stmt(c, j));
+         }
+         else {
+            for (unsigned j = 0; j < vlog_stmts(c); j++)
+               scan_mark(mc, vlog_stmt(c, j));
+            break;
+         }
+      }
+      break;
+   case V_INITIAL:
+   case V_ALWAYS:
+   case V_FINAL:
+   case V_SEQ_BLOCK:
+   case V_FOREVER:
+      for (unsigned i = 0; i < vlog_stmts(v); i++)
+         scan_mark(mc, vlog_stmt(v, i));
+      break;
+   case V_TIMING:
+   case V_FOR_LOOP:
+   case V_WHILE:
+   case V_REPEAT:
+      if (vlog_has_value(v))
+         vlog_visit(vlog_value(v), mark_cb, mc);
+      if (vlog_kind(v) == V_FOR_LOOP) {
+         if (vlog_has_left(v))
+            vlog_visit(vlog_left(v), mark_cb, mc);
+         if (vlog_has_right(v))
+            vlog_visit(vlog_right(v), mark_cb, mc);
+      }
+      for (unsigned i = 0; i < vlog_stmts(v); i++)
+         scan_mark(mc, vlog_stmt(v, i));
+      break;
+   default:
+      vlog_visit(v, mark_cb, mc);
+      break;
+   }
+}
+
 static void scan_tree(svsim_plan_t *p, vlog_node_t top, vlog_node_t v,
                       bool procedural)
 {
@@ -617,7 +676,7 @@ static void scan_tree(svsim_plan_t *p, vlog_node_t top, vlog_node_t v,
       .loc        = vlog_loc(v),
       .procedural = procedural,
    };
-   vlog_visit(v, mark_cb, &mc);
+   scan_mark(&mc, v);
 }
 
 ////////////////////////////////////////////////////////////////////////////

@@ -890,7 +890,24 @@ static void scan_mutating_sysf_cb(vlog_node_t v, void *arg)
    }
 }
 
-static bool init_expr_const(vlog_node_t v)
+typedef struct {
+   vlog_node_t items[8];
+   int         count;
+} init_lvars_t;
+
+static bool init_lvars_has(const init_lvars_t *lv, vlog_node_t d)
+{
+   for (int i = 0; i < lv->count; i++) {
+      if (lv->items[i] == d)
+         return true;
+   }
+   return false;
+}
+
+static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
+                                 int64_t *iters_out);
+
+static bool init_expr_const_ex(vlog_node_t v, const init_lvars_t *loop_vars)
 {
    switch (vlog_kind(v)) {
    case V_NUMBER:
@@ -898,28 +915,47 @@ static bool init_expr_const(vlog_node_t v)
    case V_REF:
       if (!vlog_has_ref(v))
          return false;
-      switch (vlog_kind(vlog_ref(v))) {
-      case V_PARAM_DECL:
-      case V_LOCALPARAM:
-         return true;
-      default:
-         return false;
+      {
+         vlog_node_t d = vlog_ref(v);
+         if (loop_vars != NULL && init_lvars_has(loop_vars, d))
+            return true;
+         switch (vlog_kind(d)) {
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            return true;
+         default:
+            return false;
+         }
       }
    case V_UNARY:
-      return init_expr_const(vlog_value(v));
+      return init_expr_const_ex(vlog_value(v), loop_vars);
    case V_BINARY:
-      return init_expr_const(vlog_left(v)) && init_expr_const(vlog_right(v));
+      return init_expr_const_ex(vlog_left(v), loop_vars)
+         && init_expr_const_ex(vlog_right(v), loop_vars);
+   case V_COND_EXPR:
+      return init_expr_const_ex(vlog_value(v), loop_vars)
+         && init_expr_const_ex(vlog_left(v), loop_vars)
+         && init_expr_const_ex(vlog_right(v), loop_vars);
+   case V_PART_SELECT:
+      return init_expr_const_ex(vlog_value(v), loop_vars)
+         && init_expr_const_ex(vlog_left(v), loop_vars)
+         && init_expr_const_ex(vlog_right(v), loop_vars);
+   case V_BIT_SELECT:
+      if (!init_expr_const_ex(vlog_value(v), loop_vars))
+         return false;
+      for (int i = 0; i < vlog_params(v); i++) {
+         if (!init_expr_const_ex(vlog_param(v, i), loop_vars))
+            return false;
+      }
+      return true;
    default:
       return false;
    }
 }
 
-// An initial block that only sets whole vector variables without an
-// initial value of their own to constants, with blocking assignments:
-// svsim runs it as a cone at time zero (island_proc_t init), as the kernel
-// would run the block then
 static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
-                         hset_t *seen_decls, int *n_assigns)
+                         hset_t *seen_decls, init_lvars_t *loop_vars,
+                         int *n_assigns)
 {
    switch (vlog_kind(stmt)) {
    case V_EMPTY:
@@ -928,32 +964,94 @@ static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
       if (vlog_decls(stmt) > 0 || (vlog_flags(stmt) & VLOG_F_NAMED_DISABLE))
          return false;
       for (int i = 0; i < vlog_stmts(stmt); i++) {
-         if (!init_stmt_ok(ctx, vlog_stmt(stmt, i), seen_decls, n_assigns))
+         if (!init_stmt_ok(ctx, vlog_stmt(stmt, i), seen_decls, loop_vars,
+                           n_assigns))
             return false;
       }
       return true;
+   case V_IF:
+      if (vlog_flags(stmt) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))
+         return false;
+      for (unsigned i = 0; i < vlog_conds(stmt); i++) {
+         vlog_node_t c = vlog_cond(stmt, i);
+         if (vlog_has_value(c)) {
+            bool ct = false;
+            if (!vlog_eval_const_truth(vlog_value(c), &ct))
+               return false;
+            if (!ct)
+               continue;
+            for (unsigned j = 0; j < vlog_stmts(c); j++) {
+               if (!init_stmt_ok(ctx, vlog_stmt(c, j), seen_decls, loop_vars,
+                                 n_assigns))
+                  return false;
+            }
+            return true;
+         }
+         for (unsigned j = 0; j < vlog_stmts(c); j++) {
+            if (!init_stmt_ok(ctx, vlog_stmt(c, j), seen_decls, loop_vars,
+                              n_assigns))
+               return false;
+         }
+         return true;
+      }
+      return true;
+   case V_FOR_LOOP:
+      {
+         vlog_node_t lvar = NULL;
+         int64_t iters = 0;
+         if (!init_for_loop_bounds(stmt, &lvar, &iters))
+            return false;
+         if (loop_vars->count >= 8)
+            return false;
+         const int saved_n = loop_vars->count;
+         loop_vars->items[loop_vars->count++] = lvar;
+         bool ok = true;
+         for (int i = 0; i < vlog_stmts(stmt) && ok; i++)
+            ok = init_stmt_ok(ctx, vlog_stmt(stmt, i), seen_decls, loop_vars,
+                              n_assigns);
+         loop_vars->count = saved_n;
+         return ok;
+      }
    case V_BASSIGN:
       {
-         if (vlog_has_delay(stmt) || !init_expr_const(vlog_value(stmt)))
+         if (vlog_has_delay(stmt)
+             || !init_expr_const_ex(vlog_value(stmt), loop_vars))
             return false;
 
          vlog_node_t t = vlog_target(stmt);
-         if (vlog_kind(t) != V_REF || !vlog_has_ref(t))
-            return false;
+         if (vlog_kind(t) == V_REF && vlog_has_ref(t)) {
+            vlog_node_t d = vlog_ref(t);
+            if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d))
+               return false;
 
-         vlog_node_t d = vlog_ref(t);
-         if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d))
-            return false;
+            const int idx = find_sig_idx(ctx, d);
+            if (idx < 0 || !ctx->sigs[idx].eligible
+                || ctx->sigs[idx].nelems != 1)
+               return false;
 
-         const int idx = find_sig_idx(ctx, d);
-         if (idx < 0 || !ctx->sigs[idx].eligible || ctx->sigs[idx].nelems != 1)
-            return false;
+            if (hset_contains(seen_decls, d))
+               return false;
+            hset_insert(seen_decls, d);
+            (*n_assigns)++;
+            return true;
+         }
+         if (vlog_kind(t) == V_BIT_SELECT && vlog_params(t) == 1
+             && vlog_kind(vlog_value(t)) == V_REF
+             && vlog_has_ref(vlog_value(t))
+             && init_expr_const_ex(vlog_param(t, 0), loop_vars)) {
+            vlog_node_t d = vlog_ref(vlog_value(t));
+            if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d))
+               return false;
 
-         if (hset_contains(seen_decls, d))
-            return false;
-         hset_insert(seen_decls, d);
-         (*n_assigns)++;
-         return true;
+            const int idx = find_sig_idx(ctx, d);
+            if (idx < 0 || !ctx->sigs[idx].eligible
+                || ctx->sigs[idx].nelems <= 1)
+               return false;
+
+            (*n_assigns)++;
+            return true;
+         }
+         return false;
       }
    default:
       return false;
@@ -967,9 +1065,31 @@ static void init_mark_writes(analyze_ctx_t *ctx, vlog_node_t stmt)
       for (int i = 0; i < vlog_stmts(stmt); i++)
          init_mark_writes(ctx, vlog_stmt(stmt, i));
       break;
+   case V_IF:
+      for (unsigned i = 0; i < vlog_conds(stmt); i++) {
+         vlog_node_t c = vlog_cond(stmt, i);
+         if (vlog_has_value(c)) {
+            bool ct = false;
+            if (!vlog_eval_const_truth(vlog_value(c), &ct))
+               break;
+            if (!ct)
+               continue;
+         }
+         for (unsigned j = 0; j < vlog_stmts(c); j++)
+            init_mark_writes(ctx, vlog_stmt(c, j));
+         break;
+      }
+      break;
+   case V_FOR_LOOP:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         init_mark_writes(ctx, vlog_stmt(stmt, i));
+      break;
    case V_BASSIGN:
       {
-         const int idx = find_sig_idx(ctx, vlog_ref(vlog_target(stmt)));
+         vlog_node_t t = vlog_target(stmt);
+         if (vlog_kind(t) == V_BIT_SELECT)
+            t = vlog_value(t);
+         const int idx = find_sig_idx(ctx, vlog_ref(t));
          if (idx >= 0)
             ctx->sigs[idx].init_write_count++;
       }
@@ -985,9 +1105,10 @@ static bool init_block_ok(const analyze_ctx_t *ctx, vlog_node_t s)
       return false;
 
    hset_t *seen = hset_new(8);
+   init_lvars_t loop_vars = {};
    int n_assigns = 0;
-   const bool ok = init_stmt_ok(ctx, vlog_stmt(s, 0), seen, &n_assigns)
-      && n_assigns > 0;
+   const bool ok = init_stmt_ok(ctx, vlog_stmt(s, 0), seen, &loop_vars,
+                                &n_assigns) && n_assigns > 0;
    hset_free(seen);
    return ok;
 }
@@ -2273,6 +2394,124 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
    return true;
 }
 
+static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
+                                 int64_t *iters_out)
+{
+   if (vlog_kind(v) != V_FOR_LOOP || !vlog_has_left(v)
+       || !vlog_has_value(v) || !vlog_has_right(v))
+      return false;
+
+   vlog_node_t init = vlog_left(v);
+   vlog_node_t cond = vlog_value(v);
+   vlog_node_t step = vlog_right(v);
+   if (vlog_kind(init) != V_FOR_INIT || vlog_kind(step) != V_FOR_STEP)
+      return false;
+   if (vlog_stmts(init) != 1 || vlog_stmts(step) != 1)
+      return false;
+
+   vlog_node_t is0 = vlog_stmt(init, 0);
+   if (vlog_kind(is0) != V_BASSIGN || vlog_has_delay(is0))
+      return false;
+   vlog_node_t itgt = vlog_target(is0);
+   if (vlog_kind(itgt) != V_REF || !vlog_has_ref(itgt))
+      return false;
+   vlog_node_t lvar = vlog_ref(itgt);
+   if (vlog_kind(lvar) != V_VAR_DECL && vlog_kind(lvar) != V_LOCAL_DECL)
+      return false;
+
+   int64_t start = 0;
+   if (!gen_eval_const(vlog_value(is0), NULL, &start))
+      return false;
+
+   if (vlog_kind(cond) != V_BINARY)
+      return false;
+   const vlog_binary_t cop = vlog_subkind(cond);
+   if (cop != V_BINARY_LT && cop != V_BINARY_LEQ
+       && cop != V_BINARY_GT && cop != V_BINARY_GEQ
+       && cop != V_BINARY_LOG_NEQ)
+      return false;
+   if (vlog_kind(vlog_left(cond)) != V_REF
+       || !vlog_has_ref(vlog_left(cond))
+       || vlog_ref(vlog_left(cond)) != lvar)
+      return false;
+   int64_t limit = 0;
+   if (!gen_eval_const(vlog_right(cond), NULL, &limit))
+      return false;
+
+   vlog_node_t ss0 = vlog_stmt(step, 0);
+   int64_t delta = 0;
+   if (vlog_kind(ss0) == V_PREFIX || vlog_kind(ss0) == V_POSTFIX) {
+      vlog_node_t stgt = vlog_target(ss0);
+      if (vlog_kind(stgt) != V_REF || !vlog_has_ref(stgt)
+          || vlog_ref(stgt) != lvar)
+         return false;
+      delta = (vlog_subkind(ss0) == V_INCDEC_PLUS) ? 1 : -1;
+   }
+   else if ((vlog_kind(ss0) == V_BASSIGN && !vlog_has_delay(ss0))
+            || (vlog_kind(ss0) == V_OP_ASSIGN
+                && vlog_subkind(ss0) == V_ASSIGN_EQUALS)) {
+      vlog_node_t stgt = vlog_target(ss0);
+      vlog_node_t srhs = vlog_value(ss0);
+      if (vlog_kind(stgt) != V_REF || !vlog_has_ref(stgt)
+          || vlog_ref(stgt) != lvar || vlog_kind(srhs) != V_BINARY)
+         return false;
+      const vlog_binary_t sop = vlog_subkind(srhs);
+      if (sop != V_BINARY_PLUS && sop != V_BINARY_MINUS)
+         return false;
+      if (vlog_kind(vlog_left(srhs)) != V_REF
+          || !vlog_has_ref(vlog_left(srhs))
+          || vlog_ref(vlog_left(srhs)) != lvar)
+         return false;
+      if (!gen_eval_const(vlog_right(srhs), NULL, &delta))
+         return false;
+      if (sop == V_BINARY_MINUS)
+         delta = -delta;
+   }
+   else
+      return false;
+
+   if (delta == 0)
+      return false;
+
+   int64_t iters = 0;
+   if (delta > 0 && (cop == V_BINARY_LT || cop == V_BINARY_LEQ
+                     || cop == V_BINARY_LOG_NEQ)) {
+      if (cop == V_BINARY_LT)
+         iters = (limit > start) ? (limit - start + delta - 1) / delta : 0;
+      else if (cop == V_BINARY_LEQ)
+         iters = (limit >= start) ? (limit - start) / delta + 1 : 0;
+      else {
+         if (limit < start || ((limit - start) % delta) != 0)
+            return false;
+         iters = (limit - start) / delta;
+      }
+   }
+   else if (delta < 0 && (cop == V_BINARY_GT || cop == V_BINARY_GEQ
+                          || cop == V_BINARY_LOG_NEQ)) {
+      const int64_t ad = -delta;
+      if (cop == V_BINARY_GT)
+         iters = (start > limit) ? (start - limit + ad - 1) / ad : 0;
+      else if (cop == V_BINARY_GEQ)
+         iters = (start >= limit) ? (start - limit) / ad + 1 : 0;
+      else {
+         if (limit > start || ((start - limit) % ad) != 0)
+            return false;
+         iters = (start - limit) / ad;
+      }
+   }
+   else
+      return false;
+
+   if (iters < 0 || iters > 4096)
+      return false;
+
+   if (var_out != NULL)
+      *var_out = lvar;
+   if (iters_out != NULL)
+      *iters_out = iters;
+   return true;
+}
+
 typedef struct {
    vlog_node_t      root;
    hash_t          *subst;
@@ -3171,6 +3410,9 @@ static bool expr_const_truth(vlog_node_t expr, bool *is_true)
 {
    if (expr == NULL)
       return false;
+
+   if (vlog_eval_const_truth(expr, is_true))
+      return true;
 
    int64_t val = 0;
    if (gen_eval_const(expr, NULL, &val)) {
@@ -5485,6 +5727,44 @@ static bool check_init_stmt(check_ctx_t *cc, proc_meta_t *pm, vlog_node_t stmt)
             return false;
       }
       return true;
+   case V_IF:
+      for (unsigned i = 0; i < vlog_conds(stmt); i++) {
+         vlog_node_t c = vlog_cond(stmt, i);
+         if (vlog_has_value(c)) {
+            bool ct = false;
+            if (!vlog_eval_const_truth(vlog_value(c), &ct))
+               return false;
+            if (!ct)
+               continue;
+         }
+         for (unsigned j = 0; j < vlog_stmts(c); j++) {
+            if (!check_init_stmt(cc, pm, vlog_stmt(c, j)))
+               return false;
+         }
+         return true;
+      }
+      return true;
+   case V_FOR_LOOP:
+      {
+         vlog_node_t lvar = NULL;
+         int64_t iters = 0;
+         if (!init_for_loop_bounds(stmt, &lvar, &iters))
+            return false;
+         hset_t *saved_locals = cc->locals;
+         hset_t *inner = hset_new(8);
+         const void *k;
+         hash_iter_t it = HASH_BEGIN;
+         while (hset_iter(saved_locals, &it, &k))
+            hset_insert(inner, k);
+         hset_insert(inner, lvar);
+         cc->locals = inner;
+         bool ok = true;
+         for (int i = 0; i < vlog_stmts(stmt) && ok; i++)
+            ok = check_init_stmt(cc, pm, vlog_stmt(stmt, i));
+         cc->locals = saved_locals;
+         hset_free(inner);
+         return ok;
+      }
    case V_BASSIGN:
       pm->node_count++;
       if (!check_lvalue(cc, vlog_target(stmt), false, false))
@@ -7220,20 +7500,72 @@ static void dly_scan_cb(vlog_node_t v, void *arg)
    }
 }
 
+static bool init_loop_vars_clean(const analyze_ctx_t *ctx, vlog_node_t stmt)
+{
+   switch (vlog_kind(stmt)) {
+   case V_SEQ_BLOCK:
+      for (int i = 0; i < vlog_stmts(stmt); i++) {
+         if (!init_loop_vars_clean(ctx, vlog_stmt(stmt, i)))
+            return false;
+      }
+      return true;
+   case V_IF:
+      for (unsigned i = 0; i < vlog_conds(stmt); i++) {
+         vlog_node_t c = vlog_cond(stmt, i);
+         if (vlog_has_value(c)) {
+            bool ct = false;
+            if (!vlog_eval_const_truth(vlog_value(c), &ct))
+               return false;
+            if (!ct)
+               continue;
+         }
+         for (unsigned j = 0; j < vlog_stmts(c); j++) {
+            if (!init_loop_vars_clean(ctx, vlog_stmt(c, j)))
+               return false;
+         }
+         return true;
+      }
+      return true;
+   case V_FOR_LOOP:
+      {
+         vlog_node_t lvar = NULL;
+         if (!init_for_loop_bounds(stmt, &lvar, NULL))
+            return false;
+         if (vlog_kind(lvar) == V_VAR_DECL) {
+            const int idx = find_sig_idx(ctx, lvar);
+            if (idx >= 0 && (ctx->sigs[idx].ext_read
+                             || ctx->sigs[idx].ext_written
+                             || ctx->sigs[idx].driver_count > 0))
+               return false;
+         }
+         for (int i = 0; i < vlog_stmts(stmt); i++) {
+            if (!init_loop_vars_clean(ctx, vlog_stmt(stmt, i)))
+               return false;
+         }
+         return true;
+      }
+   default:
+      return true;
+   }
+}
+
 static void check_init_procs(analyze_ctx_t *ctx)
 {
    // A variable an initial block sets (island_proc_t init) is written by
    // nothing else that could write it at time zero: only non-blocking
-   // assignments with a delay of flip-flop processes may write it too.
+   // assignments with a delay of flip-flop processes (or clocked NBA writes
+   // to unpacked memories, since svsim_eval_reset_inner runs init cones
+   // before any clock edge) may write it too.
    // Otherwise the block runs in the kernel and writes from outside.
    for (uint32_t i = 0; i < ctx->nprocs; i++) {
       proc_meta_t *p = &(ctx->procs[i]);
       if (!p->eligible || !p->init)
          continue;
 
-      bool conflict = false;
+      bool conflict = !init_loop_vars_clean(ctx, vlog_stmt(p->stmt, 0));
       for (unsigned j = 0; j < p->writes.count && !conflict; j++) {
          const uint32_t si = p->writes.items[j];
+         const bool is_mem = ctx->sigs[si].nelems > 1;
          conflict = ctx->sigs[si].ext_written;
          for (uint32_t k = 0; k < ctx->nprocs && !conflict; k++) {
             const proc_meta_t *q = &(ctx->procs[k]);
@@ -7247,7 +7579,7 @@ static void check_init_procs(analyze_ctx_t *ctx)
             bool dly = false;
             for (unsigned w = 0; w < q->dly_writes.count && !dly; w++)
                dly = q->dly_writes.items[w] == si;
-            conflict = !dly || q->kind != IPROC_FF;
+            conflict = q->kind != IPROC_FF || (!dly && !is_mem);
          }
       }
 
