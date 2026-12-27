@@ -14333,10 +14333,10 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          free(reg->desc_buf);
          free(reg->bc_unpacked);
       }
-      free(reg->state_a);
-      free(reg->state_b);
-      free(reg->next_a);
-      free(reg->next_b);
+      xfree_aligned(reg->state_a);
+      xfree_aligned(reg->state_b);
+      xfree_aligned(reg->next_a);
+      xfree_aligned(reg->next_b);
       free(reg->in_has_x);
       free(reg->comb_has_x);
       free(reg->latch_has_x);
