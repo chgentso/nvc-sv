@@ -17322,6 +17322,26 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
       svsim_build_val1(mgr);
       svsim_sync_val1_all(mgr);
    }
+   else if (mgr->nluts > 0 && mgr->luts_fast_flags) {
+      // Root nets that newly gained SVSIM_NET_EDGES and source nets whose
+      // fanout slices changed can no longer use V1_ONLY / INLINE_MARK LUT
+      // fast paths (which skip arena writes and svsim_edge_test).
+      svsim_flush_val1_to_arena(mgr);
+      uint8_t *lut_bad LOCAL = xcalloc_array(MAX(nnets, 1u), sizeof(uint8_t));
+      for (uint32_t i = 0; i < mgr->ndclk; i++) {
+         lut_bad[mgr->dclk_ents[i].root] = 1;
+         lut_bad[mgr->dclk_ents[i].src] = 1;
+      }
+      for (uint32_t li = 0; li < mgr->nluts; li++) {
+         svsim_lut_t *lut = &(mgr->luts[li]);
+         if ((lut->flags & (SVSIM_LUT_V1_ONLY | SVSIM_LUT_INLINE_MARK))
+             && (lut_bad[lut->out_g] || lut_bad[mgr->lut_raw_g[li]])) {
+            if (lut->flags & SVSIM_LUT_INLINE_MARK)
+               lut->u.tab_b = 0;
+            lut->flags &= ~(SVSIM_LUT_V1_ONLY | SVSIM_LUT_INLINE_MARK);
+         }
+      }
+   }
 
    if (mgr->nluts > 0) {
       for (uint32_t i = 0; i < mgr->ndclk; i++) {
