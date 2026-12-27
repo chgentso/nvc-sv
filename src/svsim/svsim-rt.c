@@ -10674,7 +10674,7 @@ bool svsim_eval_slot(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot,
          mgr->serial++;
 
          mgr->phase = PHASE_AFTER;
-         if (unlikely(!mgr->dclk_done && !mgr->t0_pending
+         if (unlikely(!mgr->dclk_done && !finishing && !mgr->t0_pending
                       && mgr->trig_cur->count == 0
                       && mgr->trig_next->count == 0
                       && mgr->nforced == 0)) {
@@ -10890,6 +10890,15 @@ void rt_svsim_commit_finish(rt_model_t *m, rt_svsim_mgr_t *mgr)
    // run (svsim_settle_l0_finish)
    if (mgr == NULL || mgr->error)
       return;
+
+   if (unlikely(mgr->slot_proc_tail)) {
+      // A report process called $finish/$fatal and unwound out of
+      // svsim_run_report_hits before SVSIM_SLOT_PROCESS finished.
+      mgr->report_hits.count = 0;
+      svsim_slot_t slot = SVSIM_SLOT_PROCESS;
+      if (!svsim_run_guarded(m, mgr, svsim_eval_finish_inner, &slot))
+         return;
+   }
 
    svsim_snapshot_shadows(mgr);
 
