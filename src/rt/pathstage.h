@@ -505,8 +505,7 @@ static inline uint32_t pd_cval_copy_slice(rt_pd_cval_pool_t *dst,
                                           uint32_t src_off)
 {
    const uint32_t base = dst->u32_cnt;
-   const uint32_t *u = src->u32 + src_off;
-   const uint32_t h0 = u[0];
+   const uint32_t h0 = src->u32[src_off];
 
    if (h0 & RT_PD_VALS_ALL_ZERO) {
       pd_cval_push_u32(dst, h0);
@@ -519,15 +518,15 @@ static inline uint32_t pd_cval_copy_slice(rt_pd_cval_pool_t *dst,
       const uint32_t n = (uint32_t)vc + ((h0 & RT_PD_CV_E0_REJECT) ? 1u : 0u);
       pd_cval_push_u32(dst, h0);
       if (h0 & RT_PD_CV_E0_I64) {
-         const int64_t *iv = src->i64 + u[1];
+         const uint32_t si = src->u32[src_off + 1];
          const uint32_t ioff = dst->i64_cnt;
          for (uint32_t k = 0; k < n; k++)
-            pd_cval_push_i64(dst, iv[k]);
+            pd_cval_push_i64(dst, src->i64[si + k]);
          pd_cval_push_u32(dst, ioff);
       }
       else {
          for (uint32_t k = 0; k < n; k++)
-            pd_cval_push_u32(dst, u[1 + k]);
+            pd_cval_push_u32(dst, src->u32[src_off + 1 + k]);
       }
       return base;
    }
@@ -538,21 +537,20 @@ static inline uint32_t pd_cval_copy_slice(rt_pd_cval_pool_t *dst,
       pd_cval_push_u32(dst, 0u);
 
    for (uint32_t i = 0; i < nent; i++) {
-      const uint32_t ed = u[1 + i];
+      const uint32_t ed = src->u32[src_off + 1 + i];
       const uint8_t vc = pd_code_to_vclass(ed & RT_PD_CVE_VCLASS_MASK);
       const uint32_t n = (uint32_t)vc + ((ed & RT_PD_CVE_REJECT) ? 1u : 0u);
       const uint32_t soff = ed >> RT_PD_CVE_OFF_SHIFT;
       uint32_t doff;
       if (ed & RT_PD_CVE_I64) {
-         const int64_t *iv = src->i64 + soff;
          doff = dst->i64_cnt;
          for (uint32_t k = 0; k < n; k++)
-            pd_cval_push_i64(dst, iv[k]);
+            pd_cval_push_i64(dst, src->i64[soff + k]);
       }
       else {
          doff = dst->u32_cnt - base;
          for (uint32_t k = 0; k < n; k++)
-            pd_cval_push_u32(dst, u[soff + k]);
+            pd_cval_push_u32(dst, src->u32[src_off + soff + k]);
       }
       dst->u32[base + 1 + i] = (ed & 0x3fu) | (doff << RT_PD_CVE_OFF_SHIFT);
    }

@@ -594,6 +594,28 @@ void sva_free(sva_t *s)
    free(s);
 }
 
+void sva_free_all(void)
+{
+   while (nsvas > 0)
+      sva_free(all_svas[nsvas - 1]);
+   free(all_svas);
+   all_svas = NULL;
+   maxsvas = 0;
+
+   if (proc_sva_map != NULL) {
+      hash_free(proc_sva_map);
+      proc_sva_map = NULL;
+   }
+
+   for (unsigned i = 0; i < ncontrols; i++) {
+      free(controls[i].label);
+      free(controls[i].base);
+   }
+   free(controls);
+   controls = NULL;
+   ncontrols = maxcontrols = 0;
+}
+
 int sva_node(sva_t *s, int op, int a, int b, int leaf, int64_t lo, int64_t hi)
 {
    if (s->nnodes == s->maxnodes) {

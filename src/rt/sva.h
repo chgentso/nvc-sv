@@ -135,6 +135,7 @@ int64_t sva_event_local(const sva_t *s, unsigned k, int local);
 bool sva_idle(const sva_t *s);
 unsigned sva_finish(sva_t *s);
 void sva_free(sva_t *s);
+void sva_free_all(void);
 void sva_set_label(sva_t *s, const char *label);
 void sva_control(int ctype, unsigned atype, unsigned dtype, int levels,
                  const char *label);

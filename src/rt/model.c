@@ -969,47 +969,51 @@ static void deferq_run(rt_model_t *m, deferq_t *dq)
    // A Verilog process whose delay expired may already be on the reschedule
    // queue: it is run after the tasks in this queue as if it was added by one
 
+   deferq_t local = {0};
    unsigned resched_iters = 0;
    while (dq->count > 0) {
-      const defer_task_t *tasks = dq->tasks;
-      const int count = dq->count;
+      deferq_swap(&local, dq);
 
       int i = 0;
-      for (; i < count - 1; i++) {
+      for (; i < local.count - 1; i++) {
          // Prefetch ahead the next task argument to avoid cache misses
          // when we execute it
-         prefetch_read(tasks[i + 1].arg);
-         (*tasks[i].fn)(m, tasks[i].arg);
+         prefetch_read(local.tasks[i + 1].arg);
+         (*local.tasks[i].fn)(m, local.tasks[i].arg);
          if (m->spawnq.count > 0)
             run_spawned(m);
       }
-      for (; i < count; i++) {
-         (*tasks[i].fn)(m, tasks[i].arg);
+      for (; i < local.count; i++) {
+         (*local.tasks[i].fn)(m, local.tasks[i].arg);
          if (m->spawnq.count > 0)
             run_spawned(m);
       }
 
-      assert(dq->tasks == tasks);
-      assert(dq->count == count);
+      local.count = 0;
 
-      dq->count = 0;
+      if (dq->count == 0) {
+         if (m->reschedq.count == 0)
+            break;
 
-      if (m->reschedq.count == 0)
-         break;
+         if (unlikely(m->stop_delta > 0
+                      && (uint64_t)MAX(m->iteration, 0) + ++resched_iters
+                         >= (uint64_t)m->stop_delta)) {
+            if (m->iteration < (int)m->stop_delta)
+               m->iteration = m->stop_delta;
+            sync_quiet(m);
+            reached_iteration_limit(m);
+            m->reschedq.count = 0;
+            break;
+         }
 
-      if (unlikely(m->stop_delta > 0
-                   && (uint64_t)MAX(m->iteration, 0) + ++resched_iters
-                      >= (uint64_t)m->stop_delta)) {
-         if (m->iteration < (int)m->stop_delta)
-            m->iteration = m->stop_delta;
-         sync_quiet(m);
-         reached_iteration_limit(m);
-         m->reschedq.count = 0;
-         break;
+         deferq_swap(&m->reschedq, dq);
       }
-
-      deferq_swap(&m->reschedq, dq);
    }
+
+   if (dq->tasks == NULL)
+      deferq_swap(&local, dq);
+   else
+      free(local.tasks);
 }
 
 static void *static_alloc(rt_model_t *m, size_t size)
@@ -1334,7 +1338,7 @@ static void cleanup_scope(rt_model_t *m, rt_scope_t *scope)
    free(scope);
 }
 
-static void sv_poll_free(void);
+static void sv_poll_free(rt_model_t *m);
 static void sv_mforce_free(rt_model_t *m);
 
 static void sv_groups_free(void);
@@ -1348,7 +1352,7 @@ void model_free(rt_model_t *m)
       fused_keys = NULL;
    }
 
-   sv_poll_free();
+   sv_poll_free(m);
    sv_groups_free();
    crv_free_randc();
    sv_mforce_free(m);
@@ -1460,6 +1464,7 @@ void model_free(rt_model_t *m)
    m->svsim = NULL;
    rt_svcore_mgr_free(m->svcore);
    m->svcore = NULL;
+   sva_free_all();
    rt_sparse_free(m);
 
    if (m->checker_verify) {
@@ -3878,6 +3883,18 @@ static void split_value(rt_nexus_t *nexus, rt_value_t *v_new,
    }
 }
 
+#define WAVEFORM_NULL_BIT (UINT64_C(1) << 63)
+
+static inline uint64_t waveform_when(const waveform_t *w)
+{
+   return w->when & ~WAVEFORM_NULL_BIT;
+}
+
+static inline bool waveform_is_null(const waveform_t *w)
+{
+   return (w->when & WAVEFORM_NULL_BIT) != 0;
+}
+
 static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
                          rt_source_t *old, int offset)
 {
@@ -3902,6 +3919,7 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
    case SOURCE_DRIVER:
       {
          new->u.driver.proc = old->u.driver.proc;
+         new->disconnected = old->disconnected;
 
          // Current transaction
          waveform_t *w_new = &(new->u.driver.waveforms);
@@ -3909,7 +3927,10 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
          w_new->when = w_old->when;
          w_new->next = NULL;
 
-         split_value(nexus, &w_new->value, &w_old->value, offset);
+         if (waveform_is_null(w_old))
+            w_new->value.qword = 0;
+         else
+            split_value(nexus, &w_new->value, &w_old->value, offset);
 
          // Pending fast driver update
          if ((nexus->flags & NET_F_FAST_DRIVER) && old->fastqueued) {
@@ -3927,10 +3948,14 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
             w_new->when = w_old->when;
             w_new->next = NULL;
 
-            split_value(nexus, &w_new->value, &w_old->value, offset);
+            if (waveform_is_null(w_old))
+               w_new->value.qword = 0;
+            else
+               split_value(nexus, &w_new->value, &w_old->value, offset);
 
-            assert(w_old->when >= m->now);
-            deltaq_insert_driver(m, w_new->when - m->now, new);
+            const uint64_t when = waveform_when(w_old);
+            assert(when >= m->now);
+            deltaq_insert_driver(m, when - m->now, new);
          }
       }
       break;
@@ -3938,6 +3963,7 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
    case SOURCE_FORCING:
    case SOURCE_DEPOSIT:
       {
+         new->disconnected = old->disconnected;
          waveform_t *w_new = &(new->u.pseudo.waveforms);
          waveform_t *w_old = &(old->u.pseudo.waveforms);
          w_new->when = w_old->when;
@@ -3954,7 +3980,7 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
             split_value(nexus, &w_new->value, &w_old->value, offset);
 
             assert(w_old->when >= m->now);
-            deltaq_insert_pseudo_source(m, w_new->when - m->now, new, false);
+            deltaq_insert_pseudo_source(m, w_old->when - m->now, new, false);
          }
       }
       break;
@@ -5696,16 +5722,19 @@ static bool insert_transaction(rt_model_t *m, rt_nexus_t *nexus,
 {
    waveform_t *last = &(source->u.driver.waveforms);
    waveform_t *it   = last->next;
-   while (it != NULL && it->when < when) {
+   while (it != NULL && waveform_when(it) < when) {
       // If the current transaction is within the pulse rejection interval
       // and the value is different to that of the new transaction then
       // delete the current transaction
-      assert(it->when >= m->now);
-      if (it->when >= when - reject
-          && !cmp_values(nexus, it->value, w->value)) {
+      const uint64_t it_when = waveform_when(it);
+      assert(it_when >= m->now);
+      const bool differ = (waveform_is_null(it) != waveform_is_null(w))
+         || (!waveform_is_null(it) && !cmp_values(nexus, it->value, w->value));
+      if (it_when >= when - reject && differ) {
          waveform_t *next = it->next;
          last->next = next;
-         free_value(nexus, it->value);
+         if (!waveform_is_null(it))
+            free_value(nexus, it->value);
          free_waveform(m, it);
          it = next;
       }
@@ -5723,8 +5752,9 @@ static bool insert_transaction(rt_model_t *m, rt_nexus_t *nexus,
    bool already_scheduled = false;
    for (waveform_t *next; it != NULL; it = next) {
       next = it->next;
-      already_scheduled |= (it->when == when);
-      free_value(nexus, it->value);
+      already_scheduled |= (waveform_when(it) == when);
+      if (!waveform_is_null(it))
+         free_value(nexus, it->value);
       free_waveform(m, it);
    }
 
@@ -5844,7 +5874,7 @@ static void sched_disconnect(rt_model_t *m, rt_nexus_t *nexus, uint64_t after,
    unfast_driver(m, nexus, d);
 
    waveform_t *w = alloc_waveform(m);
-   w->when = -when;   // Use sign bit to represent null
+   w->when = when | WAVEFORM_NULL_BIT;   // Use high bit to represent null
    w->next = NULL;
    w->value.qword = 0;
 
@@ -6621,14 +6651,18 @@ static void update_driver(rt_model_t *m, rt_nexus_t *n, rt_source_t *source)
    waveform_t *w_next = w_now->next;
 
    if (likely(w_next != NULL && w_next->when == m->now)) {
-      free_value(n, w_now->value);
+      if (!waveform_is_null(w_now))
+         free_value(n, w_now->value);
       *w_now = *w_next;
       free_waveform(m, w_next);
       source->disconnected = 0;
       update_driving(m, n, false);
    }
-   else if (unlikely(w_next != NULL && w_next->when == -m->now)) {
+   else if (unlikely(w_next != NULL
+                     && w_next->when == (m->now | WAVEFORM_NULL_BIT))) {
       // Disconnect source due to null transaction
+      if (!waveform_is_null(w_now))
+         free_value(n, w_now->value);
       *w_now = *w_next;
       free_waveform(m, w_next);
       source->disconnected = 1;
@@ -8036,7 +8070,8 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
       // island or svsim (or a kernel process / port update) that reads it
       // was marked dirty while no delta cycle could be requested, so run
       // it now
-      if (unlikely(m->has_verilog) && !m->force_stop
+      if (unlikely(m->has_verilog || m->svsim != NULL || m->svcore != NULL)
+          && !m->force_stop
           && (m->postponed_delta
               || m->procq.count > 0
               || m->reschedq.count > 0
@@ -8729,8 +8764,10 @@ static void mixed_bridge_release(rt_model_t *m, rt_signal_t *s,
          const uint32_t sv_width = signal_width(b->sv_sig);
          sv_to_vhdl_int(b, driving);
          if (!b->sv_is_net)
-            sched_deposit(m, b->sv_sig, b->sv_sig->shared.data, 0, sv_width,
-                          -1, false);
+            sched_deposit(m, b->sv_sig,
+                          (b->sv_sig->shared.flags & SIG_F_PACKED)
+                             ? NULL : b->sv_sig->shared.data,
+                          0, sv_width, -1, false);
          release_signal(m, b->sv_sig, 0, sv_width);
          return;
       }
@@ -8878,7 +8915,10 @@ static inline bool packed_can_fast_direct(const rt_signal_t *s)
    return (s->shared.flags & SIG_F_PACKED)
       && s->bit_width <= 64
       && !(s->nexus.flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_CACHE_EVENT))
-      && !(s->shared.flags & (SIG_F_POLL_WATCHED | SIG_F_CACHE_EVENT))
+      && !(s->shared.flags & (SIG_F_POLL_WATCHED | SIG_F_CACHE_EVENT
+                              | SIG_F_ISLAND | SIG_F_SVSIM | SIG_F_OBSERVED
+                              | SIG_F_EXT_READ | SIG_F_VPI_HELD | SIG_F_VPI_PUT
+                              | SIG_F_WDIRECT))
       && s->nexus.n_sources == 0
       && s->nexus.pending == NULL;
 }
@@ -11527,7 +11567,7 @@ void get_forcing_value(rt_signal_t *s, uint8_t *value)
 
    uint8_t *p = value;
    rt_nexus_t *n = &(s->nexus);
-   for (int i = 0; i < s->n_nexus; i++) {
+   for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
       assert(n->n_sources > 0);
       rt_source_t *s = NULL;
       for (s = &(n->sources); s; s = s->chain_input) {
@@ -11850,7 +11890,15 @@ static sig_shared_t *init_signal_in_scope(rt_model_t *m, rt_scope_t *scope,
       jit_abort_with_status(EXIT_FAILURE);
    }
 
-   const size_t datasz = MAX(3 * count * size, 8);
+   if (count > 0 && (uint64_t)size > UINT32_MAX / (uint64_t)count) {
+      diag_t *d = diag_new(DIAG_FATAL, tree_loc(where));
+      diag_printf(d, "signal %s storage size %"PRIi64" * %u overflows "
+                  "32-bit signal size", istr(tree_ident(where)), count, size);
+      diag_emit(d);
+      jit_abort_with_status(EXIT_FAILURE);
+   }
+
+   const size_t datasz = MAX((size_t)3 * (size_t)count * (size_t)size, 8);
    rt_signal_t *s = static_alloc(m, sizeof(rt_signal_t) + datasz);
    setup_signal_in_scope(m, scope, s, where, count, size, flags, offset);
 
@@ -14158,7 +14206,8 @@ static void put_driver_proc(rt_model_t *m, rt_proc_t *proc, rt_signal_t *s,
       for (waveform_t *it = d->u.driver.waveforms.next, *tmp = it;
            it != NULL; it = tmp) {
          tmp = it->next;
-         free_value(n, it->value);
+         if (!waveform_is_null(it))
+            free_value(n, it->value);
          free_waveform(m, it);
       }
       d->u.driver.waveforms.next = NULL;
@@ -15902,7 +15951,7 @@ void rt_island_request_delta(rt_model_t *m)
    if (m != NULL) {
       if (m->can_create_delta)
          m->quiet.next_is_delta = true;
-      else if (m->has_verilog)
+      else if (m->has_verilog || m->svsim != NULL || m->svcore != NULL)
          m->postponed_delta = true;
    }
 }
@@ -16327,6 +16376,7 @@ void *x_sv_island_begin(struct _ffi_closure *closure, uint32_t state_bytes,
                         uint32_t nsigs, uint32_t ndomains)
 {
    rt_model_t *m = get_model();
+   m->has_verilog = true;
    ffi_closure_t *c = (ffi_closure_t *)closure;
    jit_handle_t eval_handle = c != NULL ? c->handle : JIT_HANDLE_INVALID;
    void *inst_ctx = (c != NULL && c->nargs > 0) ? c->args[0].pointer : NULL;
@@ -17353,12 +17403,13 @@ static void sv_mforce_free(rt_model_t *m)
    ACLEAR(sv_mforces);
 }
 
-static void sv_poll_free(void)
+static void sv_poll_free(rt_model_t *m)
 {
    sv_sem_skip_free();
 
    for (sv_nba_t *it = sv_nba_pending, *tmp; it != NULL; it = tmp) {
       tmp = it->next;
+      mptr_free(m->mspace, &it->root);
       free(it);
    }
    sv_nba_pending = NULL;
