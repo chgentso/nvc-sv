@@ -66231,6 +66231,13 @@ mir_lower_fn_t vlog_lower_persist_cb_fn(int id)
    return NULL;
 }
 
+static int persist_named_cmp(const void *a, const void *b)
+{
+   const vlog_persist_named_t *pa = a;
+   const vlog_persist_named_t *pb = b;
+   return strcmp(istr(pa->name), istr(pb->name));
+}
+
 static void export_named_hash(hash_t *h, vlog_persist_named_t **out,
                               unsigned *count)
 {
@@ -66253,6 +66260,8 @@ static void export_named_hash(hash_t *h, vlog_persist_named_t **out,
       pos++;
    }
    assert(pos == n);
+   if (n > 1)
+      qsort(*out, n, sizeof(vlog_persist_named_t), persist_named_cmp);
 }
 
 static void export_node_hset(hset_t *s, vlog_node_t **out, unsigned *count)
@@ -66293,6 +66302,8 @@ void vlog_lower_export_persist_state(mir_context_t *mc,
             for (hash_iter_t it = HASH_BEGIN; hset_iter(sv_scopes, &it, &key); )
                out->scopes[pos++] = (ident_t)key;
             assert(pos == n);
+            if (n > 1)
+               qsort(out->scopes, n, sizeof(ident_t), sv_ident_cmp);
          }
       }
       if (sv_context == mc || sv_context == NULL) {

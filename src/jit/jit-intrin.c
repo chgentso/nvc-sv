@@ -5167,8 +5167,15 @@ static void std_textio_write(jit_func_t *func, jit_anchor_t *anchor,
    ffi_uarray_t *old = *line;
 
    if (old == NULL) {
+      jit_anchor_t frame = { .caller = anchor, .func = func };
+      jit_thread_local_t *thread = jit_thread_local();
+      thread->anchor = &frame;
+      if (unlikely(width > INT32_MAX))
+         jit_msg(NULL, DIAG_FATAL, "STD.TEXTIO.WRITE line length %"PRIi64
+                 " exceeds POSITIVE'HIGH (%d)", width, INT32_MAX);
       ffi_uarray_t *u = mspace_alloc(tlab->mspace,
                                      sizeof(ffi_uarray_t) + (size_t)width);
+      thread->anchor = NULL;
       char *dst = (char *)(u + 1);
       if (width > 0) {
          const int64_t pad = width - val_len;
@@ -5199,9 +5206,19 @@ static void std_textio_write(jit_func_t *func, jit_anchor_t *anchor,
    }
 
    const int64_t old_len = ffi_array_length(old->dims[0].length);
+   jit_anchor_t frame = { .caller = anchor, .func = func };
+   jit_thread_local_t *thread = jit_thread_local();
+   thread->anchor = &frame;
+   if (unlikely(width > INT32_MAX || old_len > INT32_MAX - width)) {
+      const int64_t len = (old_len <= INT64_MAX - width)
+         ? old_len + width : width;
+      jit_msg(NULL, DIAG_FATAL, "STD.TEXTIO.WRITE line length %"PRIi64
+              " exceeds POSITIVE'HIGH (%d)", len, INT32_MAX);
+   }
    const int64_t new_len = old_len + width;
    ffi_uarray_t *u = mspace_alloc(tlab->mspace,
                                   sizeof(ffi_uarray_t) + (size_t)new_len);
+   thread->anchor = NULL;
    char *dst = (char *)(u + 1);
    if (old_len > 0)
       memcpy(dst, old->ptr, (size_t)old_len);
