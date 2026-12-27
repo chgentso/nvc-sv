@@ -2421,9 +2421,7 @@ bool svcore_schedule_region(core_region_t *r)
             const core_ff_bank_t *bk = &(s->ff_banks.items[cur_bank]);
             const uint32_t max_ffs = has_rst
                ? CORE_RST_FF_BANK_MAX_FFS : CORE_UNRST_FF_BANK_MAX_FFS;
-            const bool single_thr = (opt_get_int(OPT_SIM_THREADS) <= 1);
-            const uint32_t mod_split_min = single_thr
-               ? (has_rst ? 192u : 128u) : (has_rst ? 48u : 24u);
+            const uint32_t mod_split_min = has_rst ? 48u : 24u;
             const bool mod_changed = (mlen != cur_mod_len)
                || (mlen > 0 && cur_hier != NULL
                    && memcmp(hn, cur_hier, mlen) != 0);
@@ -3783,6 +3781,18 @@ bool svcore_schedule_region(core_region_t *r)
       ? xcalloc_array(MAX(1u, nverts), sizeof(uint8_t)) : NULL;
    uint8_t *slot_use LOCAL = !r->two_state_mode
       ? xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint8_t)) : NULL;
+   uint8_t *slot_unrst_ff LOCAL = !r->two_state_mode
+      ? xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint8_t)) : NULL;
+   if (slot_unrst_ff != NULL) {
+      for (unsigned i = 0; i < r->ffs.count; i++) {
+         const core_ff_t *ff = &(r->ffs.items[i]);
+         if (ff->rst_net < 0 && !r->nets.items[ff->net_id].is_two_state) {
+            const uint32_t sl = s->net_slot[ff->net_id];
+            if (sl != CORE_NO_SLOT)
+               slot_unrst_ff[sl] = 1;
+         }
+      }
+   }
    core_u32_list_t touched_slots = AINIT;
 
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
@@ -3964,8 +3974,10 @@ bool svcore_schedule_region(core_region_t *r)
          }
          for (unsigned k = 0; k < touched_slots.count; k++) {
             const uint32_t sl = touched_slots.items[k];
-            if (slot_use[sl] == 1u)
+            if (slot_use[sl] == 1u && slot_unrst_ff[sl])
                APUSH(cp->guarded_slots, sl);
+            else if (slot_use[sl] == 1u)
+               slot_use[sl] = 2u;
          }
          if (cp->guarded_slots.count > 1) {
             // Sort ascending for binary search in core-emit
