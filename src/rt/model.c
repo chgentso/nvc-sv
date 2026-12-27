@@ -143,7 +143,9 @@ typedef struct {
    rt_scope_t    *active_scope;
    ident_t        psl_diag_label;
    loc_t          psl_diag_loc;
+   void          *dq_ctx;
    bool           jit_guarded;
+   bool           dq_active;
 } __attribute__((aligned(64))) model_thread_t;
 
 typedef void (*defer_fn_t)(rt_model_t *, void *);
@@ -906,18 +908,22 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
       return;
 
    model_thread_t *thread = model_thread(m);
-   deferq_guard_ctx_t ctx = {
+   deferq_guard_ctx_t local_ctx = {
       .m = m, .dq = dq, .idx = 0, .spawn_idx = 0, .resched_iters = 0
    };
 
    if (likely(thread->jit_guarded)) {
-      deferq_run_body(&ctx);
+      deferq_guard_ctx_t *ctx = thread->dq_ctx ? thread->dq_ctx : &local_ctx;
+      *ctx = local_ctx;
+      thread->dq_active = true;
+      deferq_run_body(ctx);
+      thread->dq_active = false;
       return;
    }
 
    thread->jit_guarded = true;
 
-   while (!jit_run_guarded(m->jit, deferq_run_body, &ctx)) {
+   while (!jit_run_guarded(m->jit, deferq_run_body, &local_ctx)) {
       m->force_stop = true;
       thread->active_obj = NULL;
       thread->active_scope = NULL;
@@ -7936,7 +7942,12 @@ void model_run(rt_model_t *m, uint64_t stop_time)
 
    model_thread_t *thread = model_thread(m);
    const bool prev_guarded = thread->jit_guarded;
+   deferq_guard_ctx_t *prev_dq_ctx = thread->dq_ctx;
+   const bool prev_dq_active = thread->dq_active;
+   deferq_guard_ctx_t dq_ctx = { 0 };
    thread->jit_guarded = true;
+   thread->dq_ctx = &dq_ctx;
+   thread->dq_active = false;
 
    model_run_guard_ctx_t rctx = { .m = m, .stop_time = stop_time };
    if (!jit_run_guarded(m->jit, model_run_loop_body, &rctx)) {
@@ -7947,11 +7958,39 @@ void model_run(rt_model_t *m, uint64_t stop_time)
          tlab_reset(thread->tlab);
       if (unlikely(m->ndeferred > 0))
          flush_deferred(m);
+      if (thread->dq_active) {
+         thread->dq_active = false;
+         while (!jit_run_guarded(m->jit, deferq_run_body, &dq_ctx)) {
+            thread->active_obj = NULL;
+            thread->active_scope = NULL;
+            if (thread->tlab != NULL)
+               tlab_reset(thread->tlab);
+            if (unlikely(m->ndeferred > 0))
+               flush_deferred(m);
+         }
+      }
+      if (model_finishing(m)) {
+         if (m->svsim != NULL)
+            model_svsim_process_slot(m, true);
+         model_finish_settle(m);
+      }
+      if (m->phase_cbs[END_OF_PROCESSES] != NULL)
+         run_callbacks(m, END_OF_PROCESSES);
+      if (m->phase_cbs[LAST_KNOWN_DELTA_CYCLE] != NULL)
+         run_callbacks(m, LAST_KNOWN_DELTA_CYCLE);
+      thread->jit_guarded = false;
+      deferq_run_procs(m, &m->tcheckq);
+      deferq_run_procs(m, &m->postponedq);
+      deferq_run_procs(m, &m->latepostq);
+      if (m->phase_cbs[END_TIME_STEP] != NULL)
+         run_callbacks(m, END_TIME_STEP);
       m->next_procq.count = 0;
       m->next_inactiveq.count = 0;
       m->reschedq.count = 0;
    }
 
+   thread->dq_active = prev_dq_active;
+   thread->dq_ctx = prev_dq_ctx;
    thread->jit_guarded = prev_guarded;
 
    if (m->nsva_procs > 0 && (!m->force_stop || m->finished)) {
