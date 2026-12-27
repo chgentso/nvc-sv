@@ -4609,3 +4609,4 @@ svsim_inout_edge1 shell
 svcore_bridge_coalesce1 shell
 svcore_bridge_edge1 shell
 jitcache_direct1 shell
+svcore_ceq_2s1 shell

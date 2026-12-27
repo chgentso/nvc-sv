@@ -48,6 +48,7 @@ typedef struct {
    uint64_t ewma_nba_ns;
    uint32_t probe_ns[SVCORE_MT_PROBE_SAMPLES];
    uint32_t st_samples;
+   uint32_t invalid_epochs;
    uint8_t  eligible;
    uint8_t  tried;
    uint8_t  force;
@@ -291,7 +292,7 @@ void svcore_mt_invalidate_presample(svcore_mt_reg_t *mt);
 bool svcore_mt_lazy_force(void);
 void svcore_mt_lazy_init(svcore_mt_lazy_t *lz, bool eligible);
 bool svcore_mt_lazy_record_st(svcore_mt_lazy_t *lz, uint64_t dt_ns,
-                              bool valid_sample);
+                              bool valid_sample, bool jit_ready);
 void svcore_mt_seed_from_lazy(svcore_mt_reg_t *mt, const svcore_mt_lazy_t *lz);
 bool svcore_mt_should_run(svcore_mt_reg_t *mt);
 void svcore_mt_record_st_sample(svcore_mt_reg_t *mt, uint64_t dt_ns);

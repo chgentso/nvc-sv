@@ -23,6 +23,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "svsim/svsim-plan.h"
+#include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -157,6 +158,8 @@ struct _svsim_plan {
    hset_t           *hdl_seen;     // Packages / external subrs checked for uvm_hdl_*
    bool              has_runtime_hdl;
    bool              has_uvm_hdl;
+   nvc_lock_t        inout_lock;
+   uint8_t           inout_modes_ready;
    bool              finalised;
 };
 
@@ -1564,7 +1567,9 @@ static bool collect_driven_nets_pb(plan_block_t *pb, hash_t *child_lists,
 static hset_t *get_child_driven_nets(plan_block_t *cpb, hash_t *child_lists,
                                      hash_t *driven_cache, hash_t *active)
 {
-   hset_t *res = hash_get(driven_cache, cpb);
+   const bool is_leaf = (hash_get(child_lists, cpb) == NULL);
+   const void *dkey = is_leaf ? (const void *)cpb->body : (const void *)cpb;
+   hset_t *res = hash_get(driven_cache, dkey);
    if (res != NULL)
       return res;
    if (hash_get(active, cpb) != NULL)
@@ -1573,7 +1578,7 @@ static hset_t *get_child_driven_nets(plan_block_t *cpb, hash_t *child_lists,
    hash_put(active, cpb, (void *)1);
    collect_driven_nets_pb(cpb, child_lists, driven_cache, res, active);
    hash_delete(active, cpb);
-   hash_put(driven_cache, cpb, res);
+   hash_put(driven_cache, dkey, res);
    return res;
 }
 
@@ -2393,7 +2398,17 @@ svsim_inout_mode_t svsim_plan_inout_mode(const svsim_plan_t *p,
                                          vlog_node_t body,
                                          vlog_node_t port_decl)
 {
-   if (p == NULL || p->inout_modes == NULL || body == NULL || port_decl == NULL)
+   if (p == NULL || body == NULL || port_decl == NULL)
+      return SVSIM_INOUT_BIDIR;
+   if (!load_acquire(&p->inout_modes_ready)) {
+      svsim_plan_t *mp = (svsim_plan_t *)p;
+      SCOPED_LOCK(mp->inout_lock);
+      if (!load_acquire(&mp->inout_modes_ready)) {
+         compute_inout_modes(mp);
+         store_release(&mp->inout_modes_ready, 1);
+      }
+   }
+   if (p->inout_modes == NULL)
       return SVSIM_INOUT_BIDIR;
    hash_t *pmap = hash_get(p->inout_modes, body);
    if (pmap == NULL)
@@ -2427,7 +2442,6 @@ svsim_plan_t *svsim_plan_build(tree_t top)
 
    resolve_hrefs(p);
    resolve_hdl_paths(p);
-   compute_inout_modes(p);
 
    return p;
 }

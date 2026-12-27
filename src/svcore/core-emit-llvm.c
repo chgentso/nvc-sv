@@ -2083,6 +2083,12 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                dst->is_2s = true;
                break;
             }
+            if (l_cx != r_cx) {
+               dst->a[0] = (in->op == CBC_CEQ) ? c->c0 : c->c1;
+               dst->is_x = l_cx ? rv->is_x : lv->is_x;
+               dst->is_2s = true;
+               break;
+            }
             LLVMValueRef d = c->c0;
             for (uint32_t w = 0; w < lv->nw; w++) d = u_or(c, d, u_xor(c, lv->a[w], rv->a[w]));
             LLVMValueRef neq = u_nz(c, d);

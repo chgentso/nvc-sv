@@ -1404,6 +1404,12 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      dst->is_x = 0;
                      break;
                   }
+                  if (l_cx != r_cx) {
+                     dst->a[0] = (in->op == CBC_CEQ) ? 0u : 1u;
+                     dst->is_x = l_cx ? rv->is_x : lv->is_x;
+                     dst->is_2s = 1;
+                     break;
+                  }
                   uint64_t d = 0;
                   for (uint32_t w = 0; w < lv->nw; w++) d |= lv->a[w] ^ rv->a[w];
                   dst->a[0] = (in->op == CBC_CEQ) ? (d == 0) : (d != 0);

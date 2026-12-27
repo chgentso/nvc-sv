@@ -60,7 +60,7 @@ NVC_SV_ENGINE=core \
   nvc -r --threads=1 svcore_mt_lazy1_multi > multi_t1.txt 2> multi_t1.err
 grep -v -E '^(SVCORE|SVSIM)' multi_t1.txt > multi_t1.out
 
-NVC_SV_ENGINE=core NVC_SV_CORE_STATS=1 NVC_SV_CORE_MT_WARMUP=16 NVC_SV_CORE_MT_MIN_NS=1 \
+NVC_JIT_ASYNC=0 NVC_SV_ENGINE=core NVC_SV_CORE_STATS=1 NVC_SV_CORE_MT_WARMUP=16 NVC_SV_CORE_MT_MIN_NS=1 \
   nvc -r --threads=4 svcore_mt_lazy1_multi > multi_t4.txt 2> multi_t4.err
 grep -v -E '^(SVCORE|SVSIM)' multi_t4.txt > multi_t4.out
 diff -u multi_t1.out multi_t4.out
