@@ -18729,6 +18729,8 @@ static const uint8_t *island_watch_owner_mute(const rt_watch_t *w)
 static void island_on_observer_attached_ex(rt_model_t *m, rt_signal_t *sig,
                                            const uint8_t *owner_mute)
 {
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_CORE_BRIDGE)))
+      rt_svcore_bridge_teardown(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return;
    if (unlikely(rt_svsim_owns(sig))) {

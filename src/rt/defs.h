@@ -80,6 +80,8 @@ typedef uint8_t net_flags_t;
 #define SIG_F_LAZY_DRIVING (1 << 27)   // Driving/initial copy filled lazily
 #define SIG_F_WDIRECT      (1 << 28)   // Core net fed straight to the waveform
 #define SIG_F_VHDL_CORE    (1 << 29)   // Mapped in a VHDL svcore region
+#define SIG_F_CORE_BRIDGE  (1 << 30)   // Direct 64-bit svcore/svsim bridge active
+#define SIG_F_EXT_NONCORE  (1u << 31)  // External (non-svcore) reader attached
 #define SIG_F_TWO_STATE    (1 << 22)
 typedef uint32_t sig_flags_t;
 

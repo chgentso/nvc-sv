@@ -3302,6 +3302,51 @@ static void t2_or_const_word(lv_ctx_t *c, LLVMValueRef ptr, uint32_t widx,
    store_u64_at(c, ptr, off, nxt);
 }
 
+static void t2_make_cache_key(jit_cache_t *cache, const core_bc_t2_desc_t *desc,
+                              jit_cache_key_t *key, const char **pipe_key_out)
+{
+   const uint32_t preserve_fp =
+#ifdef PRESERVE_FRAME_POINTER
+      1u;
+#else
+      0u;
+#endif
+   LLVMCodeGenOptLevel cg_opt = LLVMCodeGenLevelDefault;
+   const char *pipe = svcore_opt_pipeline(true, false, &cg_opt);
+   const char *pipe_key = svcore_want_optsize(true) ? "default<O2>+optsize" : (pipe ? pipe : "O2");
+   jit_cache_svcore_sb_key(cache, SVCORE_DIRECT_ABI_VERSION,
+                           (uint32_t)SVCORE_CODE_MODEL,
+                           (uint32_t)SVCORE_RELOC_MODE,
+                           (uint8_t)preserve_fp, pipe_key,
+                           desc->digest, key);
+   if (pipe_key_out != NULL) *pipe_key_out = pipe_key;
+}
+
+void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
+                                           jit_cache_t *cache,
+                                           const core_bc_t2_desc_t *desc)
+{
+   if (code == NULL || cache == NULL || !jit_cache_enabled(cache)
+       || desc == NULL || desc->n_steps == 0)
+      return NULL;
+
+   jit_cache_key_t key;
+   t2_make_cache_key(cache, desc, &key, NULL);
+   void *data = NULL;
+   size_t size = 0;
+   if (jit_cache_lookup(cache, &key, &data, &size)) {
+      ident_t sb_name = ident_sprintf("$svcore_t2sb_%u_%u",
+                                      desc->steps[0].si,
+                                      desc->steps[desc->n_steps - 1u].si + 1u);
+      void *entry = load_obj_into_code_cache_named(code, sb_name, data, size);
+      free(data);
+      if (opt_get_int(OPT_JIT_LOG))
+         debugf("svcore_llvm t2sb n=%u [cache hit]", desc->n_steps);
+      return entry;
+   }
+   return NULL;
+}
+
 void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
                                    const core_bc_view_t *view,
                                    const core_bc_t2_desc_t *desc,
@@ -3312,12 +3357,6 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
       return NULL;
 
    const bool cache_on = cache != NULL && jit_cache_enabled(cache);
-   const uint32_t preserve_fp =
-#ifdef PRESERVE_FRAME_POINTER
-      1u;
-#else
-      0u;
-#endif
    LLVMCodeGenOptLevel cg_opt = LLVMCodeGenLevelDefault;
    const char *pipe = svcore_opt_pipeline(true, false, &cg_opt);
    const char *pipe_key = svcore_want_optsize(true) ? "default<O2>+optsize" : (pipe ? pipe : "O2");
@@ -3328,11 +3367,7 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
                                    desc->steps[0].si,
                                    desc->steps[desc->n_steps - 1u].si + 1u);
    if (cache_on) {
-      jit_cache_svcore_sb_key(cache, SVCORE_DIRECT_ABI_VERSION,
-                              (uint32_t)SVCORE_CODE_MODEL,
-                              (uint32_t)SVCORE_RELOC_MODE,
-                              (uint8_t)preserve_fp, pipe_key,
-                              desc->digest, &key);
+      t2_make_cache_key(cache, desc, &key, &pipe_key);
       void *data = NULL;
       size_t size = 0;
       if (jit_cache_lookup_or_claim(cache, &key, NULL, &data, &size, &claimed)) {
