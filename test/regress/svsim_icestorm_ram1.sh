@@ -152,16 +152,34 @@ module mini_icestorm_ram (
   endspecify
 endmodule
 
+module mini_sink (
+  input  clk,
+  input  a0, a1, a2, a3,
+  input  b0, b1, b2, b3,
+  output reg [3:0] y
+);
+  always @(posedge clk)
+    y <= {a3 ^ b3, a2 ^ b2, a1 ^ b1, a0 ^ b0};
+endmodule
+
 module tb;
   reg clk = 1'b0;
   reg we = 1'b0, re = 1'b0;
   reg [7:0] raddr = 8'd0, waddr = 8'd0;
   reg [15:0] mask = 16'h0, wdata = 16'h0;
   wire [15:0] q0, q1, qf;
+  wire [3:0] sy;
   wire rclke_z = 1'bz;
   wire wclke_z = 1'bz;
 
   always #5 clk = ~clk;
+
+  mini_sink u_sink (
+    .clk(clk),
+    .a0(q0[0]), .a1(q0[1]), .a2(q0[2]), .a3(q0[3]),
+    .b0(q1[0]), .b1(q1[1]), .b2(q1[2]), .b3(q1[3]),
+    .y(sy)
+  );
 
   mini_icestorm_ram #(
     .NEG_CLK_R(1'b0),
