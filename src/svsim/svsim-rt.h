@@ -256,8 +256,10 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
 void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig);
 
 // Direct 64-bit bridge hooks for svcore <-> svsim boundary bypass
+bool rt_svsim_sig_has_any_net(rt_svsim_mgr_t *mgr, rt_signal_t *sig);
 bool rt_svsim_bridge_lookup(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
-                            int32_t off, uint32_t width, uint32_t *g_out);
+                            int32_t off, uint32_t width,
+                            bool require_unowned_input, uint32_t *g_out);
 bool rt_svsim_bridge_write_ab(rt_svsim_mgr_t *mgr, uint32_t g,
                               const uint64_t *a, const uint64_t *b,
                               uint32_t width, uint32_t nwords, bool src_2s);

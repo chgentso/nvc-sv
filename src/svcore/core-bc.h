@@ -436,6 +436,10 @@ void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
                                        bool is_4s, bool wdirty,
                                        bool *is_cold_out);
 
+void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
+                                           jit_cache_t *cache,
+                                           const core_bc_t2_desc_t *desc);
+
 void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
                                    const core_bc_view_t *view,
                                    const core_bc_t2_desc_t *desc,
@@ -501,6 +505,13 @@ static inline void *svcore_llvm_try_load_cached_tier(code_cache_t *code,
 {
    (void)code; (void)cache; (void)sh; (void)is_4s; (void)wdirty;
    if (is_cold_out != NULL) *is_cold_out = false;
+   return NULL;
+}
+
+static inline void *svcore_llvm_try_load_cached_tier2_sb(
+   code_cache_t *code, jit_cache_t *cache, const core_bc_t2_desc_t *desc)
+{
+   (void)code; (void)cache; (void)desc;
    return NULL;
 }
 

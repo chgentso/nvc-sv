@@ -19880,6 +19880,8 @@ void rt_svsim_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
 
 void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
 {
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_CORE_BRIDGE)))
+      rt_svcore_bridge_teardown(m, sig);
    // A value written into the kernel signal from outside (hierarchical
    // write, $readmemh into a published net) enters like an input.  A
    // scheduled deposit (a hierarchical non-blocking assignment, a VPI
@@ -19916,6 +19918,8 @@ void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
 
 void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
 {
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_CORE_BRIDGE)))
+      rt_svcore_bridge_teardown(m, sig);
    // A new kernel reader: keep the signal current from now on
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr == NULL || mgr->sig_map == NULL)
@@ -20762,6 +20766,8 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         const uint8_t *bytes, uint32_t offset, uint32_t count,
                         bool is_force)
 {
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_CORE_BRIDGE)))
+      rt_svcore_bridge_teardown(m, sig);
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr != NULL)
       svsim_snapshot_shadows(mgr);
@@ -20817,6 +20823,8 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
                          uint32_t count, uint64_t a_val, uint64_t b_val,
                          uint32_t src_flags, bool is_force)
 {
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_CORE_BRIDGE)))
+      rt_svcore_bridge_teardown(m, sig);
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr != NULL)
       svsim_snapshot_shadows(mgr);
@@ -20875,6 +20883,8 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
 bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
                                 uint32_t offset, uint32_t count)
 {
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_CORE_BRIDGE)))
+      rt_svcore_bridge_teardown(m, sig);
    // The kernel releases its signal; a net written by a continuous
    // assignment then takes the value of the assignment again (its cone
    // runs), a variable keeps its value until it is next assigned (IEEE
@@ -21013,8 +21023,20 @@ void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig)
    (void)svsim_run_guarded(m, mgr, svsim_settle_now, NULL);
 }
 
+bool rt_svsim_sig_has_any_net(rt_svsim_mgr_t *mgr, rt_signal_t *sig)
+{
+   if (mgr == NULL || sig == NULL || mgr->sig_map == NULL)
+      return false;
+   FOR_SIG_NETS(mgr, sig, g) {
+      (void)g;
+      return true;
+   }
+   return false;
+}
+
 bool rt_svsim_bridge_lookup(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
-                            int32_t off, uint32_t width, uint32_t *g_out)
+                            int32_t off, uint32_t width,
+                            bool require_unowned_input, uint32_t *g_out)
 {
    if (mgr == NULL || sig == NULL || off != 0 || mgr->in_reset
        || mgr->vholds.count > 0 || mgr->sig_map == NULL)
@@ -21028,6 +21050,11 @@ bool rt_svsim_bridge_lookup(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
       if (n->nelems != 1 || n->sig_off != 0 || h->width != width
           || (h->flags & (SVSIM_NET_FORCED | SVSIM_NET_MEM))
           || (h->aux & SVSIM_HAUX_STAGE_P))
+         return false;
+      if (require_unowned_input
+          && (h->written
+              || (h->slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP))
+              || !(h->flags & SVSIM_NET_INPUT)))
          return false;
       found = g;
    }
@@ -21049,20 +21076,20 @@ bool rt_svsim_bridge_write_ab(rt_svsim_mgr_t *mgr, uint32_t g,
       return false;
    if (unlikely(mgr->val1_dirty))
       svsim_flush_val1_to_arena(mgr);
-   const bool dst_2s = !!(h->flags & SVSIM_NET_TWO_STATE);
-   const bool changed = svsim_store_words(net_a(mgr, g), net_b(mgr, g),
-                                          a, src_2s ? NULL : b,
-                                          nwords, width, dst_2s);
-   if (changed && (h->flags & SVSIM_NET_FFW)) {
-      const size_t bytes = (size_t)nwords * sizeof(uint64_t);
-      memcpy(net_next_a(mgr, g), net_a(mgr, g), bytes);
-      if (!dst_2s)
-         memcpy(net_next_b(mgr, g), net_b(mgr, g), bytes);
+   uint64_t zb[8], *b_heap = NULL;
+   const uint64_t *b_ptr = (src_2s || b == NULL) ? NULL : b;
+   if (b_ptr == NULL) {
+      if (nwords <= ARRAY_LEN(zb)) {
+         memset(zb, 0, (size_t)nwords * sizeof(uint64_t));
+         b_ptr = zb;
+      }
+      else {
+         b_heap = xcalloc_array(nwords, sizeof(uint64_t));
+         b_ptr = b_heap;
+      }
    }
-   if (changed || !h->written) {
-      svsim_mark_ex(mgr, g, true, !changed);
-      svsim_after_ingress(mgr, false);
-   }
+   rt_svsim_ingress(mgr, g, a, b_ptr, model_blocking_update(mgr->model));
+   free(b_heap);
    return true;
 }
 
@@ -21079,6 +21106,7 @@ void rt_svsim_bridge_iter(rt_svsim_mgr_t *mgr,
       const svsim_hotrec_t *h = &(mgr->hot[g]);
       if (n->sig == NULL || n->nelems != 1 || n->sig_off != 0
           || !(h->flags & SVSIM_NET_PUB)
+          || !(h->written || (h->slink_in & SVSIM_SLINK_IN_UP))
           || (h->flags & (SVSIM_NET_FORCED | SVSIM_NET_MEM)))
          continue;
       cb(n->sig, g, h->width, h->nwords,

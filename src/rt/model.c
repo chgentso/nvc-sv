@@ -9111,6 +9111,9 @@ static void deposit_packed_apply(rt_model_t *m, rt_signal_t *s,
    if (count == 0)
       return;
 
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
+
    const uint32_t width = s->bit_width;
    assert(msb_off + count <= width);
 
@@ -9409,6 +9412,9 @@ static void sched_deposit_packed(rt_model_t *m, rt_signal_t *s,
    if (count == 0)
       return;
 
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
+
    if (after == 0 && nonblock && msb_off == 0 && count == s->bit_width
        && s->bit_width <= 64 && (src_flags & PACK_SRC_SCALAR)
        && !(s->shared.flags & SIG_F_NB_DEFERQ)) {
@@ -9547,6 +9553,9 @@ static void force_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
 {
    if (count == 0)
       return;
+
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
 
    if (unlikely(s->shared.flags & SIG_F_ISLAND)
        && rt_island_put_packed(m, s, msb_off, count, a_val, b_val,
@@ -9830,6 +9839,8 @@ static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
 void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                   int offset, size_t count)
 {
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely(s->shared.flags & SIG_F_VHDL_CORE))
       rt_svcore_vhdl_on_sig_force(m, s);
 
@@ -10700,7 +10711,9 @@ bool rt_model_sig_only_sv_inline_watchers(const rt_signal_t *s)
    if (s == NULL || s->n_nexus != 1)
       return false;
    const rt_nexus_t *n = &(s->nexus);
-   if (n->n_sources > 1 || n->outputs != NULL || (n->flags & NET_F_FORCED))
+   if (n->n_sources != 0 || n->outputs != NULL
+       || (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_INOUT
+                       | NET_F_CACHE_EVENT)))
       return false;
    if (n->pending == NULL)
       return true;
@@ -10723,6 +10736,31 @@ bool rt_model_sig_only_sv_inline_watchers(const rt_signal_t *s)
          return false;
    }
    return true;
+}
+
+bool rt_model_sig_has_svsim_watch(const rt_signal_t *s)
+{
+   if (s == NULL || s->n_nexus != 1)
+      return false;
+   const rt_nexus_t *n = &(s->nexus);
+   if (n->pending == NULL)
+      return false;
+   if (pointer_tag(n->pending) == 1) {
+      const rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+      if (obj->kind != W_WATCH)
+         return false;
+      return container_of(obj, rt_watch_t, wakeable)->inline_svsim_input;
+   }
+   const rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
+   for (int i = 0; i < p->count; i++) {
+      if (p->wake[i] == NULL)
+         continue;
+      const rt_wakeable_t *obj = untag_pointer(p->wake[i], rt_wakeable_t);
+      if (obj->kind == W_WATCH
+          && container_of(obj, rt_watch_t, wakeable)->inline_svsim_input)
+         return true;
+   }
+   return false;
 }
 
 void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset,
@@ -12580,6 +12618,10 @@ void x_transfer_signal(sig_shared_t *target_ss, uint32_t toffset,
    target_ss->flags &= ~SIG_F_FAST_DIRECT;
 
    rt_model_t *m = get_model();
+   if (unlikely(source_ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, source);
+   if (unlikely(target_ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, target);
    if (unlikely(source_ss->flags & SIG_F_ISLAND))
       rt_island_on_observer_attached(m, source);
 
@@ -12622,10 +12664,14 @@ int32_t x_test_net_event(sig_shared_t *ss, uint32_t offset, int32_t count)
 
    int32_t result = 0;
    rt_model_t *m = get_model();
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND)) {
-      ss->flags |= SIG_F_EXT_READ;
+      ss->flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
       rt_island_on_observer_attached(m, s);
    }
+   else
+      ss->flags |= SIG_F_EXT_NONCORE;
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
@@ -12661,10 +12707,14 @@ int32_t x_test_net_active(sig_shared_t *ss, uint32_t offset, int32_t count)
    ss->flags &= ~SIG_F_FAST_DIRECT;
 
    rt_model_t *m = get_model();
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND)) {
-      ss->flags |= SIG_F_EXT_READ;
+      ss->flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
       rt_island_on_observer_attached(m, s);
    }
+   else
+      ss->flags |= SIG_F_EXT_NONCORE;
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
@@ -12692,6 +12742,8 @@ void x_sched_event(sig_shared_t *ss, uint32_t offset, int32_t count)
    rt_wakeable_t *obj = get_active_wakeable();
 
    rt_model_t *m = get_model();
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND))
       rt_island_on_observer_attached(m, s);
    if (unlikely(ss->flags & SIG_F_PACKED))
@@ -12738,6 +12790,8 @@ void x_sched_active(sig_shared_t *ss, uint32_t offset, int32_t count)
 
    rt_wakeable_t *obj = get_active_wakeable();
    rt_model_t *m = get_model();
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND))
       rt_island_on_observer_attached(m, s);
 
@@ -12972,10 +13026,14 @@ int64_t x_last_event(sig_shared_t *ss, uint32_t offset, int32_t count)
    int64_t last = TIME_HIGH;
 
    rt_model_t *m = get_model();
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND)) {
-      ss->flags |= SIG_F_EXT_READ;
+      ss->flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
       rt_island_on_observer_attached(m, s);
    }
+   else
+      ss->flags |= SIG_F_EXT_NONCORE;
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
@@ -13003,10 +13061,14 @@ int64_t x_last_active(sig_shared_t *ss, uint32_t offset, int32_t count)
    int64_t last = TIME_HIGH;
 
    rt_model_t *m = get_model();
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND)) {
-      ss->flags |= SIG_F_EXT_READ;
+      ss->flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
       rt_island_on_observer_attached(m, s);
    }
+   else
+      ss->flags |= SIG_F_EXT_NONCORE;
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
@@ -14412,6 +14474,8 @@ void x_put_driver_packed(sig_shared_t *ss, uint32_t offset, int32_t count,
    RT_LOCK(s->lock);
 
    rt_model_t *m = get_model();
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if ((ss->flags & SIG_F_INIT_EVENT) && m->now == 0 && m->iteration <= 0) {
       const init_event_t ev = { s, offset, count };
       APUSH(m->init_events, ev);
@@ -15903,6 +15967,8 @@ void x_sv_poll_watch_sig(sig_shared_t *ss, uint32_t offset, unsigned count)
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
    ss->flags = (ss->flags | SIG_F_POLL_WATCHED) & ~SIG_F_FAST_DIRECT;
 
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(get_model(), s);
    if (unlikely(ss->flags & SIG_F_ISLAND))
       rt_island_on_observer_attached(get_model(), s);
 
@@ -16862,7 +16928,10 @@ void x_sv_island_mark_ext_read(sig_shared_t *ss)
 {
    if (ss == NULL)
       return;
-   ss->flags |= SIG_F_EXT_READ;
+   ss->flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
+   if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(get_model(),
+                                container_of(ss, rt_signal_t, shared));
    if (unlikely(ss->flags & SIG_F_ISLAND))
       rt_island_on_observer_attached(get_model(),
                                      container_of(ss, rt_signal_t, shared));
@@ -20757,10 +20826,12 @@ void model_tcheck_stage_attach_kernel(rt_model_t *m, uint32_t idx)
       if (!st->need[s] || st->sigs[s].sig == NULL)
          continue;
       rt_signal_t *sig = st->sigs[s].sig;
+      if (unlikely(sig->shared.flags & SIG_F_CORE_BRIDGE))
+         rt_svcore_bridge_teardown(m, sig);
       if (unlikely((sig->shared.flags & (SIG_F_ISLAND | SIG_F_OBSERVED))
                    == SIG_F_ISLAND))
          rt_island_on_observer_attached(m, sig);
-      sig->shared.flags |= SIG_F_EXT_READ;
+      sig->shared.flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
       sig->shared.flags &= ~SIG_F_FAST_DIRECT;
    }
 
