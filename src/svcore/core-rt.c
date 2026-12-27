@@ -2547,6 +2547,7 @@ struct _rt_svcore_mgr {
    uint32_t              llvm_q_tail;
    uint32_t              llvm_q_cap;
    uint32_t              llvm_in_flight;
+   uint32_t              llvm_pending;
    svll_mutex_t          llvm_q_mtx;
    svll_mutex_t          bc_mtx;
    svll_cond_t           llvm_q_cv;
@@ -2891,6 +2892,11 @@ typedef struct {
    unsigned         idx;
 } svll_worker_arg_t;
 
+static inline bool mgr_llvm_busy(const rt_svcore_mgr_t *mgr)
+{
+   return __atomic_load_n(&mgr->llvm_pending, __ATOMIC_ACQUIRE) > 0u;
+}
+
 static void *mgr_llvm_worker(void *arg)
 {
    svll_worker_arg_t *wa = arg;
@@ -2916,6 +2922,7 @@ static void *mgr_llvm_worker(void *arg)
 
       svll_mutex_lock(&mgr->llvm_q_mtx);
       mgr->llvm_in_flight--;
+      __atomic_sub_fetch(&mgr->llvm_pending, 1u, __ATOMIC_RELEASE);
       if (mgr->llvm_q_head >= mgr->llvm_q_tail && mgr->llvm_in_flight == 0)
          svll_cond_broadcast(&mgr->llvm_idle_cv);
       svll_mutex_unlock(&mgr->llvm_q_mtx);
@@ -2983,6 +2990,7 @@ static void mgr_llvm_enqueue_job(rt_svcore_mgr_t *mgr, core_llvm_job_t job)
       }
    }
    mgr->llvm_q[mgr->llvm_q_tail++] = job;
+   __atomic_fetch_add(&mgr->llvm_pending, 1u, __ATOMIC_RELEASE);
    svll_cond_signal(&mgr->llvm_q_cv);
    svll_mutex_unlock(&mgr->llvm_q_mtx);
 }
@@ -12695,7 +12703,9 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       }
       if (unlikely(mt_calibrating)) {
          const uint64_t dt_ns = get_timestamp_ns() - mt_st_t0;
-         const bool valid = (n_clk_bks >= mt_min_bks && any_state_changed);
+         const bool valid = (n_clk_bks >= mt_min_bks && any_state_changed
+                             && reg->st_nba_steps >= 110
+                             && !mgr_llvm_busy(mgr));
          if (reg->mt == NULL) {
             if (svcore_mt_lazy_record_st(&reg->mt_lazy, dt_ns, valid)) {
                svcore_mt_init_region(mgr, rt_island_model_jit(m), reg);
@@ -14230,6 +14240,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
 
       // Drop unstarted queued jobs immediately and signal stop.
       svll_mutex_lock(&mgr->llvm_q_mtx);
+      const uint32_t dropped = mgr->llvm_q_tail - mgr->llvm_q_head;
       for (uint32_t i = mgr->llvm_q_head; i < mgr->llvm_q_tail; i++) {
          if (mgr->llvm_q[i].t2_desc != NULL) {
             core_bc_t2_desc_free(mgr->llvm_q[i].t2_desc);
@@ -14239,6 +14250,8 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       }
       mgr->llvm_q_head = 0;
       mgr->llvm_q_tail = 0;
+      if (dropped > 0)
+         __atomic_sub_fetch(&mgr->llvm_pending, dropped, __ATOMIC_RELEASE);
       store_release(&mgr->llvm_stop, true);
       svll_cond_broadcast(&mgr->llvm_q_cv);
       svll_mutex_unlock(&mgr->llvm_q_mtx);
