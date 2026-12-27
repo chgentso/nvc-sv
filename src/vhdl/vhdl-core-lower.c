@@ -517,6 +517,14 @@ static bool vc_classify_scalar(type_t t, vc_type_info_t *out)
    return false;
 }
 
+static inline bool vc_range_is_explicit(tree_t rng)
+{
+   if (rng == NULL)
+      return false;
+   const range_kind_t rk = tree_subkind(rng);
+   return rk == RANGE_TO || rk == RANGE_DOWNTO;
+}
+
 static bool vc_classify_type(type_t t, vc_type_info_t *out)
 {
    if (t == NULL)
@@ -545,7 +553,9 @@ static bool vc_classify_type(type_t t, vc_type_info_t *out)
 
    tree_t r = range_of(t, 0);
    int64_t left = 0, right = 0;
-   if (!folded_int(tree_left(r), &left) || !folded_int(tree_right(r), &right))
+   if (!vc_range_is_explicit(r)
+       || !folded_int(tree_left(r), &left)
+       || !folded_int(tree_right(r), &right))
       return false;
 
    const range_kind_t dir = tree_subkind(r);
@@ -887,7 +897,8 @@ static bool vc_classify_type_ctx(vc_ctx_t *ctx, type_t t, vc_type_info_t *out)
 
    tree_t r = range_of(t, 0);
    int64_t left = 0, right = 0;
-   if (!vc_eval_const_int(ctx, tree_left(r), &left)
+   if (!vc_range_is_explicit(r)
+       || !vc_eval_const_int(ctx, tree_left(r), &left)
        || !vc_eval_const_int(ctx, tree_right(r), &right))
       return false;
 
@@ -963,7 +974,8 @@ static bool vc_count_type_leaves(vc_ctx_t *ctx, type_t t, uint32_t depth,
    if (type_is_array(t) && dimension_of(t) == 1 && !type_is_unconstrained(t)) {
       tree_t r = range_of(t, 0);
       int64_t l = 0, rr = 0;
-      if (!vc_eval_const_int(ctx, tree_left(r), &l)
+      if (!vc_range_is_explicit(r)
+          || !vc_eval_const_int(ctx, tree_left(r), &l)
           || !vc_eval_const_int(ctx, tree_right(r), &rr))
          return false;
       const int64_t len = (tree_subkind(r) == RANGE_TO)
@@ -4901,7 +4913,8 @@ static bool vc_expand_sig_leaves(vc_ctx_t *ctx, tree_t block, ident_t bname,
    if (type_is_array(t) && dimension_of(t) == 1 && !type_is_unconstrained(t)) {
       tree_t r = range_of(t, 0);
       int64_t l = 0, rr = 0;
-      if (!vc_eval_const_int(ctx, tree_left(r), &l)
+      if (!vc_range_is_explicit(r)
+          || !vc_eval_const_int(ctx, tree_left(r), &l)
           || !vc_eval_const_int(ctx, tree_right(r), &rr))
          return vc_fail(ctx, "unconstrained composite array");
       const int64_t len = (tree_subkind(r) == RANGE_TO)
@@ -4942,7 +4955,8 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
           && eti.width <= 256) {
          tree_t rng = range_of(dt, 0);
          int64_t l = 0, rr = 0;
-         if (vc_eval_const_int(ctx, tree_left(rng), &l)
+         if (vc_range_is_explicit(rng)
+             && vc_eval_const_int(ctx, tree_left(rng), &l)
              && vc_eval_const_int(ctx, tree_right(rng), &rr)) {
             const bool asc = (tree_subkind(rng) == RANGE_TO);
             const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
@@ -5125,7 +5139,9 @@ static bool vc_prescan_block(tree_t block, bool is_root,
           && !type_is_unconstrained(dt)) {
          tree_t rng = range_of(dt, 0);
          int64_t l = 0, rr = 0;
-         if (folded_int(tree_left(rng), &l) && folded_int(tree_right(rng), &rr)) {
+         if (vc_range_is_explicit(rng)
+             && folded_int(tree_left(rng), &l)
+             && folded_int(tree_right(rng), &rr)) {
             const int64_t len = (tree_subkind(rng) == RANGE_TO)
                ? (rr - l + 1) : (l - rr + 1);
             if (len > 64 && len <= 65536) {

@@ -131,6 +131,7 @@ void rt_model_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
                                unsigned n_cutouts, tree_t *obs_procs,
                                unsigned n_obs);
 void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag);
+bool rt_signal_has_force(rt_model_t *m, rt_signal_t *s);
 
 rt_model_t *get_model(void);
 rt_model_t *get_model_or_null(void);

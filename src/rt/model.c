@@ -432,7 +432,6 @@ typedef struct _rt_model {
    init_event_list_t  init_events;
    A(rt_proc_t *)     comb_late;
    A(rt_proc_t *)     vhdl_skipped_procs;
-   A(rt_proc_t *)     vhdl_wake_now;
    bool               process_queue_ran;
    deferq_t          *running_procq;
    rt_trigger_t     **triggertab;
@@ -1415,7 +1414,6 @@ void model_free(rt_model_t *m)
    ACLEAR(m->sva_batch);
    ACLEAR(m->sva_batch_tmp);
    ACLEAR(m->vhdl_skipped_procs);
-   ACLEAR(m->vhdl_wake_now);
 
    if (m->s0_stats != NULL) {
       s0_stats_report_and_free(m);
@@ -5930,6 +5928,8 @@ void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag)
          continue;
       }
       p->vhdl_skip_queued = 0;
+      if (p->wakeable.pending)
+         continue;
       if (p->wakeable.postponed || p->wakeable.reschedule
           || p->wakeable.observed || p->wakeable.reactive)
          procq_do(m, &p->wakeable, async_run_process, p);
@@ -5937,26 +5937,28 @@ void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag)
          deferq_do(m->running_procq, async_run_process, p);
          set_pending(&p->wakeable);
       }
-      else if (!m->process_queue_ran)
+      else {
          procq_do(m, &p->wakeable, async_run_process, p);
-      else
-         APUSH(m->vhdl_wake_now, p);
+         if (m->process_queue_ran)
+            m->quiet.next_is_delta = true;
+      }
    }
    m->vhdl_skipped_procs.count = dst;
 }
 
-static void drain_vhdl_wake_now(rt_model_t *m)
+bool rt_signal_has_force(rt_model_t *m, rt_signal_t *s)
 {
-   for (unsigned i = 0; i < m->vhdl_wake_now.count; i++) {
-      rt_proc_t *p = m->vhdl_wake_now.items[i];
-      if (p->vhdl_core_mute != NULL && *p->vhdl_core_mute)
-         continue;
-      if (p->wakeable.pending)
-         continue;
-      set_pending(&p->wakeable);
-      async_run_process(m, p);
+   if (s == NULL)
+      return false;
+   if ((s->shared.flags & SIG_F_ISLAND) && m != NULL && m->islands != NULL
+       && rt_island_is_forced(m->islands, s, 0, s->shared.size))
+      return true;
+   rt_nexus_t *n = &(s->nexus);
+   for (unsigned i = 0; i < s->n_nexus && n != NULL; i++, n = n->chain) {
+      if (n->flags & NET_F_FORCED)
+         return true;
    }
-   m->vhdl_wake_now.count = 0;
+   return false;
 }
 
 static void async_edge_callback(rt_model_t *m, void *arg)
@@ -7522,6 +7524,9 @@ static void model_cycle_body(rt_model_t *m)
    if (m->shuffle)
       deferq_shuffle(&m->procq);
 
+   if (unlikely(m->svcore != NULL))
+      rt_svcore_vhdl_pre_island(m, m->svcore);
+
    // Run all non-postponed processes and event callbacks
    deferq_swap(&m->next_procq, &m->procq);
    m->process_queue_ran = true;
@@ -7557,8 +7562,6 @@ static void model_cycle_body(rt_model_t *m)
          m->quiet.next_is_delta = true;
    }
 
-   drain_vhdl_wake_now(m);
-
    if (unlikely(model_finishing(m))) {
       // The delta cycle that ran $finish: svsim leaves the combinational
       // processes it would run here, which need another delta cycle
@@ -7581,11 +7584,10 @@ static void model_cycle_body(rt_model_t *m)
           || heap_size(m->driving_heap) > 0
           || heap_size(m->effective_heap) > 0 || m->procq.count > 0
           || m->reschedq.count > 0
-          || (m->islands != NULL && rt_island_has_dirty(m->islands)))
+          || (m->islands != NULL && (rt_island_has_dirty(m->islands)
+                                     || rt_island_has_ff_sample(m->islands))))
          m->quiet.next_is_delta = true;
    }
-
-   drain_vhdl_wake_now(m);
 
    rorder_window_end();
 
@@ -7666,7 +7668,8 @@ static void model_cycle_body(rt_model_t *m)
          if (rt_svcore_has_pending(m->svcore)
              || rt_svcore_has_commits(m->svcore)
              || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
-             || (m->islands != NULL && rt_island_has_dirty(m->islands)))
+             || (m->islands != NULL && (rt_island_has_dirty(m->islands)
+                                        || rt_island_has_ff_sample(m->islands))))
             m->quiet.next_is_delta = true;
       }
       (void)mtp_enter(MTP_OTHER);
@@ -9200,6 +9203,8 @@ static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
 void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                   int offset, size_t count)
 {
+   rt_svcore_vhdl_on_sig_force(m, s);
+
    if (unlikely(m->mixed_bridges != NULL))
       mixed_bridge_force(m, s, values, offset, count);
 
@@ -9232,6 +9237,8 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
 
 void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 {
+   rt_svcore_vhdl_on_sig_force(m, s);
+
    if (unlikely(m->mixed_bridges != NULL))
       mixed_bridge_release(m, s, offset, count);
 
@@ -9407,6 +9414,8 @@ static void flush_deferred(rt_model_t *m)
 void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                     int offset, size_t count)
 {
+   rt_svcore_vhdl_on_sig_write(m, s);
+
    RT_LOCK(s->lock);
 
    if (unlikely(s->shared.flags & SIG_F_PACKED)) {

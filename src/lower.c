@@ -15458,13 +15458,14 @@ static vcode_reg_t lower_get_island_leaf_sig(lower_unit_t *lu, tree_t decl,
       if (vcode_reg_kind(reg) == VCODE_TYPE_POINTER
           && vtype_kind(vtype_pointed(vcode_reg_type(reg))) == VCODE_TYPE_UARRAY)
          reg = emit_load_indirect(reg);
+      vcode_reg_t ureg = reg;
       if (vtype_kind(vcode_reg_type(reg)) == VCODE_TYPE_UARRAY)
          reg = emit_unwrap(reg);
       if (path[i] < 0) {
          const vcode_reg_t voffset = vtype_offset();
          const vcode_reg_t idx =
             emit_const(voffset, -(path[i] + 1));
-         const vcode_reg_t stride = lower_array_stride(lu, cur_type, reg);
+         const vcode_reg_t stride = lower_array_stride(lu, cur_type, ureg);
          reg = emit_array_ref(reg, emit_mul(idx, stride));
          cur_type = type_elem(cur_type);
       }
@@ -15538,11 +15539,12 @@ static void lower_emit_svcore_vhdl_binds(lower_unit_t *lu, tree_t block,
             continue;
          vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
                                                      b->field_path, b->path_len);
-         vcode_reg_t args[5] = {
+         if (b->bit_off > 0)
+            sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+         vcode_reg_t args[4] = {
             reg, kind_in, emit_const(voffset, (int64_t)i), sig,
-            emit_const(voffset, 0),
          };
-         emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 5);
+         emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
       }
       for (unsigned i = 0; i < r->vhdl_out_binds.count; i++) {
          const core_vhdl_bind_t *b = &(r->vhdl_out_binds.items[i]);
@@ -15550,11 +15552,12 @@ static void lower_emit_svcore_vhdl_binds(lower_unit_t *lu, tree_t block,
             continue;
          vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
                                                      b->field_path, b->path_len);
-         vcode_reg_t args[5] = {
+         if (b->bit_off > 0)
+            sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+         vcode_reg_t args[4] = {
             reg, kind_out, emit_const(voffset, (int64_t)i), sig,
-            emit_const(voffset, 0),
          };
-         emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 5);
+         emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
       }
    }
 
@@ -15566,11 +15569,10 @@ static void lower_emit_svcore_vhdl_binds(lower_unit_t *lu, tree_t block,
                                                   b->field_path, b->path_len);
       if (b->bit_off > 0)
          sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
-      vcode_reg_t args[5] = {
+      vcode_reg_t args[4] = {
          reg, kind_mat, emit_const(voffset, (int64_t)i), sig,
-         emit_const(voffset, 0),
       };
-      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 5);
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
    }
 
    for (unsigned i = 0; i < r->vhdl_state_binds.count; i++) {
@@ -15580,11 +15582,12 @@ static void lower_emit_svcore_vhdl_binds(lower_unit_t *lu, tree_t block,
          continue;
       vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
                                                   b->field_path, b->path_len);
-      vcode_reg_t args[5] = {
+      if (b->bit_off > 0)
+         sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+      vcode_reg_t args[4] = {
          reg, kind_state, emit_const(voffset, (int64_t)i), sig,
-         emit_const(voffset, (int64_t)b->bit_off),
       };
-      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 5);
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
    }
 }
 

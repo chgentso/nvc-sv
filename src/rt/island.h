@@ -771,7 +771,7 @@ void rt_island_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
                                 uint8_t *flag, rt_scope_t **cutout_scopes,
                                 unsigned n_cutouts);
 void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
-                          bool reprocess_edge);
+                         rt_signal_t *const *edge_sigs, unsigned n_edge_sigs);
 bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab, bool first_pass, bool *progress);
 void rt_island_mark_sv_reset_edges(rt_island_mgr_t *mgr);

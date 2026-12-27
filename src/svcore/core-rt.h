@@ -119,5 +119,9 @@ void rt_svcore_attach_vhdl_mode_b(rt_model_t *m, rt_scope_t *root_scope,
                                   tree_t *cutout_blocks, unsigned n_cutouts,
                                   tree_t *obs_procs, unsigned n_obs);
 void rt_svcore_vhdl_tick(rt_model_t *m, rt_svcore_mgr_t *mgr, bool settled);
+void rt_svcore_vhdl_pre_island(rt_model_t *m, rt_svcore_mgr_t *mgr);
+void rt_svcore_vhdl_on_sig_force(rt_model_t *m, rt_signal_t *sig);
+void rt_svcore_vhdl_on_sig_write(rt_model_t *m, rt_signal_t *sig);
+void rt_svcore_vhdl_on_observer_attached(rt_model_t *m, rt_signal_t *sig);
 
 #endif  // _SVCORE_CORE_RT_H
