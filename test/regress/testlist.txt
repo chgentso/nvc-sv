@@ -4612,3 +4612,4 @@ jitcache_direct1 shell
 svcore_ceq_2s1 shell
 svcore_s164_1 shell
 compat0321_number1 verilog
+compat0321_m2 mixed

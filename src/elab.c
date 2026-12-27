@@ -9862,9 +9862,10 @@ static vlog_node_t elab_vhdl_shim_module(vlog_node_t list, tree_t entity,
             return NULL;
          }
          else if (elab_range_width(r, left, right) == 0) {
-            // An input with a default value left open in every instance
-            // has no Verilog net so the shim declares a placeholder
-            bool all_open = tree_subkind(p) == PORT_IN && tree_has_value(p);
+            // A zero-width port left open in every instance has no Verilog
+            // net so the shim declares a placeholder; this is allowed even
+            // when the port has no default value.
+            bool all_open = true;
             for (int j = 0; all_open && j < vlog_stmts(list); j++)
                all_open = elab_verilog_port_open(vlog_stmt(list, j), p, i);
 
@@ -10156,6 +10157,28 @@ static void elab_vhdl_in_verilog(tree_t entity, vlog_node_t inst_v,
          // Leave the port open so that it takes its default value
          have_named = true;
          continue;
+      }
+
+      if (type_is_array(btype)) {
+         tree_t r = range_of(btype, 0);
+         int64_t l, rr;
+         if (r != NULL
+             && elab_eval_generic_expr(tree_left(r), entity, gvals, &l, ctx)
+             && elab_eval_generic_expr(tree_right(r), entity, gvals, &rr, ctx)
+             && elab_range_width(r, l, rr) == 0
+             && elab_verilog_port_open(inst_v, eport, i)) {
+            // The shim has only a placeholder net for a zero-width open
+            // port.  An input needs an empty actual to match its length;
+            // an output may simply be left open.
+            if (tree_subkind(eport) == PORT_IN) {
+               tree_t empty = tree_new(T_STRING);
+               tree_set_loc(empty, tree_loc(eport));
+               tree_set_type(empty, btype);
+               add_param(inst, empty, P_NAMED, make_ref(eport));
+            }
+            have_named = true;
+            continue;
+         }
       }
 
       if (tree_subkind(eport) != PORT_INOUT
