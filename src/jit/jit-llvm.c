@@ -5044,36 +5044,56 @@ static void jit_llvm_install_obj(llvm_jit_state_t *state, jit_func_t *f,
       return;
    }
 
-   const size_t hint = size + MAX(8192, size / 4);
-   code_blob_t *blob = code_blob_new(state->code, f->name, hint);
-   if (blob == NULL) {
+   size_t hint = size + MAX(8192, size / 4);
+   const void *entry_addr = NULL;
+   size_t loaded = 0;
+   bool relocs_set = false;
+   bool installed = false;
+
+   for (unsigned tries = 0; tries < 4; tries++, hint *= 2) {
+      code_blob_t *blob = code_blob_new(state->code, f->name, hint);
+      if (blob == NULL)
+         break;
+
+      if (!relocs_set) {
+         jit_llvm_set_relocs(f, relocs, nrelocs);
+         relocs_set = true;
+      }
+      blob->func = f;
+
+      const uint8_t *base = blob->wptr;
+      entry_addr = blob->wptr;
+
+      code_load_object(blob, obj, size);
+      if (blob->overflow) {
+         jit_entry_fn_t discarded = NULL;
+         code_blob_finalise(blob, &discarded);
+         continue;
+      }
+
+      if (USE_ELF_RELOCS) {
+         // Resolved into the code while loading it
+         free(f->relocs);
+         f->relocs  = NULL;
+         f->nrelocs = 0;
+      }
+
+      loaded = blob->wptr - base;
+      if (arm_reopt) {
+         code_blob_finalise(blob, &(f->reopt_entry));
+         jit_llvm_arm_reopt(f);
+      }
+      else
+         code_blob_finalise(blob, &(f->entry));
+
+      installed = true;
+      break;
+   }
+
+   if (!relocs_set)
       free(relocs);
-      return;
-   }
 
-   blob->func = f;
-   jit_llvm_set_relocs(f, relocs, nrelocs);
-
-   const uint8_t *base = blob->wptr;
-   const void *entry_addr = blob->wptr;
-
-   code_load_object(blob, obj, size);
-   if (USE_ELF_RELOCS) {
-      // Resolved into the code while loading it
-      free(f->relocs);
-      f->relocs  = NULL;
-      f->nrelocs = 0;
-   }
-
-   const size_t loaded = blob->wptr - base;
-   if (arm_reopt) {
-      code_blob_finalise(blob, &(f->reopt_entry));
-      jit_llvm_arm_reopt(f);
-   }
-   else
-      code_blob_finalise(blob, &(f->entry));
-
-   if (opt_get_int(OPT_JIT_LOG)) {
+   if (installed && opt_get_int(OPT_JIT_LOG)) {
       const uint64_t end_us = get_timestamp_us();
       debugf("%s at %p [%zu bytes in %"PRIi64" us] [%u irs%s] %s",
              f->name ? istr(f->name) : "(anon)",
@@ -5814,37 +5834,56 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       goto skip_load;
    }
 
-   const size_t hint = objsz + MAX(8192, objsz / 4);
+   size_t hint = objsz + MAX(8192, objsz / 4);
+   const void *entry_addr = NULL;
+   size_t size = 0;
+   bool relocs_set = false;
+   bool installed = false;
 
-   code_blob_t *blob = code_blob_new(state->code, f->name, hint);
-   if (blob == NULL) {
+   for (unsigned tries = 0; tries < 4; tries++, hint *= 2) {
+      code_blob_t *blob = code_blob_new(state->code, f->name, hint);
+      if (blob == NULL)
+         break;
+
+      if (!relocs_set) {
+         jit_llvm_set_relocs(f, relocs, nrelocs);
+         relocs_set = true;
+      }
+      blob->func = f;
+
+      const uint8_t *base = blob->wptr;
+      entry_addr = blob->wptr;
+
+      code_load_object(blob, objdata, objsz);
+      if (blob->overflow) {
+         jit_entry_fn_t discarded = NULL;
+         code_blob_finalise(blob, &discarded);
+         continue;
+      }
+
+      if (USE_ELF_RELOCS) {
+         // Resolved into the code while loading it
+         free(f->relocs);
+         f->relocs  = NULL;
+         f->nrelocs = 0;
+      }
+
+      size = blob->wptr - base;
+      if ((reoptable && !reopt) || cold) {
+         code_blob_finalise(blob, &(f->reopt_entry));
+         jit_llvm_arm_reopt(f);
+      }
+      else
+         code_blob_finalise(blob, &(f->entry));
+
+      installed = true;
+      break;
+   }
+
+   if (!relocs_set)
       free(relocs);
-      goto skip_load;
-   }
 
-   blob->func = f;
-   jit_llvm_set_relocs(f, relocs, nrelocs);
-
-   const uint8_t *base = blob->wptr;
-   const void *entry_addr = blob->wptr;
-
-   code_load_object(blob, objdata, objsz);
-   if (USE_ELF_RELOCS) {
-      // Resolved into the code while loading it
-      free(f->relocs);
-      f->relocs  = NULL;
-      f->nrelocs = 0;
-   }
-
-   const size_t size = blob->wptr - base;
-   if ((reoptable && !reopt) || cold) {
-      code_blob_finalise(blob, &(f->reopt_entry));
-      jit_llvm_arm_reopt(f);
-   }
-   else
-      code_blob_finalise(blob, &(f->entry));
-
-   if (opt_get_int(OPT_JIT_LOG)) {
+   if (installed && opt_get_int(OPT_JIT_LOG)) {
       const uint64_t end_us = get_timestamp_us();
       debugf("%s at %p [%zu bytes in %"PRIi64" us] [%u irs%s]%s",
              f->name ? istr(f->name) : "(anon)",

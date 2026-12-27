@@ -1793,12 +1793,16 @@ char *nvc_temp_file(void)
 {
    static const char *try[] = { "TMPDIR", "TEMP", "TMP" };
    const char *tmpdir = NULL;
-   for (int i = 0; tmpdir == NULL && i < ARRAY_LEN(try); i++)
+   for (int i = 0; (tmpdir == NULL || *tmpdir == '\0') && i < ARRAY_LEN(try); i++)
       tmpdir = getenv(try[i]);
+   if (tmpdir != NULL && *tmpdir == '\0')
+      tmpdir = NULL;
 
 #ifdef __MINGW32__
    char *buf = xasprintf("%s\\nvc-XXXXXX", tmpdir ?: ".");
-   return _mktemp(buf);
+   if (_mktemp(buf) == NULL)
+      fatal_errno("_mktemp");
+   return buf;
 #else
    char *buf = xasprintf("%s/nvc-XXXXXX", tmpdir ?: "/tmp");
    int fd = mkstemp(buf);

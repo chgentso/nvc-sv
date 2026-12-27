@@ -890,7 +890,7 @@ void svcore_mt_reg_free(svcore_mt_reg_t *mt)
    }
    free(mt->tiles);
    free(mt->tasks);
-   free(mt->task_rt);
+   xfree_aligned(mt->task_rt);
    free(mt->task_todo_slab);
    free(mt->task_steps);
    free(mt->step_to_task);
@@ -1326,8 +1326,8 @@ void svcore_mt_pool_free(svcore_mt_pool_t *pool)
       free(w->astar_step_hits);
       free(w->astar_ff_hits);
    }
-   free(pool->workers);
-   free(pool);
+   xfree_aligned(pool->workers);
+   xfree_aligned(pool);
 }
 
 static void pool_dispatch_and_wait(svcore_mt_pool_t *pool, uint32_t active_threads)

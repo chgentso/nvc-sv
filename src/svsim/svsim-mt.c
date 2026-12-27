@@ -1833,14 +1833,14 @@ void svsim_mt_destroy(svsim_mt_t *mt)
          free(tile->outbox[d].items);
    }
 
-   free(mt->tiles);
+   xfree_aligned(mt->tiles);
    free(mt->net_tile);
    free(mt->dly_tile);
    free(mt->dly_bdy);
    free(mt->dly_safe);
    free(mt->comb_to_local);
    free(mt->tile_weights);
-   free(mt);
+   xfree_aligned(mt);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

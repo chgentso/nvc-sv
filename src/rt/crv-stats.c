@@ -178,6 +178,23 @@ bool crv_stats_enabled(void)
    return mode > 0 || forced;
 }
 
+void crv_reset_env(void)
+{
+   {
+      SCOPED_LOCK(env_lock);
+      env_read = false;
+      engine = CRV_ENGINE_AUTO;
+      bdd_nodes = 32768;
+   }
+   {
+      SCOPED_LOCK(stats_lock);
+      mode = -1;
+      forced = false;
+      free(stats_file);
+      stats_file = NULL;
+   }
+}
+
 void crv_stats_force(bool on)
 {
    forced = on;

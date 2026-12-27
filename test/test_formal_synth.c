@@ -29,12 +29,22 @@
 
 static char *emit_design(const char *name, const rtlil_design_t *d)
 {
-   char *buf = NULL;
-   size_t len = 0;
-   FILE *f = open_memstream(&buf, &len);
+   char *tmp = nvc_temp_file();
+   FILE *f = fopen(tmp, "w+b");
    ck_assert_ptr_nonnull(f);
    rtlil_write(d, f);
+   fflush(f);
+   const long pos = ftell(f);
+   ck_assert_int_ge(pos, 0);
+   rewind(f);
+   const size_t len = (size_t)pos;
+   char *buf = xmalloc(len + 1);
+   const size_t nread = fread(buf, 1, len, f);
+   ck_assert_uint_eq(nread, len);
+   buf[len] = '\0';
    fclose(f);
+   remove(tmp);
+   free(tmp);
 
    const char *dump = getenv("NVC_FORMAL_DUMP");
    if (dump != NULL) {
