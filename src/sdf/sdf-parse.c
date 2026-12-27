@@ -216,7 +216,12 @@ static bool no_scale = false;
 
 static int64_t to_fs(double v)
 {
-   return llround(no_scale ? v : v * sdf_file->unit_mult);
+   const double scaled = no_scale ? v : v * sdf_file->unit_mult;
+   if (!isfinite(scaled) || scaled >= 0x1p63 || scaled < -0x1p63) {
+      parse_error(&state.last_loc, "SDF delay value is out of range");
+      return 0;
+   }
+   return llround(scaled);
 }
 
 static void emit_rec(sdf_rec_kind_t kind, sdf_tcheck_kind_t tkind,
@@ -801,22 +806,15 @@ static void p_simple_expression(void)
          p_simple_expression();
       }
 
-      if (optional(tRBRACE)) {
-         cond_add("}");
+      while (peek() != tRBRACE && peek() != tEOF && peek() != tCOMMA
+             && peek() != tRPAREN)
          p_simple_expression();
 
-         while (optional(tCOMMA)) {
-            cond_add(",");
-            p_simple_expression();
-         }
-
-         consume(tRBRACE);
-      }
       consume(tRBRACE);
       cond_add("}");
    }
-
-   p_port_or_scalar_constant();
+   else
+      p_port_or_scalar_constant();
 
    // simple_expression ? simple_expression : simple_expression
    if (optional(tQUESTION)) {
