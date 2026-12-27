@@ -882,9 +882,10 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    }
 
    if (vc_dual && parent->in_vhdl_core
-       && (mir_contains_unit(ctx.mir,
-                             ident_sprintf("%s.$vhdl_island_comb_0",
-                                           istr(ctx.dotted)))
+       && (rt_svcore_is_vhdl_cutout_name(ctx.model, istr(ctx.dotted))
+           || mir_contains_unit(ctx.mir,
+                                ident_sprintf("%s.$vhdl_island_comb_0",
+                                              istr(ctx.dotted)))
            || mir_contains_unit(ctx.mir,
                                 ident_sprintf("%s.$vhdl_island_ff_0_0",
                                               istr(ctx.dotted)))))

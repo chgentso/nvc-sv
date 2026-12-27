@@ -233,6 +233,8 @@ void svcore_release_sched(core_design_t *d)
 }
 
 static hash_t *obs_sva_proc_map = NULL;
+static hset_t *reheated_region_roots = NULL;
+static hset_t *reheated_cutout_shells = NULL;
 
 void svcore_register_obs_sva(ident_t proc_sym, uint32_t sva_idx)
 {
@@ -256,6 +258,14 @@ void svcore_reset(void)
    if (obs_sva_proc_map != NULL) {
       hash_free(obs_sva_proc_map);
       obs_sva_proc_map = NULL;
+   }
+   if (reheated_region_roots != NULL) {
+      hset_free(reheated_region_roots);
+      reheated_region_roots = NULL;
+   }
+   if (reheated_cutout_shells != NULL) {
+      hset_free(reheated_cutout_shells);
+      reheated_cutout_shells = NULL;
    }
 }
 
@@ -350,9 +360,6 @@ core_region_t *svcore_find_region_member(tree_t block)
    }
    return NULL;
 }
-
-static hset_t *reheated_region_roots = NULL;
-static hset_t *reheated_cutout_shells = NULL;
 
 void svcore_note_region_root(tree_t block)
 {

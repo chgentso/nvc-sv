@@ -1237,6 +1237,8 @@ static inline int32_t dom_rst_off(const rt_island_domain_t *dom,
                                   const rt_island_sig_t *rs);
 static void island_sync_in_sig_raw(rt_island_t *isl, const rt_island_sig_t *s);
 static inline void island_act_invalidate(rt_island_t *isl);
+static void island_settle_pre_edge_comb(jit_t *jit, rt_model_t *m,
+                                        rt_island_t *isl);
 static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                     tlab_t *tlab);
 static void island_write_bits_slice(rt_island_t *isl, rt_island_sig_t *s,
@@ -1348,6 +1350,9 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
          }
       }
       else {
+         for (uint32_t k = 0; k < isl->nsigs; k++)
+            isl->sigs[k].flags &= ~RT_ISIG_LAST_OUT_VALID;
+         island_act_invalidate(isl);
          for (uint32_t k = 0; k < isl->n_in_sigs; k++)
             island_mark_in_dirty(isl, k);
          if (isl->n_in_sigs > 0)
@@ -1410,19 +1415,20 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
             }
             dom->ff_dirty_mask = 0;
             dom->in_commit_q = false;
+            if (enqueue)
+               any_enq = true;
             if (enqueue
                 && !(sd != NULL
                      && (sd->in_sample_q
                          || (!sd_owned && sd->clk_watch != NULL
                              && sd->clk_watch->wakeable.pending)))) {
                island_dom_enqueue_sample(mgr, dom);
-               any_enq = true;
             }
          }
-         if (any_enq && n_pre_ins > 0 && isl->eval_handle != JIT_HANDLE_INVALID) {
+         if (any_enq && n_pre_ins > 0) {
             island_sync_pre_edge_inputs(isl, pre_ins, n_pre_ins);
-            island_act_invalidate(isl);
-            (void)island_call_comb(rt_island_model_jit(m), m, isl, NULL);
+            if (isl->eval_handle != JIT_HANDLE_INVALID)
+               island_settle_pre_edge_comb(rt_island_model_jit(m), m, isl);
             isl->vhdl_pre_edge_synced = 1;
          }
          island_mark_dirty(isl);
@@ -12896,6 +12902,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
       isl->ff_pending_tail = NULL;
       isl->pending_vhdl_ff = 0;
       isl->vhdl_muted = 0;
+      isl->vhdl_pre_edge_synced = 0;
       for (uint32_t f = 0; f < isl->n_forces; f++)
          free(isl->forces[f].mask);
       isl->n_forces = 0;
@@ -14039,6 +14046,21 @@ static bool island_call_comb_act(jit_t *jit, rt_model_t *m, rt_island_t *isl,
    const bool ok = island_call_comb_raw(jit, m, isl, tlab);
    island_act_done(isl);
    return ok;
+}
+
+static void island_settle_pre_edge_comb(jit_t *jit, rt_model_t *m,
+                                        rt_island_t *isl)
+{
+   island_act_invalidate(isl);
+   for (int iter = 0; iter < 64; iter++) {
+      const bool ok = isl->act_on
+         ? island_call_comb_act(jit, m, isl, NULL)
+         : island_call_comb_raw(jit, m, isl, NULL);
+      if (!ok)
+         break;
+      if (isl->n_fb_sigs == 0 || !island_check_feedback(isl))
+         break;
+   }
 }
 
 static void island_check_comb_reports(rt_island_t *isl)
@@ -15803,6 +15825,7 @@ static bool island_eval_ff_pre_sync(jit_t *jit, rt_model_t *m,
             return false;
       }
       if (isl->has_dirty_inputs
+          && !isl->vhdl_pre_edge_synced
           && !(is_vhdl && island_has_pending_vhdl_ff(isl))) {
          island_sync_dirty_inputs(isl);
          isl->has_dirty_inputs = false;
@@ -15818,23 +15841,30 @@ static bool island_eval_ff_pre_sync(jit_t *jit, rt_model_t *m,
          if (!is_vhdl && cl->has_dirty && !island_eval_cluster(jit, m, cl, tlab))
             return false;
          if (cl->has_dirty_inputs) {
+            uint32_t keep = 0;
             for (uint32_t k = 0; k < cl->n_dirty_in; k++) {
                rt_island_t *isl = cl->dirty_in_list[k];
-               isl->in_cl_dirty_in = false;
                if (isl->has_dirty_inputs
-                   && !(is_vhdl && island_has_pending_vhdl_ff(isl))) {
+                   && (isl->vhdl_pre_edge_synced
+                       || (is_vhdl && island_has_pending_vhdl_ff(isl)))) {
+                  cl->dirty_in_list[keep++] = isl;
+                  continue;
+               }
+               isl->in_cl_dirty_in = false;
+               if (isl->has_dirty_inputs) {
                   island_sync_dirty_inputs(isl);
                   isl->has_dirty_inputs = false;
                }
             }
-            cl->n_dirty_in = 0;
-            cl->has_dirty_inputs = false;
+            cl->n_dirty_in = keep;
+            cl->has_dirty_inputs = (keep > 0);
          }
       }
 
       for (uint32_t s = 0; s < sd->n_solo_islands; s++) {
          rt_island_t *isl = sd->solo_islands[s];
          if (isl->has_dirty_inputs
+             && !isl->vhdl_pre_edge_synced
              && !(is_vhdl && island_has_pending_vhdl_ff(isl))) {
             island_sync_dirty_inputs(isl);
             isl->has_dirty_inputs = false;
@@ -16738,17 +16768,21 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
                   break;
                }
                if (cl->has_dirty_inputs) {
+                  uint32_t keep = 0;
                   for (uint32_t k = 0; k < cl->n_dirty_in; k++) {
                      rt_island_t *isl = cl->dirty_in_list[k];
+                     if (isl->has_dirty_inputs && isl->vhdl_pre_edge_synced) {
+                        cl->dirty_in_list[keep++] = isl;
+                        continue;
+                     }
                      isl->in_cl_dirty_in = false;
-                     if (isl->has_dirty_inputs
-                         && !(is_vhdl && island_has_pending_vhdl_ff(isl))) {
+                     if (isl->has_dirty_inputs) {
                         island_sync_dirty_inputs(isl);
                         isl->has_dirty_inputs = false;
                      }
                   }
-                  cl->n_dirty_in = 0;
-                  cl->has_dirty_inputs = false;
+                  cl->n_dirty_in = keep;
+                  cl->has_dirty_inputs = (keep > 0);
                }
             }
             if (!ok)
@@ -16756,8 +16790,7 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
 
             for (uint32_t s = 0; s < sd->n_solo_islands; s++) {
                rt_island_t *isl = sd->solo_islands[s];
-               if (isl->has_dirty_inputs
-                   && !(is_vhdl && island_has_pending_vhdl_ff(isl))) {
+               if (isl->has_dirty_inputs && !isl->vhdl_pre_edge_synced) {
                   island_sync_dirty_inputs(isl);
                   isl->has_dirty_inputs = false;
                }
@@ -16842,6 +16875,14 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
                      e->dirty_mask |= e->dom->ff_dirty_mask;
                      e->dom->ff_dirty_mask = 0;
                   }
+               }
+               for (uint32_t d = 0; d < n_doms; d++) {
+                  rt_island_t *isl = entries[d].dom->isl;
+                  if (unlikely(check_mute && island_vhdl_muted(isl)))
+                     continue;
+                  if (unlikely(isl->vhdl_pre_edge_synced)
+                      && isl->pending_vhdl_ff == 0)
+                     isl->vhdl_pre_edge_synced = 0;
                }
             }
             else if (!island_edge_is_vhdl(sd->edge_flags)

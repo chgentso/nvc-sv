@@ -4598,6 +4598,7 @@ vhdl_svcore_bitloop1 shell
 vhdl_svcore_port_init1 shell
 vhdl_svcore_cutout_demote1 shell
 vhdl_svcore_edge_demote1 shell
+vhdl_svcore_demote_p1 shell
 svcore_mt_lazy1 shell
 svsim_mt_lookahead1 shell
 svcore_clkdom_2s1 shell

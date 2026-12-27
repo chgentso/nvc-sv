@@ -763,7 +763,8 @@ typedef struct {
    A(vc_decl_entry_t) var_decls;
    hash_t            *var_decl_map;  // tree_t decl -> (void *)(uintptr_t)(idx + 1)
    A(tree_t)          port_cutouts;  // Child blocks carved out with PORT_OUT ports
-   hset_t            *cutout_drv_nids; // Canonical nets driven by cutout PORT_OUT
+   hset_t            *cutout_drv_nids; // Canonical nets driven whole-leaf by cutout PORT_OUT
+   bool               cutout_partial_drv; // Cutout PORT_OUT drives a proper sub-slice
    bool               in_port_cutout;
    int32_t       *sig_val;       // [sigs.count] current SSA vertex
    uint8_t       *sig_written;   // [sigs.count] 1 if written
@@ -5890,6 +5891,7 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
             act = tree_value(act);
          uint32_t astart = 0, acnt = 0;
          int32_t target_sidx = -1;
+         bool target_whole = true;
          if (vc_resolve_sig_leaf_range(ctx, parent, act, &astart, &acnt, NULL)
              && acnt == 1) {
             const int32_t asidx = (int32_t)astart;
@@ -5920,11 +5922,13 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
                return vc_fail_at(ctx, "unsupported actual array ref out", act);
             const int32_t asidx = (int32_t)bs;
             target_sidx = asidx;
-            int64_t bit = vc_idx_to_bit(&(ctx->sigs.items[asidx].ti), idx);
-            if (bit < 0 || bit >= (int64_t)ctx->sigs.items[asidx].ti.width)
+            const vc_type_info_t *ati = &(ctx->sigs.items[asidx].ti);
+            int64_t bit = vc_idx_to_bit(ati, idx);
+            if (bit < 0 || bit >= (int64_t)ati->width)
                return vc_fail(ctx, "actual array ref out OOB");
+            target_whole = (bit == 0 && ati->width == 1u);
             if (!vc_attach_comb_driver(ctx, asidx, fval, (uint32_t)bit,
-                                       (uint32_t)bit + 1u, false))
+                                       (uint32_t)bit + 1u, target_whole))
                return false;
          }
          else if (tree_kind(act) == T_ARRAY_SLICE) {
@@ -5940,18 +5944,23 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
             int64_t b0 = vc_idx_to_bit(ati, l), b1 = vc_idx_to_bit(ati, r);
             uint32_t alo = (uint32_t)MIN(b0, b1);
             uint32_t ahi = (uint32_t)MAX(b0, b1) + 1u;
+            target_whole = (alo == 0 && ahi == ati->width);
             if (!vc_attach_comb_driver(ctx, asidx, fval, alo, ahi,
-                                       (alo == 0 && ahi == ati->width)))
+                                       target_whole))
                return false;
          }
          else
             return vc_fail(ctx, "unsupported actual out port");
          if (ctx->in_port_cutout && target_sidx >= 0) {
-            if (ctx->cutout_drv_nids == NULL)
-               ctx->cutout_drv_nids = hset_new(16);
-            const int32_t an = core_net_find(
-               ctx->r, ctx->sigs.items[target_sidx].net_id);
-            hset_insert(ctx->cutout_drv_nids, (void *)(intptr_t)(an + 1));
+            if (target_whole) {
+               if (ctx->cutout_drv_nids == NULL)
+                  ctx->cutout_drv_nids = hset_new(16);
+               const int32_t an = core_net_find(
+                  ctx->r, ctx->sigs.items[target_sidx].net_id);
+               hset_insert(ctx->cutout_drv_nids, (void *)(intptr_t)(an + 1));
+            }
+            else
+               ctx->cutout_partial_drv = true;
          }
       }
       else
@@ -6918,7 +6927,10 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
          const int32_t rnid = core_net_find(r, onid);
          if (r->vhdl_out_binds.items[oi].owner_block != root
              && rnid != onid
-             && (r->nets.items[rnid].flags & CORE_NET_INPUT)) {
+             && ((r->nets.items[rnid].flags & CORE_NET_INPUT)
+                 || (ctx.cutout_drv_nids != NULL
+                     && hset_contains(ctx.cutout_drv_nids,
+                                      (void *)(intptr_t)(rnid + 1))))) {
             r->nets.items[onid].flags &= ~CORE_NET_OUTPUT;
             continue;
          }
@@ -7110,6 +7122,12 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    if (ctx.obs_unsafe) {
       if (vc_dump_enabled(1))
          printf("VHDL-CORE: unpromotable %s: observer reads memory or impure subprogram\n",
+                istr(r->root_name));
+      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   }
+   if (ctx.cutout_partial_drv) {
+      if (vc_dump_enabled(1))
+         printf("VHDL-CORE: unpromotable %s: cutout PORT_OUT drives partial sub-slice\n",
                 istr(r->root_name));
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
    }

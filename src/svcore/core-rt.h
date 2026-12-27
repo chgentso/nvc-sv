@@ -90,6 +90,7 @@ bool rt_svcore_lookup_block_sig(rt_model_t *m, tree_t block, ident_t decl_name,
 bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s);
 bool rt_svcore_scope_has_cutouts(rt_model_t *m, rt_scope_t *s);
 bool rt_svcore_is_shell_scope(rt_model_t *m, rt_scope_t *s);
+bool rt_svcore_is_vhdl_cutout_name(rt_model_t *m, const char *dotted);
 void *rt_svcore_hier_var(rt_model_t *m, tree_t block, ident_t name);
 
 // Inline input watch callback (model.c)
