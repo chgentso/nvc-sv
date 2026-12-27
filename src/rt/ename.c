@@ -1085,7 +1085,8 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
             rt_model_t *m = get_model();
             if (unlikely(ss->flags & SIG_F_ISLAND))
                rt_island_on_observer_attached(m, sig);
-            rt_svcore_vhdl_on_observer_attached(m, sig);
+            if (unlikely(ss->flags & SIG_F_VHDL_CORE))
+               rt_svcore_vhdl_on_observer_attached(m, sig);
          }
          slots[pos++].pointer = ss;
          slots[pos++].integer = *(int32_t *)(ptr + 8);
@@ -1098,7 +1099,8 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
                if (sig->where == where) {
                   if (unlikely(sig->shared.flags & SIG_F_ISLAND))
                      rt_island_on_observer_attached(m, sig);
-                  rt_svcore_vhdl_on_observer_attached(m, sig);
+                  if (unlikely(sig->shared.flags & SIG_F_VHDL_CORE))
+                     rt_svcore_vhdl_on_observer_attached(m, sig);
                }
             }
          }
@@ -1131,7 +1133,8 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
                rt_signal_t *sig = container_of(ss, rt_signal_t, shared);
                if (unlikely(ss->flags & SIG_F_ISLAND))
                   rt_island_on_observer_attached(m, sig);
-               rt_svcore_vhdl_on_observer_attached(m, sig);
+               if (unlikely(ss->flags & SIG_F_VHDL_CORE))
+                  rt_svcore_vhdl_on_observer_attached(m, sig);
             }
          }
          else if (rts != NULL) {
@@ -1140,7 +1143,8 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
                if (sig->where == where) {
                   if (unlikely(sig->shared.flags & SIG_F_ISLAND))
                      rt_island_on_observer_attached(m, sig);
-                  rt_svcore_vhdl_on_observer_attached(m, sig);
+                  if (unlikely(sig->shared.flags & SIG_F_VHDL_CORE))
+                     rt_svcore_vhdl_on_observer_attached(m, sig);
                }
             }
          }

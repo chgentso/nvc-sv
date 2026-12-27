@@ -30,6 +30,7 @@
 #include "tree.h"
 #include "type.h"
 #include "vhdl/vhdl-island.h"
+#include "vhdl/vhdl-core-lower.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -6525,6 +6526,8 @@ static void collect_block_contents(vhdl_island_ctx_t *ctx, tree_t cur_blk,
             uint32_t n_aliases = 0;
             const bool can_inline =
                !svcore_is_region_root(s) && !svcore_is_cutout_shell(s)
+               && !svcore_is_cutout_root(s)
+               && !vhdl_core_block_is_dirty_cutout(s)
                && vi_parent_worth_inlining(ctx->block)
                && (cur_blk == ctx->block || vhdl_island_can_inline_gen_block(cur_blk))
                && vi_check_child_inline(s, cur_blk, ancs, n_ancs, ctx,

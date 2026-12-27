@@ -968,14 +968,14 @@ static inline void island_dom_prog_stale(rt_island_mgr_t *mgr)
 
 static inline bool island_vhdl_muted(const rt_island_t *isl)
 {
-   return isl->vhdl_core_mute != NULL && *isl->vhdl_core_mute != 0;
+   return isl->vhdl_muted != 0;
 }
 
 static inline void island_mark_dirty(rt_island_t *isl)
 {
-   if (island_vhdl_muted(isl))
-      return;
    if (isl->dirty)
+      return;
+   if (unlikely(isl->vhdl_muted))
       return;
 
    isl->dirty = true;
@@ -1237,6 +1237,7 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
       }
       if (mute)
          n_muted++;
+      isl->vhdl_muted = mute ? 1 : 0;
       if (mute) {
          island_clear_dirty(isl);
          isl->in_dirty_list = false;
@@ -3935,6 +3936,9 @@ void rt_island_add_port_mirror(void *handle, uint32_t parent_sig_idx,
    };
 }
 
+static void island_on_internal_obs(rt_model_t *m, rt_island_t *isl,
+                                   rt_signal_t *sig);
+
 static void island_register_port_mirrors(rt_island_t *isl)
 {
    if (isl->n_port_mirrors == 0)
@@ -3954,7 +3958,7 @@ static void island_register_port_mirrors(rt_island_t *isl)
          }
          rt_island_sig_t *ps = &(isl->sigs[pm->parent_sig_idx]);
          if (ps->sig != NULL)
-            rt_island_on_observer_attached(isl->model, ps->sig);
+            island_on_internal_obs(isl->model, isl, ps->sig);
       }
    }
 }
@@ -12971,7 +12975,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
                for (uint32_t k = 0; k < rep->n_read_sigs; k++) {
                   rt_signal_t *sig = isl->sigs[rep->read_sigs[k]].sig;
                   if (sig != NULL)
-                     rt_island_on_observer_attached(mgr->model, sig);
+                     island_on_internal_obs(mgr->model, isl, sig);
                }
             }
          }
@@ -12980,23 +12984,23 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
             for (uint32_t k = 0; k < rep->n_read_sigs; k++) {
                rt_signal_t *sig = isl->sigs[rep->read_sigs[k]].sig;
                if (sig != NULL)
-                  rt_island_on_observer_attached(mgr->model, sig);
+                  island_on_internal_obs(mgr->model, isl, sig);
             }
          }
          for (uint32_t k = 0; k < isl->n_shadow_copies; k++) {
             rt_signal_t *sig = isl->sigs[isl->shadow_copies[k].sig_idx].sig;
             if (sig != NULL)
-               rt_island_on_observer_attached(mgr->model, sig);
+               island_on_internal_obs(mgr->model, isl, sig);
          }
          for (uint32_t c = 0; c < isl->n_ccones; c++) {
             const rt_island_ccone_t *cc = &(isl->ccones[c]);
             rt_signal_t *csig = isl->sigs[cc->clk_sig_idx].sig;
             if (csig != NULL)
-               rt_island_on_observer_attached(mgr->model, csig);
+               island_on_internal_obs(mgr->model, isl, csig);
             for (uint32_t k = 0; k < cc->n_dis_sigs; k++) {
                rt_signal_t *dsig = isl->sigs[cc->dis_sigs[k]].sig;
                if (dsig != NULL)
-                  rt_island_on_observer_attached(mgr->model, dsig);
+                  island_on_internal_obs(mgr->model, isl, dsig);
             }
          }
       }
@@ -18547,7 +18551,35 @@ void rt_island_on_hier_bound(rt_model_t *m, rt_signal_t *sig)
    rt_island_on_observer_attached(m, sig);
 }
 
-void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
+static const uint8_t *island_watch_owner_mute(const rt_watch_t *w)
+{
+   if (w == NULL)
+      return NULL;
+   if (w->fn == island_clk_watch_cb || w->fn == island_rst_watch_cb) {
+      const rt_island_domain_t *dom = w->user_data;
+      return dom != NULL && dom->isl != NULL ? dom->isl->vhdl_core_mute : NULL;
+   }
+   if (w->fn == island_super_clk_watch_cb || w->fn == island_super_rst_watch_cb) {
+      const rt_super_domain_t *sdom = w->user_data;
+      if (sdom == NULL || sdom->n_doms == 0)
+         return NULL;
+      const uint8_t *m0 = sdom->doms[0]->isl->vhdl_core_mute;
+      if (m0 == NULL)
+         return NULL;
+      for (uint32_t d = 1; d < sdom->n_doms; d++)
+         if (sdom->doms[d]->isl->vhdl_core_mute != m0)
+            return NULL;
+      return m0;
+   }
+   if (w->fn == island_ext_deposit_watch_cb) {
+      const rt_island_sig_t *s = w->user_data;
+      return s != NULL && s->isl != NULL ? s->isl->vhdl_core_mute : NULL;
+   }
+   return NULL;
+}
+
+static void island_on_observer_attached_ex(rt_model_t *m, rt_signal_t *sig,
+                                           const uint8_t *owner_mute)
 {
    if (unlikely(island_wdirect_leave(m, sig)))
       return;
@@ -18560,7 +18592,8 @@ void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (sig == NULL)
       return;
-   rt_svcore_vhdl_on_observer_attached(m, sig);
+   if (unlikely(sig->shared.flags & SIG_F_VHDL_CORE))
+      rt_svcore_vhdl_on_observer_attached_from(m, sig, owner_mute);
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
    island_mem_unrelease(mgr, sig);
@@ -18580,7 +18613,7 @@ void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
          }
          rt_island_sig_t *ps = &(pm->isl->sigs[pm->parent_sig_idx]);
          if (ps->sig != NULL && ps->sig != sig)
-            rt_island_on_observer_attached(m, ps->sig);
+            island_on_observer_attached_ex(m, ps->sig, owner_mute);
       }
    }
 
@@ -18605,6 +18638,23 @@ void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
       }
    }
    sig->shared.flags |= SIG_F_OBSERVED;
+}
+
+static void island_on_internal_obs(rt_model_t *m, rt_island_t *isl,
+                                   rt_signal_t *sig)
+{
+   island_on_observer_attached_ex(m, sig, isl != NULL ? isl->vhdl_core_mute : NULL);
+}
+
+void rt_island_on_watch_observer_attached(rt_model_t *m, rt_signal_t *sig,
+                                          const rt_watch_t *w)
+{
+   island_on_observer_attached_ex(m, sig, island_watch_owner_mute(w));
+}
+
+void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
+{
+   island_on_observer_attached_ex(m, sig, NULL);
 }
 
 static void island_eval_comb_now(rt_model_t *m, rt_island_t *isl)
@@ -18794,10 +18844,12 @@ bool rt_island_vpi_put(rt_model_t *m, rt_signal_t *sig,
                        const uint64_t *a_val, const uint64_t *b_val,
                        uint32_t width, bool is_force)
 {
-   if (is_force)
-      rt_svcore_vhdl_on_sig_force(m, sig);
-   else
-      rt_svcore_vhdl_on_sig_write(m, sig);
+   if (unlikely(sig->shared.flags & SIG_F_VHDL_CORE)) {
+      if (is_force)
+         rt_svcore_vhdl_on_sig_force(m, sig);
+      else
+         rt_svcore_vhdl_on_sig_write(m, sig);
+   }
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig)))
@@ -18981,7 +19033,8 @@ bool rt_island_put_bytes(rt_model_t *m, rt_signal_t *sig,
                          const uint8_t *bytes, uint32_t offset, uint32_t count,
                          bool is_force)
 {
-   rt_svcore_vhdl_on_sig_write(m, sig);
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE)))
+      rt_svcore_vhdl_on_sig_write(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig)))
@@ -19100,7 +19153,8 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
                           uint64_t a_val, uint64_t b_val, uint32_t src_flags,
                           bool is_force)
 {
-   rt_svcore_vhdl_on_sig_write(m, sig);
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE)))
+      rt_svcore_vhdl_on_sig_write(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig)))
@@ -19270,7 +19324,8 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
 bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
                              uint32_t offset, uint32_t count, bool immediate)
 {
-   rt_svcore_vhdl_on_sig_force(m, sig);
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE)))
+      rt_svcore_vhdl_on_sig_force(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig))) {

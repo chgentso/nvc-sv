@@ -650,6 +650,7 @@ typedef struct _rt_island {
    uint32_t               cap_port_mirrors;
    bool                   has_active_port_mirrors;
    uint8_t               *vhdl_core_mute; // Non-NULL while a VHDL core region owns it
+   uint8_t                vhdl_muted;     // Cached *vhdl_core_mute for hot loops
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb
@@ -816,6 +817,8 @@ void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig);
 void rt_island_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
                                     uint32_t offset, uint32_t count);
 void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig);
+void rt_island_on_watch_observer_attached(rt_model_t *m, rt_signal_t *sig,
+                                          const rt_watch_t *w);
 void rt_island_on_hier_bound(rt_model_t *m, rt_signal_t *sig);
 bool rt_island_is_input_watch(const rt_watch_t *w);
 void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb);

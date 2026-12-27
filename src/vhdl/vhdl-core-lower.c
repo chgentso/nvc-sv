@@ -5638,6 +5638,176 @@ static bool vc_block_is_port_cutout_candidate(tree_t block)
    return has_out;
 }
 
+static bool vc_ast_type_has_std_logic(type_t t)
+{
+   if (t == NULL)
+      return false;
+   t = type_base_recur(t);
+   if (type_is_enum(t)) {
+      if (type_enum_literals(t) == 9) {
+         ident_t id = type_ident(t);
+         if (id != NULL && strstr(istr(id), "STD_ULOGIC") != NULL)
+            return true;
+      }
+      return false;
+   }
+   if (type_is_array(t))
+      return vc_ast_type_has_std_logic(type_elem(t));
+   if (type_is_record(t)) {
+      const int nf = type_fields(t);
+      for (int i = 0; i < nf; i++)
+         if (vc_ast_type_has_std_logic(tree_type(type_field(t, i))))
+            return true;
+   }
+   return false;
+}
+
+static bool vc_ast_is_edge_cond(tree_t expr)
+{
+   if (expr == NULL)
+      return false;
+   const tree_kind_t k = tree_kind(expr);
+   if (k == T_FCALL) {
+      tree_t ref = tree_ref(expr);
+      if (ref != NULL) {
+         ident_t id = tree_ident2(ref);
+         const char *s = id != NULL ? istr(id) : "";
+         if (strstr(s, "RISING_EDGE") != NULL
+             || strstr(s, "FALLING_EDGE") != NULL)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool vc_ast_is_reset_name(tree_t expr)
+{
+   if (expr == NULL)
+      return false;
+   if (tree_kind(expr) == T_REF) {
+      const char *s = istr(tree_ident(expr));
+      if (strcasestr(s, "rst") != NULL || strcasestr(s, "reset") != NULL)
+         return true;
+   }
+   else if (tree_kind(expr) == T_FCALL) {
+      const int np = tree_params(expr);
+      for (int i = 0; i < np; i++)
+         if (vc_ast_is_reset_name(tree_value(tree_param(expr, i))))
+            return true;
+   }
+   return false;
+}
+
+static void vc_ast_assign_has_std_cb(tree_t t, void *arg)
+{
+   bool *hit = arg;
+   if (*hit || tree_kind(t) != T_SIGNAL_ASSIGN)
+      return;
+   tree_t tgt = tree_target(t);
+   if (tgt == NULL)
+      return;
+   // Unwrap indexed/slice/record targets to the declared signal
+   while (tree_kind(tgt) == T_ARRAY_REF || tree_kind(tgt) == T_ARRAY_SLICE
+          || tree_kind(tgt) == T_RECORD_REF)
+      tgt = tree_value(tgt);
+   if (tree_kind(tgt) == T_REF && tree_has_ref(tgt)) {
+      tree_t decl = tree_ref(tgt);
+      if (decl != NULL && tree_kind(decl) == T_SIGNAL_DECL
+          && !tree_has_value(decl)
+          && vc_ast_type_has_std_logic(tree_type(decl)))
+         *hit = true;
+   }
+}
+
+static bool vc_ast_block_has_dirty_state(tree_t block, const char **why_out)
+{
+   const int ndecls = tree_decls(block);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(block, i);
+      if (tree_kind(d) != T_SIGNAL_DECL || tree_has_value(d))
+         continue;
+      type_t dt = tree_type(d);
+      if (type_is_array(dt) && dimension_of(dt) == 1
+          && !type_is_unconstrained(dt)
+          && vc_ast_type_has_std_logic(type_elem(dt))) {
+         tree_t rng = range_of(dt, 0);
+         int64_t l = 0, rr = 0;
+         if (vc_range_is_explicit(rng)
+             && folded_int(tree_left(rng), &l)
+             && folded_int(tree_right(rng), &rr)) {
+            const int64_t len = (tree_subkind(rng) == RANGE_TO)
+               ? (rr - l + 1) : (l - rr + 1);
+            if (len > 64 && len <= 65536) {
+               if (why_out != NULL) *why_out = "unreset_mem";
+               return true;
+            }
+         }
+      }
+   }
+
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(block, i);
+      const tree_kind_t sk = tree_kind(s);
+      if (sk == T_BLOCK && tree_ports(s) == 0) {
+         // Recurse into generate blocks (no ports); stop at entity instances
+         if (vc_ast_block_has_dirty_state(s, why_out))
+            return true;
+      }
+      else if (sk == T_PROCESS) {
+         if (vc_proc_is_readonly_observer(s))
+            continue;
+         const int pns = tree_stmts(s);
+         int body_end = pns;
+         if (body_end > 0 && tree_kind(tree_stmt(s, body_end - 1)) == T_WAIT)
+            body_end--;
+         if (body_end == 1 && tree_kind(tree_stmt(s, 0)) == T_IF) {
+            tree_t top_if = tree_stmt(s, 0);
+            if (tree_conds(top_if) == 1
+                && tree_has_value(tree_cond(top_if, 0))
+                && vc_ast_is_edge_cond(tree_value(tree_cond(top_if, 0)))) {
+               tree_t cb = tree_cond(top_if, 0);
+               bool has_sync_rst = false;
+               if (tree_stmts(cb) == 1
+                   && tree_kind(tree_stmt(cb, 0)) == T_IF) {
+                  tree_t inner = tree_stmt(cb, 0);
+                  if (tree_conds(inner) >= 2
+                      && tree_has_value(tree_cond(inner, 0))
+                      && vc_ast_is_reset_name(tree_value(tree_cond(inner, 0))))
+                     has_sync_rst = true;
+               }
+               if (!has_sync_rst) {
+                  bool hit = false;
+                  tree_visit(cb, vc_ast_assign_has_std_cb, &hit);
+                  if (hit) {
+                     if (why_out != NULL) *why_out = "unreset_ff";
+                     return true;
+                  }
+               }
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static bool vc_block_is_dirty_state_cutout(tree_t block, const char **why_out)
+{
+   static int disabled = -1;
+   if (disabled < 0) {
+      const char *env = getenv("NVC_VHDL_NO_DIRTY_CUTOUT");
+      disabled = (env != NULL && env[0] == '1') ? 1 : 0;
+   }
+   if (disabled || !vc_block_is_port_cutout_candidate(block))
+      return false;
+   // Under --vhdl-engine=auto, do not carve out dirty child blocks (unreset-heavy
+   // SoCs like neorv32 would pay high boundary churn and elab cost); --vhdl-engine=core
+   // enables Option C dirty-state child cutouts explicitly.
+   if (opt_get_int(OPT_VHDL_ENGINE) != VHDL_ENGINE_CORE)
+      return false;
+   return vc_ast_block_has_dirty_state(block, why_out);
+}
+
 static bool vc_prescan_block(tree_t block, bool is_root,
                              const char **reason_out);
 
@@ -5663,9 +5833,30 @@ static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent
             vc_add_cutout_shell_chain(ctx, block);
             continue;
          }
+         const char *dirty_why = NULL;
+         if (vc_block_is_dirty_state_cutout(s, &dirty_why)) {
+            tree_t sh = tree_decl(s, 0);
+            if (getenv("NVC_VHDL_CORE_DUMP") != NULL)
+               printf("VHDL-CORE: dirty cutout %s (%s)\n",
+                      (sh != NULL && tree_kind(sh) == T_HIER)
+                      ? istr(tree_ident(sh)) : istr(tree_ident(s)),
+                      dirty_why ?: "?");
+            core_cutout_t co = {
+               .block     = s,
+               .hier_name = (sh != NULL && tree_kind(sh) == T_HIER)
+                            ? tree_ident(sh) : tree_ident(s),
+            };
+            APUSH(ctx->r->cutouts, co);
+            APUSH(ctx->port_cutouts, s);
+            hash_put(ctx->block_parent, s, block);
+            vc_add_cutout_shell_chain(ctx, block);
+            continue;
+         }
          if (!vc_prescan_block(s, false, &child_reason)
              && (child_reason == NULL
-                 || strcmp(child_reason, "report/assert in RTL process") != 0)
+                 || (strcmp(child_reason, "report/assert in RTL process") != 0
+                     && strcmp(child_reason, "unreset_ff") != 0
+                     && strcmp(child_reason, "unreset_mem") != 0))
              && vc_block_is_port_cutout_candidate(s)) {
             tree_t sh = tree_decl(s, 0);
             core_cutout_t co = {
@@ -5938,9 +6129,10 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
    APUSH(ctx->sig_decls, de);
    vc_put_decl_in_block(ctx, block, d, didx);
 
-   // Apply scalar/vector initial value if present (PORT_IN defaults are either
-   // external Mode-B inputs or overridden by parent port maps)
-   if (count == 1 && !(is_port && pmode == PORT_IN)
+   // Apply scalar/vector initial value if present (root PORT_IN defaults are
+   // external Mode-B inputs; child PORT_IN defaults apply when left open and
+   // are overridden by alias_to/driver_v when connected by the parent).
+   if (count == 1 && !(is_root && is_port && pmode == PORT_IN)
        && tree_has_value(d)) {
       int32_t iv = vc_lower_expr(ctx, tree_value(d), false);
       if (iv < 0)
@@ -6044,6 +6236,13 @@ static void vc_prescan_proc_cb(tree_t t, void *arg)
 static bool vc_prescan_block(tree_t block, bool is_root,
                              const char **reason_out)
 {
+   if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
+      const char *dirty_why = NULL;
+      if (vc_ast_block_has_dirty_state(block, &dirty_why)) {
+         *reason_out = dirty_why ?: "unreset state in auto mode";
+         return false;
+      }
+   }
    const int nports = tree_ports(block);
    for (int i = 0; i < nports; i++) {
       tree_t p = tree_port(block, i);
@@ -6092,10 +6291,14 @@ static bool vc_prescan_block(tree_t block, bool is_root,
       if (sk == T_BLOCK) {
          if (vc_block_is_readonly_cutout(s))
             continue;
+         if (vc_block_is_dirty_state_cutout(s, NULL))
+            continue;
          const char *child_reason = NULL;
          if (!vc_prescan_block(s, false, &child_reason)) {
             if ((child_reason == NULL
-                 || strcmp(child_reason, "report/assert in RTL process") != 0)
+                 || (strcmp(child_reason, "report/assert in RTL process") != 0
+                     && strcmp(child_reason, "unreset_ff") != 0
+                     && strcmp(child_reason, "unreset_mem") != 0))
                 && vc_block_is_port_cutout_candidate(s))
                continue;
             *reason_out = child_reason;
@@ -6290,6 +6493,11 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
          }
       }
       if (found == NULL) {
+         if (getenv("NVC_VHDL_CORE_DUMP") != NULL)
+            printf("VHDL-CORE: unpromotable %s: unbound mem %s\n",
+                   istr(r->root_name),
+                   r->nets.items[core_net_find(r, nid)].hier_name
+                   ? istr(r->nets.items[core_net_find(r, nid)].hier_name) : "?");
          r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
          continue;
       }
@@ -6309,8 +6517,12 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    }
    if (ctx.has_local_var_ff)
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
-   if (r->ffs.count != ctx.ff_binds.count)
+   if (r->ffs.count != ctx.ff_binds.count) {
+      if (getenv("NVC_VHDL_CORE_DUMP") != NULL)
+         printf("VHDL-CORE: unpromotable %s: ffs=%u != binds=%u\n",
+                istr(r->root_name), r->ffs.count, ctx.ff_binds.count);
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   }
    if (r->latches.count != 0)
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
    if (r->flags & CORE_REG_VHDL_PROMOTABLE) {
@@ -6326,8 +6538,32 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
          if ((net->flags & CORE_NET_INIT_STD_U) && !net->is_mem
              && !(net->flags & (CORE_NET_INPUT | CORE_NET_FF))
              && net->driver_v < 0 && net->init_v < 0) {
+            if (getenv("NVC_VHDL_CORE_DUMP") != NULL)
+               printf("VHDL-CORE: unpromotable %s: undriven STD_U net %s\n",
+                      istr(r->root_name),
+                      net->hier_name ? istr(net->hier_name) : "?");
             r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
             break;
+         }
+      }
+   }
+
+   // Smart --vhdl-engine=auto filtering: do not dual-lower regions that cannot
+   // promote, are too small to amortize boundary cost, or whose dirty-state
+   // cutouts leave excessive boundary fanout relative to clean FFs.
+   // (--vhdl-engine=core forces lowering for tests and opt-in use.)
+   if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
+      if (!(r->flags & CORE_REG_VHDL_PROMOTABLE))
+         vc_fail(&ctx, "unpromotable in auto mode");
+      else if (r->ffs.count < 256u)
+         vc_fail(&ctx, "too few FFs in auto mode");
+      else {
+         for (unsigned mi = 0; mi < r->memories.count; mi++) {
+            const core_net_t *mn = &(r->nets.items[r->memories.items[mi]]);
+            if (mn->flags & CORE_NET_INIT_STD_U) {
+               vc_fail(&ctx, "unreset std_logic memory in auto mode");
+               break;
+            }
          }
       }
    }
@@ -6414,6 +6650,33 @@ cleanup:
    return r;
 }
 
+static void vc_free_region(core_region_t *r)
+{
+   for (unsigned i = 0; i < r->nets.count; i++)
+      ACLEAR(r->nets.items[i].slice_wrs);
+   ACLEAR(r->blocks);
+   ACLEAR(r->nets);
+   ACLEAR(r->verts);
+   ACLEAR(r->arg_pool);
+   ACLEAR(r->const_a);
+   ACLEAR(r->const_b);
+   ACLEAR(r->ffs);
+   ACLEAR(r->memories);
+   ACLEAR(r->memwrs);
+   ACLEAR(r->inputs);
+   ACLEAR(r->outputs);
+   ACLEAR(r->input_ports);
+   ACLEAR(r->output_ports);
+   ACLEAR(r->vhdl_in_binds);
+   ACLEAR(r->vhdl_out_binds);
+   ACLEAR(r->vhdl_mat_binds);
+   ACLEAR(r->vhdl_state_binds);
+   ACLEAR(r->vhdl_obs_procs);
+   ACLEAR(r->cutouts);
+   ACLEAR(r->cutout_shells);
+   free(r);
+}
+
 static void vc_walk_blocks(tree_t block, unsigned min_procs,
                            core_design_t **design_io, tree_t top,
                            tree_t *anc, int n_anc)
@@ -6448,7 +6711,8 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
    }
 }
 
-static bool vc_block_has_eligible(tree_t block, unsigned min_procs)
+static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
+                                  tree_t *anc, int n_anc)
 {
    tree_t hier = tree_decl(block, 0);
    if (hier != NULL && tree_kind(hier) == T_HIER
@@ -6463,16 +6727,29 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs)
          if (flt == NULL || flt[0] == '\0'
              || strstr(istr(tree_ident(hier)), flt) != NULL) {
             const char *reason = NULL;
-            if (vc_prescan_block(block, true, &reason))
-               return true;
+            if (vc_prescan_block(block, true, &reason)) {
+               if (opt_get_int(OPT_VHDL_ENGINE) != VHDL_ENGINE_AUTO)
+                  return true;
+               core_region_t *probe =
+                  vc_try_lower_subtree(block, min_procs, anc, n_anc);
+               if (probe != NULL) {
+                  vc_free_region(probe);
+                  return true;
+               }
+            }
          }
       }
    }
 
+   if (n_anc < 64)
+      anc[n_anc] = block;
+   const int next_n = (n_anc < 64) ? (n_anc + 1) : n_anc;
+
    const int nstmts = tree_stmts(block);
    for (int i = 0; i < nstmts; i++) {
       tree_t s = tree_stmt(block, i);
-      if (tree_kind(s) == T_BLOCK && vc_block_has_eligible(s, min_procs))
+      if (tree_kind(s) == T_BLOCK
+          && vc_block_has_eligible(s, min_procs, anc, next_n))
          return true;
    }
    return false;
@@ -6486,10 +6763,12 @@ bool vhdl_core_has_eligible_subtree(tree_t top)
    const unsigned min_procs = (eng == VHDL_ENGINE_CORE)
       ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
 
+   tree_t anc[64];
    const int ntops = tree_stmts(top);
    for (int i = 0; i < ntops; i++) {
       tree_t s = tree_stmt(top, i);
-      if (tree_kind(s) == T_BLOCK && vc_block_has_eligible(s, min_procs))
+      if (tree_kind(s) == T_BLOCK
+          && vc_block_has_eligible(s, min_procs, anc, 0))
          return true;
    }
    return false;
@@ -6516,6 +6795,12 @@ bool vhdl_core_block_is_cutout(tree_t block)
 {
    return block != NULL && tree_kind(block) == T_BLOCK
       && vc_block_is_readonly_cutout(block);
+}
+
+bool vhdl_core_block_is_dirty_cutout(tree_t block)
+{
+   return block != NULL && tree_kind(block) == T_BLOCK
+      && vc_block_is_dirty_state_cutout(block, NULL);
 }
 
 bool vhdl_core_proc_is_observer(tree_t proc)

@@ -4591,3 +4591,4 @@ mir_div_min1 verilog
 jit_exp_neg1 verilog
 mir_real_sub_nan1 verilog
 vhdl_svcore_rec_var1 shell
+vhdl_svcore_dirty_cutout1 shell
