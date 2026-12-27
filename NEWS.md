@@ -5,6 +5,8 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- JIT cache:
+  - Include fused direct-ABI intrinsic classification (`jit_classify_direct_intrinsic()`) and `__svsim_mark` identity in `jit_cache_prepare_slots_sym()` cache keys and bump `NVC_JIT_CACHE_ABI` to `7`. Previously, non-MIR functions with identical IR shape differing only in a fused callee (such as `cl_fix_add` vs `cl_fix_sub` calling `numeric_std."+"` vs `"-"`) could share a cached object file and execute the wrong operation (`jitcache_direct1`).
 - SystemVerilog / VHDL `svcore` direct LLVM backend:
   - Add compact, MIR-free `core_bc` bytecode (`src/svcore/core-bc.{h,c}`) embedded inside `core_desc` (v28) with canonical SHA-256 deduplicated shapes shared between `_2s` and `_4s`, a lock-free thread-safe interpreter (`core_bc_interp()`) for cold calls and fallbacks, and standalone `-e` deferred precompilation that no longer reopens `.elab.mir`.
   - Add a direct `core_bc` → LLVM C API backend (`src/svcore/core-emit-llvm.c`, enabled with `ENABLE_LLVM`) emitting raw C-ABI leaf functions (`comb`, `latch`, `ff`, `mw`, `arst`, including `vhdl_core`) directly into `code_cache` with zero `$svsim_core_*` leaf MIR units, host CPU/features, `LLVMCodeModelSmall` + `LLVMRelocPIC`, `invariant.load` metadata, `MD_prof` cold-splitting, shift/div UB guards (with restoring binary long division for wide vectors), pure SSA with no per-vertex `alloca`s, `NVC_SVCORE_LLVM_OPT` opt-level selection, and `NVC_SVCORE_VERIFY_LLVM=1` differential parity checking against `core_bc_interp()`.

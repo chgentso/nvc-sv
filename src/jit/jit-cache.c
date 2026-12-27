@@ -1230,10 +1230,18 @@ void jit_cache_prepare_slots_sym(jit_cache_t *cache, jit_func_t *f, bool huge,
       const jit_ir_t *ir = &(f->irbuf[i]);
       uint32_t arg_slots[2] = { 0, 0 };
 
+      uint32_t call_tag = 0;
       if (ir->op == J_CALL) {
          assert(ir->arg1.kind == JIT_VALUE_HANDLE);
          jit_func_t *callee = jit_get_func(f->jit, ir->arg1.handle);
          arg_slots[0] = reloc_intern(&rt, RELOC_CALL, callee, ir->arg1.handle);
+         if (compute_key && callee->name != NULL) {
+            static ident_t svsim_mark_i = NULL;
+            INIT_ONCE(svsim_mark_i = ident_new("__svsim_mark"));
+            call_tag = (uint32_t)jit_classify_direct_intrinsic(callee->name);
+            if (callee->name == svsim_mark_i)
+               call_tag |= (1u << 16);
+         }
       }
       else if (ir->op == MACRO_GETPRIV) {
          assert(ir->arg1.kind == JIT_VALUE_HANDLE);
@@ -1279,6 +1287,8 @@ void jit_cache_prepare_slots_sym(jit_cache_t *cache, jit_func_t *f, bool huge,
          hash_value(&ctx, ir->arg1, ir->op == J_CALL,
                     ir->op == MACRO_GETPRIV, arg_slots[0],
                     enable_dwarf, inline_limit);
+         if (ir->op == J_CALL)
+            hash_u32(&ctx, call_tag);
          hash_value(&ctx, ir->arg2, false, false, arg_slots[1],
                     enable_dwarf, inline_limit);
       }

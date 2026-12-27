@@ -24,7 +24,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NVC_JIT_CACHE_ABI 6
+#define NVC_JIT_CACHE_ABI 7
 
 #define JIT_CACHE_MIR_MAGIC UINT32_C(0x4e564335)   // "NVC5"
 
