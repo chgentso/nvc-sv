@@ -101,3 +101,97 @@ module svcore_mt_lazy1;
       $finish;
    end
 endmodule
+
+// 2-region lazy MT pool-sizing test: small 2-tile region clocks faster than
+// a larger 4-tile sibling region under --threads=4, verifying mgr->mt_pool is
+// sized for the max tile count across all eligible lazy regions.
+module svcore_mt_lazy1_big #(
+   parameter int NSUB = 6,
+   parameter int SUB_BANKS = 96
+) (
+   input  logic                 clk,
+   input  logic                 rst_n,
+   input  logic [SUB_BANKS-1:0] en,
+   input  logic [127:0]         din,
+   output logic [63:0]          fold
+);
+   logic [NSUB-1:0][63:0] fsub;
+   genvar s;
+   generate
+      for (s = 0; s < NSUB; s = s + 1) begin : g_s
+         svcore_mt_lazy1_dut #(.NBANKS(SUB_BANKS)) u_sub (
+            .clk  (clk),
+            .rst_n(rst_n),
+            .en   (en),
+            .din  (din ^ {4{32'(s * 32'h27d4eb2d)}}),
+            .fold (fsub[s])
+         );
+      end
+   endgenerate
+
+   integer i;
+   always @* begin
+      fold = 64'h0;
+      for (i = 0; i < NSUB; i = i + 1)
+         fold = fold ^ fsub[i];
+   end
+endmodule
+
+module svcore_mt_lazy1_multi;
+   localparam int SMALL_BANKS = 128;
+   localparam int SUB_BANKS   = 96;
+
+   logic                   clk_fast = 1'b0;
+   logic                   clk_slow = 1'b0;
+   logic                   rst_n = 1'b0;
+   logic [SMALL_BANKS-1:0] en_s = {SMALL_BANKS{1'b1}};
+   logic [SUB_BANKS-1:0]   en_l = {SUB_BANKS{1'b1}};
+   logic [127:0]           din_s = 128'h1122334455667788_99aabbccddeeff00;
+   logic [127:0]           din_l = 128'h0123456789abcdef_fedcba9876543210;
+   wire  [63:0]            fold_s;
+   wire  [63:0]            fold_l;
+
+   svcore_mt_lazy1_dut #(.NBANKS(SMALL_BANKS)) u_small (
+      .clk  (clk_fast),
+      .rst_n(rst_n),
+      .en   (en_s),
+      .din  (din_s),
+      .fold (fold_s)
+   );
+
+   svcore_mt_lazy1_big #(.NSUB(6), .SUB_BANKS(SUB_BANKS)) u_large (
+      .clk  (clk_slow),
+      .rst_n(rst_n),
+      .en   (en_l),
+      .din  (din_l),
+      .fold (fold_l)
+   );
+
+   always #3  clk_fast = ~clk_fast;
+   always #11 clk_slow = ~clk_slow;
+
+   initial begin
+      rst_n = 1'b0;
+      repeat (4) @(posedge clk_slow);
+      rst_n = 1'b1;
+
+      fork
+         begin
+            for (int c = 0; c < 400; c++) begin
+               @(negedge clk_fast);
+               din_s = {din_s[118:0], din_s[127:119]} + 128'h0001000200030004_0005000600070008;
+            end
+         end
+         begin
+            for (int c = 0; c < 180; c++) begin
+               @(negedge clk_slow);
+               din_l = {din_l[119:0], din_l[127:120]} + 128'h0001000300050007_000b000d00110013;
+               if ((c % 30) == 0 || c == 179)
+                  $display("MC=%0d S=%016h L=%016h", c, fold_s, fold_l);
+            end
+         end
+      join
+      $display("MULTI_DONE");
+      $finish;
+   end
+endmodule

@@ -4178,7 +4178,8 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
 static void tier2_try_build(core_rt_region_t *reg)
 {
    reg->tier2_tried = true;
-   if (core_jit == NULL || reg->mt != NULL || reg->wdirty_bmap != NULL)
+   if (core_jit == NULL || (reg->mt != NULL && !reg->mt->mt_bypass)
+       || reg->wdirty_bmap != NULL)
       return;
    if (!reg->bank_mask_ok && !reg->bank_dyn_mask_ok)
       return;
@@ -5808,7 +5809,7 @@ static void vhdl_core_pack_state(rt_model_t *m, core_rt_region_t *reg)
       memset(reg->pub_sh_ok, 0, MAX(1u, (nent + 63u) / 64u) * sizeof(uint64_t));
    }
    if (reg->mt != NULL)
-      svcore_mt_reg_reset(reg->mt);
+      svcore_mt_reg_clear_state(reg->mt);
    reg->sat_x_cnt = 0;
    reg->b_epoch = 1;
    if (reg->xbit_b_epoch != NULL)
@@ -9064,7 +9065,11 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
                             && (reg->bank_mask_ok || reg->bank_dyn_mask_ok)
                             && (h->n_steps >= 32u || h->n_ff_banks >= 16u));
       svcore_mt_lazy_init(&reg->mt_lazy, mt_elig);
-      if (reg->mt_lazy.force)
+      if (!mt_elig && reg->mt != NULL) {
+         svcore_mt_reg_free(reg->mt);
+         reg->mt = NULL;
+      }
+      else if (reg->mt_lazy.force)
          svcore_mt_init_region(mgr, jit, reg);
       else if (reg->mt != NULL)
          svcore_mt_reg_reset(reg->mt);
@@ -10594,10 +10599,13 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       if (unlikely(!reg->tier2_tried)) {
          const int t2_mode = opt_get_int(OPT_JIT_TIER2);
          if (t2_mode != JIT_TIER2_OFF && !opt_get_int(OPT_FAST_COMPILE)) {
+            const bool mt_pending =
+               (reg->mt == NULL && reg->mt_lazy.eligible && !reg->mt_lazy.tried)
+               || (reg->mt != NULL && !reg->mt->ewma_calibrated);
             const uint64_t thresh =
                (t2_mode == JIT_TIER2_ON
                 || getenv("NVC_SV_CORE_TIER2_FORCE") != NULL) ? 4u : 2000u;
-            if (reg->st_nba_steps >= thresh)
+            if (!mt_pending && reg->st_nba_steps >= thresh)
                tier2_try_build(reg);
          }
          else {
@@ -10609,16 +10617,26 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       bool ran_steps = false;
       uint32_t n_clk_bks = reg->pending_ff_banks.count;
 
-      const uint32_t mt_min_bks = MIN(16u, MAX(1u, h->n_ff_banks));
+      const uint32_t mt_min_bks = MIN(16u, h->n_ff_banks);
       if (unlikely(reg->mt != NULL && svcore_mt_should_run(reg->mt)
                    && (reg->mt->cal_phase != 2u || n_clk_bks >= mt_min_bks)
                    && reg->pending_arsts.count == 0
                    && reg->pending_arst_xp.count == 0)) {
          if (unlikely(mgr->mt_pool == NULL)) {
+            const uint32_t sim_threads = (uint32_t)opt_get_int(OPT_SIM_THREADS);
             uint32_t max_tiles = reg->mt->n_tiles;
             for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
-               if (mgr->regions.items[ri]->mt != NULL)
-                  max_tiles = MAX(max_tiles, mgr->regions.items[ri]->mt->n_tiles);
+               const core_rt_region_t *r = mgr->regions.items[ri];
+               if (r->mt != NULL) {
+                  max_tiles = MAX(max_tiles, r->mt->n_tiles);
+               }
+               else if (r->mt_lazy.eligible && !r->mt_lazy.bypassed) {
+                  const core_desc_hdr_t *rh = r->d.hdr;
+                  max_tiles = MAX(max_tiles,
+                                  svcore_mt_tile_count(sim_threads,
+                                                       rh->n_steps,
+                                                       rh->n_ff_banks));
+               }
             }
             mgr->mt_pool = svcore_mt_pool_new(mgr, rt_island_model_jit(m),
                                               max_tiles);
@@ -11862,7 +11880,9 @@ static void svcore_mt_init_region(rt_svcore_mgr_t *mgr, jit_t *jit,
 {
    const core_desc_view_t *d = &(reg->d);
    const core_desc_hdr_t *h  = d->hdr;
-   const uint32_t nthreads = (uint32_t)opt_get_int(OPT_SIM_THREADS);
+   uint32_t nthreads = (uint32_t)opt_get_int(OPT_SIM_THREADS);
+   if (mgr != NULL && mgr->mt_pool != NULL)
+      nthreads = MIN(nthreads, mgr->mt_pool->nthreads);
    if (nthreads <= 1u || !h->step_gating_ok
        || !(reg->bank_mask_ok || reg->bank_dyn_mask_ok)
        || (h->n_steps < 32u && h->n_ff_banks < 16u))
@@ -11872,7 +11892,6 @@ static void svcore_mt_init_region(rt_svcore_mgr_t *mgr, jit_t *jit,
       svcore_mt_reg_reset(reg->mt);
       return;
    }
-   (void)mgr;
    (void)jit;
 
    const uint32_t S = h->n_steps;
@@ -12260,6 +12279,10 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
    if (mgr == NULL)
       return;
 
+   // Join background workers before releasing any region structures.
+   svcore_mt_pool_free(mgr->mt_pool);
+   mgr->mt_pool = NULL;
+
    for (unsigned i = 0; i < mgr->regions.count; i++) {
       core_rt_region_t *reg = mgr->regions.items[i];
       const core_desc_hdr_t *h = reg->d.hdr;
@@ -12458,8 +12481,6 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       svcore_mt_reg_free(reg->mt);
       free(reg);
    }
-
-   svcore_mt_pool_free(mgr->mt_pool);
 
    ACLEAR(mgr->regions);
    ACLEAR(mgr->dirty_regs);

@@ -30,6 +30,10 @@
 #define SVCORE_MT_MAX_TASKS          64u   // Fits in a single uint64_t DAG mask
 #define SVCORE_MT_ACT_BITS           5u    // Active thread count packed in epoch_seq (1..16)
 #define SVCORE_MT_ACT_MASK           ((1u << SVCORE_MT_ACT_BITS) - 1u)
+_Static_assert(SVCORE_MT_MAX_THREADS <= SVCORE_MT_ACT_MASK,
+               "active_threads must fit in SVCORE_MT_ACT_BITS");
+_Static_assert(SVCORE_MT_MAX_THREADS <= 32u,
+               "parked_mask must fit in uint32_t");
 #define SVCORE_MT_SPIN_NS            100000ULL // ~100 us busy-spin before futex park
 #define SVCORE_MT_BARRIER_SPIN_ITERS 2048u     // ~40-80 us spin before sched_yield inside an epoch
 #define SVCORE_MT_STEAL_GRACE_ITERS  24u       // Brief owner-tile affinity grace before steal
@@ -58,12 +62,11 @@ typedef struct _svcore_mt_pool svcore_mt_pool_t;
 typedef struct {
    uint16_t  id;               // 0 .. n_tasks - 1 (topological order)
    uint16_t  owner_tile;       // 0 .. n_tiles - 1 (L2 cache affinity owner)
-   uint16_t  step_off;         // Slice in mt_reg->task_steps[]
-   uint16_t  step_cnt;         // Steps in ascending si order
-   uint16_t  todo_words;       // (step_cnt + 63) / 64
+   uint32_t  step_off;         // Slice in mt_reg->task_steps[]
+   uint32_t  step_cnt;         // Steps in ascending si order
+   uint32_t  todo_words;       // (step_cnt + 63) / 64
    uint16_t  static_indeg;     // Number of predecessor mtasks in condensed DAG
    uint16_t  succ_cnt;         // Number of successor mtasks
-   uint16_t  pad;
    uint64_t  succ_mask;        // Bitmask of successor mtasks (v > id)
    uint32_t  est_irs;          // Sum of est_irs across member steps
    uint32_t  slab_off;         // Offset into task_todo_slab when todo_words > 7
@@ -158,14 +161,16 @@ typedef struct _svcore_mt_reg {
    uint64_t            *task_todo_slab;    // Overflow words when todo_words > 7
    uint32_t            *task_steps;        // Flattened step IDs per mtask
    uint16_t            *step_to_task;      // [n_steps] -> mtask id
-   uint16_t            *step_local_idx;    // [n_steps] -> index within mtask
+   uint32_t            *step_local_idx;    // [n_steps] -> index within mtask
    uint16_t            *ff_to_tile;        // [n_ff_banks] -> tile id
    uint8_t             *step_prev_x;       // [n_steps] cached X-state
    uint8_t             *ff_prev_x;         // [n_ff_banks] cached X-state
    uint64_t             all_root_mask;     // Bitmask of all static_indeg == 0 mtasks
 
    // Exact 1-cycle lookahead pre-sample tracking
+   bool                 presample_elig_init;
    bool                 presample_enabled;
+   bool                 presample_checked;
    bool                 has_presampled;
    uint64_t            *pending_ff_mask;   // [ff_mask_words]: pending FFs this epoch
    uint64_t            *presampled_ff;     // [ff_mask_words]: next_a/b valid
@@ -213,7 +218,7 @@ struct _svcore_mt_pool {
 
    // Cache-line isolated hot synchronization words
    __attribute__((aligned(64))) uint32_t epoch_seq;     // Monotonic wakeup seq
-   uint32_t                              parked_count;  // Atomic sleeping workers
+   uint32_t                              parked_mask;   // Atomic sleeping worker bitmask
    uint32_t                              stop;          // Atomic shutdown flag
    uint32_t                              active_threads; // Participating threads this epoch
    svcore_epoch_kind_t                   epoch_kind;
@@ -262,11 +267,23 @@ svcore_mt_pool_t *svcore_mt_pool_new(rt_svcore_mgr_t *mgr, jit_t *jit,
                                      uint32_t nthreads);
 void svcore_mt_pool_free(svcore_mt_pool_t *pool);
 
+// Shared tile-cap formula so lazy pool sizing matches svcore_mt_reg_build()
+static inline uint32_t svcore_mt_tile_count(uint32_t nthreads,
+                                            uint32_t n_steps,
+                                            uint32_t n_ff_banks)
+{
+   if (nthreads <= 1u || (n_steps < 32u && n_ff_banks < 16u))
+      return 0u;
+   const uint32_t useful = MAX(2u, MAX(n_steps / 48u, n_ff_banks / 96u));
+   return MIN(MIN(nthreads, SVCORE_MT_MAX_THREADS), useful);
+}
+
 // Per-region schedule lifecycle
 svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
                                      uint32_t nthreads,
                                      const svcore_mt_graph_in_t *g);
 void svcore_mt_reg_free(svcore_mt_reg_t *mt);
+void svcore_mt_reg_clear_state(svcore_mt_reg_t *mt);
 void svcore_mt_reg_reset(svcore_mt_reg_t *mt);
 void svcore_mt_invalidate_presample(svcore_mt_reg_t *mt);
 

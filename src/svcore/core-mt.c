@@ -34,7 +34,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #elif defined(__MINGW32__)
-#include <pthread.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #else
 #include <pthread.h>
@@ -87,6 +89,25 @@ static inline void svcore_futex_wake_all(uint32_t *addr)
 {
    syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 }
+#elif defined(__MINGW32__)
+static SRWLOCK            svcore_win_mtx = SRWLOCK_INIT;
+static CONDITION_VARIABLE svcore_win_cv  = CONDITION_VARIABLE_INIT;
+
+static inline void svcore_futex_wait(uint32_t *addr, uint32_t expected)
+{
+   AcquireSRWLockExclusive(&svcore_win_mtx);
+   if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) == expected)
+      SleepConditionVariableSRW(&svcore_win_cv, &svcore_win_mtx, INFINITE, 0);
+   ReleaseSRWLockExclusive(&svcore_win_mtx);
+}
+
+static inline void svcore_futex_wake_all(uint32_t *addr)
+{
+   (void)addr;
+   AcquireSRWLockExclusive(&svcore_win_mtx);
+   WakeAllConditionVariable(&svcore_win_cv);
+   ReleaseSRWLockExclusive(&svcore_win_mtx);
+}
 #else
 static pthread_mutex_t svcore_fallback_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  svcore_fallback_cv  = PTHREAD_COND_INITIALIZER;
@@ -94,7 +115,7 @@ static pthread_cond_t  svcore_fallback_cv  = PTHREAD_COND_INITIALIZER;
 static inline void svcore_futex_wait(uint32_t *addr, uint32_t expected)
 {
    pthread_mutex_lock(&svcore_fallback_mtx);
-   if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == expected)
+   if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) == expected)
       pthread_cond_wait(&svcore_fallback_cv, &svcore_fallback_mtx);
    pthread_mutex_unlock(&svcore_fallback_mtx);
 }
@@ -194,10 +215,16 @@ bool svcore_mt_lazy_record_st(svcore_mt_lazy_t *lz, uint64_t dt_ns,
       return true;
    }
    lz->st_epochs++;
-   if (lz->st_epochs < svcore_mt_warmup_epochs())
+   const uint32_t warmup = svcore_mt_warmup_epochs();
+   if (lz->st_epochs < warmup)
       return false;
-   if (!valid_sample)
+   if (!valid_sample) {
+      if (lz->st_epochs >= (uint64_t)warmup + 1024u) {
+         lz->tried    = 1u;
+         lz->bypassed = 1u;
+      }
       return false;
+   }
    const uint32_t idx = lz->st_samples++;
    lz->probe_ns[idx] = dt_ns > UINT32_MAX ? UINT32_MAX : (uint32_t)dt_ns;
    if (lz->st_samples < SVCORE_MT_PROBE_SAMPLES)
@@ -355,26 +382,26 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
 
    // Auto-cap active tiles to useful parallelism so smaller regions do not
    // over-subscribe workers (e.g. 4 tiles on ~200-step CPUs even at --threads=8).
-   const uint32_t useful = MAX(2u, MAX(S / 48u, B / 96u));
-   const uint32_t T = MIN(MIN(nthreads, SVCORE_MT_MAX_THREADS), useful);
+   const uint32_t T = svcore_mt_tile_count(nthreads, S, B);
    if (T <= 1u)
       return NULL;
 
    const uint64_t build_t0 = get_timestamp_us();
    svcore_mt_reg_t *mt = xcalloc(sizeof(svcore_mt_reg_t));
-   mt->reg               = reg;
-   mt->n_tiles           = T;
-   mt->n_steps           = S;
-   mt->n_ff_banks        = B;
-   mt->smw               = g->smw;
-   mt->ff_mask_words     = g->ff_mask_words;
-   mt->presample_enabled = g->presample_enabled;
-   mt->tiles             = xcalloc_array(T, sizeof(svcore_mt_tile_t));
-   mt->ff_to_tile        = xcalloc_array(MAX(1u, B), sizeof(uint16_t));
-   mt->step_to_task      = xcalloc_array(MAX(1u, S), sizeof(uint16_t));
-   mt->step_local_idx    = xcalloc_array(MAX(1u, S), sizeof(uint16_t));
-   mt->step_prev_x       = xcalloc_array(MAX(1u, S), 1);
-   mt->ff_prev_x         = xcalloc_array(MAX(1u, B), 1);
+   mt->reg                 = reg;
+   mt->n_tiles             = T;
+   mt->n_steps             = S;
+   mt->n_ff_banks          = B;
+   mt->smw                 = g->smw;
+   mt->ff_mask_words       = g->ff_mask_words;
+   mt->presample_elig_init = g->presample_enabled;
+   mt->presample_enabled   = g->presample_enabled;
+   mt->tiles               = xcalloc_array(T, sizeof(svcore_mt_tile_t));
+   mt->ff_to_tile          = xcalloc_array(MAX(1u, B), sizeof(uint16_t));
+   mt->step_to_task        = xcalloc_array(MAX(1u, S), sizeof(uint16_t));
+   mt->step_local_idx      = xcalloc_array(MAX(1u, S), sizeof(uint32_t));
+   mt->step_prev_x         = xcalloc_array(MAX(1u, S), 1);
+   mt->ff_prev_x           = xcalloc_array(MAX(1u, B), 1);
 
    if (B > 0) {
       mt->pending_ff_mask   = xcalloc_array(MAX(1u, g->ff_mask_words), sizeof(uint64_t));
@@ -643,12 +670,13 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
       }
 
       // Coarsen into T..2*T large level-aware static-assigned macro-tasks
-      // (e.g. 4-8 super-tasks at T=4) so workers run long contiguous step
-      // slices with minimal atomic traffic and cache-line bouncing.
+      // (keeping m_target/m_cap >= 2*T when max_lvl > 0 so parallel root tasks
+      // are preserved rather than merged into a serial dependency chain).
+      const uint32_t m_min = (max_lvl > 0u) ? (2u * T) : T;
       const uint32_t m_cap =
-         MIN(16u, MAX(T, MIN(2u * T, SVCORE_MT_MAX_TASKS)));
+         MIN(SVCORE_MT_MAX_TASKS, MAX(m_min, MIN(16u, 2u * T)));
       const uint32_t m_target =
-         MIN(m_cap, MAX(T, MAX(1u, S / 32u)));
+         MIN(m_cap, MAX(m_min, MAX(1u, S / 32u)));
       const uint32_t irs_budget =
          (uint32_t)MAX(1u, (uint32_t)(tot_step_irs / MAX(1u, m_target)));
 
@@ -677,7 +705,12 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
 
          int32_t chosen = -1;
          const int32_t u = open_task[t];
+         const bool ext_pred =
+            (u >= 0) && ((pred_m & ~(UINT64_C(1) << u)) != 0u);
+         const bool protect_root =
+            (u >= 0) && ext_pred && (raw_preds[u] == 0u) && (raw_m < m_cap);
          if (u >= 0
+             && !protect_root
              && (((reach_desc[u] & ~(UINT64_C(1) << u)) & pred_m) == 0u)
              && (raw_irs[u] + sw <= irs_budget || raw_m >= m_cap)) {
             chosen = u;
@@ -685,12 +718,15 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
          else if (raw_m >= m_cap) {
             // Must merge into an existing macro-task without creating a cycle.
             // A proper descendant (d != cand) of cand must not be in pred_m.
-            uint32_t best_irs = UINT32_MAX;
+            uint64_t best_irs = UINT64_MAX;
             for (uint32_t cand = 0; cand < raw_m; cand++) {
                if (((reach_desc[cand] & ~(UINT64_C(1) << cand)) & pred_m) != 0u)
                   continue;
-               const uint32_t eff = raw_owner[cand] == t
-                  ? raw_irs[cand] : (raw_irs[cand] + 1000000u);
+               const bool cand_ext = (pred_m & ~(UINT64_C(1) << cand)) != 0u;
+               const bool cand_root = (raw_preds[cand] == 0u);
+               const uint64_t eff = (uint64_t)raw_irs[cand]
+                  + (raw_owner[cand] == t ? 0u : UINT64_C(1000000))
+                  + ((cand_ext && cand_root) ? UINT64_C(10000000) : 0u);
                if (eff < best_irs) {
                   best_irs = eff;
                   chosen = (int32_t)cand;
@@ -791,9 +827,9 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
          svcore_mt_task_t *tk = &(mt->tasks[nid]);
          tk->id         = (uint16_t)nid;
          tk->owner_tile = raw_owner[oid];
-         tk->step_off   = (uint16_t)step_cursor;
-         tk->step_cnt   = (uint16_t)raw_cnt[oid];
-         tk->todo_words = (uint16_t)((raw_cnt[oid] + 63u) / 64u);
+         tk->step_off   = step_cursor;
+         tk->step_cnt   = raw_cnt[oid];
+         tk->todo_words = (raw_cnt[oid] + 63u) / 64u;
          tk->est_irs    = raw_irs[oid];
          tk->static_indeg = (uint16_t)__builtin_popcountll(raw_preds[oid]);
 
@@ -832,7 +868,7 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
          const uint16_t nid = old_to_new[raw_step_task[si]];
          const uint32_t li  = fill[nid]++;
          mt->step_to_task[si]   = nid;
-         mt->step_local_idx[si] = (uint16_t)li;
+         mt->step_local_idx[si] = li;
          mt->task_steps[mt->tasks[nid].step_off + li] = si;
       }
       // Steps were inserted in ascending si order, so each task's slice is sorted
@@ -881,7 +917,7 @@ void svcore_mt_invalidate_presample(svcore_mt_reg_t *mt)
    mt->has_presampled = false;
 }
 
-void svcore_mt_reg_reset(svcore_mt_reg_t *mt)
+void svcore_mt_reg_clear_state(svcore_mt_reg_t *mt)
 {
    if (mt == NULL)
       return;
@@ -892,14 +928,27 @@ void svcore_mt_reg_reset(svcore_mt_reg_t *mt)
       memset(mt->step_prev_x, 0, mt->n_steps);
    if (mt->n_ff_banks > 0)
       memset(mt->ff_prev_x, 0, mt->n_ff_banks);
-   mt->ewma_nba_ns     = 0;
-   mt->st_probe_ns     = 0;
-   mt->mt_probe_ns     = 0;
-   mt->epoch_count     = 0;
-   mt->cal_samples     = 0;
-   mt->cal_phase       = 0;
-   mt->mt_bypass       = false;
-   mt->ewma_calibrated = false;
+}
+
+void svcore_mt_reg_reset(svcore_mt_reg_t *mt)
+{
+   if (mt == NULL)
+      return;
+   svcore_mt_reg_clear_state(mt);
+   mt->presample_enabled = mt->presample_elig_init;
+   mt->presample_checked = false;
+   mt->ewma_nba_ns       = 0;
+   mt->st_probe_ns       = 0;
+   mt->mt_probe_ns       = 0;
+   mt->epoch_count       = 0;
+   mt->mt_epochs         = 0;
+   mt->presample_hits    = 0;
+   mt->presample_misses  = 0;
+   mt->total_steals      = 0;
+   mt->cal_samples       = 0;
+   mt->cal_phase         = 0;
+   mt->mt_bypass         = false;
+   mt->ewma_calibrated   = false;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1036,7 +1085,8 @@ static void worker_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_worker_t *w)
       while (__atomic_load_n(&pool->tasks_rem, __ATOMIC_ACQUIRE) > 0u) {
          uint16_t u = 0;
          bool stole = false;
-         const bool allow_steal = (miss_sp >= SVCORE_MT_STEAL_GRACE_ITERS);
+         const bool allow_steal =
+            (aff == 0u || miss_sp >= SVCORE_MT_STEAL_GRACE_ITERS);
          if (pool_claim_task(pool, aff, allow_steal, &u, &stole)) {
             if (stole)
                w->st_steals++;
@@ -1137,12 +1187,13 @@ static void svcore_worker_guarded_loop(void *arg)
    jit_batch_begin(jit, &bctx);
    svcore_rt_mt_init_tls(jit, w->tlab, w->batch_args);
 
+   const uint32_t my_bit = UINT32_C(1) << w->tid;
    const uint64_t spin_ns = svcore_mt_spin_ns();
    uint32_t my_seq = 0;
    for (;;) {
       bool got = false;
       uint32_t act = 0;
-      const uint64_t spin_t0 = spin_ns > 0u ? get_timestamp_ns() : 0u;
+      uint64_t spin_t0 = 0u;
       for (uint32_t spin = 0; ; spin++) {
          if (unlikely(__atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) != 0u)) {
             jit_batch_end(&bctx);
@@ -1152,42 +1203,57 @@ static void svcore_worker_guarded_loop(void *arg)
          if ((seq & ~SVCORE_MT_ACT_MASK) != (my_seq & ~SVCORE_MT_ACT_MASK)) {
             my_seq = seq;
             act = seq & SVCORE_MT_ACT_MASK;
-            got = true;
-            break;
+            if (w->tid < act) {
+               got = true;
+               break;
+            }
+            // Surplus worker for this epoch: absorb seq without resetting
+            // spin_t0 so we naturally park once spin_ns elapses.
          }
          if (spin_ns == 0u)
             break;
-         if ((spin & 63u) == 63u && (get_timestamp_ns() - spin_t0) >= spin_ns)
+         if (spin == 0u) {
+            spin_t0 = get_timestamp_ns();
+         }
+         else if ((spin & 63u) == 63u
+                  && (get_timestamp_ns() - spin_t0) >= spin_ns) {
             break;
+         }
          svcore_cpu_pause();
       }
 
       if (!got) {
-         __atomic_fetch_add(&pool->parked_count, 1u, __ATOMIC_SEQ_CST);
-         while (__atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) == 0u
-                && (__atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE)
-                    & ~SVCORE_MT_ACT_MASK) == (my_seq & ~SVCORE_MT_ACT_MASK)) {
-            svcore_futex_wait(&pool->epoch_seq, my_seq);
+         __atomic_fetch_or(&pool->parked_mask, my_bit, __ATOMIC_SEQ_CST);
+         for (;;) {
+            if (__atomic_load_n(&pool->stop, __ATOMIC_SEQ_CST) != 0u)
+               break;
+            const uint32_t cur_seq =
+               __atomic_load_n(&pool->epoch_seq, __ATOMIC_SEQ_CST);
+            if ((cur_seq & ~SVCORE_MT_ACT_MASK) != (my_seq & ~SVCORE_MT_ACT_MASK)) {
+               my_seq = cur_seq;
+               act = cur_seq & SVCORE_MT_ACT_MASK;
+               if (w->tid < act) {
+                  got = true;
+                  break;
+               }
+               // Still unneeded for this epoch; keep waiting on cur_seq.
+            }
+            svcore_futex_wait(&pool->epoch_seq, cur_seq);
          }
-         __atomic_fetch_sub(&pool->parked_count, 1u, __ATOMIC_SEQ_CST);
+         __atomic_fetch_and(&pool->parked_mask, ~my_bit, __ATOMIC_SEQ_CST);
 
-         if (unlikely(__atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) != 0u)) {
+         if (unlikely(__atomic_load_n(&pool->stop, __ATOMIC_SEQ_CST) != 0u)) {
             jit_batch_end(&bctx);
             return;
          }
-         const uint32_t seq = __atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE);
-         if ((seq & ~SVCORE_MT_ACT_MASK) == (my_seq & ~SVCORE_MT_ACT_MASK))
+         if (!got)
             continue;
-         my_seq = seq;
-         act = seq & SVCORE_MT_ACT_MASK;
       }
 
-      if (w->tid < act) {
-         tlab_reset(w->tlab);
-         worker_exec_epoch(pool, w);
-         tlab_reset(w->tlab);
-         __atomic_sub_fetch(&pool->workers_done, 1u, __ATOMIC_ACQ_REL);
-      }
+      tlab_reset(w->tlab);
+      worker_exec_epoch(pool, w);
+      tlab_reset(w->tlab);
+      __atomic_sub_fetch(&pool->workers_done, 1u, __ATOMIC_ACQ_REL);
    }
 }
 
@@ -1238,7 +1304,7 @@ void svcore_mt_pool_free(svcore_mt_pool_t *pool)
    __atomic_store_n(&pool->stop, 1u, __ATOMIC_SEQ_CST);
    __atomic_add_fetch(&pool->epoch_seq, (1u << SVCORE_MT_ACT_BITS),
                       __ATOMIC_SEQ_CST);
-   if (__atomic_load_n(&pool->parked_count, __ATOMIC_SEQ_CST) > 0u)
+   if (__atomic_load_n(&pool->parked_mask, __ATOMIC_SEQ_CST) != 0u)
       svcore_futex_wake_all(&pool->epoch_seq);
 
    for (uint32_t i = 1u; i < pool->nthreads; i++) {
@@ -1276,7 +1342,9 @@ static void pool_dispatch_and_wait(svcore_mt_pool_t *pool, uint32_t active_threa
    const uint32_t next_seq = next_gen | (active_threads & SVCORE_MT_ACT_MASK);
    __atomic_store_n(&pool->epoch_seq, next_seq, __ATOMIC_SEQ_CST);
 
-   if (unlikely(__atomic_load_n(&pool->parked_count, __ATOMIC_SEQ_CST) > 0u))
+   const uint32_t act_mask = (UINT32_C(1) << active_threads) - 1u;
+   if (unlikely((__atomic_load_n(&pool->parked_mask, __ATOMIC_SEQ_CST)
+                 & act_mask) != 0u))
       svcore_futex_wake_all(&pool->epoch_seq);
 
    // Thread 0 participates as tile 0!
@@ -1367,6 +1435,7 @@ bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
 
    mt->epoch_count++;
 
+   assert(pool->nthreads >= mt->n_tiles);
    const uint32_t active_t = MIN(pool->nthreads, mt->n_tiles);
    const uint32_t nsw = svcore_rt_mt_state_words(mt->reg);
    for (uint32_t i = 0; i < active_t; i++)
@@ -1411,17 +1480,21 @@ bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
 
    // Evaluate presample effectiveness after warmup (avoid permanently disabling
    // presampling during early reset or cold JIT compilation epochs).
-   if (unlikely(mt->presample_enabled
-                && (mt->mt_epochs == 128u || mt->mt_epochs == 512u))) {
+   if (unlikely(mt->presample_enabled && !mt->presample_checked)) {
       const uint64_t ptot = mt->presample_hits + mt->presample_misses;
-      if (mt->mt_epochs == 512u && ptot >= 1024u
-          && mt->presample_hits * 2u < mt->presample_misses) {
-         svcore_mt_invalidate_presample(mt);
-         mt->presample_enabled = false;
+      const uint64_t min_ptot =
+         MIN(UINT64_C(1024), UINT64_C(64) * MAX(1u, mt->n_ff_banks));
+      if (mt->mt_epochs >= 512u && ptot >= min_ptot) {
+         mt->presample_checked = true;
+         if (mt->presample_hits * 2u < mt->presample_misses) {
+            svcore_mt_invalidate_presample(mt);
+            mt->presample_enabled = false;
+         }
       }
       else if (mt->mt_epochs == 128u && ptot >= 1024u
                && mt->presample_hits * 4u < mt->presample_misses
                && !svcore_mt_lazy_force()) {
+         mt->presample_checked = true;
          svcore_mt_invalidate_presample(mt);
          mt->presample_enabled = false;
       }
@@ -1434,6 +1507,7 @@ void svcore_mt_run_active_sample(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
                                  const uint32_t *banks, uint32_t n_banks,
                                  bool f4)
 {
+   assert(pool->nthreads >= mt->n_tiles);
    pool->epoch_kind    = SVCORE_EPOCH_ACTIVE_SAMPLE;
    pool->active_mt_reg = mt;
    pool->sample_banks  = banks;
