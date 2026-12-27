@@ -423,10 +423,10 @@ static void cover_parse_exclude_file(const char *path, cover_data_t *data)
             data->ef->fold[n].source = ident_new(source);
             data->ef->n_fold_cmds++;
          }
-         else
+         else {
             error_at(&loc, "invalid command: $bold$%s$$", tok);
-
-         tok = strtok(NULL, delim);
+            break;
+         }
       }
       line_num++;
    }
