@@ -1858,6 +1858,8 @@ typedef struct {
    uint16_t skip;
    uint32_t x_hint;
    uint64_t clean_epoch;
+   uint64_t clean_gen;
+   uint64_t dep_bloom64;
    uint8_t  clean_val;
 } core_bail_state_t;
 
@@ -1908,6 +1910,8 @@ struct _core_rt_region {
    uint64_t         *next_b;
    uint64_t        **mem_a;
    uint64_t        **mem_b;
+   uint64_t        **mem_clean;     // Per-mem bitmap: 1 bit per 64-entry clean block
+   uint64_t        **mem_blk_wr;    // Per-mem 64-bit mask per 64-entry block of 2s writes
    bool              mem_touched;
    uint32_t          xmw;
    uint32_t          n_x_slots;
@@ -2059,6 +2063,8 @@ struct _core_rt_region {
    uint64_t         *cd_mw_mask;
    uint64_t          b_epoch;
    uint64_t          has_x_set_epoch;
+   uint64_t          b_bloom_mask;
+   uint64_t          b_bloom_gen;
    uint64_t         *xbit_b_epoch;
    uint16_t          b_chg_ring[64];
    A(uint32_t)       prim_clk_doms;
@@ -2389,9 +2395,11 @@ static inline int64_t call_unit_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
                                       jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->mem_a;
-   args[2].pointer = reg->mem_b;
-   args[3].pointer = (void *)jf->smap;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   args[4].pointer = reg->mem_clean;
+   args[5].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2410,11 +2418,13 @@ static inline int64_t call_unit_2s_wd_at(core_rt_region_t *reg, core_jit_fn_t *j
                                          jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->mem_a;
-   args[2].pointer = reg->mem_b;
-   args[3].pointer = reg->wdirty_bmap;
-   args[4].pointer = reg->wdirty_list;
-   args[5].pointer = (void *)jf->smap;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   args[4].pointer = reg->mem_clean;
+   args[5].pointer = reg->wdirty_bmap;
+   args[6].pointer = reg->wdirty_list;
+   args[7].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2450,10 +2460,12 @@ static inline int64_t call_ff_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
                                     jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->next_a;
-   args[2].pointer = reg->mem_a;
-   args[3].pointer = reg->mem_b;
-   args[4].pointer = (void *)jf->smap;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->next_a;
+   args[3].pointer = reg->mem_a;
+   args[4].pointer = reg->mem_b;
+   args[5].pointer = reg->mem_clean;
+   args[6].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2984,6 +2996,8 @@ static inline void bump_b_epoch_any(core_rt_region_t *reg)
 {
    const uint64_t e = ++reg->b_epoch;
    reg->b_chg_ring[e & 63u] = UINT16_MAX;
+   reg->b_bloom_mask = 0;
+   reg->b_bloom_gen++;
 }
 
 static inline void bump_xbit_b_epoch(core_rt_region_t *reg, uint32_t xb)
@@ -2994,6 +3008,12 @@ static inline void bump_xbit_b_epoch(core_rt_region_t *reg, uint32_t xb)
    const uint64_t e = ++reg->b_epoch;
    reg->xbit_b_epoch[bkt] = e;
    reg->b_chg_ring[e & 63u] = (uint16_t)bkt;
+   reg->b_bloom_mask |= (UINT64_C(1) << (bkt & 63u));
+   if (unlikely((e & 4095u) == 0
+                && __builtin_popcountll(reg->b_bloom_mask) >= 48)) {
+      reg->b_bloom_mask = 0;
+      reg->b_bloom_gen++;
+   }
 }
 
 static inline void mgr_enqueue_dirty(core_rt_region_t *reg)
@@ -3446,6 +3466,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
             }
             if (likely(!multi_hit && only_xb == UINT32_MAX)) {
                bs->clean_epoch = cur;
+               bs->clean_gen = reg->b_bloom_gen;
                return bail_allow_2s(bs);
             }
             if (!multi_hit && only_xb != UINT32_MAX) {
@@ -3476,6 +3497,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
                   return bail_allow_2s(bs);
                }
                bs->clean_epoch = cur;
+               bs->clean_gen = reg->b_bloom_gen;
                return bail_allow_2s(bs);
             }
          }
@@ -3499,6 +3521,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
             }
          }
          bs->clean_epoch = cur;
+         bs->clean_gen = reg->b_bloom_gen;
          return bail_allow_2s(bs);
       }
    }
@@ -3517,6 +3540,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
    }
    bs->clean_val = 1;
    bs->clean_epoch = reg->b_epoch;
+   bs->clean_gen = reg->b_bloom_gen;
    return bail_allow_2s(bs);
 }
 
@@ -3536,6 +3560,9 @@ static inline bool unit_can_run_2s(const core_rt_region_t *reg,
       }
       else {
          if (likely(bs->clean_epoch == reg->b_epoch))
+            return bail_allow_2s(bs);
+         if (likely(bs->clean_gen == reg->b_bloom_gen
+                    && (reg->b_bloom_mask & bs->dep_bloom64) == 0))
             return bail_allow_2s(bs);
          return unit_can_run_2s_slow(reg, dep_mask, grp_off, grp_count, bs);
       }
@@ -5906,11 +5933,17 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    if (h->n_mems > 0) {
       reg->mem_a = xcalloc_array(h->n_mems, sizeof(uint64_t *));
       reg->mem_b = xcalloc_array(h->n_mems, sizeof(uint64_t *));
+      reg->mem_clean = xcalloc_array(h->n_mems, sizeof(uint64_t *));
+      reg->mem_blk_wr = xcalloc_array(h->n_mems, sizeof(uint64_t *));
       for (uint32_t i = 0; i < h->n_mems; i++) {
          const size_t words = (size_t)reg->d.mems[i].depth
             * reg->d.mems[i].nwords;
          reg->mem_a[i] = xcalloc_array(MAX((size_t)1, words), sizeof(uint64_t));
          reg->mem_b[i] = xcalloc_array(MAX((size_t)1, words), sizeof(uint64_t));
+         const size_t nblks = ((size_t)reg->d.mems[i].depth + 63u) / 64u;
+         const size_t nbwords = (nblks + 63u) / 64u;
+         reg->mem_clean[i] = xcalloc_array(MAX((size_t)1, nbwords), sizeof(uint64_t));
+         reg->mem_blk_wr[i] = xcalloc_array(MAX((size_t)1, nblks), sizeof(uint64_t));
       }
    }
 
@@ -7083,11 +7116,25 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
                }
             }
             any_mem_written = true;
+            const size_t nblks = ((size_t)dm->depth + 63u) / 64u;
+            const size_t nbwords = (nblks + 63u) / 64u;
+            memset(reg->mem_clean[i], 0xff, MAX((size_t)1, nbwords) * sizeof(uint64_t));
+            memset(reg->mem_blk_wr[i], 0xff, MAX((size_t)1, nblks) * sizeof(uint64_t));
          }
          else if (reg->mem_touched) {
             const size_t words = (size_t)dm->depth * dm->nwords;
             memset(reg->mem_a[i], 0, words * sizeof(uint64_t));
             memset(reg->mem_b[i], 0, words * sizeof(uint64_t));
+            const size_t nblks = ((size_t)dm->depth + 63u) / 64u;
+            const size_t nbwords = (nblks + 63u) / 64u;
+            memset(reg->mem_clean[i], 0, MAX((size_t)1, nbwords) * sizeof(uint64_t));
+            memset(reg->mem_blk_wr[i], 0, MAX((size_t)1, nblks) * sizeof(uint64_t));
+         }
+         else if (!inv) {
+            const size_t nblks = ((size_t)dm->depth + 63u) / 64u;
+            const size_t nbwords = (nblks + 63u) / 64u;
+            memset(reg->mem_clean[i], 0xff, MAX((size_t)1, nbwords) * sizeof(uint64_t));
+            memset(reg->mem_blk_wr[i], 0xff, MAX((size_t)1, nblks) * sizeof(uint64_t));
          }
       }
       reg->mem_touched = any_mem_written;
@@ -7190,7 +7237,33 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       reg->n_triggered_clks = 0;
       reg->n_pending_commits = 0;
       reg->b_epoch = 1;
+      reg->b_bloom_mask = 0;
+      reg->b_bloom_gen = 1;
       memset(reg->xbit_b_epoch, 0, MAX(1u, reg->n_x_slots) * sizeof(uint64_t));
+      for (uint32_t i = 0; i < h->n_comb_parts; i++) {
+         uint64_t bm = 0;
+         const core_desc_smask_t sm = d->comb_parts[i].dep_mask;
+         for (uint32_t k = 0; k < sm.n_w; k++) bm |= d->u64_pool[sm.off + k];
+         reg->comb_bail[i].dep_bloom64 = bm;
+      }
+      for (uint32_t i = 0; i < h->n_latch_steps; i++) {
+         uint64_t bm = 0;
+         const core_desc_smask_t sm = d->latch_steps[i].dep_mask;
+         for (uint32_t k = 0; k < sm.n_w; k++) bm |= d->u64_pool[sm.off + k];
+         reg->latch_bail[i].dep_bloom64 = bm;
+      }
+      for (uint32_t i = 0; i < h->n_ff_banks; i++) {
+         uint64_t bm = 0;
+         const core_desc_smask_t sm = d->ff_banks[i].dep_mask;
+         for (uint32_t k = 0; k < sm.n_w; k++) bm |= d->u64_pool[sm.off + k];
+         reg->ff_bail[i].dep_bloom64 = bm;
+      }
+      for (uint32_t i = 0; i < h->n_mw_banks; i++) {
+         uint64_t bm = 0;
+         const core_desc_smask_t sm = d->mw_banks[i].dep_mask;
+         for (uint32_t k = 0; k < sm.n_w; k++) bm |= d->u64_pool[sm.off + k];
+         reg->mw_bail[i].dep_bloom64 = bm;
+      }
       for (unsigned k = 0; k < 64; k++)
          reg->b_chg_ring[k] = UINT16_MAX;
       reg->clk_in_changed = false;
@@ -8221,6 +8294,32 @@ static bool commit_mw_bank(core_rt_region_t *reg, uint32_t mb_i, bool was_4s,
             }
          }
          reg->st_memwr_commits++;
+         if (inv && !ts) {
+            bool entry_clean = true;
+            for (uint32_t w = 0; w < dm->nwords; w++) {
+               const uint64_t wm = word_mask(dm->width, w);
+               if (mb_p[w] != wm) {
+                  entry_clean = false;
+                  break;
+               }
+            }
+            const uint64_t blk = addr >> 6;
+            const uint64_t bbit = UINT64_C(1) << (addr & 63u);
+            const uint64_t cbit = UINT64_C(1) << (blk & 63u);
+            if (entry_clean) {
+               const uint64_t new_wr = reg->mem_blk_wr[mw->mem_idx][blk] | bbit;
+               reg->mem_blk_wr[mw->mem_idx][blk] = new_wr;
+               const uint64_t blk_rem = dm->depth - (blk << 6);
+               const uint64_t full = blk_rem >= 64u ? UINT64_MAX
+                  : ((UINT64_C(1) << blk_rem) - 1u);
+               if (new_wr == full)
+                  reg->mem_clean[mw->mem_idx][blk >> 6] |= cbit;
+            }
+            else {
+               reg->mem_blk_wr[mw->mem_idx][blk] &= ~bbit;
+               reg->mem_clean[mw->mem_idx][blk >> 6] &= ~cbit;
+            }
+         }
          if (wrote_chg) {
             bank_changed = true;
             if (unlikely(reg->n_unfired_astars > 0
@@ -9162,11 +9261,13 @@ static inline int64_t call_unit_2s_wd_mt(core_rt_region_t *reg,
                                          jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->mem_a;
-   args[2].pointer = reg->mem_b;
-   args[3].pointer = w->wdirty_bmap;
-   args[4].pointer = w->wdirty_list;
-   args[5].pointer = (void *)jf->smap;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   args[4].pointer = reg->mem_clean;
+   args[5].pointer = w->wdirty_bmap;
+   args[6].pointer = w->wdirty_list;
+   args[7].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -9871,6 +9972,8 @@ void svcore_rt_mt_reduce_epoch(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    // (exact xbit_b_epoch[] is already up-to-date).
    for (unsigned k = 0; k < 64; k++)
       reg->b_chg_ring[k] = UINT16_MAX;
+   reg->b_bloom_mask = 0;
+   reg->b_bloom_gen++;
 
    if (any_pre)
       mt->has_presampled = true;
@@ -10255,9 +10358,13 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          for (uint32_t k = 0; k < h->n_mems; k++) {
             free(reg->mem_a[k]);
             free(reg->mem_b[k]);
+            free(reg->mem_clean[k]);
+            free(reg->mem_blk_wr[k]);
          }
          free(reg->mem_a);
          free(reg->mem_b);
+         free(reg->mem_clean);
+         free(reg->mem_blk_wr);
       }
       free(reg->desc_buf);
       free(reg->state_a);

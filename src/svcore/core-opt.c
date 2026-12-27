@@ -980,6 +980,7 @@ static void opt_collect_deps(const core_region_t *r,
 
    case CORE_OP_MEM_RD:
       if (v->b >= 0) APUSH(*out, v->b);
+      if (v->c >= 0) APUSH(*out, v->c);
       break;
 
    case CORE_OP_NOT:
@@ -2370,6 +2371,7 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
 
    case CORE_OP_MEM_RD:
       if (v->b >= 0) v->b = opt_resolve(oc, v->b);
+      if (v->c >= 0) v->c = opt_resolve(oc, v->c);
       update_vert_flags(r, vid);
       return;
 
@@ -3508,6 +3510,7 @@ static void opt_apply_replacements(opt_ctx_t *oc)
          break;
       case CORE_OP_MEM_RD:
          if (v->b >= 0) v->b = opt_resolve(oc, v->b);
+         if (v->c >= 0) v->c = opt_resolve(oc, v->c);
          break;
       case CORE_OP_CONCAT:
       case CORE_OP_CASE_SEL:
@@ -3940,6 +3943,7 @@ static void opt_dce_and_compact(core_region_t *r)
 
       case CORE_OP_MEM_RD:
          if (v.b >= 0) v.b = remap[v.b];
+         if (v.c >= 0) v.c = remap[v.c];
          r->n_mem_rd_verts++;
          break;
 
@@ -4234,7 +4238,9 @@ static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
 
    case CORE_OP_MEM_RD:
       h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
-      return hash_mix64(h, (uint64_t)(uint32_t)v->b);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->b);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->c);
+      return hash_mix64(h, (uint64_t)(v->flags & (CORE_VERT_GUARDED_MEM_RD | CORE_VERT_GUARD_INV)));
 
    case CORE_OP_DIV:
    case CORE_OP_MOD:
@@ -4324,7 +4330,9 @@ static bool cse_verts_equal(const core_region_t *r, const core_vert_t *x,
       return x->a == y->a;
 
    case CORE_OP_MEM_RD:
-      return x->a == y->a && x->b == y->b;
+      return x->a == y->a && x->b == y->b && x->c == y->c
+         && (x->flags & (CORE_VERT_GUARDED_MEM_RD | CORE_VERT_GUARD_INV))
+            == (y->flags & (CORE_VERT_GUARDED_MEM_RD | CORE_VERT_GUARD_INV));
 
    case CORE_OP_DIV:
    case CORE_OP_MOD:
@@ -4807,6 +4815,212 @@ static void opt_run_fixpoint(opt_ctx_t *oc, i32_list_t *topo, unsigned max_iters
    }
 }
 
+static inline void mem_guard_record(int32_t *g_vert, uint8_t *g_inv,
+                                    uint32_t nverts, int32_t vid,
+                                    int32_t gv, uint8_t inv)
+{
+   if (vid < 0 || (uint32_t)vid >= nverts)
+      return;
+   if (g_vert[vid] == -2)
+      return;
+   if (gv < 0) {
+      g_vert[vid] = -2;
+      return;
+   }
+   if (g_vert[vid] == -1) {
+      g_vert[vid] = gv;
+      g_inv[vid] = inv;
+   }
+   else if (g_vert[vid] != gv || g_inv[vid] != inv) {
+      g_vert[vid] = -2;
+   }
+}
+
+static void opt_guard_mem_reads(core_region_t *r, const i32_list_t *topo)
+{
+   if (r->two_state_mode || r->n_mem_rd_verts == 0 || topo->count == 0)
+      return;
+
+   const uint32_t nverts = r->verts.count;
+   int32_t *topo_pos LOCAL = xmalloc_array(nverts, sizeof(int32_t));
+   int32_t *g_vert LOCAL = xmalloc_array(nverts, sizeof(int32_t));
+   uint8_t *g_inv LOCAL = xcalloc_array(nverts, sizeof(uint8_t));
+   for (uint32_t i = 0; i < nverts; i++) {
+      topo_pos[i] = -1;
+      g_vert[i] = -1;
+   }
+   for (uint32_t k = 0; k < topo->count; k++)
+      topo_pos[topo->items[k]] = (int32_t)k;
+
+   // Mark unguarded roots
+   for (unsigned i = 0; i < r->nets.count; i++) {
+      const core_net_t *net = &(r->nets.items[i]);
+      if (net->alias_to >= 0 || net->is_mem || net->driver_v < 0)
+         continue;
+      const bool ext_obs = (net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
+                                          | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
+                                          | CORE_NET_ASTAR_UNFIRED
+                                          | CORE_NET_SVA_HIST)) != 0;
+      if (ext_obs || !net_is_pure_comb(net))
+         mem_guard_record(g_vert, g_inv, nverts, net->driver_v, -1, 0);
+   }
+   for (unsigned i = 0; i < r->ffs.count; i++) {
+      const core_ff_t *ff = &(r->ffs.items[i]);
+      if (ff->en_v >= 0 && r->verts.items[ff->en_v].width == 1) {
+         mem_guard_record(g_vert, g_inv, nverts, ff->d_v, ff->en_v, 0);
+         mem_guard_record(g_vert, g_inv, nverts, ff->en_v, -1, 0);
+      }
+      else {
+         mem_guard_record(g_vert, g_inv, nverts, ff->d_v, -1, 0);
+      }
+      mem_guard_record(g_vert, g_inv, nverts, ff->rst_val_v, -1, 0);
+   }
+   for (unsigned i = 0; i < r->latches.count; i++) {
+      const core_latch_t *lt = &(r->latches.items[i]);
+      if (lt->en_v >= 0 && r->verts.items[lt->en_v].width == 1) {
+         mem_guard_record(g_vert, g_inv, nverts, lt->d_v, lt->en_v, 0);
+         mem_guard_record(g_vert, g_inv, nverts, lt->en_v, -1, 0);
+      }
+      else {
+         mem_guard_record(g_vert, g_inv, nverts, lt->d_v, -1, 0);
+      }
+   }
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      const core_memwr_t *mw = &(r->memwrs.items[i]);
+      if (mw->en_v >= 0 && r->verts.items[mw->en_v].width == 1) {
+         mem_guard_record(g_vert, g_inv, nverts, mw->addr_v, mw->en_v, 0);
+         mem_guard_record(g_vert, g_inv, nverts, mw->data_v, mw->en_v, 0);
+         mem_guard_record(g_vert, g_inv, nverts, mw->en_v, -1, 0);
+      }
+      else {
+         mem_guard_record(g_vert, g_inv, nverts, mw->addr_v, -1, 0);
+         mem_guard_record(g_vert, g_inv, nverts, mw->data_v, -1, 0);
+      }
+   }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      mem_guard_record(g_vert, g_inv, nverts, r->viols.items[i].cond_v, -1, 0);
+      mem_guard_record(g_vert, g_inv, nverts, r->viols.items[i].rst_cond_v, -1, 0);
+      mem_guard_record(g_vert, g_inv, nverts, r->viols.items[i].sel_v, -1, 0);
+   }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      mem_guard_record(g_vert, g_inv, nverts, r->svas.items[i].leaf_mask_v, -1, 0);
+      mem_guard_record(g_vert, g_inv, nverts, r->svas.items[i].dis_v, -1, 0);
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      mem_guard_record(g_vert, g_inv, nverts, r->sva_hists.items[i].arg_v, -1, 0);
+      mem_guard_record(g_vert, g_inv, nverts, r->sva_hists.items[i].gate_v, -1, 0);
+   }
+
+   // Reverse topological propagation
+   for (int k = (int)topo->count - 1; k >= 0; k--) {
+      const int32_t vid = topo->items[k];
+      const core_vert_t *v = &(r->verts.items[vid]);
+      switch (v->op) {
+      case CORE_OP_CONST:
+      case CORE_OP_OPAQUE:
+      case CORE_OP_FF:
+      case CORE_OP_LATCH:
+      case CORE_OP_MEM_WR:
+         break;
+      case CORE_OP_NET_RD:
+         if (v->a >= 0) {
+            const core_net_t *net = &(r->nets.items[v->a]);
+            if (net_is_pure_comb(net) && net->driver_v >= 0)
+               mem_guard_record(g_vert, g_inv, nverts, net->driver_v,
+                                g_vert[vid] >= 0 ? g_vert[vid] : -1,
+                                g_inv[vid]);
+         }
+         break;
+      case CORE_OP_EXTRACT:
+      case CORE_OP_ZEXT:
+      case CORE_OP_SEXT:
+         mem_guard_record(g_vert, g_inv, nverts, v->a,
+                          g_vert[vid] >= 0 ? g_vert[vid] : -1, g_inv[vid]);
+         break;
+      case CORE_OP_MUX_IF:
+      case CORE_OP_TERNARY:
+         mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         if (v->a >= 0 && r->verts.items[v->a].width == 1) {
+            mem_guard_record(g_vert, g_inv, nverts, v->b, v->a, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->c, v->a, 1);
+         }
+         else {
+            mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->c, -1, 0);
+         }
+         break;
+      case CORE_OP_AND:
+         if (v->a >= 0 && v->b >= 0
+             && r->verts.items[v->a].op == CORE_OP_SEXT
+             && r->verts.items[v->a].a >= 0
+             && r->verts.items[r->verts.items[v->a].a].width == 1) {
+            mem_guard_record(g_vert, g_inv, nverts, v->b,
+                             r->verts.items[v->a].a, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         }
+         else if (v->a >= 0 && v->b >= 0
+                  && r->verts.items[v->b].op == CORE_OP_SEXT
+                  && r->verts.items[v->b].a >= 0
+                  && r->verts.items[r->verts.items[v->b].a].width == 1) {
+            mem_guard_record(g_vert, g_inv, nverts, v->a,
+                             r->verts.items[v->b].a, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+         }
+         else {
+            mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+         }
+         break;
+      case CORE_OP_MEM_RD:
+         mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+         break;
+      case CORE_OP_CONCAT:
+      case CORE_OP_CASE_SEL:
+      case CORE_OP_DYN_INSERT:
+         for (uint32_t j = 0; j < v->nargs; j++)
+            mem_guard_record(g_vert, g_inv, nverts,
+                             r->arg_pool.items[v->arg_off + j], -1, 0);
+         break;
+      case CORE_OP_CASE_ARM:
+         if (v->subkind == CORE_ARM_PREDS) {
+            for (uint32_t j = 0; j < v->nargs; j++)
+               mem_guard_record(g_vert, g_inv, nverts,
+                                r->arg_pool.items[v->arg_off + j], -1, 0);
+         }
+         else {
+            mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         }
+         break;
+      case CORE_OP_CONST_LUT:
+         mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         break;
+      default:
+         mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+         mem_guard_record(g_vert, g_inv, nverts, v->c, -1, 0);
+         break;
+      }
+   }
+
+   for (uint32_t i = 0; i < nverts; i++) {
+      core_vert_t *mv = &(r->verts.items[i]);
+      if (mv->op != CORE_OP_MEM_RD || mv->a < 0 || mv->c >= 0)
+         continue;
+      if (r->nets.items[mv->a].is_two_state
+          || (mv->flags & CORE_VERT_OOB_ZERO) != 0)
+         continue;
+      const int32_t gv = g_vert[i];
+      if (gv >= 0 && topo_pos[gv] >= 0 && topo_pos[i] >= 0
+          && topo_pos[gv] < topo_pos[i]
+          && r->verts.items[gv].width == 1) {
+         mv->c = gv;
+         mv->flags |= CORE_VERT_GUARDED_MEM_RD;
+         if (g_inv[i])
+            mv->flags |= CORE_VERT_GUARD_INV;
+      }
+   }
+}
+
 void svcore_opt_region(core_region_t *r)
 {
    assert(r != NULL);
@@ -4863,6 +5077,9 @@ void svcore_opt_region(core_region_t *r)
       if (r->verts.items[vid].is_two_state)
          n_k2s++;
    }
+
+   // Stage 4: Attach enable guards to 4-state MEM_RD vertices
+   opt_guard_mem_reads(r, &topo);
 
    ACLEAR(topo);
    free(oc.repl);

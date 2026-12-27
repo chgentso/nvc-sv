@@ -114,6 +114,7 @@ void svcore_sched_free(core_sched_t *s)
       ACLEAR(s->comb_parts.items[i].out_nets);
       ACLEAR(s->comb_parts.items[i].scc_slots);
       ACLEAR(s->comb_parts.items[i].rd_slots);
+      ACLEAR(s->comb_parts.items[i].guarded_slots);
       ACLEAR(s->comb_parts.items[i].smap_2s);
       ACLEAR(s->comb_parts.items[i].smap_4s);
    }
@@ -348,6 +349,8 @@ static void collect_vert_deps(const core_region_t *r,
    case CORE_OP_MEM_RD:
       if (v->b >= 0)
          APUSH(*out, v->b);
+      if (v->c >= 0)
+         APUSH(*out, v->c);
       break;
 
    case CORE_OP_NOT:
@@ -1584,7 +1587,8 @@ bool svcore_schedule_region(core_region_t *r)
                   is_xp = true;
             }
             else if (uv->op == CORE_OP_MEM_RD) {
-               if (uv->a >= 0 && !r->nets.items[uv->a].is_two_state)
+               if (uv->a >= 0 && !r->nets.items[uv->a].is_two_state
+                   && !(uv->flags & CORE_VERT_GUARDED_MEM_RD))
                   is_xp = true;
             }
             else if (uv->op == CORE_OP_NET_RD && uv->a >= 0) {
@@ -3773,6 +3777,12 @@ bool svcore_schedule_region(core_region_t *r)
 
    // Compute dep_mask & exact rd_slots for comb / SCC partitions
    i32_list_t pdeps = AINIT;
+   uint8_t *v_strict LOCAL = !r->two_state_mode
+      ? xcalloc_array(MAX(1u, nverts), sizeof(uint8_t)) : NULL;
+   uint8_t *slot_use LOCAL = !r->two_state_mode
+      ? xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint8_t)) : NULL;
+   core_u32_list_t touched_slots = AINIT;
+
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
       core_comb_part_t *cp = &(s->comb_parts.items[p]);
       uint64_t *cp_dm = xmw > 0 ? (s->xmask_pool.items + cp->dep_mask_off) : NULL;
@@ -3788,12 +3798,196 @@ bool svcore_schedule_region(core_region_t *r)
          }
       }
 
+      // For non-SCC 4-state comb partitions, classify external read slots as
+      // strict (bit 1) vs guarded (bit 0 only: every path to outputs passes
+      // through MUX_IF/TERNARY/CASE_SEL arm or AND/OR).
+      const bool do_guard = (!cp->is_scc && !r->two_state_mode
+                             && cp->verts.count > 0
+                             && cp->verts.count <= 2048u);
+      if (do_guard) {
+         touched_slots.count = 0;
+         for (unsigned i = 0; i < cp->verts.count; i++) {
+            const int32_t vid = cp->verts.items[i];
+            v_strict[vid] = (s->vert_slot[vid] != CORE_NO_SLOT) ? 2u : 0u;
+         }
+         for (unsigned i = 0; i < cp->out_nets.count; i++) {
+            const int32_t drv = resolve_comb_vert(
+               r, s, r->nets.items[cp->out_nets.items[i]].driver_v);
+            if (drv >= 0 && s->vert_part[drv] == (int32_t)p)
+               v_strict[drv] |= 2u;
+         }
+         for (int i = (int)cp->verts.count - 1; i >= 0; i--) {
+            const int32_t vid = cp->verts.items[i];
+            const uint8_t st = v_strict[vid];
+            if (st == 0)
+               continue;
+            const core_vert_t *v = &(r->verts.items[vid]);
+            if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+               const uint32_t sl = s->net_slot[v->a];
+               if (sl != CORE_NO_SLOT && !r->nets.items[v->a].is_two_state) {
+                  if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                  slot_use[sl] |= st;
+               }
+               continue;
+            }
+            if (v->op == CORE_OP_MUX_IF || v->op == CORE_OP_TERNARY) {
+               const int32_t ops[3] = { v->a, v->b, v->c };
+               const uint8_t fls[3] = { 2u, 1u, 1u };
+               for (int k = 0; k < 3; k++) {
+                  const int32_t rv = resolve_comb_vert(r, s, ops[k]);
+                  if (rv < 0 || r->verts.items[rv].op == CORE_OP_CONST
+                      || r->verts.items[rv].is_two_state)
+                     continue;
+                  if (r->verts.items[rv].op == CORE_OP_NET_RD) {
+                     const int32_t rnid = r->verts.items[rv].a;
+                     const uint32_t sl = s->net_slot[rnid];
+                     if (sl != CORE_NO_SLOT && !r->nets.items[rnid].is_two_state) {
+                        if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                        slot_use[sl] |= fls[k];
+                     }
+                  }
+                  else if (s->vert_part[rv] == (int32_t)p) {
+                     v_strict[rv] |= fls[k];
+                  }
+                  else {
+                     const uint32_t sl = s->vert_slot[rv];
+                     if (sl != CORE_NO_SLOT) {
+                        if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                        slot_use[sl] |= fls[k];
+                     }
+                  }
+               }
+               continue;
+            }
+            if (v->op == CORE_OP_AND || v->op == CORE_OP_OR) {
+               const int32_t ops[2] = { v->a, v->b };
+               for (int k = 0; k < 2; k++) {
+                  const int32_t rv = resolve_comb_vert(r, s, ops[k]);
+                  if (rv < 0 || r->verts.items[rv].op == CORE_OP_CONST
+                      || r->verts.items[rv].is_two_state)
+                     continue;
+                  if (r->verts.items[rv].op == CORE_OP_NET_RD) {
+                     const int32_t rnid = r->verts.items[rv].a;
+                     const uint32_t sl = s->net_slot[rnid];
+                     if (sl != CORE_NO_SLOT && !r->nets.items[rnid].is_two_state) {
+                        if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                        slot_use[sl] |= 1u;
+                     }
+                  }
+                  else if (s->vert_part[rv] == (int32_t)p) {
+                     v_strict[rv] |= 1u;
+                  }
+                  else {
+                     const uint32_t sl = s->vert_slot[rv];
+                     if (sl != CORE_NO_SLOT) {
+                        if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                        slot_use[sl] |= 1u;
+                     }
+                  }
+               }
+               continue;
+            }
+            if (v->op == CORE_OP_CASE_SEL) {
+               const uint32_t narms = (v->nargs > 0) ? (v->nargs - 1u) / 2u : 0u;
+               for (uint32_t k = 0; k < v->nargs; k++) {
+                  const uint8_t fl = (k == 0 || (k <= 2u * narms && (k & 1u) == 0))
+                     ? 1u : 2u;
+                  const int32_t rv = resolve_comb_vert(
+                     r, s, r->arg_pool.items[v->arg_off + k]);
+                  if (rv < 0 || r->verts.items[rv].op == CORE_OP_CONST
+                      || r->verts.items[rv].is_two_state)
+                     continue;
+                  if (r->verts.items[rv].op == CORE_OP_NET_RD) {
+                     const int32_t rnid = r->verts.items[rv].a;
+                     const uint32_t sl = s->net_slot[rnid];
+                     if (sl != CORE_NO_SLOT && !r->nets.items[rnid].is_two_state) {
+                        if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                        slot_use[sl] |= fl;
+                     }
+                  }
+                  else if (s->vert_part[rv] == (int32_t)p) {
+                     v_strict[rv] |= fl;
+                  }
+                  else {
+                     const uint32_t sl = s->vert_slot[rv];
+                     if (sl != CORE_NO_SLOT) {
+                        if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                        slot_use[sl] |= fl;
+                     }
+                  }
+               }
+               continue;
+            }
+            pdeps.count = 0;
+            collect_vert_deps(r, latch_of_net, latch_self_read, vid, &pdeps);
+            for (unsigned k = 0; k < pdeps.count; k++) {
+               const int32_t rv = resolve_comb_vert(r, s, pdeps.items[k]);
+               if (rv < 0 || r->verts.items[rv].op == CORE_OP_CONST
+                   || r->verts.items[rv].is_two_state)
+                  continue;
+               if (r->verts.items[rv].op == CORE_OP_NET_RD) {
+                  const int32_t rnid = r->verts.items[rv].a;
+                  const uint32_t sl = s->net_slot[rnid];
+                  if (sl != CORE_NO_SLOT && !r->nets.items[rnid].is_two_state) {
+                     if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                     slot_use[sl] |= st;
+                  }
+               }
+               else if (s->vert_part[rv] == (int32_t)p) {
+                  v_strict[rv] |= st;
+               }
+               else {
+                  const uint32_t sl = s->vert_slot[rv];
+                  if (sl != CORE_NO_SLOT) {
+                     if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                     slot_use[sl] |= st;
+                  }
+               }
+            }
+         }
+         for (unsigned i = 0; i < cp->out_nets.count; i++) {
+            const int32_t drv = r->nets.items[cp->out_nets.items[i]].driver_v;
+            const int32_t rv = resolve_comb_vert(r, s, drv);
+            if (rv >= 0 && s->vert_part[rv] != (int32_t)p) {
+               uint32_t sl = CORE_NO_SLOT;
+               if (r->verts.items[rv].op == CORE_OP_NET_RD && r->verts.items[rv].a >= 0)
+                  sl = s->net_slot[r->verts.items[rv].a];
+               else
+                  sl = s->vert_slot[rv];
+               if (sl != CORE_NO_SLOT) {
+                  if (slot_use[sl] == 0) APUSH(touched_slots, sl);
+                  slot_use[sl] |= 2u;
+               }
+            }
+         }
+         for (unsigned k = 0; k < touched_slots.count; k++) {
+            const uint32_t sl = touched_slots.items[k];
+            if (slot_use[sl] == 1u)
+               APUSH(cp->guarded_slots, sl);
+         }
+         if (cp->guarded_slots.count > 1) {
+            // Sort ascending for binary search in core-emit
+            for (unsigned a = 1; a < cp->guarded_slots.count; a++) {
+               const uint32_t key = cp->guarded_slots.items[a];
+               unsigned b = a;
+               while (b > 0 && cp->guarded_slots.items[b - 1] > key) {
+                  cp->guarded_slots.items[b] = cp->guarded_slots.items[b - 1];
+                  b--;
+               }
+               cp->guarded_slots.items[b] = key;
+            }
+         }
+      }
+
       for (unsigned i = 0; i < cp->verts.count; i++) {
          const int32_t vid = cp->verts.items[i];
          const core_vert_t *v = &(r->verts.items[vid]);
 
          if (v->op == CORE_OP_NET_RD && v->a >= 0) {
             if (!r->nets.items[v->a].is_two_state) {
+               const uint32_t sl = s->net_slot[v->a];
+               if (do_guard && sl != CORE_NO_SLOT && slot_use[sl] == 1u)
+                  continue;
                const uint32_t xb = s->net_x_bit[v->a];
                const bool same_part = (comb_part_of_net[v->a] == (int32_t)p);
                if (xb != CORE_NO_SLOT && (cp->is_scc || !same_part))
@@ -3816,6 +4010,9 @@ bool svcore_schedule_region(core_region_t *r)
                const int32_t rnid = r->verts.items[rv].a;
                if (r->nets.items[rnid].is_two_state)
                   continue;
+               const uint32_t sl = s->net_slot[rnid];
+               if (do_guard && sl != CORE_NO_SLOT && slot_use[sl] == 1u)
+                  continue;
                const uint32_t xb = s->net_x_bit[rnid];
                const bool same_part = (comb_part_of_net[rnid] == (int32_t)p);
                if (xb != CORE_NO_SLOT && (cp->is_scc || !same_part))
@@ -3823,6 +4020,9 @@ bool svcore_schedule_region(core_region_t *r)
                add_net_rd_slot(r, s, rnid, &(cp->rd_slots));
             }
             else if (s->vert_part[rv] != (int32_t)p) {
+               const uint32_t sl = s->vert_slot[rv];
+               if (do_guard && sl != CORE_NO_SLOT && slot_use[sl] == 1u)
+                  continue;
                add_vert_dep_xmask(r, s, rv, cp_dm);
                add_vert_rd_slot(r, s, rv, (int32_t)p, cp->is_scc, &(cp->rd_slots));
             }
@@ -3840,7 +4040,13 @@ bool svcore_schedule_region(core_region_t *r)
             add_vert_rd_slot(r, s, rv, (int32_t)p, cp->is_scc, &(cp->rd_slots));
          }
       }
+
+      if (do_guard) {
+         for (unsigned k = 0; k < touched_slots.count; k++)
+            slot_use[touched_slots.items[k]] = 0;
+      }
    }
+   ACLEAR(touched_slots);
    ACLEAR(pdeps);
 
    // Compute dep_mask & exact rd_slots for latch steps

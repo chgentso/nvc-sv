@@ -4543,3 +4543,5 @@ vlog_skip_lower1 shell
 vlog_skip_lower_bind1 verilog
 mixed_skip_lower_ename1 shell
 fastpath_vis_force1 shell
+svcore_guarded_mem_x1 shell
+svcore_guarded_mux_x1 shell

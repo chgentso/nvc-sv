@@ -95,9 +95,12 @@ typedef struct {
    mir_value_t          p_next_b;
    mir_value_t          p_mem_a;
    mir_value_t          p_mem_b;
+   mir_value_t          p_mem_clean;
    mir_value_t          p_wdirty_bmap;
    mir_value_t          p_wdirty_list;
    mir_value_t          p_smap;
+   const uint32_t      *cur_guarded_slots;
+   uint32_t             cur_guarded_count;
 
    mir_value_t          c_zero;
    mir_value_t          c_one;
@@ -450,7 +453,8 @@ static uint32_t smap_rank(emit_ctx_t *ec, mir_value_t base, uint32_t off)
    uint32_t bk = 0;
    if (mir_equals(base, ec->p_next_a) || mir_equals(base, ec->p_next_b))
       bk = 1;
-   else if (mir_equals(base, ec->p_mem_a) || mir_equals(base, ec->p_mem_b))
+   else if (mir_equals(base, ec->p_mem_a) || mir_equals(base, ec->p_mem_b)
+            || (!mir_is_null(ec->p_mem_clean) && mir_equals(base, ec->p_mem_clean)))
       bk = 2;
 
    const uint64_t key = ((uint64_t)bk << 32) | off;
@@ -761,6 +765,24 @@ static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
    }
 }
 
+static inline bool slot_is_guarded(const emit_ctx_t *ec, uint32_t slot)
+{
+   if (ec->cur_guarded_count == 0)
+      return false;
+   uint32_t lo = 0, hi = ec->cur_guarded_count;
+   const uint32_t *gs = ec->cur_guarded_slots;
+   while (lo < hi) {
+      const uint32_t mid = lo + ((hi - lo) >> 1);
+      if (gs[mid] < slot)
+         lo = mid + 1u;
+      else if (gs[mid] > slot)
+         hi = mid;
+      else
+         return true;
+   }
+   return false;
+}
+
 static eval_t load_eval_from_state(emit_ctx_t *ec, uint32_t slot, uint32_t width,
                                    bool is_2s)
 {
@@ -770,6 +792,12 @@ static eval_t load_eval_from_state(emit_ctx_t *ec, uint32_t slot, uint32_t width
       ev.a[w] = load_word(ec, ec->p_state_a, slot + w);
       if (ec->is_4s)
          ev.b[w] = is_2s ? ec->c_zero : load_word(ec, ec->p_state_b, slot + w);
+   }
+   if (!ec->is_4s && !is_2s && slot_is_guarded(ec, slot)) {
+      mir_value_t any_b = ec->c_zero;
+      for (uint32_t w = 0; w < ev.nwords; w++)
+         any_b = u64_or(ec, any_b, load_word(ec, ec->p_state_b, slot + w));
+      ev.is_x = u64_nz(ec, any_b);
    }
    return ev;
 }
@@ -1374,6 +1402,94 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          mir_value_t mb_ptr = mir_build_load(
             ec->mu, ptr_at(ec, ec->p_mem_b, mem_idx));
 
+         // 4-state memories are stored bit-inverted (stored = logical ^ wm)
+         // so zero-backed OS pages represent all-X without faulting untouched
+         // memory at reset.
+         const bool inv = !mem->is_two_state;
+         const bool guarded = !ec->is_4s && !oob_zero && inv
+            && (v->flags & CORE_VERT_GUARDED_MEM_RD) != 0 && v->c >= 0;
+         eval_t res = alloc_eval(ec, mem->width);
+
+         if (guarded) {
+            eval_t gv = get_vert_val(ec, v->c);
+            emit_bail_if(ec, gv.is_x);
+            mir_value_t g_act = u64_nz(ec, gv.a[0]);
+            if (v->flags & CORE_VERT_GUARD_INV)
+               g_act = mir_build_not(ec->mu, g_act);
+
+            mir_value_t *tmp_vars = pool_alloc(ec, stride);
+            for (uint32_t w = 0; w < stride; w++) {
+               tmp_vars[w] = mir_add_var(ec->mu, ec->t_u64, MIR_NULL_STAMP,
+                                         ident_sprintf("mrd_%u_%u", (unsigned)vid, w),
+                                         MIR_VAR_TEMP);
+               mir_build_store(ec->mu, tmp_vars[w], ec->c_zero);
+            }
+
+            mir_block_t b_act    = mir_add_block(ec->mu);
+            mir_block_t b_chk_b  = mir_add_block(ec->mu);
+            mir_block_t b_load_a = mir_add_block(ec->mu);
+            mir_block_t b_done   = mir_add_block(ec->mu);
+            mir_build_cond(ec->mu, g_act, b_act, b_done);
+            ec->in_branch_depth++;
+
+            mir_set_cursor(ec->mu, b_act, MIR_APPEND);
+            mir_value_t oob = mir_build_not(ec->mu, in_b);
+            emit_bail_if(ec, or_bool(ec, addr.is_x, oob));
+
+            mir_value_t idx_off = mir_build_cast(ec->mu, ec->t_offset, addr.a[0]);
+            if (stride > 1)
+               idx_off = mir_build_mul(ec->mu, ec->t_offset, idx_off,
+                                       mir_const(ec->mu, ec->t_offset, stride));
+
+            mir_value_t mc_ptr = mir_build_load(
+               ec->mu, ptr_at(ec, ec->p_mem_clean, mem_idx));
+            mir_value_t blk = u64_shr(ec, addr.a[0], u64_const(ec, 6));
+            mir_value_t mc_off = mir_build_cast(
+               ec->mu, ec->t_offset, u64_shr(ec, blk, u64_const(ec, 6)));
+            mir_value_t mc_w = mir_build_load(
+               ec->mu, mir_build_array_ref(ec->mu, mc_ptr, mc_off));
+            mir_value_t is_clean = u64_nz(
+               ec, u64_and(ec, mc_w,
+                           u64_shl(ec, ec->c_one,
+                                   u64_and(ec, blk, u64_const(ec, 63)))));
+            mir_build_cond(ec->mu, is_clean, b_load_a, b_chk_b);
+
+            mir_set_cursor(ec->mu, b_chk_b, MIR_APPEND);
+            mir_value_t any_mb = ec->c_zero;
+            for (uint32_t w = 0; w < stride; w++) {
+               const uint64_t wm = word_mask(mem->width, w);
+               mir_value_t woff = w == 0 ? idx_off
+                  : mir_build_add(ec->mu, ec->t_offset, idx_off,
+                                  mir_const(ec->mu, ec->t_offset, w));
+               mir_value_t mb = mir_build_load(
+                  ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff));
+               mb = u64_mask(ec, u64_xor(ec, mb, u64_const(ec, wm)), wm);
+               any_mb = u64_or(ec, any_mb, mb);
+            }
+            emit_bail_if(ec, u64_nz(ec, any_mb));
+            mir_build_jump(ec->mu, b_load_a);
+
+            mir_set_cursor(ec->mu, b_load_a, MIR_APPEND);
+            for (uint32_t w = 0; w < stride; w++) {
+               const uint64_t wm = word_mask(mem->width, w);
+               mir_value_t woff = w == 0 ? idx_off
+                  : mir_build_add(ec->mu, ec->t_offset, idx_off,
+                                  mir_const(ec->mu, ec->t_offset, w));
+               mir_value_t raw_a = mir_build_load(
+                  ec->mu, mir_build_array_ref(ec->mu, ma_ptr, woff));
+               mir_value_t la = u64_mask(
+                  ec, u64_xor(ec, raw_a, u64_const(ec, wm)), wm);
+               mir_build_store(ec->mu, tmp_vars[w], la);
+            }
+            mir_build_jump(ec->mu, b_done);
+
+            ec->in_branch_depth--;
+            mir_set_cursor(ec->mu, b_done, MIR_APPEND);
+            for (uint32_t w = 0; w < stride; w++)
+               res.a[w] = mir_build_load(ec->mu, tmp_vars[w]);
+            return res;
+         }
+
          if (!ec->is_4s) {
             if (oob_zero) {
                emit_bail_if(ec, addr.is_x);
@@ -1391,25 +1507,47 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             idx_off = mir_build_mul(ec->mu, ec->t_offset, idx_off,
                                     mir_const(ec->mu, ec->t_offset, stride));
 
-         // 4-state memories are stored bit-inverted (stored = logical ^ wm)
-         // so zero-backed OS pages represent all-X without faulting untouched
-         // memory at reset.
-         const bool inv = !mem->is_two_state;
-         eval_t res = alloc_eval(ec, mem->width);
          if (!ec->is_4s) {
-            mir_value_t any_mb = ec->c_zero;
+            if (!oob_zero && inv) {
+               mir_value_t mc_ptr = mir_build_load(
+                  ec->mu, ptr_at(ec, ec->p_mem_clean, mem_idx));
+               mir_value_t blk = u64_shr(ec, safe_idx, u64_const(ec, 6));
+               mir_value_t mc_off = mir_build_cast(
+                  ec->mu, ec->t_offset, u64_shr(ec, blk, u64_const(ec, 6)));
+               mir_value_t mc_w = mir_build_load(
+                  ec->mu, mir_build_array_ref(ec->mu, mc_ptr, mc_off));
+               mir_value_t is_clean = u64_nz(
+                  ec, u64_and(ec, mc_w,
+                              u64_shl(ec, ec->c_one,
+                                      u64_and(ec, blk, u64_const(ec, 63)))));
+               mir_block_t b_chk_b  = mir_add_block(ec->mu);
+               mir_block_t b_load_a = mir_add_block(ec->mu);
+               mir_build_cond(ec->mu, is_clean, b_load_a, b_chk_b);
+               ec->in_branch_depth++;
+
+               mir_set_cursor(ec->mu, b_chk_b, MIR_APPEND);
+               mir_value_t any_mb = ec->c_zero;
+               for (uint32_t w = 0; w < stride; w++) {
+                  const uint64_t wm = word_mask(mem->width, w);
+                  mir_value_t woff = w == 0 ? idx_off
+                     : mir_build_add(ec->mu, ec->t_offset, idx_off,
+                                     mir_const(ec->mu, ec->t_offset, w));
+                  mir_value_t mb = mir_build_load(
+                     ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff));
+                  mb = u64_mask(ec, u64_xor(ec, mb, u64_const(ec, wm)), wm);
+                  any_mb = u64_or(ec, any_mb, mb);
+               }
+               emit_bail_if(ec, u64_nz(ec, any_mb));
+               mir_build_jump(ec->mu, b_load_a);
+
+               ec->in_branch_depth--;
+               mir_set_cursor(ec->mu, b_load_a, MIR_APPEND);
+            }
             for (uint32_t w = 0; w < stride; w++) {
                const uint64_t wm = word_mask(mem->width, w);
                mir_value_t woff = w == 0 ? idx_off
                   : mir_build_add(ec->mu, ec->t_offset, idx_off,
                                   mir_const(ec->mu, ec->t_offset, w));
-               if (!oob_zero) {
-                  mir_value_t mb = mir_build_load(
-                     ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff));
-                  if (inv)
-                     mb = u64_mask(ec, u64_xor(ec, mb, u64_const(ec, wm)), wm);
-                  any_mb = u64_or(ec, any_mb, mb);
-               }
                mir_value_t raw_a = mir_build_load(
                   ec->mu, mir_build_array_ref(ec->mu, ma_ptr, woff));
                mir_value_t la = u64_mask(
@@ -1417,8 +1555,6 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                res.a[w] = oob_zero
                   ? u64_sel(ec, in_b, la, ec->c_zero) : la;
             }
-            if (!oob_zero)
-               emit_bail_if(ec, u64_nz(ec, any_mb));
          }
          else {
             for (uint32_t w = 0; w < stride; w++) {
@@ -1678,7 +1814,14 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t rv = get_vert_val(ec, v->b);
          eval_t res = alloc_eval(ec, width);
          res.is_2s = (lv.is_2s && rv.is_2s) || (v->is_two_state != 0);
-         res.is_x = or_bool(ec, lv.is_x, rv.is_x);
+         if (!ec->is_4s) {
+            if (!mir_is_null(lv.is_x) && mir_is_null(rv.is_x))
+               res.is_x = mir_build_and(ec->mu, lv.is_x, u64_nz(ec, eval_or_a(ec, &rv)));
+            else if (mir_is_null(lv.is_x) && !mir_is_null(rv.is_x))
+               res.is_x = mir_build_and(ec->mu, rv.is_x, u64_nz(ec, eval_or_a(ec, &lv)));
+            else
+               res.is_x = or_bool(ec, lv.is_x, rv.is_x);
+         }
          for (uint32_t i = 0; i < nw; i++) {
             if (!ec->is_4s || (lv.is_2s && rv.is_2s)) {
                res.a[i] = u64_and(ec, lv.a[i], rv.a[i]);
@@ -1702,7 +1845,27 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t rv = get_vert_val(ec, v->b);
          eval_t res = alloc_eval(ec, width);
          res.is_2s = (lv.is_2s && rv.is_2s) || (v->is_two_state != 0);
-         res.is_x = or_bool(ec, lv.is_x, rv.is_x);
+         if (!ec->is_4s) {
+            if (!mir_is_null(lv.is_x) && mir_is_null(rv.is_x)) {
+               mir_value_t not_r = ec->c_zero;
+               for (uint32_t i = 0; i < nw; i++) {
+                  const uint64_t wm = word_mask(width, i);
+                  not_r = u64_or(ec, not_r, u64_mask(ec, u64_not(ec, rv.a[i]), wm));
+               }
+               res.is_x = mir_build_and(ec->mu, lv.is_x, u64_nz(ec, not_r));
+            }
+            else if (mir_is_null(lv.is_x) && !mir_is_null(rv.is_x)) {
+               mir_value_t not_l = ec->c_zero;
+               for (uint32_t i = 0; i < nw; i++) {
+                  const uint64_t wm = word_mask(width, i);
+                  not_l = u64_or(ec, not_l, u64_mask(ec, u64_not(ec, lv.a[i]), wm));
+               }
+               res.is_x = mir_build_and(ec->mu, rv.is_x, u64_nz(ec, not_l));
+            }
+            else {
+               res.is_x = or_bool(ec, lv.is_x, rv.is_x);
+            }
+         }
          for (uint32_t i = 0; i < nw; i++) {
             if (!ec->is_4s || (lv.is_2s && rv.is_2s)) {
                res.a[i] = u64_or(ec, lv.a[i], rv.a[i]);
@@ -2968,9 +3131,7 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
    mir_set_result(mu, ec->t_offset);
 
    ec->p_state_a = mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("state_a"));
-   ec->p_state_b = is_4s
-      ? mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("state_b"))
-      : MIR_NULL_VALUE;
+   ec->p_state_b = mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("state_b"));
    ec->p_next_a = has_next
       ? mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("next_a"))
       : MIR_NULL_VALUE;
@@ -2979,6 +3140,11 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
       : MIR_NULL_VALUE;
    ec->p_mem_a = mir_add_param(mu, ec->t_u64pp, MIR_NULL_STAMP, ident_new("mem_a"));
    ec->p_mem_b = mir_add_param(mu, ec->t_u64pp, MIR_NULL_STAMP, ident_new("mem_b"));
+   ec->p_mem_clean = !is_4s
+      ? mir_add_param(mu, ec->t_u64pp, MIR_NULL_STAMP, ident_new("mem_clean"))
+      : MIR_NULL_VALUE;
+   ec->cur_guarded_slots = NULL;
+   ec->cur_guarded_count = 0;
    ec->unit_wdirty = ec->wave_dirty && !ec->norm && !has_next;
    ec->p_wdirty_bmap = ec->unit_wdirty
       ? mir_add_param(mu, ec->t_u64p, MIR_NULL_STAMP, ident_new("wdirty_bmap"))
@@ -3574,6 +3740,11 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
          ec->n_chg_groups = cp->n_chg_groups;
       else if (ec->s->step_gating_ok)
          ec->track_changed = is_4s;   // still track any_b_chg for _4s
+      const bool defer_stores = !is_4s && cp->guarded_slots.count > 0;
+      if (defer_stores) {
+         ec->cur_guarded_slots = cp->guarded_slots.items;
+         ec->cur_guarded_count = cp->guarded_slots.count;
+      }
       // Straight-line acyclic combinational partition
       for (unsigned i = 0; i < cp->verts.count; i++) {
          const int32_t vid = cp->verts.items[i];
@@ -3581,27 +3752,79 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
          ec->vcache[vid] = ev;
          ec->vgen[vid] = ec->cur_gen;
 
-         const uint32_t vslot = ec->s->vert_slot[vid];
-         if (vslot != CORE_NO_SLOT && ec->r->verts.items[vid].op != CORE_OP_NET_RD)
-            store_eval_to_state(ec, vslot, &ev);
+         if (!defer_stores) {
+            const uint32_t vslot = ec->s->vert_slot[vid];
+            if (vslot != CORE_NO_SLOT && ec->r->verts.items[vid].op != CORE_OP_NET_RD)
+               store_eval_to_state(ec, vslot, &ev);
+         }
       }
 
-      for (unsigned i = 0; i < cp->out_nets.count; i++) {
-         const int32_t nid = cp->out_nets.items[i];
-         const core_net_t *net = &(ec->r->nets.items[nid]);
-         const uint32_t nslot = ec->s->net_slot[nid];
-         const int32_t drv = resolve_comb_vert(ec->r, ec->s, net->driver_v);
-         // Skip if driver vertex already wrote directly to this exact slot
-         if (drv >= 0 && ec->s->vert_part[drv] == (int32_t)cp->id
-             && ec->s->vert_slot[drv] == nslot
-             && ec->r->verts.items[drv].op != CORE_OP_NET_RD
-             && (!net->is_two_state || ec->r->verts.items[drv].is_two_state))
-            continue;
-         eval_t ev = get_vert_val(ec, net->driver_v);
-         if (net->is_two_state && is_4s)
-            ev = coerce_eval_to_2s(ec, &ev);
-         store_eval_to_state(ec, nslot, &ev);
+      if (defer_stores) {
+         // Transactional all-or-nothing bail before writing any state_a slot
+         mir_value_t any_x = MIR_NULL_VALUE;
+         for (unsigned i = 0; i < cp->verts.count; i++) {
+            const int32_t vid = cp->verts.items[i];
+            const uint32_t vslot = ec->s->vert_slot[vid];
+            if (vslot != CORE_NO_SLOT && ec->r->verts.items[vid].op != CORE_OP_NET_RD)
+               any_x = or_bool(ec, any_x, ec->vcache[vid].is_x);
+         }
+         for (unsigned i = 0; i < cp->out_nets.count; i++) {
+            const int32_t nid = cp->out_nets.items[i];
+            const core_net_t *net = &(ec->r->nets.items[nid]);
+            const uint32_t nslot = ec->s->net_slot[nid];
+            const int32_t drv = resolve_comb_vert(ec->r, ec->s, net->driver_v);
+            if (drv >= 0 && ec->s->vert_part[drv] == (int32_t)cp->id
+                && ec->s->vert_slot[drv] == nslot
+                && ec->r->verts.items[drv].op != CORE_OP_NET_RD)
+               continue;
+            eval_t ev = get_vert_val(ec, net->driver_v);
+            any_x = or_bool(ec, any_x, ev.is_x);
+         }
+         emit_bail_if(ec, any_x);
+
+         for (unsigned i = 0; i < cp->verts.count; i++) {
+            const int32_t vid = cp->verts.items[i];
+            const uint32_t vslot = ec->s->vert_slot[vid];
+            if (vslot != CORE_NO_SLOT && ec->r->verts.items[vid].op != CORE_OP_NET_RD) {
+               eval_t ev = ec->vcache[vid];
+               ev.is_x = MIR_NULL_VALUE;
+               store_eval_to_state(ec, vslot, &ev);
+            }
+         }
+         for (unsigned i = 0; i < cp->out_nets.count; i++) {
+            const int32_t nid = cp->out_nets.items[i];
+            const core_net_t *net = &(ec->r->nets.items[nid]);
+            const uint32_t nslot = ec->s->net_slot[nid];
+            const int32_t drv = resolve_comb_vert(ec->r, ec->s, net->driver_v);
+            if (drv >= 0 && ec->s->vert_part[drv] == (int32_t)cp->id
+                && ec->s->vert_slot[drv] == nslot
+                && ec->r->verts.items[drv].op != CORE_OP_NET_RD)
+               continue;
+            eval_t ev = get_vert_val(ec, net->driver_v);
+            ev.is_x = MIR_NULL_VALUE;
+            store_eval_to_state(ec, nslot, &ev);
+         }
       }
+      else {
+         for (unsigned i = 0; i < cp->out_nets.count; i++) {
+            const int32_t nid = cp->out_nets.items[i];
+            const core_net_t *net = &(ec->r->nets.items[nid]);
+            const uint32_t nslot = ec->s->net_slot[nid];
+            const int32_t drv = resolve_comb_vert(ec->r, ec->s, net->driver_v);
+            // Skip if driver vertex already wrote directly to this exact slot
+            if (drv >= 0 && ec->s->vert_part[drv] == (int32_t)cp->id
+                && ec->s->vert_slot[drv] == nslot
+                && ec->r->verts.items[drv].op != CORE_OP_NET_RD
+                && (!net->is_two_state || ec->r->verts.items[drv].is_two_state))
+               continue;
+            eval_t ev = get_vert_val(ec, net->driver_v);
+            if (net->is_two_state && is_4s)
+               ev = coerce_eval_to_2s(ec, &ev);
+            store_eval_to_state(ec, nslot, &ev);
+         }
+      }
+      ec->cur_guarded_slots = NULL;
+      ec->cur_guarded_count = 0;
    }
    else {
       // Small fixpoint comb SCC: bounded loop up to CORE_SCC_MAX_ITERS
@@ -4095,6 +4318,8 @@ static uint64_t prehash_vert_d2(const core_region_t *r, int32_t vid)
          h = sh_mix(h, mem->is_two_state ? 1u : 0u);
       }
       h = sh_mix(h, prehash_vert_shallow(r, v->b));
+      h = sh_mix(h, prehash_vert_shallow(r, v->c));
+      h = sh_mix(h, v->flags & (CORE_VERT_GUARDED_MEM_RD | CORE_VERT_GUARD_INV));
    }
    else if (v->op != CORE_OP_NET_RD && v->op != CORE_OP_CONST) {
       h = sh_mix(h, prehash_vert_shallow(r, v->a));
