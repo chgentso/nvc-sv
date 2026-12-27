@@ -2211,6 +2211,42 @@ START_TEST(test_lvn13)
 }
 END_TEST
 
+START_TEST(test_lvn14)
+{
+   jit_t *j = jit_new(NULL, NULL);
+
+   const char *text1 =
+      "    DIV.64      R0, #-9223372036854775808, #-1 \n"
+      "    DIV.32      R1, #-2147483648, #-1          \n"
+      "    $EXP        R2, #3, #-2                    \n"
+      "    $EXP        R3, #2, #-1                    \n"
+      "    $EXP        R4, #2, #5                     \n"
+      "    SEND        #0, R0                         \n"
+      "    SEND        #1, R1                         \n"
+      "    SEND        #2, R2                         \n"
+      "    SEND        #3, R3                         \n"
+      "    SEND        #4, R4                         \n"
+      "    RET                                        \n";
+
+   jit_handle_t h1 = jit_assemble(j, ident_new("myfunc14"), text1);
+
+   jit_func_t *f = jit_get_func(j, h1);
+   jit_do_lvn(f);
+
+   // INT_MIN / -1 and negative exponents must not be folded (or turned into SHL)
+   ck_assert_int_eq(f->irbuf[0].op, J_DIV);
+   ck_assert_int_eq(f->irbuf[1].op, J_DIV);
+   ck_assert_int_eq(f->irbuf[2].op, MACRO_EXP);
+   ck_assert_int_eq(f->irbuf[3].op, MACRO_EXP);
+   check_unary(f, 4, J_MOV, CONST(32));
+
+   int64_t r = 123;
+   ck_assert(!ipow_safe(2, -1, &r));
+
+   jit_free(j);
+}
+END_TEST
+
 static unsigned count_cache_objs(const char *dir, size_t *total_bytes,
                                  char **first_file)
 {
@@ -4408,6 +4444,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_lvn11);
    tcase_add_test(tc, test_lvn12);
    tcase_add_test(tc, test_lvn13);
+   tcase_add_test(tc, test_lvn14);
    tcase_add_test(tc, test_cache_sha256);
    tcase_add_test(tc, test_cache_eviction);
    tcase_add_test(tc, test_cache_ignores_parent_dir_objs);

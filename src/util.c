@@ -1143,7 +1143,10 @@ int ilog2(int64_t n)
 
 bool ipow_safe(int64_t x, int64_t y, int64_t *result)
 {
-   assert(y >= 0);
+   if (unlikely(y < 0)) {
+      *result = 0;
+      return false;
+   }
    int overflow = 0, xo = 0;
    int64_t r = 1;
    while (y) {

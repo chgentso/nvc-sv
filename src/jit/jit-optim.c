@@ -559,11 +559,14 @@ static void jit_lvn_div(jit_ir_t *ir, lvn_state_t *state)
 
    int64_t lhs, rhs;
    if (lvn_can_fold(ir, state, &lhs, &rhs) && rhs != 0) {
-      // XXX: potential bug here with INT_MIN/-1
 #define FOLD_DIV(type) do {                                             \
-         type result = (type)lhs / (type)rhs;                           \
-         lvn_convert_mov(ir, state, LVN_CONST(result));                 \
-         return;                                                        \
+         type l = (type)lhs, r = (type)rhs;                             \
+         type min_val = (type)((uint64_t)1 << (sizeof(type) * 8 - 1));  \
+         if (!(r == -1 && l == min_val)) {                              \
+            type result = l / r;                                        \
+            lvn_convert_mov(ir, state, LVN_CONST(result));              \
+            return;                                                     \
+         }                                                              \
       } while (0)
 
       FOR_ALL_JIT_SIZES(ir->size, FOLD_DIV);
@@ -970,13 +973,17 @@ static void jit_lvn_memset(jit_ir_t *ir, lvn_state_t *state)
 
 static void jit_lvn_exp(jit_ir_t *ir, lvn_state_t *state)
 {
-   int64_t base, exp;
+   int64_t base, exp, result;
    if (ir->cc != JIT_CC_NONE) {
       lvn_kill_flags(state);
       jit_lvn_generic(ir, state, VN_INVALID);
    }
-   else if (lvn_can_fold(ir, state, &base, &exp))
-      lvn_convert_mov(ir, state, LVN_CONST(ipow(base, exp)));
+   else if (lvn_can_fold(ir, state, &base, &exp)) {
+      if (exp >= 0 && ipow_safe(base, exp, &result))
+         lvn_convert_mov(ir, state, LVN_CONST(result));
+      else
+         jit_lvn_generic(ir, state, VN_INVALID);
+   }
    else if (lvn_is_const(ir->arg1, state, &base) && base == 2) {
       ir->op = J_SHL;
       ir->arg1.int64 = 1;

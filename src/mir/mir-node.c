@@ -24,6 +24,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1305,12 +1306,12 @@ static mir_value_t mir_build_add_op(mir_unit_t *mu, mir_op_t op,
    const bool lconst_real = mir_get_const_real(mu, left, &lreal);
    const bool rconst_real = mir_get_const_real(mu, right, &rreal);
 
-   if (lconst_real && (lreal == 0.0 || lreal == -0.0))
-      return right;
-   else if (rconst_real && (rreal == 0.0 || rreal == -0.0))
-      return left;
-   else if (lconst_real && rconst_real)
+   if (lconst_real && rconst_real)
       return mir_const_real(mu, type, lreal + rreal);
+   else if (lconst_real && lreal == 0.0 && signbit(lreal))
+      return right;
+   else if (rconst_real && rreal == 0.0 && signbit(rreal))
+      return left;
 
    mir_stamp_t lstamp = mir_get_stamp(mu, left);
    mir_stamp_t rstamp = mir_get_stamp(mu, right);
@@ -1346,20 +1347,20 @@ static mir_value_t mir_build_sub_op(mir_unit_t *mu, mir_op_t op,
       return left;
    else if (lconst && rconst && !__builtin_sub_overflow(lval, rval, &cval))
       return mir_const(mu, type, cval);
-   else if (mir_equals(left, right))
-      return mir_get_class(mu, type) == MIR_TYPE_REAL
-         ? mir_const_real(mu, type, 0.0) : mir_const(mu, type, 0);
+   else if (mir_equals(left, right)
+            && mir_get_class(mu, type) != MIR_TYPE_REAL)
+      return mir_const(mu, type, 0);
 
    double lreal, rreal;
    const bool lconst_real = mir_get_const_real(mu, left, &lreal);
    const bool rconst_real = mir_get_const_real(mu, right, &rreal);
 
-   if (lconst_real && (lreal == 0.0 || lreal == -0.0))
-      return mir_build_neg(mu, type, right);
-   else if (rconst_real && (rreal == 0.0 || rreal == -0.0))
-      return left;
-   else if (lconst_real && rconst_real)
+   if (lconst_real && rconst_real)
       return mir_const_real(mu, type, lreal - rreal);
+   else if (lconst_real && lreal == 0.0 && signbit(lreal))
+      return mir_build_neg(mu, type, right);
+   else if (rconst_real && rreal == 0.0 && !signbit(rreal))
+      return left;
 
    mir_stamp_t lstamp = mir_get_stamp(mu, left);
    mir_stamp_t rstamp = mir_get_stamp(mu, right);
@@ -1480,7 +1481,7 @@ mir_value_t mir_build_div(mir_unit_t *mu, mir_type_t type, mir_value_t left,
    const bool lconst = mir_get_const(mu, left, &lval);
    const bool rconst = mir_get_const(mu, right, &rval);
 
-   if (lconst && rconst && rval != 0)
+   if (lconst && rconst && rval != 0 && !(lval == INT64_MIN && rval == -1))
       return mir_const(mu, type, lval / rval);
    else if (rconst && rval == 1)
       return left;

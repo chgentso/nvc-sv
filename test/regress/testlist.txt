@@ -4587,3 +4587,6 @@ fastpath_wr_alias_force1 shell
 svcore_tier2_astar1 shell
 cli_fast_compile_cache1 shell
 svcore_tier2_chain_run1 shell
+mir_div_min1 verilog
+jit_exp_neg1 verilog
+mir_real_sub_nan1 verilog

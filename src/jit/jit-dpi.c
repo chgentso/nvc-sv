@@ -871,7 +871,7 @@ int64_t dpi_oa_make(const jit_scalar_t *args)
    oa->has_packed = args[6].integer != 0;
    oa->packed.left = args[7].integer;
    oa->packed.right = args[8].integer;
-   oa->packed.size = labs(oa->packed.left - oa->packed.right) + 1;
+   oa->packed.size = llabs(oa->packed.left - oa->packed.right) + 1;
 
    assert(oa->ndims <= DPI_MAX_DIMS);
 

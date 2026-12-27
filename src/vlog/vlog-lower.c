@@ -13743,7 +13743,7 @@ static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
          fatal_at(vlog_loc(v), "sorry, only a constant select can be taken "
                   "from a constant concatenation");
 
-      const int width = labs(left - right) + 1;
+      const int width = llabs(left - right) + 1;
       const int64_t hi = MAX(left, right);
       mir_type_t t_res = mir_get_class(g->mu, ntype) == MIR_TYPE_VEC4
          ? mir_vec4_type(g->mu, width, false)
