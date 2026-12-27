@@ -4442,41 +4442,6 @@ typedef struct {
    uint32_t  used;
 } prehash_tbl_t;
 
-static void prehash_add(prehash_tbl_t *t, uint8_t kind, uint64_t h)
-{
-   if (t->used * 2u >= t->cap) {
-      const uint32_t ncap = MAX(256u, t->cap * 2u);
-      uint64_t *nk = xcalloc_array(ncap, sizeof(uint64_t));
-      uint32_t *nc = xcalloc_array(ncap, sizeof(uint32_t));
-      for (uint32_t i = 0; i < t->cap; i++) {
-         if (t->counts[i] == 0)
-            continue;
-         uint32_t pos = (uint32_t)(t->keys[i] ^ (t->keys[i] >> 32)) & (ncap - 1u);
-         while (nc[pos] != 0)
-            pos = (pos + 1u) & (ncap - 1u);
-         nk[pos] = t->keys[i];
-         nc[pos] = t->counts[i];
-      }
-      free(t->keys);
-      free(t->counts);
-      t->keys = nk;
-      t->counts = nc;
-      t->cap = ncap;
-   }
-   const uint64_t key = (((uint64_t)kind + 1u) << 60) ^ (h & ((UINT64_C(1) << 60) - 1u));
-   uint32_t pos = (uint32_t)(key ^ (key >> 32)) & (t->cap - 1u);
-   while (t->counts[pos] != 0) {
-      if (t->keys[pos] == key) {
-         t->counts[pos]++;
-         return;
-      }
-      pos = (pos + 1u) & (t->cap - 1u);
-   }
-   t->keys[pos] = key;
-   t->counts[pos] = 1u;
-   t->used++;
-}
-
 static uint32_t prehash_get(const prehash_tbl_t *t, uint8_t kind, uint64_t h)
 {
    if (t == NULL || t->cap == 0)
@@ -4694,17 +4659,6 @@ static void check_unit_jit_irs(jit_t *jit, mir_context_t *mc, ident_t sym,
 ////////////////////////////////////////////////////////////////////////////////
 // Ahead-of-time compilation
 
-typedef struct {
-   ident_t  sym;
-   uint32_t nodes;
-} precompile_unit_t;
-
-static int precompile_cmp(const void *a, const void *b)
-{
-   const precompile_unit_t *ua = a, *ub = b;
-   return ua->nodes < ub->nodes ? 1 : ua->nodes > ub->nodes ? -1 : 0;
-}
-
 // 0: lazy compile at run time, 1: compile the units that were hot in an
 // earlier run ahead of the run, 2: compile every unit
 static int precompile_mode(void)
@@ -4730,112 +4684,6 @@ void svcore_clear_pending_precompile(void)
    pending_precompile_mode = 0;
 }
 
-static void svcore_collect_precompile_units(core_design_t *d,
-                                            precompile_list_t *out,
-                                            int mode)
-{
-   A(precompile_unit_t) units_2s = AINIT;
-   A(precompile_unit_t) units_4s = AINIT;
-   hset_t *seen_syms = hset_new(64);
-   for (unsigned i = 0; i < d->regions.count; i++) {
-      const core_region_t *r = d->regions.items[i];
-      const core_sched_t *s = r->sched;
-      if (r->opaques.count > 0 || s == NULL || s->failed)
-         continue;
-      const bool pre_4s = !r->two_state_mode;
-#define ADD(list, field) \
-      for (unsigned k = 0; k < s->list.count; k++) { \
-         const typeof(s->list.items[0]) *u = &(s->list.items[k]); \
-         if (u->sym_2s != NULL && !hset_contains(seen_syms, u->sym_2s)) { \
-            hset_insert(seen_syms, u->sym_2s); \
-            APUSH(units_2s, ((precompile_unit_t){ u->sym_2s, u->mir_nodes_2s })); \
-         } \
-         if (pre_4s && u->sym_4s != NULL && !hset_contains(seen_syms, u->sym_4s)) { \
-            hset_insert(seen_syms, u->sym_4s); \
-            APUSH(units_4s, ((precompile_unit_t){ u->sym_4s, u->mir_nodes_4s })); \
-         } \
-      }
-      ADD(comb_parts, comb);
-      ADD(latch_steps, latch);
-      ADD(ff_banks, ff);
-      ADD(mw_banks, mw);
-#undef ADD
-      if (!pre_4s) {
-         for (unsigned ai = 0; ai < s->arst_domains.count; ai++) {
-            const core_arst_domain_t *ad = &(s->arst_domains.items[ai]);
-            for (unsigned k = 0; k < ad->mw_bank_ids.count; k++) {
-               const uint32_t mb_i = ad->mw_bank_ids.items[k];
-               if (mb_i < s->mw_banks.count) {
-                  const core_memwr_bank_t *mb = &(s->mw_banks.items[mb_i]);
-                  if (mb->sym_4s != NULL && !hset_contains(seen_syms, mb->sym_4s)) {
-                     hset_insert(seen_syms, mb->sym_4s);
-                     APUSH(units_4s, ((precompile_unit_t){ mb->sym_4s, mb->mir_nodes_4s }));
-                  }
-               }
-            }
-         }
-      }
-      for (unsigned k = 0; k < s->arst_banks.count; k++) {
-         const core_arst_bank_t *a = &(s->arst_banks.items[k]);
-         if (a->sym_4s != NULL && !hset_contains(seen_syms, a->sym_4s)) {
-            hset_insert(seen_syms, a->sym_4s);
-            APUSH(units_4s, ((precompile_unit_t){ a->sym_4s, a->mir_nodes_4s }));
-         }
-      }
-   }
-   hset_free(seen_syms);
-
-   // Pack all _2s units contiguously before any _4s units so hot _2s code
-   // stays together in earlier JIT slabs without interleaved _4s bodies.
-   if (units_2s.count > 0) {
-      qsort(units_2s.items, units_2s.count, sizeof(precompile_unit_t),
-            precompile_cmp);
-      for (unsigned i = 0; i < units_2s.count; i++)
-         APUSH(*out, units_2s.items[i].sym);
-   }
-   if (units_4s.count > 0) {
-      qsort(units_4s.items, units_4s.count, sizeof(precompile_unit_t),
-            precompile_cmp);
-      for (unsigned i = 0; i < units_4s.count; i++)
-         APUSH(*out, units_4s.items[i].sym);
-   }
-   ACLEAR(units_2s);
-   ACLEAR(units_4s);
-}
-
-static unsigned svcore_precompile_list(const ident_t *names, unsigned count,
-                                       int mode, mir_context_t *mc,
-                                       uint64_t *elapsed_us_out)
-{
-   if (count == 0 || mc == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
-      return 0;
-
-   const uint64_t t0 = get_timestamp_us();
-   unsigned nworkers = MIN(8u, MAX(1u, thread_max_workers()));
-   const char *env = getenv("NVC_JIT_WORKERS");
-   if (env != NULL && *env != '\0' && atoi(env) > 0)
-      nworkers = (unsigned)atoi(env);
-
-   jit_t *jit = jit_new(NULL, mc);
-   jit_register_llvm_plugin(jit);
-   unsigned hits = 0;
-   const unsigned queued =
-      jit_precompile(jit, names, count, nworkers, mode == 1, &hits);
-   jit_free(jit);
-
-   const uint64_t elapsed_us = get_timestamp_us() - t0;
-   if (elapsed_us_out != NULL)
-      *elapsed_us_out = elapsed_us;
-
-   if (core_stats_enabled()) {
-      printf("SVCORE-PRECOMPILE: %u units, %u queued, %u cache hits, "
-             "%u threads, %.1fms\n", count, queued, hits, nworkers,
-             (double)elapsed_us / 1000.0);
-      fflush(stdout);
-   }
-   return queued;
-}
-
 void svcore_queue_precompile_design(core_design_t *d)
 {
    svcore_clear_pending_precompile();
@@ -4843,50 +4691,37 @@ void svcore_queue_precompile_design(core_design_t *d)
    if (d == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
       return;
 
-   svcore_collect_precompile_units(d, &pending_precompile, mode);
+   svcore_bc_init_precompile(d, mode);
    pending_precompile_mode = mode;
 }
 
 bool svcore_has_pending_precompile(void)
 {
-   return pending_precompile.count > 0 && pending_precompile_mode != 0;
+   return svcore_bc_has_pending_precompile();
 }
 
 void svcore_run_deferred_precompile(mir_context_t *mc)
 {
-   if (pending_precompile.count == 0 || pending_precompile_mode == 0) {
-      svcore_clear_pending_precompile();
-      return;
-   }
-
-   (void)svcore_precompile_list(pending_precompile.items,
-                                pending_precompile.count,
-                                pending_precompile_mode, mc, NULL);
+   (void)mc;
+   if (svcore_bc_has_pending_precompile())
+      svcore_bc_run_precompile();
    svcore_clear_pending_precompile();
 }
 
 void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
 {
+   (void)mc;
    const int mode = precompile_mode();
-   if (d == NULL || mc == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
+   if (d == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
       return;
-
-   precompile_list_t names = AINIT;
-   svcore_collect_precompile_units(d, &names, mode);
-   if (names.count > 0) {
-      uint64_t us = 0;
-      const unsigned queued =
-         svcore_precompile_list(names.items, names.count, mode, mc, &us);
-      d->precompile_us = us;
-      d->precompile_units = queued;
-   }
-   ACLEAR(names);
+   svcore_bc_precompile_design(d, mode);
 }
 
 void svcore_emit_design(core_design_t *d, mir_context_t *mc)
 {
-   if (d == NULL || mc == NULL)
+   if (d == NULL)
       return;
+   (void)mc;
 
    const uint64_t t0 = get_timestamp_us();
    uint32_t n_units = 0, max_2s = 0, max_4s = 0;
@@ -4894,26 +4729,6 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
 
    const char *senv = getenv("NVC_SV_CORE_SHARE");
    const bool share_en = (senv == NULL || *senv == '\0' || atoi(senv) != 0);
-   prehash_tbl_t ptbl = { 0 };
-   shape_dedup_t dedup = { 0 };
-   if (share_en) {
-      for (unsigned i = 0; i < d->regions.count; i++) {
-         const core_region_t *r = d->regions.items[i];
-         const core_sched_t *s = r->sched;
-         if (r->opaques.count > 0 || s == NULL || s->failed)
-            continue;
-         for (unsigned p = 0; p < s->comb_parts.count; p++)
-            prehash_add(&ptbl, SHAPE_COMB, prehash_comb(r, s, &(s->comb_parts.items[p])));
-         for (unsigned l = 0; l < s->latch_steps.count; l++)
-            prehash_add(&ptbl, SHAPE_LATCH, prehash_latch(r, &(s->latch_steps.items[l])));
-         for (unsigned b = 0; b < s->ff_banks.count; b++)
-            prehash_add(&ptbl, SHAPE_FF, prehash_ff(r, &(s->ff_banks.items[b])));
-         for (unsigned m = 0; m < s->mw_banks.count; m++)
-            prehash_add(&ptbl, SHAPE_MW, prehash_mw(r, &(s->mw_banks.items[m])));
-         for (unsigned a = 0; a < s->arst_banks.count; a++)
-            prehash_add(&ptbl, SHAPE_ARST, prehash_arst(r, &(s->arst_banks.items[a])));
-      }
-   }
 
    d->shared_units = 0;
    d->emitted_units = 0;
@@ -4922,9 +4737,9 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
       core_region_t *r = d->regions.items[i];
       if (r->opaques.count > 0 || r->sched == NULL || r->sched->failed)
          continue;
-      svcore_emit_region_ex(r, mc, share_en ? &ptbl : NULL,
-                            share_en ? &dedup : NULL,
-                            &(d->shared_units), &(d->emitted_units));
+      const uint64_t rt0 = get_timestamp_us();
+      svcore_bc_build_region(r, share_en, &(d->shared_units), &(d->emitted_units));
+      r->sched->emit_us = get_timestamp_us() - rt0;
 
       const core_sched_t *s = r->sched;
       for (unsigned p = 0; p < s->comb_parts.count; p++) {
@@ -4971,10 +4786,7 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
          svcore_release_region_graph(r);
    }
 
-   free(ptbl.keys);
-   free(ptbl.counts);
-   free(dedup.slots);
-
+   svcore_bc_census_design(d, share_en);
    d->emit_us = get_timestamp_us() - t0;
 
    if (census_exact.count > 0) {

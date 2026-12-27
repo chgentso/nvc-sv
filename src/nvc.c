@@ -2520,9 +2520,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    if (opt_get_int(OPT_FAST_COMPILE))
       svcore_clear_pending_precompile();
    else if (mir_released) {
-      if (persisted && svcore_has_pending_precompile()
-          && mir_persist_open(state->work, e, state->mir))
-         svcore_run_deferred_precompile(state->mir);
+      if (svcore_has_pending_precompile())
+         svcore_run_deferred_precompile(NULL);
       else
          svcore_clear_pending_precompile();
    }

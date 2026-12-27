@@ -18,9 +18,9 @@ NVC_SV_CORE_PRECOMPILE=all nvc-sv -a $TESTDIR/regress/svcore_cold1.sv \
 
 nvc-sv -r svcore_cold1 > warm.out 2> warm.log
 grep -q "q=fd y=7e" warm.out
-grep -q 'svsim_core_comb_0_4s.*\[cache hit\] \[mir\]' warm.log
-grep -q 'svsim_core_ffs_0_2s.*\[cache hit\] \[mir\]' warm.log
-if grep -q 'svsim_core.*\[cache miss\]' warm.log; then
+grep -q 'svcore_llvm kind=0 4s.*\[cache hit\]' warm.log
+grep -q 'svcore_llvm kind=3 2s.*\[cache hit\]' warm.log
+if grep -q 'svcore_llvm.*\[cache miss\]' warm.log; then
   echo "unexpected cache miss"
   exit 1
 fi

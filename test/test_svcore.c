@@ -32,6 +32,8 @@
 #include "rt/structs.h"
 #include "rt/wave.h"
 #include "scan.h"
+#include "jit/jit-code.h"
+#include "svcore/core-bc.h"
 #include "svcore/core-ir.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
@@ -450,53 +452,130 @@ static uint64_t *test_zero_mclean[64] = {
    test_zero_words, test_zero_words, test_zero_words, test_zero_words,
 };
 
-static int64_t call_core_2s_raw(jit_t *jit, ident_t sym, uint64_t *sa,
+static int64_t call_bc_both(const core_region_t *r, uint32_t shape_idx,
+                            bool is_4s, bool is_bank,
+                            uint64_t *sa, uint64_t *sb,
+                            uint64_t *na, uint64_t *nb,
+                            uint64_t **ma, uint64_t **mb,
+                            const uint32_t *smap)
+{
+   ck_assert_ptr_nonnull(r->bc_buf);
+   const core_bc_view_t view = core_bc_buf_view((const core_bc_buf_t *)r->bc_buf);
+   const size_t sw = r->sched->n_state_words;
+   const size_t nw = r->sched->n_next_words;
+
+   uint64_t *sa_i = xmalloc_array(MAX(1u, sw), sizeof(uint64_t));
+   uint64_t *sb_i = (is_4s || sb != NULL) ? xmalloc_array(MAX(1u, sw), sizeof(uint64_t)) : NULL;
+   uint64_t *na_i = is_bank ? xmalloc_array(MAX(1u, nw), sizeof(uint64_t)) : NULL;
+   uint64_t *nb_i = (is_bank && is_4s) ? xmalloc_array(MAX(1u, nw), sizeof(uint64_t)) : NULL;
+   if (sw) memcpy(sa_i, sa, sw * sizeof(uint64_t));
+   if (sb_i && sb && sw) memcpy(sb_i, sb, sw * sizeof(uint64_t));
+   if (na_i && na && nw) memcpy(na_i, na, nw * sizeof(uint64_t));
+   if (nb_i && nb && nw) memcpy(nb_i, nb, nw * sizeof(uint64_t));
+
+   const int64_t ri = core_bc_interp(&view, shape_idx, is_4s, false,
+                                     sa_i, sb_i, na_i, nb_i,
+                                     ma, mb, test_zero_mclean, NULL, NULL, smap);
+
+#ifdef ENABLE_LLVM
+   code_cache_t *cc = code_cache_new();
+   void *fn = svcore_llvm_compile_unit(cc, NULL, &view, shape_idx,
+                                       is_4s, false, true, NULL);
+   ck_assert_ptr_nonnull(fn);
+   int64_t rl;
+   if (!is_bank && !is_4s)
+      rl = ((svcore_step_2s_fn_t)fn)(sa, ma, mb, test_zero_mclean, smap);
+   else if (!is_bank && is_4s)
+      rl = ((svcore_step_4s_fn_t)fn)(sa, sb, ma, mb, smap);
+   else if (is_bank && !is_4s)
+      rl = ((svcore_bank_2s_fn_t)fn)(sa, na, ma, mb, test_zero_mclean, smap);
+   else
+      rl = ((svcore_bank_4s_fn_t)fn)(sa, sb, na, nb, ma, mb, smap);
+   ck_assert_int_eq(rl, ri);
+   if (sw) ck_assert_mem_eq(sa, sa_i, sw * sizeof(uint64_t));
+   if (is_4s && sb && sw) ck_assert_mem_eq(sb, sb_i, sw * sizeof(uint64_t));
+   if (is_bank && na && nw) ck_assert_mem_eq(na, na_i, nw * sizeof(uint64_t));
+   if (is_bank && is_4s && nb && nw) ck_assert_mem_eq(nb, nb_i, nw * sizeof(uint64_t));
+   code_cache_free(cc);
+#else
+   if (sw) memcpy(sa, sa_i, sw * sizeof(uint64_t));
+   if (is_4s && sb && sw) memcpy(sb, sb_i, sw * sizeof(uint64_t));
+   if (is_bank && na && nw) memcpy(na, na_i, nw * sizeof(uint64_t));
+   if (is_bank && is_4s && nb && nw) memcpy(nb, nb_i, nw * sizeof(uint64_t));
+#endif
+   free(sa_i); free(sb_i); free(na_i); free(nb_i);
+   return ri;
+}
+
+static int64_t call_comb_2s_raw(const core_region_t *r, unsigned p, uint64_t *sa,
                                 uint64_t **ma, uint64_t **mb)
 {
-   jit_handle_t h = jit_compile(jit, sym);
-   jit_scalar_t res = {};
-   ck_assert(jit_try_call(jit, h, &res, sa, ma, mb, test_zero_mclean, NULL));
-   return res.integer;
+   const core_comb_part_t *cp = &r->sched->comb_parts.items[p];
+   return call_bc_both(r, cp->bc_shape_idx, false, false, sa, NULL, NULL, NULL,
+                       ma, mb, cp->smap_2s.count ? cp->smap_2s.items : NULL);
 }
 
-static int64_t call_core_2s(jit_t *jit, ident_t sym, uint64_t *sa,
+static int64_t call_comb_2s(const core_region_t *r, unsigned p, uint64_t *sa,
                             uint64_t **ma, uint64_t **mb)
 {
-   return call_core_2s_raw(jit, sym, sa, ma, mb) & 1;
+   return call_comb_2s_raw(r, p, sa, ma, mb) & 1;
 }
 
-static int64_t call_core_4s_raw(jit_t *jit, ident_t sym, uint64_t *sa, uint64_t *sb,
-                                uint64_t **ma, uint64_t **mb)
+static int64_t call_comb_4s(const core_region_t *r, unsigned p, uint64_t *sa,
+                            uint64_t *sb, uint64_t **ma, uint64_t **mb)
 {
-   jit_handle_t h = jit_compile(jit, sym);
-   jit_scalar_t res = {};
-   ck_assert(jit_try_call(jit, h, &res, sa, sb, ma, mb));
-   return res.integer;
+   const core_comb_part_t *cp = &r->sched->comb_parts.items[p];
+   return call_bc_both(r, cp->bc_shape_idx, true, false, sa, sb, NULL, NULL,
+                       ma, mb, cp->smap_2s.count ? cp->smap_2s.items : NULL) & 1;
 }
 
-static int64_t call_core_4s(jit_t *jit, ident_t sym, uint64_t *sa, uint64_t *sb,
-                            uint64_t **ma, uint64_t **mb)
+static int64_t call_latch_2s(const core_region_t *r, unsigned l, uint64_t *sa,
+                             uint64_t **ma, uint64_t **mb)
 {
-   return call_core_4s_raw(jit, sym, sa, sb, ma, mb) & 1;
+   const core_latch_step_t *ls = &r->sched->latch_steps.items[l];
+   return call_bc_both(r, ls->bc_shape_idx, false, false, sa, NULL, NULL, NULL,
+                       ma, mb, ls->smap_2s.count ? ls->smap_2s.items : NULL) & 1;
 }
 
-static int64_t call_core_ff_2s(jit_t *jit, ident_t sym, uint64_t *sa,
-                               uint64_t *na, uint64_t **ma, uint64_t **mb)
+static int64_t call_latch_4s(const core_region_t *r, unsigned l, uint64_t *sa,
+                             uint64_t *sb, uint64_t **ma, uint64_t **mb)
 {
-   jit_handle_t h = jit_compile(jit, sym);
-   jit_scalar_t res = {};
-   ck_assert(jit_try_call(jit, h, &res, sa, na, ma, mb, test_zero_mclean, NULL));
-   return res.integer;
+   const core_latch_step_t *ls = &r->sched->latch_steps.items[l];
+   return call_bc_both(r, ls->bc_shape_idx, true, false, sa, sb, NULL, NULL,
+                       ma, mb, ls->smap_2s.count ? ls->smap_2s.items : NULL) & 1;
 }
 
-static int64_t call_core_ff_4s(jit_t *jit, ident_t sym, uint64_t *sa,
-                               uint64_t *sb, uint64_t *na, uint64_t *nb,
-                               uint64_t **ma, uint64_t **mb)
+static int64_t call_arst_4s(const core_region_t *r, unsigned a, uint64_t *sa,
+                            uint64_t *sb, uint64_t **ma, uint64_t **mb)
 {
-   jit_handle_t h = jit_compile(jit, sym);
-   jit_scalar_t res = {};
-   ck_assert(jit_try_call(jit, h, &res, sa, sb, na, nb, ma, mb));
-   return res.integer;
+   const core_arst_bank_t *ab = &r->sched->arst_banks.items[a];
+   return call_bc_both(r, ab->bc_shape_idx, true, false, sa, sb, NULL, NULL,
+                       ma, mb, ab->smap_4s.count ? ab->smap_4s.items : NULL) & 1;
+}
+
+static int64_t call_ff_2s(const core_region_t *r, unsigned b, uint64_t *sa,
+                          uint64_t *na, uint64_t **ma, uint64_t **mb)
+{
+   const core_ff_bank_t *bk = &r->sched->ff_banks.items[b];
+   return call_bc_both(r, bk->bc_shape_idx, false, true, sa, NULL, na, NULL,
+                       ma, mb, bk->smap_2s.count ? bk->smap_2s.items : NULL);
+}
+
+static int64_t call_ff_4s(const core_region_t *r, unsigned b, uint64_t *sa,
+                          uint64_t *sb, uint64_t *na, uint64_t *nb,
+                          uint64_t **ma, uint64_t **mb)
+{
+   const core_ff_bank_t *bk = &r->sched->ff_banks.items[b];
+   return call_bc_both(r, bk->bc_shape_idx, true, true, sa, sb, na, nb,
+                       ma, mb, bk->smap_2s.count ? bk->smap_2s.items : NULL);
+}
+
+static int64_t call_mw_2s(const core_region_t *r, unsigned m, uint64_t *sa,
+                          uint64_t *na, uint64_t **ma, uint64_t **mb)
+{
+   const core_memwr_bank_t *mbk = &r->sched->mw_banks.items[m];
+   return call_bc_both(r, mbk->bc_shape_idx, false, true, sa, NULL, na, NULL,
+                       ma, mb, mbk->smap_2s.count ? mbk->smap_2s.items : NULL);
 }
 
 START_TEST(test_svcore_emit_exec_ops_and_4state)
@@ -573,7 +652,6 @@ START_TEST(test_svcore_emit_exec_ops_and_4state)
    ck_assert(!s->failed);
    ck_assert_int_ge(s->comb_parts.count, 1);
 
-   jit_t *jit = get_jit();
    uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
    uint64_t *sb = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
 
@@ -606,7 +684,7 @@ START_TEST(test_svcore_emit_exec_ops_and_4state)
 
    int64_t bailed = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, NULL, NULL);
+      bailed |= call_comb_2s(r, p, sa, NULL, NULL);
    ck_assert_int_eq(bailed, 0);
    ck_assert_uint_eq(sa[sl_and], 0x05);
    ck_assert_uint_eq(sa[sl_or],  0x35);
@@ -628,7 +706,7 @@ START_TEST(test_svcore_emit_exec_ops_and_4state)
    sa[sl_op] = 0x0;
    bailed = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, NULL, NULL);
+      bailed |= call_comb_2s(r, p, sa, NULL, NULL);
    ck_assert_int_eq(bailed, 1);
 
    // Case 3: Div-by-zero bails in _2s and gives all-X in _4s
@@ -636,12 +714,12 @@ START_TEST(test_svcore_emit_exec_ops_and_4state)
    sa[sl_b] = 0;
    bailed = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, NULL, NULL);
+      bailed |= call_comb_2s(r, p, sa, NULL, NULL);
    ck_assert_int_eq(bailed, 1);
 
    int64_t any_x = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      any_x |= call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa, sb, NULL, NULL);
+      any_x |= call_comb_4s(r, p, sa, sb, NULL, NULL);
    ck_assert_int_eq(any_x, 1);
    ck_assert_uint_eq(sa[sl_div], 0xff);
    ck_assert_uint_eq(sb[sl_div], 0xff);
@@ -657,7 +735,7 @@ START_TEST(test_svcore_emit_exec_ops_and_4state)
 
    any_x = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      any_x |= call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa, sb, NULL, NULL);
+      any_x |= call_comb_4s(r, p, sa, sb, NULL, NULL);
    ck_assert_int_eq(any_x, 1);
 
    // Bitwise AND: bit 3 is X&1=X, bit 2 is Z&0=0 (0 dominates!)
@@ -760,7 +838,6 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
    ck_assert_int_eq(s->arst_banks.count, 1);
    ck_assert_int_eq(s->n_sccs, 1);
 
-   jit_t *jit = get_jit();
    uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
    uint64_t *sb = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
    uint64_t *na = xcalloc_array(MAX(1u, s->n_next_words), sizeof(uint64_t));
@@ -786,8 +863,7 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
    const uint32_t sl_qscc  = s->net_slot[find_net_by_suffix(r, ".q_scc")];
 
    // 1. Async reset sets q_ff to 0x42
-   ck_assert_int_eq(call_core_4s(jit, s->arst_banks.items[0].sym_4s,
-                                 sa, sb, mem_a, mem_b), 0);
+   ck_assert_int_eq(call_arst_4s(r, 0, sa, sb, mem_a, mem_b), 0);
    ck_assert_uint_eq(sa[sl_qff], 0x42);
    ck_assert_uint_eq(sb[sl_qff], 0x00);
 
@@ -801,10 +877,10 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
 
    for (unsigned i = 0; i < s->steps.count; i++) {
       const core_step_t st = s->steps.items[i];
-      ident_t sym = (st.kind == CORE_STEP_LATCH)
-         ? s->latch_steps.items[st.idx].sym_2s
-         : s->comb_parts.items[st.idx].sym_2s;
-      ck_assert_int_eq(call_core_2s(jit, sym, sa, mem_a, mem_b), 0);
+      if (st.kind == CORE_STEP_LATCH)
+         ck_assert_int_eq(call_latch_2s(r, st.idx, sa, mem_a, mem_b), 0);
+      else
+         ck_assert_int_eq(call_comb_2s(r, st.idx, sa, mem_a, mem_b), 0);
    }
    ck_assert_uint_eq(sa[sl_qmem], 0xab);
    ck_assert_uint_eq(sa[sl_qlat], 0x33);
@@ -813,15 +889,13 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
    // 3. Latch holds when en = X in _4s!
    sa[sl_en] = 1; sb[sl_en] = 1;  // en = X
    sa[sl_din] = 0x99; sb[sl_din] = 0;
-   ck_assert_int_eq(call_core_4s(jit, s->latch_steps.items[0].sym_4s,
-                                 sa, sb, mem_a, mem_b), 0);
+   ck_assert_int_eq(call_latch_4s(r, 0, sa, sb, mem_a, mem_b), 0);
    ck_assert_uint_eq(sa[sl_qlat], 0x33);
    ck_assert_uint_eq(sb[sl_qlat], 0x00);
 
    // 4. FF sample + contiguous memcpy commit (rst_n=1, en=1, din=0x99)
    sa[sl_en] = 1; sb[sl_en] = 0;
-   ck_assert_int_eq(call_core_ff_2s(jit, s->ff_banks.items[0].sym_2s,
-                                    sa, na, mem_a, mem_b) & 1, 0);
+   ck_assert_int_eq(call_ff_2s(r, 0, sa, na, mem_a, mem_b) & 1, 0);
    memcpy(sa + s->ff_banks.items[0].state_off,
           na + s->ff_banks.items[0].next_off,
           s->ff_banks.items[0].nwords * sizeof(uint64_t));
@@ -830,35 +904,32 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
    // 5. FF sample while async reset is held active (rst_n=0) forces 0x42!
    sa[sl_rst] = 0;
    sa[sl_din] = 0x77;
-   ck_assert_int_eq(call_core_ff_4s(jit, s->ff_banks.items[0].sym_4s,
-                                    sa, sb, na, nb, mem_a, mem_b), 0);
+   ck_assert_int_eq(call_ff_4s(r, 0, sa, sb, na, nb, mem_a, mem_b), 0);
    memcpy(sa + s->ff_banks.items[0].state_off,
           na + s->ff_banks.items[0].next_off,
           s->ff_banks.items[0].nwords * sizeof(uint64_t));
    ck_assert_uint_eq(sa[sl_qff], 0x42);
 
    // 6. Memwr sample latches valid=1, addr=3, data=0x77 and returns chunk bitmask
-   ck_assert_int_eq(call_core_ff_2s(jit, s->mw_banks.items[0].sym_2s,
-                                    sa, na, mem_a, mem_b), 2);
+   ck_assert_int_eq(call_mw_2s(r, 0, sa, na, mem_a, mem_b), 2);
    const uint32_t moff = s->memwr_next_off[0];
    ck_assert_uint_eq(na[moff + 0], 1);
    ck_assert_uint_eq(na[moff + 1], 3);
    ck_assert_uint_eq(na[moff + 2], 0x77);
    sa[sl_we] = 0;
-   ck_assert_int_eq(call_core_ff_2s(jit, s->mw_banks.items[0].sym_2s,
-                                    sa, na, mem_a, mem_b), 0);
+   ck_assert_int_eq(call_mw_2s(r, 0, sa, na, mem_a, mem_b), 0);
    sa[sl_we] = 1;
 
    // 7. Reading memory word with b != 0 (addr=5) bails in _2s and succeeds in _4s!
    sa[sl_addr] = 5;
    int64_t mem_bail = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      mem_bail |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, mem_a, mem_b);
+      mem_bail |= call_comb_2s(r, p, sa, mem_a, mem_b);
    ck_assert_int_eq(mem_bail, 1);
 
    int64_t mem_x = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      mem_x |= call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa, sb, mem_a, mem_b);
+      mem_x |= call_comb_4s(r, p, sa, sb, mem_a, mem_b);
    ck_assert_int_eq(mem_x, 1);
    ck_assert_uint_eq(sa[sl_qmem], 0xff);
    ck_assert_uint_eq(sb[sl_qmem], 0x0f);
@@ -1354,7 +1425,6 @@ START_TEST(test_svcore_opt_const_alg_slice)
    ck_assert_int_ge(r->opt.n_const_folds, 2);
    ck_assert_int_ge(r->opt.n_word_asm, 1);
 
-   jit_t *jit = get_jit();
    uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
    uint64_t *sb = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
 
@@ -1379,7 +1449,7 @@ START_TEST(test_svcore_opt_const_alg_slice)
    sa[sl_sel] = 1;  sb[sl_sel] = 1;
 
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa, sb, NULL, NULL);
+      call_comb_4s(r, p, sa, sb, NULL, NULL);
 
    // Z & 1 == X (a becomes 1 where b is 1): 10xx_01xx -> a=0xb7, b=0x33
    ck_assert_uint_eq(sa[sl_az1], 0xb7);
@@ -1515,7 +1585,6 @@ START_TEST(test_svcore_opt_cse_casez_and_2s)
    ck_assert_int_ge(r->opt.n_case_luts, 5);
    ck_assert_int_ge(r->opt.n_known_2s, 4);
 
-   jit_t *jit = get_jit();
    uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
    uint64_t *sb = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
 
@@ -1544,7 +1613,7 @@ START_TEST(test_svcore_opt_cse_casez_and_2s)
 
    int64_t bailed = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, NULL, NULL);
+      bailed |= call_comb_2s(r, p, sa, NULL, NULL);
    ck_assert_int_eq(bailed, 0);
    ck_assert_uint_eq(sa[sl_cmux], ((0x45 + 0x12) & 0xff) ^ (0x45 & 0x12));
    ck_assert_uint_eq(sa[sl_ccmp], 1);
@@ -1562,7 +1631,7 @@ START_TEST(test_svcore_opt_cse_casez_and_2s)
    memcpy(sa4, sa, s->n_state_words * sizeof(uint64_t));
    int64_t any_x = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      any_x |= call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa4, sb4, NULL, NULL);
+      any_x |= call_comb_4s(r, p, sa4, sb4, NULL, NULL);
    ck_assert_int_eq(any_x, 0);
    ck_assert_uint_eq(sa4[sl_reu], 0x22);
    ck_assert_uint_eq(sa4[sl_rfn], 0xa2);
@@ -1576,7 +1645,7 @@ START_TEST(test_svcore_opt_cse_casez_and_2s)
    sa[sl_op6] = 0x00;
    bailed = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, NULL, NULL);
+      bailed |= call_comb_2s(r, p, sa, NULL, NULL);
    ck_assert_int_eq(bailed, 1);
 
    // 4. Exact 4-state ROM & PAT_LOOP with X and Z in selectors!
@@ -1585,7 +1654,7 @@ START_TEST(test_svcore_opt_cse_casez_and_2s)
    sa4[sl_op6] = 0x2f; sb4[sl_op6] = 0x0f;       // 10_xxxx
    sa4[sl_op16] = 0x0006; sb4[sl_op16] = 0x0400; // 0000_0z00_0000_0110
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa4, sb4, NULL, NULL);
+      call_comb_4s(r, p, sa4, sb4, NULL, NULL);
    ck_assert_uint_eq(sa4[sl_reu], 0x11);
    ck_assert_uint_eq(sb4[sl_reu], 0x00);
    ck_assert_uint_eq(sa4[sl_rfn], 0xa1);
@@ -1598,7 +1667,7 @@ START_TEST(test_svcore_opt_cse_casez_and_2s)
    // op6 = 6'b1x_0000 -> X at bit 4 does NOT match 0 in 10_???? -> default (8'hxx, 8'hff)
    sa4[sl_op6] = 0x30; sb4[sl_op6] = 0x10;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa4, sb4, NULL, NULL);
+      call_comb_4s(r, p, sa4, sb4, NULL, NULL);
    ck_assert_uint_eq(sa4[sl_reu], 0xff);
    ck_assert_uint_eq(sb4[sl_reu], 0xff);
    ck_assert_uint_eq(sa4[sl_rfn], 0xff);
@@ -1661,8 +1730,6 @@ START_TEST(test_svcore_sram_lazy_2s_bail_and_x_isolation)
    ck_assert_ptr_nonnull(s);
    ck_assert(!s->failed);
 
-   jit_t *jit = get_jit();
-
    // 1. Resettable and unreset FFs must be isolated into distinct FF banks
    const int32_t n_rst_q   = find_net_by_suffix(r, ".rst_q");
    const int32_t n_unrst_q = find_net_by_suffix(r, ".unrst_q");
@@ -1689,7 +1756,7 @@ START_TEST(test_svcore_sram_lazy_2s_bail_and_x_isolation)
    sa[sl_raddr] = 1;
    int64_t bailed = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, ma_ptrs, mb_ptrs);
+      bailed |= call_comb_2s(r, p, sa, ma_ptrs, mb_ptrs);
    ck_assert_int_eq(bailed, 0);
    ck_assert_uint_eq(sa[sl_rdata], 0xbeef);
 
@@ -1697,12 +1764,12 @@ START_TEST(test_svcore_sram_lazy_2s_bail_and_x_isolation)
    sa[sl_raddr] = 0;
    bailed = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, ma_ptrs, mb_ptrs);
+      bailed |= call_comb_2s(r, p, sa, ma_ptrs, mb_ptrs);
    ck_assert_int_eq(bailed, 1);
 
    int64_t any_x = 0;
    for (unsigned p = 0; p < s->comb_parts.count; p++)
-      any_x |= call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa, sb, ma_ptrs, mb_ptrs);
+      any_x |= call_comb_4s(r, p, sa, sb, ma_ptrs, mb_ptrs);
    ck_assert_int_ne(any_x, 0);
    ck_assert_uint_eq(sa[sl_rdata], 0xffff);
    ck_assert_uint_eq(sb[sl_rdata], 0xffff);
@@ -1938,12 +2005,10 @@ START_TEST(test_svcore_clk_cone_and_dynamic_changed)
    const uint32_t y_cp = s->steps.items[y_step].idx;
    sa[s->net_slot[find_net_by_suffix(r, ".gate_en")]] = 1;
    sa[s->net_slot[find_net_by_suffix(r, ".q")]] = 10;
-   const int64_t r1 = call_core_2s_raw(jit, s->comb_parts.items[y_cp].sym_2s,
-                                       sa, NULL, NULL);
+   const int64_t r1 = call_comb_2s_raw(r, y_cp, sa, NULL, NULL);
    ck_assert_int_eq(r1 & 1, 0);
    ck_assert_int_ne(r1 & 2, 0);
-   const int64_t r2 = call_core_2s_raw(jit, s->comb_parts.items[y_cp].sym_2s,
-                                       sa, NULL, NULL);
+   const int64_t r2 = call_comb_2s_raw(r, y_cp, sa, NULL, NULL);
    ck_assert_int_eq(r2 & 1, 0);
    ck_assert_int_eq(r2 & 2, 0);
    free(sa);
@@ -2188,28 +2253,24 @@ START_TEST(test_svcore_multi_group_change_mask)
    const uint32_t sl_b = s->net_slot[find_net_by_suffix(r, ".b")];
    sa[sl_a] = 0x10;
    sa[sl_b] = 0x20;
-   const int64_t r0 = call_core_2s_raw(jit, s->comb_parts.items[0].sym_2s,
-                                       sa, NULL, NULL);
+   const int64_t r0 = call_comb_2s_raw(r, 0, sa, NULL, NULL);
    ck_assert_uint_eq((uint32_t)((uint64_t)r0 >> 3), 0x3u);
 
    // Mutating only `a` sets exactly ONE group bit
    sa[sl_a] = 0x11;
-   const int64_t r1 = call_core_2s_raw(jit, s->comb_parts.items[0].sym_2s,
-                                       sa, NULL, NULL);
+   const int64_t r1 = call_comb_2s_raw(r, 0, sa, NULL, NULL);
    const uint32_t m1 = (uint32_t)((uint64_t)r1 >> 3);
    ck_assert_uint_eq(__builtin_popcount(m1), 1);
 
    // Mutating only `b` sets the OTHER group bit
    sa[sl_b] = 0x21;
-   const int64_t r2 = call_core_2s_raw(jit, s->comb_parts.items[0].sym_2s,
-                                       sa, NULL, NULL);
+   const int64_t r2 = call_comb_2s_raw(r, 0, sa, NULL, NULL);
    const uint32_t m2 = (uint32_t)((uint64_t)r2 >> 3);
    ck_assert_uint_eq(__builtin_popcount(m2), 1);
    ck_assert_uint_eq(m1 | m2, 0x3u);
 
    // Repeat with no input changes -> 0
-   const int64_t r3 = call_core_2s_raw(jit, s->comb_parts.items[0].sym_2s,
-                                       sa, NULL, NULL);
+   const int64_t r3 = call_comb_2s_raw(r, 0, sa, NULL, NULL);
    ck_assert_uint_eq(r3, 0);
    free(sa);
 
@@ -8543,11 +8604,9 @@ START_TEST(test_svcore_s25c_cold_mir_eval_and_evict)
    model_run(m2, UINT64_MAX);
    fail_if_errors();
 
-   // Verify mir_persist_evict_unit cleanly evicts a materialized lazy unit
+   // Stage 2 (Option 2B): zero $svsim_core_* leaf MIR units persisted in .elab.mir
    ident_t comb_sym = ident_new("COLDWORK.test_cold_eval.dut.$svsim_core_comb_0_4s");
-   ck_assert_ptr_nonnull(mir_get_unit(mc2, comb_sym));
-   ck_assert(mir_persist_evict_unit(mc2, comb_sym));
-   ck_assert_ptr_nonnull(mir_get_unit(mc2, comb_sym));
+   ck_assert_ptr_null(mir_get_unit(mc2, comb_sym));
 
    model_free(m2);
    vpi_context_free(vpi2);
