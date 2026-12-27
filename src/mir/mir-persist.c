@@ -175,6 +175,9 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
    fp->sv_engine       = fp->rtl_islands == RTL_ISLANDS_HIER
       ? (uint32_t)opt_get_int(OPT_SV_ENGINE)
       : (uint32_t)SV_ENGINE_ISLANDS;
+   fp->vhdl_engine     = fp->rtl_islands == RTL_ISLANDS_HIER
+      ? (uint32_t)opt_get_int(OPT_VHDL_ENGINE)
+      : (uint32_t)VHDL_ENGINE_ISLANDS;
    fp->two_state       = (uint32_t)opt_get_int(OPT_TWO_STATE);
    // Lowering for svcore, svsim, and VHDL islands is thread-count agnostic so
    // .elab.mir is reusable across --threads=1..N.
@@ -214,7 +217,9 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
       if (access_has_non_cover_specs()
           || ((fp->sv_engine == SV_ENGINE_CORE
                || fp->sv_engine == SV_ENGINE_AUTO
-               || fp->sv_engine == SV_ENGINE_FAST)
+               || fp->sv_engine == SV_ENGINE_FAST
+               || fp->vhdl_engine == VHDL_ENGINE_CORE
+               || fp->vhdl_engine == VHDL_ENGINE_AUTO)
               && (access_has_wave_specs() || access_has_implied_full())))
          flags |= MIR_FP_ACCESS_SPECS;
       if (opt_get_str(OPT_LOWER_VERBOSE) != NULL)
@@ -2422,6 +2427,8 @@ static void fp_explain(const mir_persist_fp_t *saved,
    else if (saved->sv_engine != active->sv_engine
             || saved->rtl_islands != active->rtl_islands)
       tb_cat(why, "the SystemVerilog engine differs");
+   else if (saved->vhdl_engine != active->vhdl_engine)
+      tb_cat(why, "the VHDL engine differs");
    else if (saved->opt_flags != active->opt_flags) {
       const uint32_t diff = saved->opt_flags ^ active->opt_flags;
       tb_printf(why, "%s differ%s from the elaboration",

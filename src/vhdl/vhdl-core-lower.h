@@ -35,5 +35,7 @@ void vhdl_core_build_regions(tree_t top, core_design_t **design_io);
 ident_t vhdl_core_reg_helper_sym(ident_t root_name);
 ident_t vhdl_core_find_helper_sym(ident_t root_name);
 void vhdl_core_emit_reg_helper(core_region_t *r, mir_context_t *mc);
+bool vhdl_core_block_is_cutout(tree_t block);
+bool vhdl_core_proc_is_observer(tree_t proc);
 
 #endif  // _VHDL_CORE_LOWER_H

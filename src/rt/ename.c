@@ -1047,8 +1047,9 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
    jit_handle_t handle = jit_compile(j, path);
 
    void *ctx;
+   rt_scope_t *rts = NULL;
    if (is_concurrent_block(container)) {
-      rt_scope_t *rts = find_scope(get_model(), container);
+      rts = find_scope(get_model(), container);
       assert(rts != NULL);
 
       if ((ctx = *mptr_get(rts->privdata)) == NULL)
@@ -1071,14 +1072,30 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
       int pos = 0;
       if (tree_class(name) == C_SIGNAL && type_is_homogeneous(type)) {
          sig_shared_t *ss = *(sig_shared_t **)ptr;
-         if (ss != NULL && unlikely(ss->flags & SIG_F_ISLAND))
-            rt_island_on_observer_attached(get_model(),
-                                           container_of(ss, rt_signal_t, shared));
+         if (ss != NULL) {
+            rt_signal_t *sig = container_of(ss, rt_signal_t, shared);
+            rt_model_t *m = get_model();
+            if (unlikely(ss->flags & SIG_F_ISLAND))
+               rt_island_on_observer_attached(m, sig);
+            rt_svcore_vhdl_on_observer_attached(m, sig);
+         }
          slots[pos++].pointer = ss;
          slots[pos++].integer = *(int32_t *)(ptr + 8);
       }
-      else
+      else {
+         if (tree_class(name) == C_SIGNAL && rts != NULL) {
+            rt_model_t *m = get_model();
+            for (unsigned i = 0; i < rts->signals.count; i++) {
+               rt_signal_t *sig = rts->signals.items[i];
+               if (sig->where == where) {
+                  if (unlikely(sig->shared.flags & SIG_F_ISLAND))
+                     rt_island_on_observer_attached(m, sig);
+                  rt_svcore_vhdl_on_observer_attached(m, sig);
+               }
+            }
+         }
          slots[pos++].pointer = ptr;
+      }
 
       for (type_t t = type; type_is_array(t); t = type_elem(t)) {
          const int ndims = dimension_of(t);
@@ -1098,11 +1115,27 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
       args[0].pointer = slots;
    }
    else {
-      if (tree_class(name) == C_SIGNAL && type_is_scalar(type)) {
-         sig_shared_t *ss = *(sig_shared_t **)ptr;
-         if (ss != NULL && unlikely(ss->flags & SIG_F_ISLAND))
-            rt_island_on_observer_attached(get_model(),
-                                           container_of(ss, rt_signal_t, shared));
+      if (tree_class(name) == C_SIGNAL) {
+         rt_model_t *m = get_model();
+         if (type_is_scalar(type)) {
+            sig_shared_t *ss = *(sig_shared_t **)ptr;
+            if (ss != NULL) {
+               rt_signal_t *sig = container_of(ss, rt_signal_t, shared);
+               if (unlikely(ss->flags & SIG_F_ISLAND))
+                  rt_island_on_observer_attached(m, sig);
+               rt_svcore_vhdl_on_observer_attached(m, sig);
+            }
+         }
+         else if (rts != NULL) {
+            for (unsigned i = 0; i < rts->signals.count; i++) {
+               rt_signal_t *sig = rts->signals.items[i];
+               if (sig->where == where) {
+                  if (unlikely(sig->shared.flags & SIG_F_ISLAND))
+                     rt_island_on_observer_attached(m, sig);
+                  rt_svcore_vhdl_on_observer_attached(m, sig);
+               }
+            }
+         }
       }
       args[0].pointer = ptr;
    }

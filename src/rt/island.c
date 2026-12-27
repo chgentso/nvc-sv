@@ -33,6 +33,7 @@
 #include "rt/sva.h"
 #include "svcore/core-rt.h"
 #include "svsim/svsim-rt.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "thread.h"
 
 #include <assert.h>
@@ -324,6 +325,7 @@ struct _rt_super_domain {
    uint8_t              prev_rst;
    bool                 in_sample_q;
    bool                 in_commit_q;
+   bool                 vhdl_rst_skip;
    bool                 reset_clk_edge;
    bool                 reset_rst_edge;
    bool                 used_fast_sample;
@@ -963,8 +965,15 @@ static inline void island_dom_prog_stale(rt_island_mgr_t *mgr)
    mgr->dom_prog_gen++;
 }
 
+static inline bool island_vhdl_muted(const rt_island_t *isl)
+{
+   return isl->vhdl_core_mute != NULL && *isl->vhdl_core_mute != 0;
+}
+
 static inline void island_mark_dirty(rt_island_t *isl)
 {
+   if (island_vhdl_muted(isl))
+      return;
    if (isl->dirty)
       return;
 
@@ -1126,6 +1135,205 @@ static inline uint8_t island_initial_prev_domain_bit(const rt_model_t *m,
    if (rt_model_has_init_event(m, sig))
       return island_read_last_raw_bit(sig, sig_offset);
    return island_read_raw_bit(sig, sig_offset);
+}
+
+static bool island_scope_is_cutout(rt_scope_t *s, rt_scope_t **cuts,
+                                   unsigned n_cuts)
+{
+   for (rt_scope_t *p = s; p != NULL; p = p->parent) {
+      if (vhdl_core_block_is_cutout(p->where))
+         return true;
+      for (unsigned i = 0; i < n_cuts; i++)
+         if (cuts[i] != NULL && cuts[i] == p)
+            return true;
+   }
+   return false;
+}
+
+static bool island_scope_under(rt_scope_t *s, rt_scope_t *root)
+{
+   for (rt_scope_t *p = s; p != NULL; p = p->parent)
+      if (p == root)
+         return true;
+   return false;
+}
+
+void rt_island_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
+                                uint8_t *flag, rt_scope_t **cutout_scopes,
+                                unsigned n_cutouts)
+{
+   rt_island_mgr_t *mgr = rt_island_model_mgr(m);
+   if (mgr == NULL || root_scope == NULL || flag == NULL)
+      return;
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      rt_island_t *isl = mgr->islands.items[i];
+      if (isl->root_scope == NULL)
+         continue;
+      if (!island_scope_under(isl->root_scope, root_scope))
+         continue;
+      if (island_scope_is_cutout(isl->root_scope, cutout_scopes, n_cutouts))
+         continue;
+      isl->vhdl_core_mute = flag;
+   }
+}
+
+static inline bool island_vhdl_clk_match(uint8_t old_v, uint8_t new_v,
+                                         uint8_t edge_flags, bool is_std);
+static inline void island_dom_enqueue_sample(rt_island_mgr_t *mgr,
+                                             rt_island_domain_t *dom);
+
+static bool island_sdom_all_muted(const rt_super_domain_t *sdom)
+{
+   for (uint32_t d = 0; d < sdom->n_doms; d++)
+      if (!island_vhdl_muted(sdom->doms[d]->isl))
+         return false;
+   return sdom->n_doms > 0;
+}
+
+static bool island_sdom_same_mute_flag(const rt_super_domain_t *sdom,
+                                       const uint8_t *flag)
+{
+   for (uint32_t d = 0; d < sdom->n_doms; d++)
+      if (sdom->doms[d]->isl->vhdl_core_mute != flag)
+         return false;
+   return sdom->n_doms > 0;
+}
+
+static const rt_vhdl_edge_sig_t *find_edge_sig(const rt_signal_t *sig,
+                                               int32_t bit_off,
+                                               const rt_vhdl_edge_sig_t *sigs,
+                                               unsigned n_sigs)
+{
+   if (sig == NULL)
+      return NULL;
+   for (unsigned i = 0; i < n_sigs; i++)
+      if (sigs[i].sig == sig && sigs[i].bit_off == bit_off)
+         return &sigs[i];
+   return NULL;
+}
+
+static inline bool island_vhdl_rst_match(uint8_t cur, bool rst_posedge,
+                                         bool is_std, bool two_state);
+static inline int32_t dom_clk_off(const rt_island_domain_t *dom,
+                                  const rt_island_sig_t *cs);
+static inline int32_t dom_rst_off(const rt_island_domain_t *dom,
+                                  const rt_island_sig_t *rs);
+
+void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
+                         const rt_vhdl_edge_sig_t *edge_sigs,
+                         unsigned n_edge_sigs)
+{
+   rt_island_mgr_t *mgr = rt_island_model_mgr(m);
+   if (mgr == NULL || flag == NULL)
+      return;
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      rt_island_t *isl = mgr->islands.items[i];
+      if (isl->vhdl_core_mute != flag)
+         continue;
+      if (mute) {
+         island_clear_dirty(isl);
+         isl->in_dirty_list = false;
+         isl->has_dirty_inputs = false;
+         isl->dirty_in_mask = 0;
+         if (isl->dirty_in_words != NULL)
+            memset(isl->dirty_in_words, 0,
+                   isl->dirty_in_nwords * sizeof(uint64_t));
+         isl->in_defer_dirty = false;
+         isl->in_defer_direct = false;
+         isl->in_cl_dirty_in = false;
+         isl->need_sync_out = false;
+         isl->ff_pending_head = NULL;
+         isl->ff_pending_tail = NULL;
+         if (isl->cluster != NULL && isl->cluster->dirty_count == 0)
+            isl->cluster->has_dirty = false;
+         for (uint32_t d = 0; d < isl->ndomains; d++) {
+            rt_island_domain_t *dom = &(isl->domains[d]);
+            dom->ff_dirty_mask = 0;
+            dom->in_commit_q = false;
+            dom->vhdl_rst_skip = false;
+            rt_super_domain_t *sd = dom->super_dom;
+            if (sd != NULL && sd->ff_entries != NULL) {
+               for (uint32_t k = 0; k < sd->n_doms; k++) {
+                  if (sd->ff_entries[k].dom == dom) {
+                     sd->ff_entries[k].dirty_mask = 0;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+      else {
+         for (uint32_t k = 0; k < isl->n_in_sigs; k++)
+            island_mark_in_dirty(isl, k);
+         if (isl->n_in_sigs > 0)
+            isl->has_dirty_inputs = true;
+         for (uint32_t d = 0; d < isl->ndomains; d++) {
+            rt_island_domain_t *dom = &(isl->domains[d]);
+            bool enqueue = false;
+            if (dom->clk_sig_idx < isl->nsigs) {
+               rt_island_sig_t *cs = &(isl->sigs[dom->clk_sig_idx]);
+               const int32_t coff = dom_clk_off(dom, cs);
+               const uint8_t cur = island_initial_prev_domain_bit(
+                  m, cs->sig, coff, dom->edge_flags);
+               const rt_vhdl_edge_sig_t *es =
+                  find_edge_sig(cs->sig, coff, edge_sigs, n_edge_sigs);
+               if (es != NULL
+                   && (dom->edge_flags & (RT_IEDGE_VHDL
+                                          | RT_IEDGE_VHDL_EVENT))) {
+                  const bool is_std = island_sig_is_std(cs->sig, cs->flags);
+                  if (island_vhdl_clk_match(es->prev_raw, cur, dom->edge_flags,
+                                            is_std))
+                     enqueue = true;
+               }
+               dom->prev_clk = cur;
+            }
+            if (dom->rst_sig_idx >= 0
+                && (uint32_t)dom->rst_sig_idx < isl->nsigs) {
+               rt_island_sig_t *rs = &(isl->sigs[dom->rst_sig_idx]);
+               const int32_t roff = dom_rst_off(dom, rs);
+               const uint8_t cur = island_initial_prev_domain_bit(
+                  m, rs->sig, roff, dom->edge_flags);
+               dom->prev_rst = cur;
+               if (n_edge_sigs > 0
+                   && find_edge_sig(rs->sig, roff, edge_sigs,
+                                    n_edge_sigs) != NULL) {
+                  const bool is_std = island_sig_is_std(rs->sig, rs->flags);
+                  const bool two_state =
+                     (rs->flags & (RT_ISIG_TWO_STATE | RT_ISIG_SPEC_A))
+                     == RT_ISIG_TWO_STATE;
+                  if (island_vhdl_rst_match(cur, dom->rst_posedge, is_std,
+                                            two_state))
+                     enqueue = true;
+               }
+               if (dom->rst_watch != NULL && dom->rst_watch->wakeable.pending)
+                  dom->vhdl_rst_skip = true;
+            }
+            rt_super_domain_t *sd = dom->super_dom;
+            const bool sd_owned = (sd != NULL
+                                   && island_sdom_same_mute_flag(sd, flag));
+            if (sd_owned) {
+               if (sd->clk_sig != NULL)
+                  sd->prev_clk = island_initial_prev_domain_bit(
+                     m, sd->clk_sig, sd->clk_sig_offset, sd->edge_flags);
+               if (sd->rst_sig != NULL) {
+                  sd->prev_rst = island_initial_prev_domain_bit(
+                     m, sd->rst_sig, sd->rst_sig_offset, sd->edge_flags);
+                  if (sd->rst_watch != NULL && sd->rst_watch->wakeable.pending)
+                     sd->vhdl_rst_skip = true;
+               }
+            }
+            dom->ff_dirty_mask = 0;
+            dom->in_commit_q = false;
+            if (enqueue
+                && !(sd != NULL
+                     && (sd->in_sample_q
+                         || (!sd_owned && sd->clk_watch != NULL
+                             && sd->clk_watch->wakeable.pending))))
+               island_dom_enqueue_sample(mgr, dom);
+         }
+         island_mark_dirty(isl);
+      }
+   }
 }
 
 static inline bool island_vhdl_clk_match(uint8_t old_v, uint8_t new_v,
@@ -1809,6 +2017,8 @@ static void island_hold_input(rt_island_t *isl, const rt_island_sig_t *s);
 
 static void island_input_dirty(rt_island_t *isl, const rt_island_sig_t *s)
 {
+   if (island_vhdl_muted(isl))
+      return;
    if (unlikely(isl->n_holds > 0))
       island_hold_input(isl, s);
    island_mark_in_dirty(isl, s->in_idx);
@@ -2117,6 +2327,10 @@ static void island_super_clk_watch_cb(uint64_t now, rt_signal_t *signal,
    if (is_vhdl) {
       const uint8_t cur = island_read_raw_bit(sdom->clk_sig,
                                               sdom->clk_sig_offset);
+      if (unlikely(island_sdom_all_muted(sdom))) {
+         sdom->prev_clk = cur;
+         return;
+      }
       const rt_island_domain_t *d0 = sdom->doms[0];
       const rt_island_sig_t *cs0 = &(d0->isl->sigs[d0->clk_sig_idx]);
       const bool is_std = island_sig_is_std(sdom->clk_sig, cs0->flags);
@@ -2146,6 +2360,15 @@ static void island_super_rst_watch_cb(uint64_t now, rt_signal_t *signal,
    if (sdom->edge_flags & RT_IEDGE_RST_LEVEL) {
       const uint8_t cur = island_read_raw_bit(sdom->rst_sig,
                                               sdom->rst_sig_offset);
+      if (unlikely(sdom->vhdl_rst_skip)) {
+         sdom->vhdl_rst_skip = false;
+         sdom->prev_rst = cur;
+         return;
+      }
+      if (unlikely(island_sdom_all_muted(sdom))) {
+         sdom->prev_rst = cur;
+         return;
+      }
       const rt_island_domain_t *d0 = sdom->doms[0];
       const rt_island_sig_t *rs0 = &(d0->isl->sigs[d0->rst_sig_idx]);
       const bool is_std = island_sig_is_std(sdom->rst_sig, rs0->flags);
@@ -2190,6 +2413,10 @@ static void island_clk_watch_cb(uint64_t now, rt_signal_t *signal,
    bool hit;
    if (is_vhdl) {
       const uint8_t cur = island_read_raw_bit(cs->sig, dom_clk_off(dom, cs));
+      if (unlikely(island_vhdl_muted(dom->isl))) {
+         dom->prev_clk = cur;
+         return;
+      }
       const bool is_std = island_sig_is_std(cs->sig, cs->flags);
       hit = island_vhdl_clk_match(dom->prev_clk, cur, dom->edge_flags, is_std);
       dom->prev_clk = cur;
@@ -2215,6 +2442,15 @@ static void island_rst_watch_cb(uint64_t now, rt_signal_t *signal,
    bool hit;
    if (dom->edge_flags & RT_IEDGE_RST_LEVEL) {
       const uint8_t cur = island_read_raw_bit(rs->sig, dom_rst_off(dom, rs));
+      if (unlikely(dom->vhdl_rst_skip)) {
+         dom->vhdl_rst_skip = false;
+         dom->prev_rst = cur;
+         return;
+      }
+      if (unlikely(island_vhdl_muted(dom->isl))) {
+         dom->prev_rst = cur;
+         return;
+      }
       const bool is_std = island_sig_is_std(rs->sig, rs->flags);
       const bool two_state = (rs->flags & (RT_ISIG_TWO_STATE | RT_ISIG_SPEC_A))
          == RT_ISIG_TWO_STATE;
@@ -14048,6 +14284,11 @@ island_eval_act_member(jit_t *jit, rt_model_t *m, rt_island_t *isl,
 static inline bool island_eval_cluster_member(jit_t *jit, rt_model_t *m,
                                               rt_island_t *isl, tlab_t *tlab)
 {
+   if (island_vhdl_muted(isl)) {
+      isl->dirty = false;
+      isl->has_dirty_inputs = false;
+      return true;
+   }
    if (isl->has_dirty_inputs) {
       isl->has_dirty_inputs = false;
       island_sync_dirty_inputs(isl);
@@ -14320,6 +14561,11 @@ static bool island_eval_cluster_mt(jit_t *jit, rt_super_island_t *cl,
 
 static bool island_eval_solo_mt(jit_t *jit, rt_island_t *isl, tlab_t *tlab)
 {
+   if (island_vhdl_muted(isl)) {
+      isl->dirty = false;
+      isl->has_dirty_inputs = false;
+      return true;
+   }
    if (!isl->dirty)
       return true;
    isl->dirty = false;
@@ -14978,8 +15224,9 @@ static bool rt_island_eval_dirty_inner(jit_t *jit, rt_model_t *m,
          const uint64_t t0 = do_probe ? get_timestamp_ns() : 0;
          for (unsigned i = 0; i < n; i++) {
             rt_island_t *isl = mgr->dirty_q.items[i];
-            if (!isl->dirty) {
+            if (!isl->dirty || island_vhdl_muted(isl)) {
                isl->in_dirty_list = false;
+               isl->dirty = false;
                continue;
             }
             if (unlikely(island_has_pending_vhdl_ff(isl)
@@ -14993,6 +15240,7 @@ static bool rt_island_eval_dirty_inner(jit_t *jit, rt_model_t *m,
                isl->has_dirty_inputs = false;
                island_sync_dirty_inputs(isl);
             }
+
 
             if (isl->eval_handle == JIT_HANDLE_INVALID)
                continue;
@@ -15038,8 +15286,9 @@ static bool rt_island_eval_dirty_inner(jit_t *jit, rt_model_t *m,
          mgr->mt_isl_work_q.count = 0;
          for (unsigned i = 0; i < n; i++) {
             rt_island_t *isl = mgr->dirty_q.items[i];
-            if (!isl->dirty) {
+            if (!isl->dirty || island_vhdl_muted(isl)) {
                isl->in_dirty_list = false;
+               isl->dirty = false;
                continue;
             }
             if (unlikely(island_has_pending_vhdl_ff(isl)
@@ -15239,6 +15488,8 @@ static bool island_sample_domain(jit_t *jit, rt_island_domain_t *dom,
                                  tlab_t *tlab)
 {
    rt_island_t *isl = dom->isl;
+   if (island_vhdl_muted(isl))
+      return true;
    const bool is_vhdl = !!(dom->edge_flags
                            & (RT_IEDGE_VHDL | RT_IEDGE_VHDL_EVENT
                               | RT_IEDGE_RST_LEVEL));
@@ -15508,6 +15759,11 @@ static inline void island_ff_enqueue_dom(rt_island_mgr_t *mgr,
                                          bool safe)
 {
    rt_island_t *isl = dom->isl;
+   if (unlikely(dom->ff_batch_next != NULL || isl->ff_pending_tail == dom)) {
+      if (!safe)
+         isl->mt_ff_unsafe = true;
+      return;
+   }
    dom->ff_batch_next = NULL;
    if (isl->ff_pending_head == NULL) {
       isl->ff_pending_head = dom;
@@ -15736,7 +15992,8 @@ static inline void island_flush_out_slice(rt_model_t *m, rt_island_t *isl,
                                           uint32_t local_off,
                                           uint32_t local_cnt)
 {
-   if ((s->flags & RT_ISIG_VHDL) && model_can_create_delta(m)) {
+   if ((s->flags & RT_ISIG_VHDL) && !island_vhdl_muted(isl)
+       && model_can_create_delta(m)) {
       s->flags |= RT_ISIG_VHDL_SCHED;
       island_sched_out_slice(m, isl, s, local_off, local_cnt);
    }
@@ -16189,6 +16446,10 @@ static void island_commit_vhdl_ff_domains(rt_model_t *m, rt_island_mgr_t *mgr)
       rt_island_domain_t *dom = mgr->ff_commit_q.items[i];
       if (island_edge_is_vhdl(dom->edge_flags)) {
          dom->in_commit_q = false;
+         if (unlikely(island_vhdl_muted(dom->isl))) {
+            dom->ff_dirty_mask = 0;
+            continue;
+         }
          island_commit_vhdl_domain(m, dom, any_forces);
       }
       else
@@ -16208,6 +16469,8 @@ static void island_commit_vhdl_ff_domains(rt_model_t *m, rt_island_mgr_t *mgr)
             for (uint32_t d = 0; d < n_doms; d++) {
                const uint64_t dmask = entries[d].dirty_mask;
                entries[d].dirty_mask = 0;
+               if (unlikely(island_vhdl_muted(entries[d].dom->isl)))
+                  continue;
                if (dmask == (UINT64_C(1) << 63) && !entries[d].dom->spec_held_w
                    && !any_forces)
                   continue;
@@ -16218,6 +16481,10 @@ static void island_commit_vhdl_ff_domains(rt_model_t *m, rt_island_mgr_t *mgr)
          else {
             for (uint32_t d = 0; d < sd->n_doms; d++) {
                rt_island_domain_t *dom = sd->doms[d];
+               if (unlikely(island_vhdl_muted(dom->isl))) {
+                  dom->ff_dirty_mask = 0;
+                  continue;
+               }
                if (dom->ff_dirty_mask == (UINT64_C(1) << 63)
                    && !dom->spec_held_w && !any_forces) {
                   dom->ff_dirty_mask = 0;
@@ -16302,6 +16569,8 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
             island_dom_dequeue_sample(dom);
 
             rt_island_t *isl = dom->isl;
+            if (island_vhdl_muted(isl))
+               continue;
             const bool is_vhdl = !!(dom->edge_flags
                                     & (RT_IEDGE_VHDL | RT_IEDGE_VHDL_EVENT));
             if (!is_vhdl && isl->cluster != NULL && isl->cluster->has_dirty) {
@@ -16420,6 +16689,8 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
                const uint32_t n_doms = sd->n_doms;
                for (uint32_t d = 0; d < n_doms; d++) {
                   rt_sdom_ff_entry_t *e = &(entries[d]);
+                  if (unlikely(island_vhdl_muted(e->dom->isl)))
+                     continue;
                   if (likely(e->ff_fn != NULL)) {
                      args[0].pointer = e->inst_ctx;
                      args[1].pointer = e->state;
@@ -16462,6 +16733,8 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
             else {
                sd->used_fast_sample = false;
                for (uint32_t d = 0; d < sd->n_doms; d++) {
+                  if (unlikely(island_vhdl_muted(sd->doms[d]->isl)))
+                     continue;
                   if (!island_sample_domain(jit, sd->doms[d], tlab)) {
                      ok = false;
                      break;
@@ -16507,6 +16780,8 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
    for (unsigned i = 0; i < n_ff; i++) {
       rt_island_domain_t *dom = mgr->ff_sample_q.items[i];
       island_dom_dequeue_sample(dom);
+      if (unlikely(island_vhdl_muted(dom->isl)))
+         continue;
       const bool safe = jit_prepare_call(jit, dom->ff_handle, 1u);
       island_ff_enqueue_dom(mgr, dom, safe);
       if (!dom->in_commit_q) {
@@ -16531,6 +16806,8 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
       sd->used_fast_sample = false;
       for (uint32_t d = 0; d < sd->n_doms; d++) {
          rt_island_domain_t *dom = sd->doms[d];
+         if (unlikely(island_vhdl_muted(dom->isl)))
+            continue;
          const bool safe = jit_prepare_call(jit, dom->ff_handle, 1u);
          island_ff_enqueue_dom(mgr, dom, safe);
       }
@@ -17020,6 +17297,8 @@ static inline void island_commit_desc(rt_model_t *m, rt_island_t *isl,
 static void island_commit_domain(rt_model_t *m, rt_island_domain_t *dom)
 {
    rt_island_t *isl = dom->isl;
+   if (island_vhdl_muted(isl))
+      return;
    island_snapshot_shadows(isl);
    if (unlikely(dom->spec_held_w))
       (void)island_spec_ff_unhold(dom);
@@ -17348,7 +17627,8 @@ void rt_island_commit_ff(rt_model_t *m, rt_island_mgr_t *mgr, tlab_t *tlab)
    for (unsigned i = 0; i < mgr->ff_commit_q.count; i++) {
       rt_island_domain_t *dom = mgr->ff_commit_q.items[i];
       dom->in_commit_q = false;
-      island_commit_domain(m, dom);
+      if (!island_vhdl_muted(dom->isl))
+         island_commit_domain(m, dom);
    }
    mgr->ff_commit_q.count = 0;
 
@@ -18266,7 +18546,10 @@ void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    if (unlikely(island_wstats_on))
       island_wb_ra = __builtin_return_address(0);
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
-   if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
+   if (sig == NULL)
+      return;
+   rt_svcore_vhdl_on_observer_attached(m, sig);
+   if (mgr == NULL || mgr->sig_map == NULL)
       return;
    island_mem_unrelease(mgr, sig);
 
@@ -18499,6 +18782,10 @@ bool rt_island_vpi_put(rt_model_t *m, rt_signal_t *sig,
                        const uint64_t *a_val, const uint64_t *b_val,
                        uint32_t width, bool is_force)
 {
+   if (is_force)
+      rt_svcore_vhdl_on_sig_force(m, sig);
+   else
+      rt_svcore_vhdl_on_sig_write(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
@@ -18676,6 +18963,7 @@ bool rt_island_put_bytes(rt_model_t *m, rt_signal_t *sig,
                          const uint8_t *bytes, uint32_t offset, uint32_t count,
                          bool is_force)
 {
+   rt_svcore_vhdl_on_sig_write(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig)))
@@ -18794,6 +19082,7 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
                           uint64_t a_val, uint64_t b_val, uint32_t src_flags,
                           bool is_force)
 {
+   rt_svcore_vhdl_on_sig_write(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig)))
@@ -18963,6 +19252,7 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
 bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
                              uint32_t offset, uint32_t count, bool immediate)
 {
+   rt_svcore_vhdl_on_sig_force(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig))) {

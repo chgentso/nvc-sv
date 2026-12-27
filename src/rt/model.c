@@ -53,6 +53,7 @@
 #include "rt/sva.h"
 #include "svcore/core-rt.h"
 #include "svsim/svsim.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "svsim/svsim-rt.h"
 #include "thread.h"
 #include "tree.h"
@@ -431,6 +432,9 @@ typedef struct _rt_model {
    signal_list_t      eventsigs;
    init_event_list_t  init_events;
    A(rt_proc_t *)     comb_late;
+   A(rt_proc_t *)     vhdl_skipped_procs;
+   bool               process_queue_ran;
+   deferq_t          *running_procq;
    rt_trigger_t     **triggertab;
    unsigned           triggertab_size;
    unsigned           ntriggers;
@@ -911,6 +915,8 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
    };
 
    const bool prev_guarded = thread->jit_guarded;
+   deferq_t *prev_running = m->running_procq;
+   m->running_procq = dq;
    thread->jit_guarded = true;
 
    while (!jit_run_guarded(m->jit, deferq_run_body, &ctx)) {
@@ -923,6 +929,7 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
          flush_deferred(m);
    }
 
+   m->running_procq = prev_running;
    thread->jit_guarded = prev_guarded;
 }
 
@@ -1266,6 +1273,10 @@ static void cleanup_scope(rt_model_t *m, rt_scope_t *scope)
       free(p);
    }
    ACLEAR(scope->procs);
+   if (scope->vhdl_obs_procs != NULL) {
+      hset_free(scope->vhdl_obs_procs);
+      scope->vhdl_obs_procs = NULL;
+   }
 
    for (int i = 0; i < scope->signals.count; i++)
       cleanup_signal(m, scope->signals.items[i]);
@@ -1403,6 +1414,7 @@ void model_free(rt_model_t *m)
 
    ACLEAR(m->sva_batch);
    ACLEAR(m->sva_batch_tmp);
+   ACLEAR(m->vhdl_skipped_procs);
 
    if (m->s0_stats != NULL) {
       s0_stats_report_and_free(m);
@@ -2221,6 +2233,57 @@ void model_run_island_init(rt_model_t *m, rt_scope_t *s, vcode_unit_t thunk)
    vcode_unit_unref(thunk);
 }
 
+static bool scope_is_cutout(rt_scope_t *s, rt_scope_t **cuts, unsigned n)
+{
+   for (unsigned i = 0; i < n; i++)
+      if (cuts[i] != NULL && cuts[i] == s)
+         return true;
+   return false;
+}
+
+static void attach_vhdl_mute_scope(rt_scope_t *s, uint8_t *flag,
+                                   rt_scope_t **cuts, unsigned n_cuts,
+                                   tree_t *obs, unsigned n_obs)
+{
+   if (s == NULL || scope_is_cutout(s, cuts, n_cuts)
+       || vhdl_core_block_is_cutout(s->where)) {
+      if (s != NULL)
+         s->vhdl_core_mute = NULL;
+      return;
+   }
+   s->vhdl_core_mute = flag;
+   if (n_obs > 0 && s->vhdl_obs_procs == NULL) {
+      s->vhdl_obs_procs = hset_new(4);
+      for (unsigned k = 0; k < n_obs; k++)
+         hset_insert(s->vhdl_obs_procs, obs[k]);
+   }
+   for (int i = 0; i < s->procs.count; i++) {
+      rt_proc_t *p = s->procs.items[i];
+      bool is_obs = vhdl_core_proc_is_observer(p->where);
+      for (unsigned k = 0; k < n_obs && !is_obs; k++)
+         if (p->where == obs[k]) {
+            is_obs = true;
+            break;
+         }
+      if (!is_obs) {
+         p->vhdl_core_mute = flag;
+      }
+   }
+   for (int i = 0; i < s->children.count; i++)
+      attach_vhdl_mute_scope(s->children.items[i], flag, cuts, n_cuts, obs, n_obs);
+}
+
+void rt_model_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
+                               uint8_t *flag, rt_scope_t **cutout_scopes,
+                               unsigned n_cutouts, tree_t *obs_procs,
+                               unsigned n_obs)
+{
+   if (m == NULL || root_scope == NULL || flag == NULL)
+      return;
+   attach_vhdl_mute_scope(root_scope, flag, cutout_scopes, n_cutouts,
+                          obs_procs, n_obs);
+}
+
 rt_scope_t *find_scope(rt_model_t *m, tree_t container)
 {
    return hash_get(m->scopes, container);
@@ -2974,6 +3037,14 @@ static void run_process_inner(rt_model_t *m, rt_proc_t *proc)
          istr(proc->name));
 
    rt_wakeable_t *obj = &(proc->wakeable);
+
+   if (unlikely(proc->vhdl_core_mute != NULL && *proc->vhdl_core_mute)) {
+      if (!proc->vhdl_skip_queued) {
+         proc->vhdl_skip_queued = 1;
+         APUSH(m->vhdl_skipped_procs, proc);
+      }
+      return;   // Mode-B process muted while a VHDL core region owns it
+   }
 
    if (unlikely(obj->forked && obj->zombie))
       return;   // Disabled by disable fork
@@ -4849,7 +4920,8 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
                m->has_fused = true;
                break;
             }
-            if ((rt_svcore_is_root_scope(m, s) || rt_svcore_is_shell_scope(m, s))
+            if (s->vhdl_core_mute == NULL
+                && (rt_svcore_is_root_scope(m, s) || rt_svcore_is_shell_scope(m, s))
                 && !mir_contains_unit(jit_get_mir(m->jit), sym)) {
                m->has_fused = true;
                break;
@@ -4860,6 +4932,12 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
             p->name      = ident_prefix(path, ident_downcase(name), ':');
             p->scope     = s;
             p->privdata  = mptr_new(m->mspace, "process privdata");
+
+            if (s->vhdl_core_mute != NULL
+                && !vhdl_core_proc_is_observer(t)
+                && !(s->vhdl_obs_procs != NULL
+                     && hset_contains(s->vhdl_obs_procs, t)))
+               p->vhdl_core_mute = s->vhdl_core_mute;
 
             p->closure.handle = jit_lazy_compile(m->jit, sym);
             p->closure.nargs = 1;
@@ -5842,6 +5920,51 @@ static void procq_do(rt_model_t *m, rt_wakeable_t *obj, defer_fn_t fn,
    set_pending(obj);
 }
 
+void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag)
+{
+   if (m == NULL || flag == NULL)
+      return;
+   unsigned dst = 0;
+   for (unsigned i = 0; i < m->vhdl_skipped_procs.count; i++) {
+      rt_proc_t *p = m->vhdl_skipped_procs.items[i];
+      if (p->vhdl_core_mute != flag) {
+         m->vhdl_skipped_procs.items[dst++] = p;
+         continue;
+      }
+      p->vhdl_skip_queued = 0;
+      if (p->wakeable.pending)
+         continue;
+      if (p->wakeable.postponed || p->wakeable.reschedule
+          || p->wakeable.observed || p->wakeable.reactive)
+         procq_do(m, &p->wakeable, async_run_process, p);
+      else if (m->running_procq != NULL) {
+         deferq_do(m->running_procq, async_run_process, p);
+         set_pending(&p->wakeable);
+      }
+      else {
+         procq_do(m, &p->wakeable, async_run_process, p);
+         if (m->process_queue_ran)
+            m->quiet.next_is_delta = true;
+      }
+   }
+   m->vhdl_skipped_procs.count = dst;
+}
+
+bool rt_signal_has_force(rt_model_t *m, rt_signal_t *s)
+{
+   if (s == NULL)
+      return false;
+   if ((s->shared.flags & SIG_F_ISLAND) && m != NULL && m->islands != NULL
+       && rt_island_is_forced(m->islands, s, 0, s->shared.size))
+      return true;
+   rt_nexus_t *n = &(s->nexus);
+   for (unsigned i = 0; i < s->n_nexus && n != NULL; i++, n = n->chain) {
+      if (n->flags & NET_F_FORCED)
+         return true;
+   }
+   return false;
+}
+
 static void async_edge_callback(rt_model_t *m, void *arg)
 {
    rt_watch_t *w = arg;
@@ -6442,6 +6565,12 @@ static void async_fast_all_drivers(rt_model_t *m, void *arg)
 static void async_pseudo_source(rt_model_t *m, void *arg)
 {
    rt_source_t *src = arg;
+   if (src->u.pseudo.nexus != NULL && src->u.pseudo.nexus->signal != NULL) {
+      if (src->tag == SOURCE_FORCING)
+         rt_svcore_vhdl_on_sig_force(m, src->u.pseudo.nexus->signal);
+      else if (src->tag == SOURCE_DEPOSIT && !src->internal_pub)
+         rt_svcore_vhdl_on_sig_write(m, src->u.pseudo.nexus->signal);
+   }
    update_pseudo_source(m, src);
 }
 
@@ -7269,6 +7398,7 @@ static void model_cycle_body(rt_model_t *m)
    }
 
    m->blocking_update = false;
+   m->process_queue_ran = false;
 
    TRACE("begin cycle");
 
@@ -7413,8 +7543,12 @@ static void model_cycle_body(rt_model_t *m)
    if (m->shuffle)
       deferq_shuffle(&m->procq);
 
+   if (unlikely(m->svcore != NULL))
+      rt_svcore_vhdl_pre_island(m, m->svcore);
+
    // Run all non-postponed processes and event callbacks
    deferq_swap(&m->next_procq, &m->procq);
+   m->process_queue_ran = true;
    (void)mtp_enter(MTP_TASKQ);
    deferq_run_procs(m, &m->next_procq);
    if (unlikely(m->sva_batch.count > 0))
@@ -7469,7 +7603,8 @@ static void model_cycle_body(rt_model_t *m)
           || heap_size(m->driving_heap) > 0
           || heap_size(m->effective_heap) > 0 || m->procq.count > 0
           || m->reschedq.count > 0
-          || (m->islands != NULL && rt_island_has_dirty(m->islands)))
+          || (m->islands != NULL && (rt_island_has_dirty(m->islands)
+                                     || rt_island_has_ff_sample(m->islands))))
          m->quiet.next_is_delta = true;
    }
 
@@ -7552,7 +7687,8 @@ static void model_cycle_body(rt_model_t *m)
          if (rt_svcore_has_pending(m->svcore)
              || rt_svcore_has_commits(m->svcore)
              || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
-             || (m->islands != NULL && rt_island_has_dirty(m->islands)))
+             || (m->islands != NULL && (rt_island_has_dirty(m->islands)
+                                        || rt_island_has_ff_sample(m->islands))))
             m->quiet.next_is_delta = true;
       }
       (void)mtp_enter(MTP_OTHER);
@@ -7606,6 +7742,8 @@ static void model_cycle_body(rt_model_t *m)
    }
 
  next_delta:
+   if (m->svcore != NULL)
+      rt_svcore_vhdl_tick(m, m->svcore, !m->quiet.next_is_delta);
    if (unlikely(m->checker_verify))
       rt_checker_verify_step_end(m);
    if (unlikely(m->has_verilog))
@@ -9331,6 +9469,8 @@ static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
 void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                   int offset, size_t count)
 {
+   rt_svcore_vhdl_on_sig_force(m, s);
+
    if (unlikely(m->mixed_bridges != NULL))
       mixed_bridge_force(m, s, values, offset, count);
 
@@ -9363,6 +9503,8 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
 
 void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 {
+   rt_svcore_vhdl_on_sig_force(m, s);
+
    if (unlikely(m->mixed_bridges != NULL))
       mixed_bridge_release(m, s, offset, count);
 
@@ -9416,6 +9558,7 @@ void release_signal_now(rt_model_t *m, rt_signal_t *s, int offset,
 {
    // A net which is released takes the value of its drivers immediately
    // (IEEE 1800-2017 section 10.6.2)
+   rt_svcore_vhdl_on_sig_force(m, s);
 
    RT_LOCK(s->lock);
 
@@ -9538,6 +9681,8 @@ static void flush_deferred(rt_model_t *m)
 void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                     int offset, size_t count)
 {
+   rt_svcore_vhdl_on_sig_write(m, s);
+
    RT_LOCK(s->lock);
 
    if (unlikely(s->shared.flags & SIG_F_PACKED)) {
@@ -9679,9 +9824,13 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
    }
 }
 
-void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
-                   int offset, size_t count, int64_t after, bool nonblock)
+static void sched_deposit_ex(rt_model_t *m, rt_signal_t *s, const void *values,
+                             int offset, size_t count, int64_t after,
+                             bool nonblock, bool internal_pub)
 {
+   if (after == 0 && !internal_pub)
+      rt_svcore_vhdl_on_sig_write(m, s);
+
    RT_LOCK(s->lock);
 
    if (unlikely(s->shared.flags & SIG_F_PACKED)) {
@@ -9750,6 +9899,7 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
       rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
 
       rt_source_t *src = get_pseudo_source(m, target, SOURCE_DEPOSIT);
+      src->internal_pub = internal_pub ? 1u : 0u;
 
       waveform_t *w = alloc_waveform(m);
       w->when  = m->now + after;
@@ -9767,6 +9917,12 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
 
       vptr += n->width * n->size;
    }
+}
+
+void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
+                   int offset, size_t count, int64_t after, bool nonblock)
+{
+   sched_deposit_ex(m, s, values, offset, count, after, nonblock, false);
 }
 
 static inline bool nexus_direct_publish_ok(const rt_nexus_t *n)
@@ -9881,7 +10037,7 @@ void sched_island_publish(rt_model_t *m, rt_signal_t *s, const void *values,
    RT_LOCK(s->lock);
 
    if (unlikely(s->shared.flags & SIG_F_PACKED) || unlikely(count == 0)) {
-      sched_deposit(m, s, values, offset, count, 0, false);
+      sched_deposit_ex(m, s, values, offset, count, 0, false, true);
       return;
    }
 
@@ -9894,7 +10050,7 @@ void sched_island_publish(rt_model_t *m, rt_signal_t *s, const void *values,
          isl_pub_enqueue(m, n, values, (uint32_t)n->width * n->size);
          return;
       }
-      sched_deposit(m, s, values, offset, count, 0, false);
+      sched_deposit_ex(m, s, values, offset, count, 0, false, true);
       return;
    }
 
@@ -9908,8 +10064,8 @@ void sched_island_publish(rt_model_t *m, rt_signal_t *s, const void *values,
       if (likely(nexus_direct_publish_ok(n)))
          isl_pub_enqueue(m, n, vptr, nbytes);
       else
-         sched_deposit(m, s, vptr, (int)(n->offset / n->size), n->width,
-                       0, false);
+         sched_deposit_ex(m, s, vptr, (int)(n->offset / n->size), n->width,
+                          0, false, true);
 
       vptr += nbytes;
    }
