@@ -1302,6 +1302,7 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
             obj->types[LLVM_PTR],
             obj->types[LLVM_PTR],
             obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
             obj->types[LLVM_INT64],
             obj->types[LLVM_INT64],
             obj->types[LLVM_INT32],
@@ -1321,9 +1322,7 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
             obj->types[LLVM_PTR],
             obj->types[LLVM_PTR],
             obj->types[LLVM_INT64],
-            obj->types[LLVM_INT64],
             obj->types[LLVM_PTR],
-            obj->types[LLVM_INT64],
             obj->types[LLVM_INT64],
             obj->types[LLVM_INT32],
          };
@@ -1340,12 +1339,8 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
             obj->types[LLVM_PTR],
             obj->types[LLVM_PTR],
             obj->types[LLVM_PTR],
-            obj->types[LLVM_PTR],
-            obj->types[LLVM_PTR],
-            obj->types[LLVM_INT64],
             obj->types[LLVM_INT64],
             obj->types[LLVM_PTR],
-            obj->types[LLVM_INT64],
             obj->types[LLVM_INT64],
             obj->types[LLVM_INT32],
          };
@@ -3437,11 +3432,12 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
                   eq = LLVMBuildXor(obj->builder, eq, llvm_int8(obj, 1), "");
                LLVMValueRef res = LLVMBuildZExt(obj->builder, eq,
                                                 obj->types[LLVM_INT64], "");
+               // Mirror into argcache[0] so jit_lvn_send slot-0 elision holds
+               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
                if (fuse_recv0) {
                   cgb->outregs[exit[1].result] = res;
                   return nsend + 1;
                }
-               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
                return nsend;
             }
             break;
@@ -3465,11 +3461,11 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
                                                  llvm_int64(obj, 1), "");
                LLVMValueRef res = LLVMBuildSelect(obj->builder, is0,
                                                   llvm_int64(obj, 2), r1, "");
+               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
                if (fuse_recv0) {
                   cgb->outregs[exit[1].result] = res;
                   return nsend + 1;
                }
-               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
                return nsend;
             }
             break;
@@ -3485,6 +3481,7 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
                   fptr,
                   PTR(cgb->func->anchor),
                   cgb->func->tlab,
+                  cgen_coerce_value(obj, cgb, ir[0].arg2, LLVM_PTR),
                   cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_PTR),
                   cgen_coerce_value(obj, cgb, ir[2].arg2, LLVM_INT64),
                   cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64),
@@ -3492,11 +3489,11 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
                };
                LLVMValueRef res = llvm_call_fn(obj, LLVM_IEEE_TO_INT,
                                                args, ARRAY_LEN(args));
+               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
                if (fuse_recv0) {
                   cgb->outregs[exit[1].result] = res;
                   return nsend + 1;
                }
-               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
                return nsend;
             }
             break;
@@ -3516,10 +3513,8 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
                   PTR(cgb->func->anchor),
                   cgb->func->tlab,
                   cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_PTR),
-                  cgen_coerce_value(obj, cgb, ir[2].arg2, LLVM_INT64),
                   cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64),
                   cgen_coerce_value(obj, cgb, ir[4].arg2, LLVM_PTR),
-                  cgen_coerce_value(obj, cgb, ir[5].arg2, LLVM_INT64),
                   cgen_coerce_value(obj, cgb, ir[6].arg2, LLVM_INT64),
                   llvm_int32(obj, (cop << 1) | is_s),
                };
@@ -3527,11 +3522,11 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
                                              args, ARRAY_LEN(args));
                LLVMValueRef res = LLVMBuildZExt(obj->builder, b,
                                                 obj->types[LLVM_INT64], "");
+               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
                if (fuse_recv0) {
                   cgb->outregs[exit[1].result] = res;
                   return nsend + 1;
                }
-               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
                return nsend;
             }
             break;
@@ -3541,25 +3536,19 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
          case JIT_DIRECT_IEEE_MINUS_U:
          case JIT_DIRECT_IEEE_MINUS_S:
             if (nsend == 7) {
-               cgen_sync_irpos(obj, cgb, exit);
-               LLVMValueRef fptr = cgb->func->use_relocs
-                  ? cgen_load_reloc(obj, cgb->func, "callee")
-                  : llvm_ptr(obj, callee);
+               if (cgb->func->use_relocs)
+                  cgb->func->reloc_cursor++;
                const int mode =
                   ((dkind == JIT_DIRECT_IEEE_PLUS_S
                     || dkind == JIT_DIRECT_IEEE_MINUS_S) ? 1 : 0)
                   | ((dkind == JIT_DIRECT_IEEE_MINUS_U
                       || dkind == JIT_DIRECT_IEEE_MINUS_S) ? 2 : 0);
                LLVMValueRef args[] = {
-                  fptr,
-                  PTR(cgb->func->anchor),
                   cgb->func->args,
                   cgb->func->tlab,
                   cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_PTR),
-                  cgen_coerce_value(obj, cgb, ir[2].arg2, LLVM_INT64),
                   cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64),
                   cgen_coerce_value(obj, cgb, ir[4].arg2, LLVM_PTR),
-                  cgen_coerce_value(obj, cgb, ir[5].arg2, LLVM_INT64),
                   cgen_coerce_value(obj, cgb, ir[6].arg2, LLVM_INT64),
                   llvm_int32(obj, mode),
                };

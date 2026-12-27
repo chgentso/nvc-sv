@@ -468,12 +468,7 @@ code_cache_t *code_cache_new(void)
    shash_put(s, "nvc.pack", &__nvc_pack);
    shash_put(s, "nvc.unpack", &__nvc_unpack);
    shash_put(s, "nvc.vec4op", &__nvc_vec4op);
-   shash_put(s, "nvc.byte_vec_eq", &__nvc_byte_vec_eq);
-   shash_put(s, "nvc.ieee_to_int", &__nvc_ieee_to_int);
-   shash_put(s, "nvc.ieee_cmp_vec", &__nvc_ieee_cmp_vec);
-   shash_put(s, "nvc.ieee_addsub", &__nvc_ieee_addsub);
-   shash_put(s, "nvc.ieee_to_vec", &__nvc_ieee_to_vec);
-   shash_put(s, "nvc.ieee_resize", &__nvc_ieee_resize);
+   jit_intrin_bind_direct(s);
    shash_put(s, "nvc.svsim_mark", &x_svsim_mark);
    shash_put(s, "nvc.drive_signal", &fast_drive_signal);
    shash_put(s, "nvc.sched_event", &fast_sched_event);

@@ -566,23 +566,22 @@ typedef enum {
 } jit_direct_kind_t;
 
 jit_direct_kind_t jit_classify_direct_intrinsic(ident_t name);
+void jit_intrin_bind_direct(shash_t *s);
 
 DLLEXPORT int8_t __nvc_byte_vec_eq(const uint8_t *lp, int64_t llen,
                                    const uint8_t *rp, int64_t rlen);
 DLLEXPORT int64_t __nvc_ieee_to_int(jit_func_t *func, jit_anchor_t *anchor,
-                                    tlab_t *tlab, const uint8_t *p,
-                                    int64_t left, int64_t len,
-                                    int32_t is_signed);
+                                    tlab_t *tlab, void *ctx,
+                                    const uint8_t *p, int64_t left,
+                                    int64_t len, int32_t is_signed);
 DLLEXPORT int8_t __nvc_ieee_cmp_vec(jit_func_t *func, jit_anchor_t *anchor,
                                     tlab_t *tlab, const uint8_t *lp,
-                                    int64_t lleft, int64_t llen,
-                                    const uint8_t *rp, int64_t rleft,
+                                    int64_t llen, const uint8_t *rp,
                                     int64_t rlen, int32_t op_and_sign);
-DLLEXPORT void __nvc_ieee_addsub(jit_func_t *func, jit_anchor_t *anchor,
-                                 jit_scalar_t *args_out, tlab_t *tlab,
-                                 const uint8_t *lp, int64_t lleft,
-                                 int64_t llen, const uint8_t *rp,
-                                 int64_t rleft, int64_t rlen, int32_t mode);
+DLLEXPORT void __nvc_ieee_addsub(jit_scalar_t *args_out, tlab_t *tlab,
+                                 const uint8_t *lp, int64_t llen,
+                                 const uint8_t *rp, int64_t rlen,
+                                 int32_t mode);
 DLLEXPORT void __nvc_ieee_to_vec(jit_func_t *func, jit_anchor_t *anchor,
                                  jit_scalar_t *args_out, tlab_t *tlab,
                                  int64_t val, int64_t size,

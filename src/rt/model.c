@@ -136,16 +136,41 @@ typedef struct _memblock {
 
 STATIC_ASSERT(sizeof(memblock_t) <= MEMBLOCK_ALIGN);
 
+#define DQ_STACK_MAX 8
+
+typedef enum {
+   CYCLE_IDLE = 0,
+   CYCLE_PROCS,
+   CYCLE_POST_PROCS,
+   CYCLE_INACTIVE,
+   CYCLE_NBA,
+   CYCLE_POST_NBA,
+   CYCLE_TCHECK,
+   CYCLE_POSTPONED,
+   CYCLE_LATEPOST,
+   CYCLE_END_STEP,
+} cycle_stage_t;
+
+typedef struct _deferq deferq_t;
+
 typedef struct {
-   waveform_t    *free_waveforms;
-   tlab_t        *tlab;
-   rt_wakeable_t *active_obj;
-   rt_scope_t    *active_scope;
-   ident_t        psl_diag_label;
-   loc_t          psl_diag_loc;
-   void          *dq_ctx;
-   bool           jit_guarded;
-   bool           dq_active;
+   rt_model_t *m;
+   deferq_t   *dq;
+   int         idx;
+   int         spawn_idx;
+   unsigned    resched_iters;
+} deferq_guard_ctx_t;
+
+typedef struct {
+   waveform_t        *free_waveforms;
+   tlab_t            *tlab;
+   rt_wakeable_t     *active_obj;
+   rt_scope_t        *active_scope;
+   ident_t            psl_diag_label;
+   loc_t              psl_diag_loc;
+   deferq_guard_ctx_t dq_stack[DQ_STACK_MAX];
+   int                dq_depth;
+   bool               jit_guarded;
 } __attribute__((aligned(64))) model_thread_t;
 
 typedef void (*defer_fn_t)(rt_model_t *, void *);
@@ -155,11 +180,11 @@ typedef struct {
    void       *arg;
 } defer_task_t;
 
-typedef struct {
+struct _deferq {
    defer_task_t *tasks;
    unsigned      count;
    unsigned      max;
-} deferq_t;
+};
 
 typedef struct {
    rt_signal_t *signal;
@@ -342,6 +367,7 @@ typedef struct _rt_model {
    uint64_t           now;
    uint64_t           trigger_epoch;
    bool               can_create_delta;
+   cycle_stage_t      cycle_stage;
    bool               in_reset;
    bool               procs_started;
    rt_quiet_t         quiet;
@@ -838,14 +864,6 @@ static void run_spawned(rt_model_t *m)
    m->spawnq.count = 0;
 }
 
-typedef struct {
-   rt_model_t *m;
-   deferq_t   *dq;
-   int         idx;
-   int         spawn_idx;
-   unsigned    resched_iters;
-} deferq_guard_ctx_t;
-
 static void flush_deferred(rt_model_t *m);
 
 __attribute__((noinline))
@@ -912,15 +930,15 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
       .m = m, .dq = dq, .idx = 0, .spawn_idx = 0, .resched_iters = 0
    };
 
-   if (likely(thread->jit_guarded)) {
-      deferq_guard_ctx_t *ctx = thread->dq_ctx ? thread->dq_ctx : &local_ctx;
+   if (likely(thread->jit_guarded && thread->dq_depth < DQ_STACK_MAX)) {
+      deferq_guard_ctx_t *ctx = &thread->dq_stack[thread->dq_depth++];
       *ctx = local_ctx;
-      thread->dq_active = true;
       deferq_run_body(ctx);
-      thread->dq_active = false;
+      thread->dq_depth--;
       return;
    }
 
+   const bool prev_guarded = thread->jit_guarded;
    thread->jit_guarded = true;
 
    while (!jit_run_guarded(m->jit, deferq_run_body, &local_ctx)) {
@@ -933,7 +951,7 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
          flush_deferred(m);
    }
 
-   thread->jit_guarded = false;
+   thread->jit_guarded = prev_guarded;
 }
 
 static void deferq_run(rt_model_t *m, deferq_t *dq)
@@ -3247,7 +3265,16 @@ static res_memo_t *memo_resolution_fn(rt_model_t *m, rt_signal_t *signal,
       return memo;
    }
 
-   if (nlits == 0 || nlits > 16)
+   if (nlits == 0 || nlits > 16 || signal->nexus.size != 1)
+      return memo;
+
+   if (signal->where == NULL)
+      return memo;
+   type_t stype = tree_type(signal->where);
+   while (type_is_array(stype))
+      stype = type_elem(stype);
+   type_t base = type_base_recur(stype);
+   if (!type_is_enum(base) || type_enum_literals(base) > 16)
       return memo;
 
    const vhdl_severity_t old_severity = set_exit_severity(SEVERITY_NOTE);
@@ -3287,20 +3314,37 @@ static res_memo_t *memo_resolution_fn(rt_model_t *m, rt_signal_t *signal,
       if (identity)
          memo->flags |= R_IDENT;
 
-      bool assoc = true;
-      for (int i = 0; i < nlits && assoc; i++) {
-         for (int j = 0; j < nlits && assoc; j++) {
-            const int ij = memo->tab2[i][j];
-            for (int k = 0; k < nlits; k++) {
-               if (memo->tab2[ij][k] != memo->tab2[i][(int)memo->tab2[j][k]]) {
-                  assoc = false;
-                  break;
+      static ident_t id_ieee_1164 = NULL, id_nvc_vlog = NULL;
+      static ident_t id_num_u = NULL, id_num_s = NULL;
+      INIT_ONCE({
+         id_ieee_1164 = ident_new("IEEE.STD_LOGIC_1164.");
+         id_nvc_vlog  = ident_new("NVC.VERILOG.");
+         id_num_u     = ident_new("IEEE.NUMERIC_STD.UNSIGNED$resolution");
+         id_num_s     = ident_new("IEEE.NUMERIC_STD.SIGNED$resolution");
+      });
+      const ident_t wname = jit_get_name(m->jit, closure->handle);
+      const bool known_assoc =
+         wname != NULL
+         && (ident_starts_with(wname, id_ieee_1164)
+             || ident_starts_with(wname, id_nvc_vlog)
+             || wname == id_num_u || wname == id_num_s);
+
+      if (known_assoc) {
+         bool assoc = true;
+         for (int i = 0; i < nlits && assoc; i++) {
+            for (int j = 0; j < nlits && assoc; j++) {
+               const int ij = memo->tab2[i][j];
+               for (int k = 0; k < nlits; k++) {
+                  if (memo->tab2[ij][k] != memo->tab2[i][(int)memo->tab2[j][k]]) {
+                     assoc = false;
+                     break;
+                  }
                }
             }
          }
+         if (assoc)
+            memo->flags |= R_ASSOC;
       }
-      if (assoc)
-         memo->flags |= R_ASSOC;
    }
 
    TRACE("memoised resolution function %pi for type %pT",
@@ -7360,9 +7404,23 @@ void model_svsim_process_slot(rt_model_t *m, bool finishing)
       m->quiet.next_is_delta = true;
 }
 
-static void model_cycle_body(rt_model_t *m)
+static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
 {
    // Simulation cycle is described in LRM 93 section 12.6.4
+   if (unlikely(resume_stage != CYCLE_IDLE)) {
+      switch (resume_stage) {
+      case CYCLE_PROCS:      goto resume_after_procs;
+      case CYCLE_POST_PROCS: goto resume_after_post_procs;
+      case CYCLE_INACTIVE:   goto resume_after_inactive;
+      case CYCLE_NBA:        goto resume_after_nba;
+      case CYCLE_POST_NBA:   goto next_delta;
+      case CYCLE_TCHECK:     goto resume_after_tcheck;
+      case CYCLE_POSTPONED:  goto resume_after_postponed;
+      case CYCLE_LATEPOST:   goto resume_after_latepost;
+      case CYCLE_END_STEP:   goto resume_after_end_step;
+      default:               return;
+      }
+   }
 
    const bool is_delta_cycle = m->quiet.next_is_delta;
    m->quiet.next_is_delta = false;
@@ -7537,13 +7595,16 @@ static void model_cycle_body(rt_model_t *m)
 
  fast_proc_delta:
    // Run all non-postponed processes and event callbacks
+   m->cycle_stage = CYCLE_PROCS;
    deferq_swap(&m->next_procq, &m->procq);
    (void)mtp_enter(MTP_TASKQ);
    deferq_run_procs(m, &m->next_procq);
+ resume_after_procs:
    if (unlikely(m->sva_batch.count > 0))
       model_flush_sva_batch(m);
    (void)mtp_enter(MTP_OTHER);
 
+   m->cycle_stage = CYCLE_POST_PROCS;
    if (unlikely(m->islands != NULL)) {
       if (!rt_island_eval_dirty(m->jit, m, m->islands, model_thread(m)->tlab))
          m->force_stop = true;
@@ -7596,6 +7657,7 @@ static void model_cycle_body(rt_model_t *m)
          m->quiet.next_is_delta = true;
    }
 
+ resume_after_post_procs:
    rorder_window_end();
 
    m->procs_started = true;
@@ -7610,7 +7672,7 @@ static void model_cycle_body(rt_model_t *m)
    if (m->quiet.next_is_delta) {
       if (likely(!m->force_stop && !m->has_verilog && !m->checker_verify
                  && !m->shuffle && !m->has_level_trigger
-                 && !__trace_on
+                 && !__trace_on && !mtp.on
                  && m->driverq.count == 0 && m->reschedq.count == 0
                  && m->triggerq.count == 0 && m->eventsigs.count == 0
                  && heap_size(m->driving_heap) == 0
@@ -7623,10 +7685,10 @@ static void model_cycle_body(rt_model_t *m)
                      || (!rt_island_has_dirty(m->islands)
                          && !rt_island_has_ff_sample(m->islands)))
                  && m->procq.count > 0)) {
-         if (unlikely(m->stop_delta > 0 && m->iteration + 1 >= m->stop_delta)) {
-            m->quiet.iteration = m->iteration = m->iteration + 1;
+         if (unlikely(m->stop_delta > 0 && m->iteration >= m->stop_delta)) {
             sync_quiet(m);
             reached_iteration_limit(m);
+            m->cycle_stage = CYCLE_IDLE;
             return;
          }
          m->quiet.next_is_delta = false;
@@ -7639,9 +7701,11 @@ static void model_cycle_body(rt_model_t *m)
 
    if (unlikely(m->inactiveq.count > 0)) {
       TRACE("begin inactive region");
+      m->cycle_stage = CYCLE_INACTIVE;
       deferq_swap(&m->next_inactiveq, &m->inactiveq);
       (void)mtp_enter(MTP_TASKQ);
       deferq_run_procs(m, &m->next_inactiveq);
+    resume_after_inactive:
       if (unlikely(m->sva_batch.count > 0))
          model_flush_sva_batch(m);
       if (unlikely(m->svcore != NULL
@@ -7660,6 +7724,7 @@ static void model_cycle_body(rt_model_t *m)
                 || (m->svsim != NULL && rt_svsim_has_commits(m->svsim))
                 || (m->svcore != NULL && rt_svcore_has_commits(m->svcore)))) {
       TRACE("begin non-blocking assignment region");
+      m->cycle_stage = CYCLE_NBA;
       (void)mtp_enter(MTP_NBA);
       if (m->nb_packed_q.count > 0) {
          drain_nb_packed(m);
@@ -7705,6 +7770,7 @@ static void model_cycle_body(rt_model_t *m)
              || (m->islands != NULL && rt_island_has_dirty(m->islands)))
             m->quiet.next_is_delta = true;
       }
+    resume_after_nba:
       (void)mtp_enter(MTP_OTHER);
       sv_procs_run++;   // May have changed state a poller depends on
 
@@ -7719,6 +7785,7 @@ static void model_cycle_body(rt_model_t *m)
       rorder_window_end();
    }
 
+   m->cycle_stage = CYCLE_POST_NBA;
    if (!m->force_stop && !m->quiet.next_is_delta
        && unlikely(m->observedq.count > 0)) {
       TRACE("begin observed region");
@@ -7784,15 +7851,21 @@ static void model_cycle_body(rt_model_t *m)
 
       // Run all postponed processes and event callbacks
       (void)mtp_enter(MTP_TASKQ);
+      m->cycle_stage = CYCLE_TCHECK;
       if (unlikely(m->svsim != NULL))
          rt_svsim_eval_tchecks(m, m->svsim, m->now, m->iteration);
       if (unlikely(m->tcheckq.count > 0))
          deferq_run_procs(m, &m->tcheckq);
+    resume_after_tcheck:
       if (unlikely(m->svsim != NULL && m->reschedq.count > 0
                    && m->postponedq.count == 0))
          deferq_swap(&m->reschedq, &m->postponedq);
+      m->cycle_stage = CYCLE_POSTPONED;
       deferq_run_procs(m, &m->postponedq);
+    resume_after_postponed:
+      m->cycle_stage = CYCLE_LATEPOST;
       deferq_run_procs(m, &m->latepostq);
+    resume_after_latepost:
       (void)mtp_enter(MTP_OTHER);
 
       if (unlikely(m->islands != NULL))
@@ -7800,8 +7873,10 @@ static void model_cycle_body(rt_model_t *m)
 
       rorder_window_end();
 
+      m->cycle_stage = CYCLE_END_STEP;
       run_callbacks_fast(m, END_TIME_STEP);
 
+    resume_after_end_step:
       m->can_create_delta = true;
       sync_quiet(m);
 
@@ -7827,19 +7902,21 @@ static void model_cycle_body(rt_model_t *m)
    }
    else if (!m->force_stop && m->stop_delta > 0 && m->iteration == m->stop_delta)
       reached_iteration_limit(m);
+
+   m->cycle_stage = CYCLE_IDLE;
 }
 
 static void model_cycle(rt_model_t *m)
 {
    if (likely(!mtp.on)) {
-      model_cycle_body(m);
+      model_cycle_body(m, CYCLE_IDLE);
       rorder_window_end();
       return;
    }
 
    const bool is_delta = m->quiet.next_is_delta;
    mtp_cycle_begin();
-   model_cycle_body(m);
+   model_cycle_body(m, CYCLE_IDLE);
    rorder_window_end();
    mtp_cycle_end(is_delta);
 }
@@ -7942,15 +8019,12 @@ void model_run(rt_model_t *m, uint64_t stop_time)
 
    model_thread_t *thread = model_thread(m);
    const bool prev_guarded = thread->jit_guarded;
-   deferq_guard_ctx_t *prev_dq_ctx = thread->dq_ctx;
-   const bool prev_dq_active = thread->dq_active;
-   deferq_guard_ctx_t dq_ctx = { 0 };
+   const int prev_dq_depth = thread->dq_depth;
    thread->jit_guarded = true;
-   thread->dq_ctx = &dq_ctx;
-   thread->dq_active = false;
 
    model_run_guard_ctx_t rctx = { .m = m, .stop_time = stop_time };
    if (!jit_run_guarded(m->jit, model_run_loop_body, &rctx)) {
+      const cycle_stage_t stage = m->cycle_stage;
       m->force_stop = true;
       thread->active_obj = NULL;
       thread->active_scope = NULL;
@@ -7958,9 +8032,11 @@ void model_run(rt_model_t *m, uint64_t stop_time)
          tlab_reset(thread->tlab);
       if (unlikely(m->ndeferred > 0))
          flush_deferred(m);
-      if (thread->dq_active) {
-         thread->dq_active = false;
-         while (!jit_run_guarded(m->jit, deferq_run_body, &dq_ctx)) {
+      while (thread->dq_depth > prev_dq_depth) {
+         deferq_guard_ctx_t *ctx = &thread->dq_stack[thread->dq_depth - 1];
+         if (jit_run_guarded(m->jit, deferq_run_body, ctx))
+            thread->dq_depth--;
+         else {
             thread->active_obj = NULL;
             thread->active_scope = NULL;
             if (thread->tlab != NULL)
@@ -7969,28 +8045,20 @@ void model_run(rt_model_t *m, uint64_t stop_time)
                flush_deferred(m);
          }
       }
-      if (model_finishing(m)) {
-         if (m->svsim != NULL)
-            model_svsim_process_slot(m, true);
-         model_finish_settle(m);
-      }
-      if (m->phase_cbs[END_OF_PROCESSES] != NULL)
-         run_callbacks(m, END_OF_PROCESSES);
-      if (m->phase_cbs[LAST_KNOWN_DELTA_CYCLE] != NULL)
-         run_callbacks(m, LAST_KNOWN_DELTA_CYCLE);
       thread->jit_guarded = false;
-      deferq_run_procs(m, &m->tcheckq);
-      deferq_run_procs(m, &m->postponedq);
-      deferq_run_procs(m, &m->latepostq);
-      if (m->phase_cbs[END_TIME_STEP] != NULL)
-         run_callbacks(m, END_TIME_STEP);
+      if (stage != CYCLE_IDLE)
+         model_cycle_body(m, stage);
+      else {
+         m->can_create_delta = true;
+         sync_quiet(m);
+      }
+      m->cycle_stage = CYCLE_IDLE;
       m->next_procq.count = 0;
       m->next_inactiveq.count = 0;
       m->reschedq.count = 0;
    }
 
-   thread->dq_active = prev_dq_active;
-   thread->dq_ctx = prev_dq_ctx;
+   thread->dq_depth = prev_dq_depth;
    thread->jit_guarded = prev_guarded;
 
    if (m->nsva_procs > 0 && (!m->force_stop || m->finished)) {
@@ -17882,11 +17950,8 @@ void *x_function_trigger(jit_handle_t handle, unsigned nargs,
    rt_model_t *m = get_model();
 
    if (nargs == 3) {
-      static ident_t id_rising = NULL, id_falling = NULL;
-      if (unlikely(id_rising == NULL)) {
-         id_rising = ident_new("IEEE.STD_LOGIC_1164.RISING_EDGE(U)B");
-         id_falling = ident_new("IEEE.STD_LOGIC_1164.FALLING_EDGE(U)B");
-      }
+      const ident_t id_rising = well_known(W_IEEE_1164_RISING_EDGE);
+      const ident_t id_falling = well_known(W_IEEE_1164_FALLING_EDGE);
       ident_t name = jit_get_name(m->jit, handle);
       if (name == id_rising || name == id_falling) {
          sig_shared_t *ss = args[1].pointer;

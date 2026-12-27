@@ -8562,25 +8562,47 @@ static bool mir_unit_is_signal_only(mir_unit_t *mu)
    return true;
 }
 
-static bool irgen_type_may_hold_tlab_ptr(mir_unit_t *mu, mir_type_t type)
+static bool irgen_type_may_hold_tlab_ptr_depth(mir_unit_t *mu, mir_type_t type,
+                                               int depth)
 {
    if (mir_is_null(type))
       return false;
+   if (depth > 8)
+      return true;
 
    switch (mir_get_class(mu, type)) {
    case MIR_TYPE_INT:
    case MIR_TYPE_OFFSET:
    case MIR_TYPE_REAL:
-   case MIR_TYPE_VEC2:
-   case MIR_TYPE_VEC4:
    case MIR_TYPE_SIGNAL:
    case MIR_TYPE_TRIGGER:
    case MIR_TYPE_LOCUS:
    case MIR_TYPE_RESOLUTION:
       return false;
+   case MIR_TYPE_VEC2:
+   case MIR_TYPE_VEC4:
+      return mir_get_size(mu, type) > 64;
+   case MIR_TYPE_CARRAY:
+      return irgen_type_may_hold_tlab_ptr_depth(mu, mir_get_elem(mu, type),
+                                                depth + 1);
+   case MIR_TYPE_RECORD:
+      {
+         size_t nfields;
+         const mir_type_t *fields = mir_get_fields(mu, type, &nfields);
+         for (size_t i = 0; i < nfields; i++) {
+            if (irgen_type_may_hold_tlab_ptr_depth(mu, fields[i], depth + 1))
+               return true;
+         }
+         return false;
+      }
    default:
       return true;
    }
+}
+
+static bool irgen_type_may_hold_tlab_ptr(mir_unit_t *mu, mir_type_t type)
+{
+   return irgen_type_may_hold_tlab_ptr_depth(mu, type, 0);
 }
 
 static void irgen_find_trim_loops(jit_irgen_t *g)
@@ -8595,20 +8617,19 @@ static void irgen_find_trim_loops(jit_irgen_t *g)
    if (nblocks < 3 || nblocks > 4096)
       return;
 
-   if (kind == MIR_UNIT_PROCESS) {
-      // Skip if irgen_stack_vars allocates any MIR_VAR_TEMP on TLAB at every
-      // process resume, since trimming to a pre-loop watermark could overlap it.
-      const int nvars = mir_count_vars(g->mu);
-      for (int i = 0; i < nvars; i++) {
-         mir_value_t var = mir_get_var(g->mu, i);
-         const mir_var_flags_t flags = mir_get_var_flags(g->mu, var);
-         if (!(flags & MIR_VAR_TEMP) || irgen_temp_in_state(g, var))
-            continue;
-         mir_type_t type = mir_get_var_type(g->mu, var);
-         const int sz = irgen_size_bytes(g, type);
-         if ((flags & MIR_VAR_HEAP) || sz > MAX_STACK_ALLOC)
-            return;
-      }
+   // Skip if irgen_stack_vars allocates any MIR_VAR_TEMP on TLAB at every
+   // process or procedure resume, since trimming to a pre-loop watermark
+   // could overlap it.
+   const int nvars = mir_count_vars(g->mu);
+   for (int i = 0; i < nvars; i++) {
+      mir_value_t var = mir_get_var(g->mu, i);
+      const mir_var_flags_t flags = mir_get_var_flags(g->mu, var);
+      if (!(flags & MIR_VAR_TEMP) || irgen_temp_in_state(g, var))
+         continue;
+      mir_type_t type = mir_get_var_type(g->mu, var);
+      const int sz = irgen_size_bytes(g, type);
+      if ((flags & MIR_VAR_HEAP) || sz > MAX_STACK_ALLOC)
+         return;
    }
 
    uint32_t *pred_cnt = xcalloc_array(nblocks, sizeof(uint32_t));
@@ -8814,6 +8835,10 @@ static void irgen_find_trim_loops(jit_irgen_t *g)
                   if (irgen_type_may_hold_tlab_ptr(g->mu, mir_get_type(g->mu, val)))
                      safe = false;
                }
+               break;
+            case MIR_OP_COPY:
+               if (irgen_type_may_hold_tlab_ptr(g->mu, mir_get_type(g->mu, n)))
+                  safe = false;
                break;
             default:
                break;
