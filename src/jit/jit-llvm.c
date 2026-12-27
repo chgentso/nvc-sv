@@ -768,7 +768,7 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
                                                 ARRAY_LEN(args), false);
 
          static const char *names[] = {
-            "nvc.sexp.with.overflow.i16",
+            "nvc.sexp.with.overflow.i8",
             "nvc.sexp.with.overflow.i16",
             "nvc.sexp.with.overflow.i32",
             "nvc.sexp.with.overflow.i64"
@@ -791,12 +791,13 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
                                                 ARRAY_LEN(args), false);
 
          static const char *names[] = {
-            "nvc.uexp.with.overflow.i16",
+            "nvc.uexp.with.overflow.i8",
             "nvc.uexp.with.overflow.i16",
             "nvc.uexp.with.overflow.i32",
             "nvc.uexp.with.overflow.i64"
          };
          fn = llvm_add_fn(obj, names[sz], obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
       }
       break;
 
@@ -1448,7 +1449,7 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
                                                 ARRAY_LEN(args), false);
 
          fn = llvm_add_fn(obj, "nvc.mspace_alloc", obj->fntypes[which]);
-         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_UWTABLE, -1);
       }
       break;
 
@@ -1470,7 +1471,7 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
          obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_PTR], args,
                                                 ARRAY_LEN(args), false);
          fn = llvm_add_fn(obj, "tlab_alloc", obj->fntypes[which]);
-         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_UWTABLE, -1);
       }
       break;
 
@@ -1952,6 +1953,8 @@ static void cgen_op_send(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    const int nth = ir->arg1.int64;
 
    LLVMValueRef value = cgen_get_value(obj, cgb, ir->arg2);
+   if (ir->arg2.kind == JIT_VALUE_HANDLE)
+      value = LLVMBuildZExt(obj->builder, value, obj->types[LLVM_INT64], "");
 
    LLVMValueRef ptr;
    if (nth < ARGCACHE_SIZE)
@@ -2557,13 +2560,14 @@ static void cgen_op_clamp(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_macro_exp(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
+   const jit_size_t sz = (ir->size <= JIT_SZ_64) ? ir->size : JIT_SZ_64;
    llvm_fn_t fn = LLVM_EXP_OVERFLOW_S64;
    if (ir->cc == JIT_CC_O)
-      fn = LLVM_EXP_OVERFLOW_S8 + ir->size;
+      fn = LLVM_EXP_OVERFLOW_S8 + sz;
    else if (ir->cc == JIT_CC_C)
-      fn = LLVM_EXP_OVERFLOW_U8 + ir->size;
+      fn = LLVM_EXP_OVERFLOW_U8 + sz;
 
-   llvm_type_t type = LLVM_INT8 + ir->size;
+   llvm_type_t type = LLVM_INT8 + sz;
    LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, type);
    LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, type);
 
@@ -2815,8 +2819,8 @@ static void cgen_macro_pack(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 static void cgen_macro_unpack(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    LLVMValueRef args[] = {
-      cgen_get_value(obj, cgb, ir->arg1),
-      cgen_get_value(obj, cgb, ir->arg2),
+      cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64),
+      cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64),
       cgb->func->args,
    };
    llvm_call_fn(obj, LLVM_UNPACK, args, ARRAY_LEN(args));
@@ -4411,7 +4415,7 @@ static void cgen_tlab_alloc_body(llvm_obj_t *obj)
    LLVMSetLinkage(fn, LLVMPrivateLinkage);
 
 #ifdef PRESERVE_FRAME_POINTER
-   llvm_add_func_attr(obj, fn, FUNC_ATTR_PRESERVE_FP, 0);
+   llvm_add_func_attr(obj, fn, FUNC_ATTR_PRESERVE_FP, -1);
 #endif
 
    LLVMBasicBlockRef entry = llvm_append_block(obj, fn, "");
@@ -4427,6 +4431,7 @@ static void cgen_tlab_alloc_body(llvm_obj_t *obj)
    LLVMValueRef anchor = LLVMGetParam(fn, 2);
    LLVMSetValueName(anchor, "anchor");
 
+   LLVMBasicBlockRef fit_bb  = llvm_append_block(obj, fn, "");
    LLVMBasicBlockRef fast_bb = llvm_append_block(obj, fn, "");
    LLVMBasicBlockRef slow_bb = llvm_append_block(obj, fn, "");
 
@@ -4440,22 +4445,35 @@ static void cgen_tlab_alloc_body(llvm_obj_t *obj)
    LLVMValueRef limit =
       LLVMBuildLoad2(obj->builder, obj->types[LLVM_INT32], limit_ptr, "");
 
-   LLVMValueRef bytes_trunc = LLVMBuildTrunc(obj->builder, bytes,
-                                             obj->types[LLVM_INT32], "");
+   // Compare in 64-bit before rounding so requests >= 4 GiB cannot wrap
+   LLVMValueRef limit64 = LLVMBuildZExt(obj->builder, limit,
+                                        obj->types[LLVM_INT64], "");
+   LLVMValueRef bytes64 = LLVMBuildZExtOrBitCast(obj->builder, bytes,
+                                                 obj->types[LLVM_INT64], "");
+   LLVMValueRef too_big = LLVMBuildICmp(obj->builder, LLVMIntUGT,
+                                        bytes64, limit64, "");
+   LLVMBuildCondBr(obj->builder, too_big, slow_bb, fit_bb);
 
-   LLVMValueRef align_mask = llvm_int32(obj, RT_ALIGN_MASK);
+   LLVMPositionBuilderAtEnd(obj->builder, fit_bb);
+
+   LLVMValueRef alloc64 = LLVMBuildZExt(obj->builder, alloc,
+                                        obj->types[LLVM_INT64], "");
+   LLVMValueRef align_mask = llvm_int64(obj, RT_ALIGN_MASK);
    LLVMValueRef align_up =
       LLVMBuildAnd(obj->builder,
-                   LLVMBuildAdd(obj->builder, bytes_trunc, align_mask, ""),
+                   LLVMBuildAdd(obj->builder, bytes64, align_mask, ""),
                    LLVMConstNot(align_mask), "");
 
-   LLVMValueRef next = LLVMBuildAdd(obj->builder, alloc, align_up, "");
+   LLVMValueRef next64 = LLVMBuildAdd(obj->builder, alloc64, align_up, "");
 
-   LLVMValueRef over = LLVMBuildICmp(obj->builder, LLVMIntUGT, next, limit, "");
+   LLVMValueRef over = LLVMBuildICmp(obj->builder, LLVMIntUGT,
+                                     next64, limit64, "");
    LLVMBuildCondBr(obj->builder, over, slow_bb, fast_bb);
 
    LLVMPositionBuilderAtEnd(obj->builder, fast_bb);
 
+   LLVMValueRef next = LLVMBuildTrunc(obj->builder, next64,
+                                      obj->types[LLVM_INT32], "");
    LLVMBuildStore(obj->builder, next, alloc_ptr);
 
    LLVMValueRef base =
@@ -4639,7 +4657,7 @@ static void cgen_exp_overflow_body(llvm_obj_t *obj, llvm_fn_t which,
    LLVMSetLinkage(fn, LLVMPrivateLinkage);
 
 #ifdef PRESERVE_FRAME_POINTER
-   llvm_add_func_attr(obj, fn, FUNC_ATTR_PRESERVE_FP, 0);
+   llvm_add_func_attr(obj, fn, FUNC_ATTR_PRESERVE_FP, -1);
 #endif
 
    LLVMBasicBlockRef entry = llvm_append_block(obj, fn, "entry");
@@ -4726,7 +4744,8 @@ static void cgen_exp_overflow_body(llvm_obj_t *obj, llvm_fn_t which,
    LLVMValueRef x2_pair = LLVMBuildCall2(obj->builder, multype, mulfn, x2_args,
                                          ARRAY_LEN(x2_args), "");
    LLVMValueRef x2 = LLVMBuildExtractValue(obj->builder, x2_pair, 0, "x2");
-   LLVMValueRef xo2 = LLVMBuildExtractValue(obj->builder, x2_pair, 1, "");
+   LLVMValueRef xo2_raw = LLVMBuildExtractValue(obj->builder, x2_pair, 1, "");
+   LLVMValueRef xo2 = LLVMBuildOr(obj->builder, xo1, xo2_raw, "xo2");
 
    LLVMValueRef x1_in[] = { x0, x2 };
    LLVMBasicBlockRef x1_bb[] = { entry, tail };
@@ -4762,7 +4781,7 @@ static void cgen_memset_body(llvm_obj_t *obj, llvm_fn_t which,
    LLVMSetLinkage(fn, LLVMPrivateLinkage);
 
 #ifdef PRESERVE_FRAME_POINTER
-   llvm_add_func_attr(obj, fn, FUNC_ATTR_PRESERVE_FP, 0);
+   llvm_add_func_attr(obj, fn, FUNC_ATTR_PRESERVE_FP, -1);
 #endif
 
    LLVMBasicBlockRef entry = llvm_append_block(obj, fn, "entry");
@@ -4991,8 +5010,8 @@ static void jit_llvm_set_relocs(jit_func_t *f, void **relocs,
       free(relocs);
    }
    else {
-      f->relocs  = relocs;
       f->nrelocs = nrelocs;
+      store_release(&f->relocs, relocs);
    }
 }
 
