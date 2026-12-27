@@ -1817,12 +1817,27 @@ object_t *object_from_locus(ident_t module, ptrdiff_t offset,
 
    void *ptr = NULL;
    if (arena->forward != NULL) {
-      // TODO: could do binary search here
-      for (int i = 0; i < (arena->alloc - arena->base) / OBJECT_ALIGN; i++) {
-         if (arena->forward[i] == offset << OBJECT_ALIGN_BITS) {
-            ptr = arena->base + (i << OBJECT_ALIGN_BITS);
+      const uint32_t target = (uint32_t)(offset << OBJECT_ALIGN_BITS);
+      const size_t n = (size_t)(arena->alloc - arena->base) / OBJECT_ALIGN;
+      size_t lo = 0, hi = n;
+      while (lo < hi) {
+         const size_t mid = lo + ((hi - lo) >> 1);
+         size_t k = mid;
+         while (k < hi && arena->forward[k] == UINT32_MAX)
+            k++;
+         if (k == hi) {
+            hi = mid;
+            continue;
+         }
+         const uint32_t v = arena->forward[k];
+         if (v == target) {
+            ptr = arena->base + (k << OBJECT_ALIGN_BITS);
             break;
          }
+         if (v < target)
+            lo = k + 1;
+         else
+            hi = mid;
       }
       assert(ptr != NULL);
    }
