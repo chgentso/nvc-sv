@@ -4540,4 +4540,11 @@ vhdl_island_unhold_dirty1 shell
 cover_lcov1      shell
 vhdl_tlab_loop_wait1 normal,2008
 vhdl_trig_res_fast1 normal,2008
-ieee_inline_warn_exact1 normal,2008
+ieee_inline_warn_exact1 gold,normal,2008
+vhdl_direct_ret_lvn1 normal,2008
+vhdl_tlab_wide_proc1 normal,2008
+vlog_tlab_wide_loop1 verilog
+vlog_finish_nba_final1 verilog
+vhdl_postponed_fail1 gold,fail,2008
+vhdl_res_majority1 normal,2008
+vhdl_to_int_ovf1 shell
