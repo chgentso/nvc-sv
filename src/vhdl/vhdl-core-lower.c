@@ -5664,6 +5664,8 @@ static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent
             continue;
          }
          if (!vc_prescan_block(s, false, &child_reason)
+             && (child_reason == NULL
+                 || strcmp(child_reason, "report/assert in RTL process") != 0)
              && vc_block_is_port_cutout_candidate(s)) {
             tree_t sh = tree_decl(s, 0);
             core_cutout_t co = {
@@ -6092,7 +6094,9 @@ static bool vc_prescan_block(tree_t block, bool is_root,
             continue;
          const char *child_reason = NULL;
          if (!vc_prescan_block(s, false, &child_reason)) {
-            if (vc_block_is_port_cutout_candidate(s))
+            if ((child_reason == NULL
+                 || strcmp(child_reason, "report/assert in RTL process") != 0)
+                && vc_block_is_port_cutout_candidate(s))
                continue;
             *reason_out = child_reason;
             return false;
