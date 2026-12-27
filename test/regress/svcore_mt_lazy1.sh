@@ -32,7 +32,7 @@ NVC_SV_ENGINE=core \
 grep -v -E '^(SVCORE|SVSIM)' long_t1.txt > long_t1.out
 
 for t in 2 4; do
-  NVC_SV_ENGINE=core NVC_SV_CORE_STATS=1 NVC_SV_CORE_MT_WARMUP=32 NVC_SV_CORE_MT_MIN_NS=1 \
+  NVC_JIT_ASYNC=0 NVC_SV_ENGINE=core NVC_SV_CORE_STATS=1 NVC_SV_CORE_MT_WARMUP=32 NVC_SV_CORE_MT_MIN_NS=1 \
     nvc -r --threads=$t svcore_mt_lazy1 +CYCLES=220 > long_t${t}.txt 2> long_t${t}.err
   grep -v -E '^(SVCORE|SVSIM)' long_t${t}.txt > long_t${t}.out
   diff -u long_t1.out long_t${t}.out
