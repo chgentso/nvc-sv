@@ -35,6 +35,7 @@
 #include "svcore/core-rt.h"
 #include "vhdl/vhdl-core-lower.h"
 #include "svsim/svsim-rt.h"
+#include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-util.h"
@@ -2307,6 +2308,7 @@ struct _rt_svcore_mgr {
    bool                  in_reset;
    bool                  stats_printed;
    bool                  force_4s;
+   bool                  all_native_no_trap;
    bool                  trace;
    uint32_t              st_dump_only;   // Mats only a dump reads
    uint32_t              st_direct;      // Of those fed straight to the dump
@@ -2495,6 +2497,37 @@ static inline bool is_arst_x_edge(uint8_t old_v, uint8_t cur_v,
 static __thread jit_scalar_t *core_batch_args = NULL;
 static __thread tlab_t       *core_tlab = NULL;
 static __thread jit_t        *core_jit = NULL;
+static __thread bool          core_unguarded = false;
+static nvc_lock_t             core_lazy_4s_lock = 0;
+
+static __attribute__((noinline)) void core_ensure_4s_handle(
+   core_rt_region_t *reg, core_jit_fn_t *jf, uint32_t sym_str)
+{
+   if (likely(load_acquire(&jf->handle) != JIT_HANDLE_INVALID))
+      return;
+   SCOPED_LOCK(core_lazy_4s_lock);
+   if (jf->handle == JIT_HANDLE_INVALID) {
+      const jit_handle_t h = jit_lazy_compile(
+         core_jit, ident_new(desc_str(&(reg->d), sym_str)));
+      store_release(&jf->handle, h);
+   }
+}
+
+typedef struct {
+   jit_t        *jit;
+   jit_handle_t  handle;
+   jit_scalar_t *args;
+   tlab_t       *tlab;
+} core_one_guard_t;
+
+static void core_one_guard_tramp(void *arg)
+{
+   core_one_guard_t *g = arg;
+   jit_batch_ctx_t batch;
+   jit_batch_begin(g->jit, &batch);
+   jit_call_args_guarded(g->jit, g->handle, g->args, g->tlab);
+   jit_batch_end(&batch);
+}
 
 static inline int64_t core_call_jit_at(core_jit_fn_t *jf, jit_scalar_t *args,
                                        tlab_t *tlab)
@@ -2511,7 +2544,15 @@ static inline int64_t core_call_jit_at(core_jit_fn_t *jf, jit_scalar_t *args,
       (*jfn)(func, NULL, args, tlab);
       return args[0].integer;
    }
-   jit_call_args_guarded(core_jit, jf->handle, args, tlab);
+   if (core_unguarded) {
+      core_one_guard_t g = {
+         .jit = core_jit, .handle = jf->handle, .args = args, .tlab = tlab
+      };
+      (void)jit_run_guarded(core_jit, core_one_guard_tramp, &g);
+   }
+   else {
+      jit_call_args_guarded(core_jit, jf->handle, args, tlab);
+   }
    const int64_t ret = args[0].integer;
    func = jit_try_resolve_native(core_jit, jf->handle, &jfn);
    if (func != NULL) {
@@ -2668,6 +2709,38 @@ static bool core_run_guarded(rt_model_t *m, rt_svcore_mgr_t *mgr,
    if (tlab != &null_tlab && (tlab->alloc != 0 || tlab->mem_dirty != 0))
       tlab_reset(tlab);
    return ran && g.ok;
+}
+
+static bool core_run_fast(rt_model_t *m, rt_svcore_mgr_t *mgr,
+                          bool (*fn)(rt_model_t *, rt_svcore_mgr_t *, void *),
+                          void *arg)
+{
+   if (core_batch_args != NULL)
+      return (*fn)(m, mgr, arg);
+
+   if (likely(mgr != NULL && mgr->all_native_no_trap)) {
+      jit_scalar_t args[16];
+      jit_t *jit = rt_island_model_jit(m);
+      tlab_t *tlab = rt_svsim_model_tlab(m), null_tlab;
+      if (tlab == NULL) {
+         null_tlab = jit_null_tlab(jit);
+         tlab = &null_tlab;
+      }
+      core_batch_args = args;
+      core_tlab = tlab;
+      core_jit = jit;
+      core_unguarded = true;
+      const bool ok = (*fn)(m, mgr, arg);
+      core_unguarded = false;
+      core_batch_args = NULL;
+      core_tlab = NULL;
+      core_jit = NULL;
+      if (tlab != &null_tlab && (tlab->alloc != 0 || tlab->mem_dirty != 0))
+         tlab_reset(tlab);
+      return ok;
+   }
+
+   return core_run_guarded(m, mgr, fn, arg);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3823,6 +3896,8 @@ static __attribute__((noinline)) uint32_t eval_one_step(core_rt_region_t *reg,
          }
       }
       if (!ran_2s) {
+         core_ensure_4s_handle(reg, &(reg->latch_4s[st->idx]),
+                               ls->sym_4s_str);
          const int64_t ret = call_unit_4s_at(reg, &(reg->latch_4s[st->idx]), args, tlab);
          reg->st_latch_4s++;
          reg_unit_xbit_put(reg, reg->latch_has_x, st->idx, ls->x_bit, (ret & 1) != 0);
@@ -3861,6 +3936,8 @@ static __attribute__((noinline)) uint32_t eval_one_step(core_rt_region_t *reg,
          }
       }
       if (!ran_2s) {
+         core_ensure_4s_handle(reg, &(reg->comb_4s[st->idx]),
+                               cp->sym_4s_str);
          const int64_t ret = call_unit_4s_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
          reg->st_comb_4s++;
          reg->comb_4s_cnt[st->idx]++;
@@ -3917,6 +3994,8 @@ static __attribute__((noinline)) uint32_t eval_one_step_wd(core_rt_region_t *reg
          }
       }
       if (!ran_2s) {
+         core_ensure_4s_handle(reg, &(reg->latch_4s[st->idx]),
+                               ls->sym_4s_str);
          const int64_t ret = call_unit_4s_wd_at(reg, &(reg->latch_4s[st->idx]), args, tlab);
          reg->st_latch_4s++;
          reg_unit_xbit_put(reg, reg->latch_has_x, st->idx, ls->x_bit, (ret & 1) != 0);
@@ -3955,6 +4034,8 @@ static __attribute__((noinline)) uint32_t eval_one_step_wd(core_rt_region_t *reg
          }
       }
       if (!ran_2s) {
+         core_ensure_4s_handle(reg, &(reg->comb_4s[st->idx]),
+                               cp->sym_4s_str);
          const int64_t ret = call_unit_4s_wd_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
          reg->st_comb_4s++;
          reg->comb_4s_cnt[st->idx]++;
@@ -5072,6 +5153,7 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
       return;
    }
    if (!ran_2s) {
+      core_ensure_4s_handle(reg, &(reg->ff_4s[bkid]), bk->sym_4s_str);
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
       reg->st_ff_4s++;
       reg->ff_4s_cnt[bkid]++;
@@ -5109,6 +5191,7 @@ static inline void sample_one_mw_bank(core_rt_region_t *reg, uint32_t mbid, bool
       }
    }
    if (!ran_2s) {
+      core_ensure_4s_handle(reg, &(reg->mw_4s[mbid]), mb->sym_4s_str);
       const int64_t ret = call_ff_4s_at(reg, &(reg->mw_4s[mbid]), args, tlab);
       reg->st_mw_4s++;
       reg->mw_4s_cnt[mbid]++;
@@ -8980,46 +9063,123 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
 {
    const core_desc_view_t *d = &(reg->d);
    const core_desc_hdr_t *h = d->hdr;
+   const bool eager_4s = reg->force_4s;
 
+   // Initialize all handles to invalid and bind smaps first so unstepped
+   // or deferred _4s units remain clearly marked for lazy resolution.
    for (uint32_t i = 0; i < h->n_comb_parts; i++) {
-      reg->comb_2s[i].handle = jit_lazy_compile(
-         jit, ident_new(desc_str(d, d->comb_parts[i].sym_2s_str)));
+      reg->comb_2s[i].handle = JIT_HANDLE_INVALID;
       reg->comb_2s[i].smap = (d->comb_parts[i].smap_2s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->comb_parts[i].smap_2s_off) : NULL;
-      reg->comb_4s[i].handle = jit_lazy_compile(
-         jit, ident_new(desc_str(d, d->comb_parts[i].sym_4s_str)));
+      reg->comb_4s[i].handle = JIT_HANDLE_INVALID;
       reg->comb_4s[i].smap = (d->comb_parts[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->comb_parts[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_latch_steps; i++) {
-      reg->latch_2s[i].handle = jit_lazy_compile(
-         jit, ident_new(desc_str(d, d->latch_steps[i].sym_2s_str)));
+      reg->latch_2s[i].handle = JIT_HANDLE_INVALID;
       reg->latch_2s[i].smap = (d->latch_steps[i].smap_2s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->latch_steps[i].smap_2s_off) : NULL;
-      reg->latch_4s[i].handle = jit_lazy_compile(
-         jit, ident_new(desc_str(d, d->latch_steps[i].sym_4s_str)));
+      reg->latch_4s[i].handle = JIT_HANDLE_INVALID;
       reg->latch_4s[i].smap = (d->latch_steps[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->latch_steps[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_ff_banks; i++) {
-      reg->ff_2s[i].handle = jit_lazy_compile(
-         jit, ident_new(desc_str(d, d->ff_banks[i].sym_2s_str)));
+      reg->ff_2s[i].handle = JIT_HANDLE_INVALID;
       reg->ff_2s[i].smap = (d->ff_banks[i].smap_2s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->ff_banks[i].smap_2s_off) : NULL;
-      reg->ff_4s[i].handle = jit_lazy_compile(
-         jit, ident_new(desc_str(d, d->ff_banks[i].sym_4s_str)));
+      reg->ff_4s[i].handle = JIT_HANDLE_INVALID;
       reg->ff_4s[i].smap = (d->ff_banks[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->ff_banks[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_mw_banks; i++) {
-      reg->mw_2s[i].handle = jit_lazy_compile(
-         jit, ident_new(desc_str(d, d->mw_banks[i].sym_2s_str)));
+      reg->mw_2s[i].handle = JIT_HANDLE_INVALID;
       reg->mw_2s[i].smap = (d->mw_banks[i].smap_2s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->mw_banks[i].smap_2s_off) : NULL;
-      reg->mw_4s[i].handle = jit_lazy_compile(
-         jit, ident_new(desc_str(d, d->mw_banks[i].sym_4s_str)));
+      reg->mw_4s[i].handle = JIT_HANDLE_INVALID;
       reg->mw_4s[i].smap = (d->mw_banks[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->mw_banks[i].smap_4s_off) : NULL;
+   }
+
+   // Pass 1: resolve all _2s units contiguously in topological execution order.
+   for (uint32_t si = 0; si < h->n_steps; si++) {
+      const core_desc_step_t *st = &(d->steps[si]);
+      if (st->kind == CORE_STEP_LATCH) {
+         if (reg->latch_2s[st->idx].handle == JIT_HANDLE_INVALID)
+            reg->latch_2s[st->idx].handle = jit_lazy_compile(
+               jit, ident_new(desc_str(d, d->latch_steps[st->idx].sym_2s_str)));
+      }
+      else {
+         if (reg->comb_2s[st->idx].handle == JIT_HANDLE_INVALID)
+            reg->comb_2s[st->idx].handle = jit_lazy_compile(
+               jit, ident_new(desc_str(d, d->comb_parts[st->idx].sym_2s_str)));
+      }
+   }
+   for (uint32_t i = 0; i < h->n_comb_parts; i++) {
+      if (reg->comb_2s[i].handle == JIT_HANDLE_INVALID)
+         reg->comb_2s[i].handle = jit_lazy_compile(
+            jit, ident_new(desc_str(d, d->comb_parts[i].sym_2s_str)));
+   }
+   for (uint32_t i = 0; i < h->n_latch_steps; i++) {
+      if (reg->latch_2s[i].handle == JIT_HANDLE_INVALID)
+         reg->latch_2s[i].handle = jit_lazy_compile(
+            jit, ident_new(desc_str(d, d->latch_steps[i].sym_2s_str)));
+   }
+   for (uint32_t i = 0; i < h->n_ff_banks; i++) {
+      reg->ff_2s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->ff_banks[i].sym_2s_str)));
+   }
+   for (uint32_t i = 0; i < h->n_mw_banks; i++) {
+      reg->mw_2s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->mw_banks[i].sym_2s_str)));
+   }
+
+   // Pass 2: _4s units. In both --2state=all and normal 4-state mode, defer
+   // comb/latch/ff/mw _4s handle resolution until an actual _4s bailout
+   // (unless NVC_SV_CORE_FORCE_4S=1), while always resolving arst_4s and any
+   // mw_4s invoked directly during async reset commits.
+   if (eager_4s) {
+      for (uint32_t si = 0; si < h->n_steps; si++) {
+         const core_desc_step_t *st = &(d->steps[si]);
+         if (st->kind == CORE_STEP_LATCH) {
+            if (reg->latch_4s[st->idx].handle == JIT_HANDLE_INVALID)
+               reg->latch_4s[st->idx].handle = jit_lazy_compile(
+                  jit, ident_new(desc_str(d, d->latch_steps[st->idx].sym_4s_str)));
+         }
+         else {
+            if (reg->comb_4s[st->idx].handle == JIT_HANDLE_INVALID)
+               reg->comb_4s[st->idx].handle = jit_lazy_compile(
+                  jit, ident_new(desc_str(d, d->comb_parts[st->idx].sym_4s_str)));
+         }
+      }
+      for (uint32_t i = 0; i < h->n_comb_parts; i++) {
+         if (reg->comb_4s[i].handle == JIT_HANDLE_INVALID)
+            reg->comb_4s[i].handle = jit_lazy_compile(
+               jit, ident_new(desc_str(d, d->comb_parts[i].sym_4s_str)));
+      }
+      for (uint32_t i = 0; i < h->n_latch_steps; i++) {
+         if (reg->latch_4s[i].handle == JIT_HANDLE_INVALID)
+            reg->latch_4s[i].handle = jit_lazy_compile(
+               jit, ident_new(desc_str(d, d->latch_steps[i].sym_4s_str)));
+      }
+      for (uint32_t i = 0; i < h->n_ff_banks; i++) {
+         reg->ff_4s[i].handle = jit_lazy_compile(
+            jit, ident_new(desc_str(d, d->ff_banks[i].sym_4s_str)));
+      }
+      for (uint32_t i = 0; i < h->n_mw_banks; i++) {
+         reg->mw_4s[i].handle = jit_lazy_compile(
+            jit, ident_new(desc_str(d, d->mw_banks[i].sym_4s_str)));
+      }
+   }
+   else {
+      for (uint32_t ai = 0; ai < h->n_arst_domains; ai++) {
+         const core_desc_arst_dom_t *ad = &(d->arst_domains[ai]);
+         for (uint32_t k = 0; k < ad->mw_bank_count; k++) {
+            const uint32_t mb_i = d->u32_pool[ad->mw_bank_off + k];
+            if (reg->mw_4s[mb_i].handle == JIT_HANDLE_INVALID)
+               reg->mw_4s[mb_i].handle = jit_lazy_compile(
+                  jit, ident_new(desc_str(d, d->mw_banks[mb_i].sym_4s_str)));
+         }
+      }
    }
    for (uint32_t i = 0; i < h->n_arst_banks; i++) {
       reg->arst_4s[i].handle = jit_lazy_compile(
@@ -9041,16 +9201,19 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
 
    mgr->any_vhdl_core_active = 0;
    mgr->any_vhdl_core_tick = 0;
+   // All emitted svcore units and Tier-2 superblocks are pure arithmetic,
+   // memory, and branching with guarded div/rem and zero traps or longjmps.
+   mgr->all_native_no_trap = true;
 
    for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
       core_rt_region_t *reg = mgr->regions.items[ri];
       const core_desc_view_t *d = &(reg->d);
       const core_desc_hdr_t *h = d->hdr;
 
-      compile_region_units(jit, reg);
-
       const bool two_state = (opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS);
       reg->two_state_mode = two_state;
+
+      compile_region_units(jit, reg);
       reg->vhdl_mode = (h->flags & CORE_REG_VHDL) ? VHDL_MODE_B : VHDL_MODE_CORE;
       reg->vhdl_muted = 0;
       reg->vhdl_promote_attempts = 0;
@@ -10339,7 +10502,7 @@ bool rt_svcore_eval(rt_model_t *m, rt_svcore_mgr_t *mgr, svcore_slot_t slot)
    if (slot == SVCORE_SLOT_UPDATE ? !mgr->any_dirty
                                   : !(mgr->any_dirty || mgr->any_trigs))
       return true;
-   return core_run_guarded(m, mgr, core_eval_inner, (void *)(uintptr_t)slot);
+   return core_run_fast(m, mgr, core_eval_inner, (void *)(uintptr_t)slot);
 }
 
 static bool commit_mw_bank(core_rt_region_t *reg, uint32_t mb_i, bool was_4s,
@@ -11242,7 +11405,7 @@ bool rt_svcore_commit(rt_model_t *m, rt_svcore_mgr_t *mgr)
 {
    if (mgr == NULL || !mgr->any_commits)
       return true;
-   return core_run_guarded(m, mgr, core_commit_inner, NULL);
+   return core_run_fast(m, mgr, core_commit_inner, NULL);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -11868,6 +12031,8 @@ uint32_t svcore_rt_mt_eval_step(core_rt_region_t *reg, svcore_mt_reg_t *mt,
          }
       }
       if (!ran_2s) {
+         core_ensure_4s_handle(reg, &(reg->latch_4s[st->idx]),
+                               ls->sym_4s_str);
          const int64_t ret = wdirty
             ? call_unit_4s_wd_mt(reg, w, &(reg->latch_4s[st->idx]), args, tlab)
             : call_unit_4s_at(reg, &(reg->latch_4s[st->idx]), args, tlab);
@@ -11913,6 +12078,8 @@ uint32_t svcore_rt_mt_eval_step(core_rt_region_t *reg, svcore_mt_reg_t *mt,
          }
       }
       if (!ran_2s) {
+         core_ensure_4s_handle(reg, &(reg->comb_4s[st->idx]),
+                               cp->sym_4s_str);
          const int64_t ret = wdirty
             ? call_unit_4s_wd_mt(reg, w, &(reg->comb_4s[st->idx]), args, tlab)
             : call_unit_4s_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
@@ -12029,6 +12196,7 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
       }
    }
    if (!ran_2s) {
+      core_ensure_4s_handle(reg, &(reg->ff_4s[bkid]), bk->sym_4s_str);
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
       w->st_ff_4s++;
       reg->ff_4s_cnt[bkid]++;
@@ -12065,6 +12233,7 @@ void svcore_rt_mt_sample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
       }
    }
    if (!ran_2s) {
+      core_ensure_4s_handle(reg, &(reg->ff_4s[bkid]), bk->sym_4s_str);
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
       w->st_ff_4s++;
       reg->ff_4s_cnt[bkid]++;
