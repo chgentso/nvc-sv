@@ -3956,7 +3956,8 @@ static mir_value_t t2_or_const_word(mir_unit_t *mu, mir_type_t t_u64,
    mir_value_t ep = widx == 0 ? ptr
       : mir_build_array_ref(mu, ptr, mir_const(mu, t_off, widx));
    mir_value_t cur = mir_build_load(mu, ep);
-   mir_value_t nxt = mir_build_or(mu, cur, mir_const_vec(mu, t_u64, mask, 0));
+   mir_value_t nxt = mir_build_binary(mu, MIR_VEC_BIT_OR, t_u64, cur,
+                                      mir_const_vec(mu, t_u64, mask, 0));
    mir_build_store(mu, ep, nxt);
    return nxt;
 }
@@ -4016,12 +4017,14 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
       mir_value_t tw = mir_build_load(mu, tw_ptr);
       mir_value_t is_set = mir_build_cmp(
          mu, MIR_CMP_NEQ,
-         mir_build_and(mu, tw, mir_const_vec(mu, t_u64, bmask, 0)), c_zero);
+         mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, tw,
+                          mir_const_vec(mu, t_u64, bmask, 0)), c_zero);
       mir_build_cond(mu, is_set, b_run, b_next);
 
       mir_set_cursor(mu, b_run, MIR_APPEND);
       mir_build_store(mu, tw_ptr,
-                      mir_build_and(mu, tw, mir_const_vec(mu, t_u64, ~bmask, 0)));
+                      mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, tw,
+                                       mir_const_vec(mu, t_u64, ~bmask, 0)));
 
       mir_value_t call_args[5] = { p_sa, p_ma, p_mb, p_mc, MIR_NULL_VALUE };
       unsigned nargs = 4;
@@ -4041,14 +4044,15 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
       mir_block_t b_ok   = mir_add_block(mu);
       mir_value_t bailed = mir_build_cmp(
          mu, MIR_CMP_NEQ,
-         mir_build_and(mu, ret_u64, mir_const_vec(mu, t_u64, 1, 0)), c_zero);
+         mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, ret_u64,
+                          mir_const_vec(mu, t_u64, 1, 0)), c_zero);
       mir_build_cond(mu, bailed, b_bail, b_ok);
 
       mir_set_cursor(mu, b_bail, MIR_APPEND);
       t2_or_const_word(mu, t_u64, t_off, p_todo, w, bmask);
       mir_value_t cur_fl = mir_build_load(mu, v_flags);
-      mir_value_t bail_v = mir_build_or(
-         mu, cur_fl,
+      mir_value_t bail_v = mir_build_binary(
+         mu, MIR_VEC_BIT_OR, t_u64, cur_fl,
          mir_const_vec(mu, t_u64, UINT64_C(1) | ((uint64_t)si << 8), 0));
       mir_build_return(mu, mir_build_cast(mu, t_off, bail_v));
 
@@ -4067,7 +4071,8 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
          else {
             mir_value_t chg = mir_build_cmp(
                mu, MIR_CMP_NEQ,
-               mir_build_and(mu, ret_u64, mir_const_vec(mu, t_u64, 2, 0)), c_zero);
+               mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, ret_u64,
+                                mir_const_vec(mu, t_u64, 2, 0)), c_zero);
             cmask = mir_build_select(mu, t_u64, chg,
                                      mir_const_vec(mu, t_u64, all_grps_mask(st->chg_count), 0),
                                      c_zero);
@@ -4086,7 +4091,8 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
             mir_block_t b_gnxt = mir_add_block(mu);
             mir_value_t ghit = mir_build_cmp(
                mu, MIR_CMP_NEQ,
-               mir_build_and(mu, cmask, mir_const_vec(mu, t_u64, UINT64_C(1) << g, 0)),
+               mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, cmask,
+                                mir_const_vec(mu, t_u64, UINT64_C(1) << g, 0)),
                c_zero);
             mir_build_cond(mu, ghit, b_gdo, b_gnxt);
 
@@ -4105,7 +4111,8 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
 
             mir_value_t fl = mir_build_load(mu, v_flags);
             mir_build_store(mu, v_flags,
-                            mir_build_or(mu, fl, mir_const_vec(mu, t_u64, add_fl, 0)));
+                            mir_build_binary(mu, MIR_VEC_BIT_OR, t_u64, fl,
+                                             mir_const_vec(mu, t_u64, add_fl, 0)));
 
             if (reg->bank_mask_ok) {
                const uint64_t *fm = reg->chg_ff_mask[gi];
@@ -4141,8 +4148,9 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
          if (step_any_back) {
             mir_value_t back_hit = mir_build_cmp(
                mu, MIR_CMP_NEQ,
-               mir_build_and(mu, mir_build_load(mu, v_flags),
-                             mir_const_vec(mu, t_u64, 32u, 0)),
+               mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64,
+                                mir_build_load(mu, v_flags),
+                                mir_const_vec(mu, t_u64, 32u, 0)),
                c_zero);
             mir_build_cond(mu, back_hit, b_done, b_next);
          }
