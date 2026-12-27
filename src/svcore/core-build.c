@@ -126,6 +126,7 @@ void core_region_free(core_region_t *r)
    free(r->desc_blob);
    r->desc_blob = NULL;
    r->desc_size = 0;
+   svcore_bc_free_region(r);
 
    for (unsigned i = 0; i < r->nets.count; i++)
       ACLEAR(r->nets.items[i].slice_wrs);

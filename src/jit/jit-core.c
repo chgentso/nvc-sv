@@ -161,6 +161,7 @@ typedef struct _jit {
    unsigned          suppressed;
    uint64_t          fold_backedges;
    bool              shutdown;
+   bool              ext_abandoned;
    int               exit_status;
    jit_tier_t       *tiers;
    func_array_t     *funcs;
@@ -293,11 +294,17 @@ static void jit_free_func(jit_func_t *f)
 
 static void jit_pool_drain(jit_pool_t *pool);
 
+void jit_mark_abandoned(jit_t *j)
+{
+   if (j != NULL)
+      store_release(&j->ext_abandoned, true);
+}
+
 bool jit_free(jit_t *j)
 {
    jit_pool_drain(load_acquire(&j->pool));
    store_release(&j->shutdown, true);
-   if (jit_pool_destroy(j))
+   if (jit_pool_destroy(j) || load_acquire(&j->ext_abandoned))
       return false;   // A worker is still compiling: leave the state to it
 
    async_barrier();
@@ -2656,6 +2663,17 @@ void jit_tier_recompile(jit_func_t *f,
    }
 
    (*cgen)(f->jit, f->handle, tier->context);
+}
+
+void *jit_find_tier_context(jit_t *j, void (*cgen)(jit_t *, jit_handle_t, void *))
+{
+   if (j == NULL)
+      return NULL;
+   for (jit_tier_t *t = j->tiers; t != NULL; t = t->next) {
+      if (t->plugin.cgen == cgen)
+         return t->context;
+   }
+   return NULL;
 }
 
 void jit_add_tier(jit_t *j, int threshold, const jit_plugin_t *plugin)

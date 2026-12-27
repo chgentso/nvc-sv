@@ -476,6 +476,9 @@ typedef struct {
    size_t           desc_size;
    bool             desc_built;
 
+   // Deduplicated compact bytecode pool (Option 2B, CORE_DESC_VERSION 28)
+   void            *bc_buf;
+
    // Populated by svcore_schedule_region (core-sched.c)
    struct _core_sched *sched;
 } core_region_t;
@@ -560,6 +563,7 @@ typedef struct {
    core_u32_list_t smap_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
+   uint32_t    bc_shape_idx;
    uint32_t    n_chg_groups;
 } core_comb_part_t;
 
@@ -576,6 +580,7 @@ typedef struct {
    core_u32_list_t smap_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
+   uint32_t    bc_shape_idx;
 } core_latch_step_t;
 
 typedef struct {
@@ -608,6 +613,7 @@ typedef struct {
    core_u32_list_t smap_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
+   uint32_t    bc_shape_idx;
 } core_ff_bank_t;
 
 typedef struct {
@@ -625,6 +631,7 @@ typedef struct {
    core_u32_list_t smap_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
+   uint32_t    bc_shape_idx;
 } core_memwr_bank_t;
 
 typedef struct {
@@ -651,6 +658,7 @@ typedef struct {
    ident_t     sym_4s;
    core_u32_list_t smap_4s;
    uint32_t    mir_nodes_4s;
+   uint32_t    bc_shape_idx;
 } core_arst_bank_t;
 
 typedef struct {
@@ -951,5 +959,17 @@ void svcore_queue_precompile_design(core_design_t *d);
 bool svcore_has_pending_precompile(void);
 void svcore_run_deferred_precompile(mir_context_t *mc);
 void svcore_clear_pending_precompile(void);
+
+// core-bc.c
+void svcore_bc_build_region(core_region_t *r, bool share_en,
+                            uint32_t *shared_out, uint32_t *emitted_out);
+void svcore_bc_specialize_singletons(core_design_t *d);
+void svcore_bc_free_region(core_region_t *r);
+void svcore_bc_init_precompile(core_design_t *d, int mode);
+void svcore_bc_run_precompile(void);
+bool svcore_bc_has_pending_precompile(void);
+void svcore_bc_clear_pending_precompile(void);
+void svcore_bc_precompile_design(core_design_t *d, int mode);
+void svcore_bc_census_design(core_design_t *d, bool share_en);
 
 #endif  // _SVCORE_CORE_IR_H
