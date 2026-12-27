@@ -4907,11 +4907,15 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
    core_bail_state_t *bs = &(reg->ff_bail[bkid]);
    bool ran_2s = false;
    bool has_dirty_x = false;
-   for (uint32_t w = 0; w < bk->nwords; w++)
-      if (reg->state_b[bk->state_off + w] != 0) {
-         has_dirty_x = true;
-         break;
-      }
+   if (!f4 && !reg->two_state_mode
+       && (unlikely((d->hdr->flags & CORE_REG_VHDL) != 0)
+           || unlikely(reg_unit_has_x(reg, reg->ff_cur_has_x, bkid, bk->x_bit)))) {
+      for (uint32_t w = 0; w < bk->nwords; w++)
+         if (reg->state_b[bk->state_off + w] != 0) {
+            has_dirty_x = true;
+            break;
+         }
+   }
    int64_t ret_2s = 0;
    if (!f4 && !has_dirty_x
        && unit_can_run_2s(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
