@@ -355,7 +355,7 @@ ihash_t *ihash_new(int size)
    const size_t bytes =
       h->size * sizeof(void *) +
       h->size * sizeof(uint64_t) +
-      (h->size + 63 / 64) * sizeof(uint64_t);
+      ((h->size + 63) / 64) * sizeof(uint64_t);
 
    char *mem = xcalloc(bytes);
    h->values = (void **)mem;

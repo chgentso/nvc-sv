@@ -68,7 +68,7 @@ static inline bool cmp_bytes_sse41(const void *a, const void *b, size_t size)
 {
    __m128i allmask = _mm_set1_epi8(0xff);
 
-   int pos = 0;
+   size_t pos = 0;
    for (; pos + 15 < size; pos += 16) {
       __m128i left1  = _mm_loadu_si128((const __m128i *)(a + pos));
       __m128i right1 = _mm_loadu_si128((const __m128i *)(b + pos));

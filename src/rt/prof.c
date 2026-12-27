@@ -190,6 +190,11 @@ void rt_prof_register_code(uintptr_t start, uintptr_t end, const char *name,
    };
 
    SCOPED_LOCK(prof_range_lock);
+   if (!rt_prof_enabled_flag) {
+      free(r.name);
+      free(r.file);
+      return;
+   }
    APUSH(prof_ranges, r);
 }
 
@@ -452,9 +457,13 @@ void rt_prof_report(void)
    const uint64_t retained = total_samples < PROF_BUF_CAP
       ? total_samples : PROF_BUF_CAP;
 
-   if (prof_ranges.count > 1)
-      qsort(prof_ranges.items, prof_ranges.count, sizeof(prof_range_t),
-            range_cmp);
+   {
+      SCOPED_LOCK(prof_range_lock);
+      rt_prof_enabled_flag = false;
+      if (prof_ranges.count > 1)
+         qsort(prof_ranges.items, prof_ranges.count, sizeof(prof_range_t),
+               range_cmp);
+   }
 
    // Deduplicate PCs first so dladdr() is called at most once per unique PC
    size_t ht_cap = 1024;
@@ -514,7 +523,11 @@ void rt_prof_report(void)
       prof_kind_t kind = PROF_KIND_RUNTIME;
       char fallback_buf[128];
 
-      const prof_range_t *r = lookup_jit_range(pc);
+      const prof_range_t *r;
+      {
+         SCOPED_LOCK(prof_range_lock);
+         r = lookup_jit_range(pc);
+      }
       if (r != NULL) {
          name = r->name;
          file = r->file;
@@ -595,17 +608,19 @@ void rt_prof_report(void)
    ACLEAR(list);
    shash_free(agg);
 
-   for (size_t i = 0; i < prof_ranges.count; i++) {
-      free(prof_ranges.items[i].name);
-      free(prof_ranges.items[i].file);
+   {
+      SCOPED_LOCK(prof_range_lock);
+      for (size_t i = 0; i < prof_ranges.count; i++) {
+         free(prof_ranges.items[i].name);
+         free(prof_ranges.items[i].file);
+      }
+      ACLEAR(prof_ranges);
    }
-   ACLEAR(prof_ranges);
 
    free(prof_samples);
    prof_samples = NULL;
    free(prof_output_path);
    prof_output_path = NULL;
-   rt_prof_enabled_flag = false;
 }
 
 #else   // __MINGW32__
