@@ -380,6 +380,13 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   `NVC_JIT_CACHE_DRAIN=<seconds>` (default off) makes the exit wait for the
   queued compiles, which are otherwise dropped, so one run warms the cache of
   a large design; use it to prime a cache or to benchmark a warm one.
+- `--fast-compile` (`NVC_FAST_COMPILE=1`) lowers cold compile time for short
+  tests by compiling JIT functions at LLVM `-O0`, disabling elaboration
+  precompilation and Tier-2 superblocks, and isolating `-O0` MIR cache entries
+  from `-O2` entries.  `--jit-tier2={auto,on,off}` (`NVC_JIT_TIER2`) controls
+  lazy runtime Tier-2 two-state `svcore` superblock compilation (default `auto`
+  after 2,000 active clock edges; `on` lowers the threshold to 4 edges; ignored
+  when `--fast-compile` is active).
 - Output of the processes of a delta cycle is written in a stable order
   by default (`--report-order=stable|immediate`, `NVC_REPORT_ORDER`).
 

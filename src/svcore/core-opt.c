@@ -5021,7 +5021,8 @@ static void opt_guard_mem_reads(core_region_t *r, const i32_list_t *topo)
    }
 }
 
-static int32_t icg_resolve_net(const core_region_t *r, int32_t vid)
+static int32_t icg_resolve_net(const core_region_t *r, int32_t vid,
+                               bool *saw_2s)
 {
    for (int depth = 0; depth < 8 && vid >= 0; depth++) {
       const core_vert_t *v = &(r->verts.items[vid]);
@@ -5034,6 +5035,8 @@ static int32_t icg_resolve_net(const core_region_t *r, int32_t vid)
          return v->a;
       const core_vert_t *dv = &(r->verts.items[net->driver_v]);
       if (dv->op == CORE_OP_NET_RD && dv->a >= 0) {
+         if (saw_2s != NULL && net->is_two_state)
+            *saw_2s = true;
          vid = net->driver_v;
          continue;
       }
@@ -5054,17 +5057,17 @@ static bool icg_is_active_low_clk(const core_region_t *r, int32_t en_v,
          v = &(r->verts.items[net->driver_v]);
    }
    if (v->op == CORE_OP_NOT || v->op == CORE_OP_LNOT)
-      return icg_resolve_net(r, v->a) == root_clk;
+      return icg_resolve_net(r, v->a, NULL) == root_clk;
    if (v->op == CORE_OP_EQ && v->a >= 0 && v->b >= 0) {
       const core_vert_t *va = &(r->verts.items[v->a]);
       const core_vert_t *vb = &(r->verts.items[v->b]);
       if (va->op == CORE_OP_CONST && va->is_two_state
           && r->const_a.items[va->const_off] == 0
-          && icg_resolve_net(r, v->b) == root_clk)
+          && icg_resolve_net(r, v->b, NULL) == root_clk)
          return true;
       if (vb->op == CORE_OP_CONST && vb->is_two_state
           && r->const_a.items[vb->const_off] == 0
-          && icg_resolve_net(r, v->a) == root_clk)
+          && icg_resolve_net(r, v->a, NULL) == root_clk)
          return true;
    }
    return false;
@@ -5098,10 +5101,15 @@ static void opt_fold_icg_clocks(opt_ctx_t *oc)
           || !net_is_pure_comb(net) || net->driver_v < 0)
          continue;
       const core_vert_t *dv = &(r->verts.items[net->driver_v]);
-      // Case A: direct pass-through clock buffer (gclk = root_clk)
+      // Case A: direct pass-through clock buffer (gclk = root_clk).
+      // In 4-state mode, do not fold across a 2-state net driven by a 4-state
+      // root clock since X/Z -> 0 coercion suppresses 0 -> X/Z edges.
       if (dv->op == CORE_OP_NET_RD && dv->a >= 0) {
-         const int32_t rc = icg_resolve_net(r, net->driver_v);
-         if (rc >= 0 && (uint32_t)rc != nid && r->nets.items[rc].width == 1) {
+         bool saw_2s = net->is_two_state;
+         const int32_t rc = icg_resolve_net(r, net->driver_v, &saw_2s);
+         if (rc >= 0 && (uint32_t)rc != nid && r->nets.items[rc].width == 1
+             && (r->two_state_mode || !saw_2s
+                 || r->nets.items[rc].is_two_state)) {
             fold_root[nid] = rc;
             fold_en[nid] = -1;
             any_fold = true;
@@ -5111,8 +5119,8 @@ static void opt_fold_icg_clocks(opt_ctx_t *oc)
       // Case B: standard ICG (gclk = root_clk & latch_q), sound in 2-state
       // or when latch_q is statically known 2-state.
       if (dv->op == CORE_OP_AND && dv->a >= 0 && dv->b >= 0) {
-         const int32_t na = icg_resolve_net(r, dv->a);
-         const int32_t nb = icg_resolve_net(r, dv->b);
+         const int32_t na = icg_resolve_net(r, dv->a, NULL);
+         const int32_t nb = icg_resolve_net(r, dv->b, NULL);
          int32_t rc = -1, en = -1;
          if (na >= 0 && nb >= 0 && na != nb) {
             if (latch_of_net[nb] >= 0

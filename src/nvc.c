@@ -594,15 +594,22 @@ static void parse_formal_lv_slots_option(const char *arg)
 
 static void parse_jit_tier2_option(const char *arg)
 {
-   if (strcmp(arg, "auto") == 0)
-      opt_set_int(OPT_JIT_TIER2, JIT_TIER2_AUTO);
-   else if (strcmp(arg, "on") == 0)
-      opt_set_int(OPT_JIT_TIER2, JIT_TIER2_ON);
-   else if (strcmp(arg, "off") == 0)
+   if (strcmp(arg, "off") == 0) {
       opt_set_int(OPT_JIT_TIER2, JIT_TIER2_OFF);
-   else
+      return;
+   }
+   if (strcmp(arg, "auto") != 0 && strcmp(arg, "on") != 0)
       fatal("invalid $bold$--jit-tier2$$ option '%s' "
             "(expected auto, on, or off)", arg);
+
+   if (opt_get_int(OPT_FAST_COMPILE)) {
+      warnf("--jit-tier2=%s ignored with --fast-compile", arg);
+      opt_set_int(OPT_JIT_TIER2, JIT_TIER2_OFF);
+   }
+   else if (strcmp(arg, "auto") == 0)
+      opt_set_int(OPT_JIT_TIER2, JIT_TIER2_AUTO);
+   else
+      opt_set_int(OPT_JIT_TIER2, JIT_TIER2_ON);
 }
 
 static void enable_fast_compile_mode(void)
@@ -5053,8 +5060,6 @@ int main(int argc, char **argv)
       { "2state",        optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",  no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
       { "no-2state-time0", no_argument,     0, OPT_CLI_NO_TWO_STATE_TIME0 },
-      { "fast-compile",  no_argument,       0, OPT_CLI_FAST_COMPILE },
-      { "jit-tier2",     required_argument, 0, OPT_CLI_JIT_TIER2 },
       { "strict-timing-checks", no_argument, 0, OPT_CLI_STRICT_TIMING_CHECKS },
       { "no-specify",    no_argument,       0, OPT_CLI_NO_SPECIFY },
       { "no-timing-checks", no_argument,    0, OPT_CLI_NO_TIMING_CHECKS },

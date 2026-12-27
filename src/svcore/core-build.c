@@ -12602,16 +12602,26 @@ static void split_writable_nets(flat_ctx_t *fc)
          continue;
 
       uint32_t mat_idx = UINT32_MAX;
+      int mat_score = -1;
       for (unsigned m = 0; m < r->mat_nets.count; m++) {
          const core_mat_t *cm = &(r->mat_nets.items[m]);
          if (!cm->is_mem && !cm->is_scalarised
              && core_net_find(r, cm->raw_nid) == (int32_t)i) {
-            if (cm->raw_nid == (int32_t)i) {
+            const blk_node_t *cbn = (fc->idx != NULL && cm->block != NULL)
+               ? hash_get(fc->idx->block_map, cm->block) : NULL;
+            const bool is_wr_decl = cbn != NULL && cbn->wr_decls != NULL
+               && cm->decl != NULL && hset_contains(cbn->wr_decls, cm->decl);
+            const bool is_obs = (cm->block != NULL
+                                 && svcore_find_obs_block(cm->block, NULL) != NULL);
+            int score = 0;
+            if (!is_obs)                    score += 8;
+            if (is_wr_decl)                 score += 4;
+            if (!cm->dump_only)             score += 2;
+            if (cm->raw_nid == (int32_t)i)  score += 1;
+            if (score > mat_score) {
+               mat_score = score;
                mat_idx = m;
-               break;
             }
-            if (mat_idx == UINT32_MAX)
-               mat_idx = m;
          }
       }
       if (mat_idx == UINT32_MAX)

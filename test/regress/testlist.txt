@@ -4548,3 +4548,8 @@ svcore_guarded_mux_x1 shell
 svcore_icg_fold1 shell
 cli_fast_compile1 shell
 svcore_tier2_mega1 shell
+svcore_tier2_backedge_chg1 shell
+fastpath_wr_alias_force1 shell
+svcore_tier2_astar1 shell
+cli_fast_compile_cache1 shell
+svcore_tier2_chain_run1 shell

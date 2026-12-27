@@ -3879,6 +3879,11 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
    const core_desc_hdr_t *h = d->hdr;
    const uint64_t *u64_pool = d->u64_pool;
    mir_context_t *mc = jit_get_mir(core_jit);
+   if (mir_contains_unit(mc, sym)) {
+      sb->fn.handle = jit_lazy_compile(core_jit, sym);
+      jit_enqueue_async(core_jit, sb->fn.handle);
+      return;
+   }
    mir_unit_t *mu = mir_unit_new(mc, sym, NULL, MIR_UNIT_FUNCTION, NULL);
 
    mir_type_t t_off   = mir_offset_type(mu);
@@ -3960,6 +3965,10 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
       mir_build_return(mu, mir_build_cast(mu, t_off, bail_v));
 
       mir_set_cursor(mu, b_ok, MIR_APPEND);
+      mir_value_t fl_ok = mir_build_load(mu, v_flags);
+      mir_build_store(mu, v_flags,
+                      mir_build_binary(mu, MIR_VEC_ADD, t_u64, fl_ok,
+                                       mir_const_vec(mu, t_u64, UINT64_C(1) << 16, 0)));
       const bool multi_grp = (!cp->is_scc && h->step_gating_ok && st->chg_count > 0);
       if (st->chg_count > 0) {
          mir_value_t cmask;
@@ -3981,6 +3990,7 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
          mir_build_cond(mu, any_c, b_chg, b_next);
 
          mir_set_cursor(mu, b_chg, MIR_APPEND);
+         bool step_any_back = false;
          for (uint32_t g = 0; g < st->chg_count; g++) {
             const uint32_t gi = st->chg_off + g;
             const core_desc_chg_grp_t *cg = &(d->chg_grps[gi]);
@@ -4000,7 +4010,10 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
             }
             if (cg->flags & CORE_CHG_FEEDS_DCLK)  add_fl |= 8u;
             if (cg->flags & CORE_CHG_FEEDS_DARST) add_fl |= 16u;
-            if (reg->chg_has_back[gi])            add_fl |= 32u;
+            if (reg->chg_has_back[gi]) {
+               add_fl |= 32u;
+               step_any_back = true;
+            }
 
             mir_value_t fl = mir_build_load(mu, v_flags);
             mir_build_store(mu, v_flags,
@@ -4033,15 +4046,25 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
                   t2_or_const_word(mu, t_u64, t_off, p_todo,
                                    (uint32_t)ssm.lo_w + sk, m);
             }
-            if (reg->chg_has_back[gi])
-               mir_build_jump(mu, b_done);
-            else
-               mir_build_jump(mu, b_gnxt);
+            mir_build_jump(mu, b_gnxt);
 
             mir_set_cursor(mu, b_gnxt, MIR_APPEND);
          }
+         if (step_any_back) {
+            mir_value_t back_hit = mir_build_cmp(
+               mu, MIR_CMP_NEQ,
+               mir_build_and(mu, mir_build_load(mu, v_flags),
+                             mir_const_vec(mu, t_u64, 32u, 0)),
+               c_zero);
+            mir_build_cond(mu, back_hit, b_done, b_next);
+         }
+         else {
+            mir_build_jump(mu, b_next);
+         }
       }
-      mir_build_jump(mu, b_next);
+      else {
+         mir_build_jump(mu, b_next);
+      }
       mir_set_cursor(mu, b_next, MIR_APPEND);
    }
 
@@ -4107,13 +4130,13 @@ static void tier2_try_build(core_rt_region_t *reg)
                   sb.dep_xmask[(uint32_t)dm.lo_w + m] |= wv;
                   sb.dep_bloom64 |= wv;
                }
-               if (cp->x_bit != CORE_NO_SLOT) {
-                  const uint32_t xw = cp->x_bit >> 6;
-                  const uint64_t xb = UINT64_C(1) << (cp->x_bit & 63u);
-                  if (xw < reg->xmw) {
-                     sb.dep_xmask[xw] |= xb;
-                     sb.dep_bloom64 |= xb;
-                  }
+               if (cp->x_bit != CORE_NO_SLOT && reg->n_x_slots > 0) {
+                  const uint32_t eff_xb = cp->x_bit < reg->n_x_slots
+                     ? cp->x_bit : (reg->n_x_slots - 1u);
+                  const uint32_t xw = eff_xb >> 6;
+                  const uint64_t xb = UINT64_C(1) << (eff_xb & 63u);
+                  sb.dep_xmask[xw] |= xb;
+                  sb.dep_bloom64 |= xb;
                }
             }
          }
@@ -4136,8 +4159,10 @@ static void tier2_try_build(core_rt_region_t *reg)
 
    for (uint32_t k = 0; k < nsbs; k++) {
       reg->tier2_sb_at[reg->tier2_sbs[k].start_si] = (int16_t)k;
-      ident_t sym = ident_sprintf("%s.$svsim_core_sb_%u",
-                                  desc_str(d, h->root_name_str), k);
+      ident_t sym = ident_sprintf("%s.$svsim_core_sb_%u_%u",
+                                  desc_str(d, h->root_name_str),
+                                  reg->tier2_sbs[k].start_si,
+                                  reg->tier2_sbs[k].end_si);
       tier2_emit_sb_mir(reg, &(reg->tier2_sbs[k]), sym);
    }
 }
@@ -4220,6 +4245,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                const uint32_t si = w * 64u + bit;
                if (likely(si < nsteps)) {
                   if (!wdirty && !f4 && reg->tier2_n_sbs > 0
+                      && likely(reg->n_unfired_astars == 0)
                       && reg->tier2_sb_at[si] >= 0) {
                      core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
                      if (tier2_sb_ready(sb) && tier2_sb_can_run_2s(reg, sb)) {
@@ -4234,6 +4260,9 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         fd1 = reg->ff_dirty_mask[1];
                         fd2 = reg->ff_dirty_mask[2];
                         fd3 = reg->ff_dirty_mask[3];
+                        const uint32_t sb_ran = (uint32_t)((uint64_t)t2r >> 16);
+                        ran_cnt += sb_ran;
+                        reg->st_comb_2s += sb_ran;
                         reg->st_tier2_calls++;
                         if (t2r & 2)  any_changed = true;
                         if (t2r & 4)  reg->out_pub_dirty = true;
@@ -4246,7 +4275,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         if (likely((t2r & 1) == 0))
                            continue;
                         reg->st_tier2_bails++;
-                        const uint32_t bsi = (uint32_t)((uint64_t)t2r >> 8);
+                        const uint32_t bsi = (uint32_t)(((uint64_t)t2r >> 8) & 0xffu);
                         if (bsi != si)
                            continue;
                         todo[w] &= ~(UINT64_C(1) << bit);
@@ -4341,12 +4370,16 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                   const uint32_t si = w * 64u + bit;
                   if (likely(si < nsteps)) {
                      if (!wdirty && !f4 && reg->tier2_n_sbs > 0
+                         && likely(reg->n_unfired_astars == 0)
                          && reg->tier2_sb_at[si] >= 0) {
                         core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
                         if (tier2_sb_ready(sb) && tier2_sb_can_run_2s(reg, sb)) {
                            todo[w] |= (UINT64_C(1) << bit);
                            const int64_t t2r = call_tier2_sb(
                               reg, sb, todo, fd, &mwd, args, tlab);
+                           const uint32_t sb_ran = (uint32_t)((uint64_t)t2r >> 16);
+                           ran_cnt += sb_ran;
+                           reg->st_comb_2s += sb_ran;
                            reg->st_tier2_calls++;
                            for (uint32_t tw = 0; tw < smw; tw++) {
                               if (todo[tw] != 0)
@@ -4365,7 +4398,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                            if (likely((t2r & 1) == 0))
                               continue;
                            reg->st_tier2_bails++;
-                           const uint32_t bsi = (uint32_t)((uint64_t)t2r >> 8);
+                           const uint32_t bsi = (uint32_t)(((uint64_t)t2r >> 8) & 0xffu);
                            if (bsi != si)
                               continue;
                            todo[w] &= ~(UINT64_C(1) << bit);
@@ -7557,6 +7590,10 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             const size_t nbwords = (nblks + 63u) / 64u;
             memset(reg->mem_clean[i], 0xff, MAX((size_t)1, nbwords) * sizeof(uint64_t));
             memset(reg->mem_blk_wr[i], 0xff, MAX((size_t)1, nblks) * sizeof(uint64_t));
+            if (nblks > 0 && (dm->depth & 63u) != 0)
+               reg->mem_blk_wr[i][nblks - 1u] = (UINT64_C(1) << (dm->depth & 63u)) - 1u;
+            if (nbwords > 0 && (nblks & 63u) != 0)
+               reg->mem_clean[i][nbwords - 1u] = (UINT64_C(1) << (nblks & 63u)) - 1u;
          }
          else if (reg->mem_touched) {
             const size_t words = (size_t)dm->depth * dm->nwords;
@@ -7572,6 +7609,10 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             const size_t nbwords = (nblks + 63u) / 64u;
             memset(reg->mem_clean[i], 0xff, MAX((size_t)1, nbwords) * sizeof(uint64_t));
             memset(reg->mem_blk_wr[i], 0xff, MAX((size_t)1, nblks) * sizeof(uint64_t));
+            if (nblks > 0 && (dm->depth & 63u) != 0)
+               reg->mem_blk_wr[i][nblks - 1u] = (UINT64_C(1) << (dm->depth & 63u)) - 1u;
+            if (nbwords > 0 && (nblks & 63u) != 0)
+               reg->mem_clean[i][nbwords - 1u] = (UINT64_C(1) << (nblks & 63u)) - 1u;
          }
       }
       reg->mem_touched = any_mem_written;
