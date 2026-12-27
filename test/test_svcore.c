@@ -488,7 +488,7 @@ static int64_t call_core_ff_2s(jit_t *jit, ident_t sym, uint64_t *sa,
    jit_scalar_t res = {};
    ck_assert(jit_try_call(jit, h, &res, sa, test_zero_words, na, ma, mb,
                           test_zero_mclean, NULL));
-   return res.integer & 1;
+   return res.integer;
 }
 
 static int64_t call_core_ff_4s(jit_t *jit, ident_t sym, uint64_t *sa,
@@ -823,7 +823,7 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
    // 4. FF sample + contiguous memcpy commit (rst_n=1, en=1, din=0x99)
    sa[sl_en] = 1; sb[sl_en] = 0;
    ck_assert_int_eq(call_core_ff_2s(jit, s->ff_banks.items[0].sym_2s,
-                                    sa, na, mem_a, mem_b), 0);
+                                    sa, na, mem_a, mem_b) & 1, 0);
    memcpy(sa + s->ff_banks.items[0].state_off,
           na + s->ff_banks.items[0].next_off,
           s->ff_banks.items[0].nwords * sizeof(uint64_t));
