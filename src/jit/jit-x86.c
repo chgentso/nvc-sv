@@ -577,11 +577,11 @@ static void asm_movsx(code_blob_t *blob, x86_operand_t dst, x86_operand_t src,
 
    switch (COMBINE(dst, src)) {
    case REG_REG:
-      x86_rex(&insn, dsize, src.reg, dst.reg, 0);
+      x86_rex(&insn, dsize, dst.reg, src.reg, 0);
       switch (ssize) {
       case __BYTE:
          x86_opcode_2(&insn, 0x0f, 0xbe);
-         x86_modrm(&insn, 3, src.reg, dst.reg);
+         x86_modrm(&insn, 3, dst.reg, src.reg);
          break;
       default:
          fatal_trace("unhandled source size %d in asm_movsx", ssize);
@@ -589,7 +589,7 @@ static void asm_movsx(code_blob_t *blob, x86_operand_t dst, x86_operand_t src,
       break;
 
    case REG_MEM:
-      x86_rex(&insn, dsize, src.addr.reg, dst.reg, 0);
+      x86_rex(&insn, dsize, dst.reg, src.addr.reg, 0);
       switch (ssize) {
       case __QWORD: x86_opcode(&insn, 0x8b); break;
       case __DWORD: x86_opcode(&insn, 0x63); break;
@@ -764,9 +764,9 @@ static void asm_mul(code_blob_t *blob, x86_operand_t src, x86_size_t size)
    x86_insn_t insn = {};
 
    assert(src.kind == X86_REG);   // No immediate encoding
-   x86_override(&insn, size == __WORD || size == __BYTE);
+   x86_override(&insn, size == __WORD);
    x86_rex(&insn, size, 0, src.reg, 0);
-   x86_opcode(&insn, 0xf7);
+   x86_opcode(&insn, size == __BYTE ? 0xf6 : 0xf7);
    x86_modrm(&insn, 3, 4, src.reg);
 
    x86_emit(blob, &insn);
@@ -778,7 +778,8 @@ static void asm_imul(code_blob_t *blob, x86_operand_t dst, x86_operand_t src,
    x86_insn_t insn = {};
 
    assert(COMBINE(dst, src) == REG_REG);
-   x86_override(&insn, size == __WORD || size == __BYTE);
+   assert(size != __BYTE);
+   x86_override(&insn, size == __WORD);
    x86_rex(&insn, size, dst.reg, src.reg, 0);
    x86_opcode_2(&insn, 0x0f, 0xaf);
    x86_modrm(&insn, 3, dst.reg, src.reg);
@@ -791,9 +792,9 @@ static void asm_idiv(code_blob_t *blob, x86_operand_t src, x86_size_t size)
    x86_insn_t insn = {};
 
    assert(src.kind == X86_REG);
-   x86_override(&insn, size == __WORD || size == __BYTE);
+   x86_override(&insn, size == __WORD);
    x86_rex(&insn, size, 0, src.reg, 0);
-   x86_opcode(&insn, 0xf7);
+   x86_opcode(&insn, size == __BYTE ? 0xf6 : 0xf7);
    x86_modrm(&insn, 3, 7, src.reg);
 
    x86_emit(blob, &insn);

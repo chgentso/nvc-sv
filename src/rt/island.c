@@ -14492,7 +14492,8 @@ static bool island_eval_cluster_mt(jit_t *jit, rt_super_island_t *cl,
          // Applied on the main thread in the next delta
          if (isl->n_direct_comb_outs > 0)
             isl->mt_defer_direct = true;
-         if (isl->n_ext_out_sigs > 0 || unlikely(isl->n_obs_sigs > 0)) {
+         if (isl->n_ext_out_sigs > 0 || unlikely(isl->n_obs_sigs > 0)
+             || unlikely(isl->n_port_mirrors > 0)) {
             isl->need_sync_out = true;
             sync_end = k + 1;
          }
@@ -14522,7 +14523,8 @@ static bool island_eval_cluster_mt(jit_t *jit, rt_super_island_t *cl,
          }
       }
 
-      if (isl->n_ext_out_sigs > 0 || unlikely(isl->n_obs_sigs > 0)) {
+      if (isl->n_ext_out_sigs > 0 || unlikely(isl->n_obs_sigs > 0)
+          || unlikely(isl->n_port_mirrors > 0)) {
          isl->need_sync_out = true;
          sync_end = k + 1;
       }
@@ -15013,8 +15015,7 @@ static bool island_eval_dirty_clusters(jit_t *jit, rt_model_t *m,
                rt_island_t *isl = cl->islands[k];
                if (isl->has_ccone_dis_expr || isl->n_comb_reports > 0
                    || (isl->eval_handle != JIT_HANDLE_INVALID
-                       && !jit_prepare_call(jit, isl->eval_handle,
-                                            isl->dirty ? 1u : 0u)))
+                       && !jit_prepare_call(jit, isl->eval_handle, 1u)))
                   cl_safe = false;
             }
             cl->mt_eval_on_main = !cl_safe;
@@ -15768,7 +15769,7 @@ static inline void island_ff_enqueue_dom(rt_island_mgr_t *mgr,
    if (isl->ff_pending_head == NULL) {
       isl->ff_pending_head = dom;
       isl->ff_pending_tail = dom;
-      isl->mt_ff_unsafe = !safe;
+      isl->mt_ff_unsafe = !safe || isl->n_psls > 0;
       APUSH(mgr->mt_ff_islands, isl);
    }
    else {
@@ -18788,6 +18789,12 @@ bool rt_island_vpi_put(rt_model_t *m, rt_signal_t *sig,
       rt_svcore_vhdl_on_sig_write(m, sig);
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
+   if (unlikely(rt_svsim_owns(sig)))
+      return rt_svsim_put_packed(m, sig, 0, width,
+                                 (uint64_t)(uintptr_t)a_val,
+                                 (uint64_t)(uintptr_t)b_val,
+                                 b_val == NULL ? PACK_SRC_VEC2 : 0u,
+                                 is_force);
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return false;
@@ -19494,6 +19501,8 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
 bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
                                  uint32_t offset, uint32_t count)
 {
+   if (unlikely(rt_svsim_owns(sig)))
+      return rt_svsim_vpi_release_slice(m, sig, offset, count);
    return rt_island_release_slice(m, sig, offset, count, true);
 }
 

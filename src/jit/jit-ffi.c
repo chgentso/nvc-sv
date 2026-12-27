@@ -84,8 +84,11 @@ void ffi_return_string(const char *str, jit_scalar_t *args, tlab_t *tlab)
 {
    const size_t len = strlen(str);
 
-   void *mem = tlab_alloc(tlab, len);
-   memcpy(mem, str, len);
+   void *mem = (void *)"";
+   if (len > 0) {
+      mem = tlab_alloc(tlab, len);
+      memcpy(mem, str, len);
+   }
 
    args[0].pointer = mem;
    args[1].integer = 1;
@@ -522,27 +525,32 @@ static void *ffi_prepare_ghdl(tree_t decl, const char *symbol)
 void jit_bind_foreign(jit_func_t *f, const uint8_t *spec, size_t length,
                       tree_t where, tree_t region)
 {
-   char *tmp LOCAL = null_terminate(spec, length), *p = strtok(tmp, " ");
-   if (strcmp(p, "VHPIDIRECT") == 0 || strcmp(p, "GHDL") == 0) {
-      p = strtok(NULL, " ");
+   char *saveptr = NULL;
+   char *tmp LOCAL = null_terminate(spec, length);
+   char *p = strtok_r(tmp, " ", &saveptr);
+   if (p != NULL && (strcmp(p, "VHPIDIRECT") == 0 || strcmp(p, "GHDL") == 0)) {
+      p = strtok_r(NULL, " ", &saveptr);
       if (p != NULL) {
          // The object library specifier is silently ignored
-         char *p2 = strtok(NULL, " ");
+         char *p2 = strtok_r(NULL, " ", &saveptr);
          if (p2 != NULL) p = p2;
       }
+
+      if (p == NULL)
+         jit_msg(NULL, DIAG_FATAL, "missing foreign symbol name");
 
       *jit_get_privdata_ptr(f->jit, f) = ffi_prepare_ghdl(where, p);
 
       assert(f->entry != jit_ghdl_entry);   // Should only be called once
-      f->entry = jit_ghdl_entry;
       f->c_entry = 1;
+      store_release(&(f->entry), jit_ghdl_entry);
    }
-   else if (strcmp(p, "VHPI") == 0) {
-      const char *obj_lib = strtok(NULL, " ");
+   else if (p != NULL && strcmp(p, "VHPI") == 0) {
+      const char *obj_lib = strtok_r(NULL, " ", &saveptr);
       if (obj_lib == NULL)
          jit_msg(NULL, DIAG_FATAL, "missing object library name");
 
-      const char *model = strtok(NULL, " ");
+      const char *model = strtok_r(NULL, " ", &saveptr);
       if (model == NULL)
          jit_msg(NULL, DIAG_FATAL, "missing model name");
 
@@ -554,11 +562,13 @@ void jit_bind_foreign(jit_func_t *f, const uint8_t *spec, size_t length,
       *jit_get_privdata_ptr(f->jit, f) = handle;
 
       assert(f->entry != jit_vhpi_entry);   // Should only be called once
-      f->entry = jit_vhpi_entry;
       f->c_entry = 1;
+      store_release(&(f->entry), jit_vhpi_entry);
    }
-   else if (strcmp(p, "INTERNAL") == 0) {
-      p = strtok(NULL, " ");
+   else if (p != NULL && strcmp(p, "INTERNAL") == 0) {
+      p = strtok_r(NULL, " ", &saveptr);
+      if (p == NULL)
+         jit_msg(NULL, DIAG_FATAL, "missing internal symbol name");
 
       jit_dll_t *exe = ffi_load_exe();
       ffi_internal_t fn = ffi_find_symbol(exe, p);
@@ -568,8 +578,8 @@ void jit_bind_foreign(jit_func_t *f, const uint8_t *spec, size_t length,
       *jit_get_privdata_ptr(f->jit, f) = fn;
 
       assert(f->entry != jit_internal_entry);   // Should only be called once
-      f->entry = jit_internal_entry;
       f->c_entry = 1;
+      store_release(&(f->entry), jit_internal_entry);
    }
    else {
       diag_t *d = diag_new(DIAG_FATAL, NULL);
@@ -618,5 +628,6 @@ size_t ffi_closure_size(const ffi_closure_t *c)
    if (c == NULL)
       return 0;
 
-   return sizeof(ffi_closure_t) + (c->nargs - 1) * sizeof(jit_scalar_t);
+   const size_t extra = c->nargs > 0 ? c->nargs - 1 : 0;
+   return sizeof(ffi_closure_t) + extra * sizeof(jit_scalar_t);
 }
