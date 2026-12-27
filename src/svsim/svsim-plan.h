@@ -95,6 +95,21 @@ void svsim_plan_set_kernel(svsim_plan_t *p, vlog_node_t body,
                            vlog_node_t *modelled, unsigned nmodelled,
                            vlog_node_t *kernel, unsigned nkernel);
 
+// Classification of a Verilog inout port across the elaborated hierarchy:
+//   BIDIR       : multiple drivers or unknown (must keep full wire resolution)
+//   READ_ONLY   : never driven inside the body (safe to treat as input)
+//   SOLE_DRIVER : single plain continuous assign inside the body and no
+//                 external drivers on any instance (safe to treat as output)
+typedef enum {
+   SVSIM_INOUT_BIDIR       = 0,
+   SVSIM_INOUT_READ_ONLY   = 1,
+   SVSIM_INOUT_SOLE_DRIVER = 2,
+} svsim_inout_mode_t;
+
+svsim_inout_mode_t svsim_plan_inout_mode(const svsim_plan_t *p,
+                                         vlog_node_t body,
+                                         vlog_node_t port_decl);
+
 typedef struct {
    vlog_node_t  body;
    vlog_node_t *modelled;

@@ -550,6 +550,11 @@ void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts);
 void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
                          uint64_t const_mask, uint64_t const_a,
                          uint64_t const_b);
+void *x_svsim_link_xform(uint32_t dir, uint32_t width, uint64_t starts,
+                         uint64_t const_mask, uint64_t const_a,
+                         uint64_t const_b, uint64_t pd_mask,
+                         uint64_t pu_mask, uint64_t xor0_mask,
+                         uint64_t xor1_mask);
 
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
 // (instance context, a_base, svsim_inst_ctx_t pointer, local, mode),
