@@ -1141,8 +1141,10 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                dst->a[w] = load_u64_at(c, c->p_state_a, woff, false);
                if (c->is_4s)
                   dst->b[w] = is2s ? c->c0 : load_u64_at(c, c->p_state_b, woff, false);
-               else if (!is2s && (in->flags & CBC_F_GUARDED))
+               else if (!is2s && (in->flags & CBC_F_GUARDED)) {
+                  assert(c->p_state_b != NULL);
                   any_b = u_or(c, any_b, load_u64_at(c, c->p_state_b, woff, false));
+               }
             }
             if (!c->is_4s && !is2s && (in->flags & CBC_F_GUARDED))
                dst->is_x = u_nz(c, any_b);
@@ -3318,7 +3320,7 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
 #endif
    LLVMCodeGenOptLevel cg_opt = LLVMCodeGenLevelDefault;
    const char *pipe = svcore_opt_pipeline(true, false, &cg_opt);
-   const char *pipe_key = pipe ? pipe : "O2";
+   const char *pipe_key = svcore_want_optsize(true) ? "default<O2>+optsize" : (pipe ? pipe : "O2");
 
    jit_cache_key_t key;
    bool claimed = false;

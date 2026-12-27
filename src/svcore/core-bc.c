@@ -600,9 +600,10 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   for (uint32_t w = 0; w < nw; w++) {
                      dst->a[w] = state_a[sl + w];
                      if (is_4s) dst->b[w] = is2s ? 0 : state_b[sl + w];
-                     else if (!is2s && (in->flags & CBC_F_GUARDED)) ab |= state_b[sl + w];
+                     else if (!is2s && (in->flags & CBC_F_GUARDED) && state_b != NULL)
+                        ab |= state_b[sl + w];
                   }
-                  if (!is_4s && !is2s && (in->flags & CBC_F_GUARDED))
+                  if (!is_4s && !is2s && (in->flags & CBC_F_GUARDED) && state_b != NULL)
                      dst->is_x = (ab != 0) ? 1u : 0u;
                }
             }

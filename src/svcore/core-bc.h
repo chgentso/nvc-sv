@@ -389,6 +389,7 @@ typedef struct {
    uint32_t ff_lo_w[CORE_BC_MAX_CHG_GROUPS];
    uint32_t ff_n_w[CORE_BC_MAX_CHG_GROUPS];
    uint32_t ff_pool_off[CORE_BC_MAX_CHG_GROUPS];
+   uint32_t pad2;
    uint64_t mw_mask[CORE_BC_MAX_CHG_GROUPS];
    uint32_t succ_lo_w[CORE_BC_MAX_CHG_GROUPS];
    uint32_t succ_n_w[CORE_BC_MAX_CHG_GROUPS];

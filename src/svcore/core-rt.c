@@ -1955,11 +1955,11 @@ static inline const char *desc_str(const core_desc_view_t *v, uint32_t off)
 // Runtime Structures
 
 typedef struct {
-   void                 *raw_fn;
+   void                 *hot_fn;
+   void                 *cold_fn;
    uint32_t              calls;
    uint8_t               cold_queued;
    uint8_t               hot_queued;
-   uint8_t               is_cold;
    uint8_t               cache_probed;   // 0=unprobed, 1=probing, 2=done
    uint8_t               is_4s;
    uint8_t               wdirty;
@@ -2410,6 +2410,7 @@ struct _rt_svcore_mgr {
    uint32_t              any_vhdl_core_tick;
 
    // Direct core_bc -> LLVM code sharing & async compile pool
+   jit_t                *jit;
    code_cache_t         *code_cache;
    jit_cache_t          *jit_cache;
    core_code_ent_t      *code_tbl;
@@ -2424,7 +2425,6 @@ struct _rt_svcore_mgr {
    svll_mutex_t          llvm_q_mtx;
    svll_cond_t           llvm_q_cv;
    svll_cond_t           llvm_idle_cv;
-   bool                  llvm_sync_inited;
    nvc_thread_t        **llvm_threads;
    uint8_t              *llvm_done;
    unsigned              llvm_nthreads;
@@ -2663,22 +2663,20 @@ static core_unit_code_t *mgr_get_unit_code(rt_svcore_mgr_t *mgr,
    return uc;
 }
 
-static void mgr_llvm_sync_init(rt_svcore_mgr_t *mgr)
-{
-   if (mgr->llvm_sync_inited) return;
-   svll_mutex_init(&mgr->llvm_q_mtx);
-   svll_cond_init(&mgr->llvm_q_cv);
-   svll_cond_init(&mgr->llvm_idle_cv);
-   mgr->llvm_sync_inited = true;
-}
-
 static void mgr_llvm_run_job(rt_svcore_mgr_t *mgr, const core_llvm_job_t *job)
 {
+   if (load_acquire(&mgr->llvm_stop)) {
+      if (job->t2_desc != NULL) {
+         core_bc_t2_desc_free(job->t2_desc);
+         free(job->t2_desc);
+      }
+      return;
+   }
    if (job->is_t2) {
       bool hit = false;
       void *fn = svcore_llvm_compile_tier2_sb(
          mgr->code_cache, mgr->jit_cache, job->view, job->t2_desc, &hit);
-      if (fn != NULL && job->t2_fn_out != NULL)
+      if (fn != NULL && job->t2_fn_out != NULL && !load_acquire(&mgr->llvm_stop))
          store_release(job->t2_fn_out, fn);
       if (job->t2_desc != NULL) {
          core_bc_t2_desc_free(job->t2_desc);
@@ -2686,25 +2684,19 @@ static void mgr_llvm_run_job(rt_svcore_mgr_t *mgr, const core_llvm_job_t *job)
       }
       return;
    }
-   void *cur = load_acquire(&job->uc->raw_fn);
-   const bool cur_cold = load_acquire(&job->uc->is_cold) != 0;
-   if (cur == NULL || (job->upgrade_hot && cur_cold)) {
+   void *hot_fn = load_acquire(&job->uc->hot_fn);
+   void *cold_fn = load_acquire(&job->uc->cold_fn);
+   if ((job->cold_o0 && hot_fn == NULL && cold_fn == NULL)
+       || (!job->cold_o0 && hot_fn == NULL)) {
       bool hit = false;
       void *fn = svcore_llvm_compile_unit_tier(
          mgr->code_cache, mgr->jit_cache, job->view, job->shape_idx,
          job->is_4s, job->wdirty, job->cold_o0, job->upgrade_hot, &hit);
-      if (fn != NULL) {
-         if (job->cold_o0) {
-            // Only publish cold code if hot hasn't already landed
-            if (load_acquire(&job->uc->raw_fn) == NULL) {
-               store_release(&job->uc->is_cold, 1);
-               store_release(&job->uc->raw_fn, fn);
-            }
-         }
-         else {
-            store_release(&job->uc->is_cold, 0);
-            store_release(&job->uc->raw_fn, fn);
-         }
+      if (fn != NULL && !load_acquire(&mgr->llvm_stop)) {
+         if (job->cold_o0)
+            store_release(&job->uc->cold_fn, fn);
+         else
+            store_release(&job->uc->hot_fn, fn);
       }
    }
 }
@@ -2723,9 +2715,9 @@ static void *mgr_llvm_worker(void *arg)
 
    for (;;) {
       svll_mutex_lock(&mgr->llvm_q_mtx);
-      while (mgr->llvm_q_head >= mgr->llvm_q_tail && !mgr->llvm_stop)
+      while (mgr->llvm_q_head >= mgr->llvm_q_tail && !load_acquire(&mgr->llvm_stop))
          svll_cond_wait(&mgr->llvm_q_cv, &mgr->llvm_q_mtx);
-      if (mgr->llvm_stop && mgr->llvm_q_head >= mgr->llvm_q_tail) {
+      if (load_acquire(&mgr->llvm_stop) && mgr->llvm_q_head >= mgr->llvm_q_tail) {
          store_release(&mgr->llvm_done[idx], 1);
          svll_cond_broadcast(&mgr->llvm_idle_cv);
          svll_mutex_unlock(&mgr->llvm_q_mtx);
@@ -2756,9 +2748,9 @@ static void mgr_llvm_enqueue_job(rt_svcore_mgr_t *mgr, core_llvm_job_t job)
       return;
    }
    const int nworkers = opt_get_int(OPT_JIT_WORKERS);
-   const bool async = opt_get_int(OPT_JIT_ASYNC) != 0;
-   if (mgr->sync_llvm || (!async && nworkers >= 0)) {
-      if (nworkers == 0 && async && !mgr->sync_llvm) {
+   const bool use_async = !mgr->sync_llvm && opt_get_int(OPT_JIT_ASYNC) != 0 && nworkers > 0;
+   if (!use_async) {
+      if (job.cold_o0 && !mgr->sync_llvm) {
          if (job.t2_desc != NULL) {
             core_bc_t2_desc_free(job.t2_desc);
             free(job.t2_desc);
@@ -2768,17 +2760,9 @@ static void mgr_llvm_enqueue_job(rt_svcore_mgr_t *mgr, core_llvm_job_t job)
       mgr_llvm_run_job(mgr, &job);
       return;
    }
-   if (nworkers <= 0) {
-      if (job.t2_desc != NULL) {
-         core_bc_t2_desc_free(job.t2_desc);
-         free(job.t2_desc);
-      }
-      return;
-   }
 
-   mgr_llvm_sync_init(mgr);
    svll_mutex_lock(&mgr->llvm_q_mtx);
-   if (mgr->llvm_stop) {
+   if (load_acquire(&mgr->llvm_stop)) {
       svll_mutex_unlock(&mgr->llvm_q_mtx);
       if (job.t2_desc != NULL) {
          core_bc_t2_desc_free(job.t2_desc);
@@ -2842,8 +2826,10 @@ static void *mgr_probe_cache_once(rt_svcore_mgr_t *mgr, core_unit_code_t *uc,
          void *fn = svcore_llvm_try_load_cached_tier(
             mgr->code_cache, mgr->jit_cache, sh, is_4s, wdirty, &is_cold);
          if (fn != NULL) {
-            store_release(&uc->is_cold, is_cold ? 1u : 0u);
-            store_release(&uc->raw_fn, fn);
+            if (is_cold)
+               store_release(&uc->cold_fn, fn);
+            else
+               store_release(&uc->hot_fn, fn);
          }
          store_release(&uc->cache_probed, 2);
          return fn;
@@ -2854,7 +2840,8 @@ static void *mgr_probe_cache_once(rt_svcore_mgr_t *mgr, core_unit_code_t *uc,
       spin_wait();
       st = load_acquire(&uc->cache_probed);
    }
-   return load_acquire(&uc->raw_fn);
+   void *h = load_acquire(&uc->hot_fn);
+   return h != NULL ? h : load_acquire(&uc->cold_fn);
 }
 
 static void mgr_maybe_tierup(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
@@ -2869,46 +2856,53 @@ static void mgr_maybe_tierup(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
    const uint32_t hot_thresh  = (cfg_thresh >= 100) ? (uint32_t)cfg_thresh : 100u;
    const core_bc_shape_t *sh = &view->shapes[shape_idx];
 
-   void *fn = load_acquire(&uc->raw_fn);
-   if (fn == NULL)
-      fn = mgr_probe_cache_once(mgr, uc, sh, is_4s, wdirty);
-
-   const bool is_cold = (fn != NULL) && (load_acquire(&uc->is_cold) != 0);
-   if (fn != NULL && !is_cold) {
-      store_release(slot_p, fn);
-      *fn_inout = fn;
+   void *hot_fn = load_acquire(&uc->hot_fn);
+   if (hot_fn != NULL) {
+      store_release(slot_p, hot_fn);
+      *fn_inout = hot_fn;
       return;
+   }
+   void *cold_fn = load_acquire(&uc->cold_fn);
+   if (cold_fn == NULL && load_acquire(&uc->cache_probed) != 2) {
+      (void)mgr_probe_cache_once(mgr, uc, sh, is_4s, wdirty);
+      hot_fn = load_acquire(&uc->hot_fn);
+      if (hot_fn != NULL) {
+         store_release(slot_p, hot_fn);
+         *fn_inout = hot_fn;
+         return;
+      }
+      cold_fn = load_acquire(&uc->cold_fn);
    }
 
    const uint32_t c = atomic_fetch_add(&uc->calls, 1u) + 1u;
-   if (fn == NULL) {
+   if (cold_fn == NULL) {
       if (c == 1u && svcore_llvm_was_hot(mgr->jit_cache, sh, is_4s, wdirty)
           && atomic_cas(&uc->hot_queued, 0, 1)) {
          mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
-         fn = load_acquire(&uc->raw_fn);
       }
       else if (c >= hot_thresh && atomic_cas(&uc->hot_queued, 0, 1)) {
          svcore_llvm_mark_hot(mgr->jit_cache, sh, is_4s, wdirty);
          mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
-         fn = load_acquire(&uc->raw_fn);
       }
       else if (c >= cold_thresh && atomic_cas(&uc->cold_queued, 0, 1)) {
          mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, true, false, uc);
-         fn = load_acquire(&uc->raw_fn);
       }
    }
-   else if (is_cold && c >= hot_thresh && atomic_cas(&uc->hot_queued, 0, 1)) {
+   else if (c >= hot_thresh && atomic_cas(&uc->hot_queued, 0, 1)) {
       if (opt_get_int(OPT_JIT_LOG))
          debugf("svcore_llvm kind=%u %s%s is hot: recompiling with optimisation",
                 sh->kind, is_4s ? "4s" : "2s", wdirty ? "_wd" : "");
       svcore_llvm_mark_hot(mgr->jit_cache, sh, is_4s, wdirty);
       mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
-      fn = load_acquire(&uc->raw_fn);
    }
 
-   if (fn != NULL && load_acquire(&uc->is_cold) == 0)
-      store_release(slot_p, fn);
-   *fn_inout = fn;
+   hot_fn = load_acquire(&uc->hot_fn);
+   if (hot_fn != NULL) {
+      store_release(slot_p, hot_fn);
+      *fn_inout = hot_fn;
+      return;
+   }
+   *fn_inout = load_acquire(&uc->cold_fn);
 }
 
 static void core_verify_call(core_rt_region_t *reg, core_jit_fn_t *jf,
@@ -2999,14 +2993,15 @@ static __attribute__((noinline)) int64_t core_dispatch_slow(
    rt_svcore_mgr_t *mgr = reg->mgr;
    core_unit_code_t *uc = wdirty ? jf->code_wd : jf->code;
    void **slot_p = wdirty ? &jf->raw_fn_wd : &jf->raw_fn;
-   void *fn = uc ? load_acquire(&uc->raw_fn) : NULL;
+   void *fn = NULL;
    if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
-      if (fn == NULL || load_acquire(&uc->is_cold) != 0)
+      fn = load_acquire(&uc->hot_fn);
+      if (fn != NULL)
+         store_release(slot_p, fn);
+      else
          mgr_maybe_tierup(mgr, &reg->d.bc, jf->shape_idx, is_4s, wdirty,
                           uc, &fn, slot_p);
-      else
-         store_release(slot_p, fn);
    }
    if (fn != NULL) {
       if (unlikely(mgr != NULL && mgr->verify_llvm))
@@ -4351,7 +4346,8 @@ static inline uint32_t all_grps_mask(uint32_t cnt)
 static __attribute__((noinline)) uint32_t eval_one_step(core_rt_region_t *reg,
                                                         uint32_t si, bool f4,
                                                         jit_scalar_t *args,
-                                                        tlab_t *tlab)
+                                                        tlab_t *tlab,
+                                                        bool t2_bailed)
 {
    const core_desc_view_t *d = &(reg->d);
    const core_desc_step_t *st = &(d->steps[si]);
@@ -4403,7 +4399,12 @@ static __attribute__((noinline)) uint32_t eval_one_step(core_rt_region_t *reg,
       bool ran_2s = false;
       bool bailed_2s = false;
       uint32_t cmask = 0;
-      if (!f4 && unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
+      if (unlikely(t2_bailed)) {
+         bail_on_bail(bs);
+         reg->st_comb_bails++;
+         bailed_2s = true;
+      }
+      else if (!f4 && unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
          const int64_t ret = call_unit_2s_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
@@ -4538,10 +4539,10 @@ static __attribute__((noinline)) uint32_t eval_one_step_wd(core_rt_region_t *reg
 
 static inline uint32_t eval_one_step_ex(core_rt_region_t *reg, uint32_t si, bool f4,
                                          jit_scalar_t *args, tlab_t *tlab,
-                                         bool wdirty)
+                                         bool wdirty, bool t2_bailed)
 {
    return wdirty ? eval_one_step_wd(reg, si, f4, args, tlab)
-                 : eval_one_step(reg, si, f4, args, tlab);
+                 : eval_one_step(reg, si, f4, args, tlab, t2_bailed);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -4780,7 +4781,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
       if (smw > 0)
          memset(reg->dirty_steps, 0, (size_t)smw * sizeof(uint64_t));
       for (uint32_t i = 0; i < nsteps; i++) {
-         uint32_t cmask = eval_one_step_ex(reg, i, f4, args, tlab, wdirty);
+         uint32_t cmask = eval_one_step_ex(reg, i, f4, args, tlab, wdirty, false);
          if (cmask != 0) {
             const core_desc_step_t *st = &(d->steps[i]);
             const core_desc_chg_grp_t *grps = d->chg_grps + st->chg_off;
@@ -4827,6 +4828,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
       const uint64_t *chg_mw = reg->chg_mw_mask;
       const uint8_t *chg_back = reg->chg_has_back;
 
+      int32_t t2_bail_si = -1;
       bool any_back;
       do {
          any_back = false;
@@ -4838,6 +4840,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                if (likely(si < nsteps)) {
                   if (!wdirty && !f4 && reg->tier2_n_sbs > 0
                       && likely(reg->n_unfired_astars == 0)
+                      && likely((int32_t)si != t2_bail_si)
                       && reg->tier2_sb_at[si] >= 0) {
                      core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
                      if (tier2_sb_ready(reg, sb) && tier2_sb_can_run_2s(reg, sb)) {
@@ -4860,21 +4863,32 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         if (t2r & 4)  reg->out_pub_dirty = true;
                         if (t2r & 8)  reg->deriv_clk_step_chg = true;
                         if (t2r & 16) reg->deriv_arst_step_chg = true;
-                        if (unlikely(t2r & 32)) {
+                        if (unlikely((t2r & 1) != 0)) {
+                           reg->st_tier2_bails++;
+                           const uint32_t bsi = (uint32_t)(((uint64_t)t2r >> 8) & 0xffu);
+                           t2_bail_si = (int32_t)bsi;
+                           if (unlikely(t2r & 32)) {
+                              any_back = true;
+                              break;
+                           }
+                           if (bsi != si)
+                              continue;
+                           todo[w] &= ~(UINT64_C(1) << bit);
+                        }
+                        else if (unlikely(t2r & 32)) {
                            any_back = true;
                            break;
                         }
-                        if (likely((t2r & 1) == 0))
+                        else {
                            continue;
-                        reg->st_tier2_bails++;
-                        const uint32_t bsi = (uint32_t)(((uint64_t)t2r >> 8) & 0xffu);
-                        if (bsi != si)
-                           continue;
-                        todo[w] &= ~(UINT64_C(1) << bit);
+                        }
                      }
                   }
+                  const bool t2_bailed = unlikely((int32_t)si == t2_bail_si);
+                  if (unlikely(t2_bailed))
+                     t2_bail_si = -1;
                   ran_cnt++;
-                  uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty);
+                  uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty, t2_bailed);
                   if (cmask != 0) {
                      any_changed = true;
                      const uint32_t chg_off = steps[si].chg_off;
@@ -4947,6 +4961,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
             if (todo[w] != 0)
                todo_sum |= UINT64_C(1) << w;
          }
+         int32_t t2_bail_si = -1;
          bool any_back;
          do {
             any_back = false;
@@ -4963,6 +4978,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                   if (likely(si < nsteps)) {
                      if (!wdirty && !f4 && reg->tier2_n_sbs > 0
                          && likely(reg->n_unfired_astars == 0)
+                         && likely((int32_t)si != t2_bail_si)
                          && reg->tier2_sb_at[si] >= 0) {
                         core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
                         if (tier2_sb_ready(reg, sb) && tier2_sb_can_run_2s(reg, sb)) {
@@ -4981,23 +4997,36 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                            if (t2r & 4)  reg->out_pub_dirty = true;
                            if (t2r & 8)  reg->deriv_clk_step_chg = true;
                            if (t2r & 16) reg->deriv_arst_step_chg = true;
-                           if (unlikely(t2r & 32)) {
+                           if (unlikely((t2r & 1) != 0)) {
+                              reg->st_tier2_bails++;
+                              const uint32_t bsi = (uint32_t)(((uint64_t)t2r >> 8) & 0xffu);
+                              t2_bail_si = (int32_t)bsi;
+                              if (unlikely(t2r & 32)) {
+                                 if (todo[w] == 0)
+                                    todo_sum &= ~(UINT64_C(1) << w);
+                                 any_back = true;
+                                 break;
+                              }
+                              if (bsi != si)
+                                 continue;
+                              todo[w] &= ~(UINT64_C(1) << bit);
+                           }
+                           else if (unlikely(t2r & 32)) {
                               if (todo[w] == 0)
                                  todo_sum &= ~(UINT64_C(1) << w);
                               any_back = true;
                               break;
                            }
-                           if (likely((t2r & 1) == 0))
+                           else {
                               continue;
-                           reg->st_tier2_bails++;
-                           const uint32_t bsi = (uint32_t)(((uint64_t)t2r >> 8) & 0xffu);
-                           if (bsi != si)
-                              continue;
-                           todo[w] &= ~(UINT64_C(1) << bit);
+                           }
                         }
                      }
+                     const bool t2_bailed = unlikely((int32_t)si == t2_bail_si);
+                     if (unlikely(t2_bailed))
+                        t2_bail_si = -1;
                      ran_cnt++;
-                     uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty);
+                     uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty, t2_bailed);
                      if (cmask != 0) {
                         any_changed = true;
                         const uint32_t chg_off = steps[si].chg_off;
@@ -5064,7 +5093,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                   const uint32_t si = w * 64u + bit;
                   if (likely(si < nsteps)) {
                      ran_cnt++;
-                     uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty);
+                     uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty, false);
                      if (cmask != 0) {
                         any_changed = true;
                         const uint32_t chg_off = steps[si].chg_off;
@@ -5123,7 +5152,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
             const uint32_t si = w * 64u + bit;
             if (si < nsteps) {
                ran_cnt++;
-               uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty);
+               uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty, false);
                if (cmask != 0) {
                   any_changed = true;
                   const core_desc_step_t *st = &(d->steps[si]);
@@ -6576,6 +6605,12 @@ static void vhdl_core_pack_state(rt_model_t *m, core_rt_region_t *reg)
 static bool vhdl_core_promote(rt_model_t *m, core_rt_region_t *reg)
 {
    vhdl_core_pack_state(m, reg);
+   reg->b_bloom_mask = 0;
+   reg->b_bloom_gen++;
+   for (uint32_t k = 0; k < reg->tier2_n_sbs; k++) {
+      reg->tier2_sbs[k].clean_epoch = 0;
+      reg->tier2_sbs[k].clean_gen = 0;
+   }
    if (vhdl_core_has_x_taint(reg)) {
       vhdl_core_clear_queues(reg);
       reg->out_pub_dirty = false;
@@ -8280,6 +8315,9 @@ static rt_svcore_mgr_t *get_or_create_mgr(rt_model_t *m)
       mgr->shell_scopes       = hset_new(16);
       mgr->region_map         = shash_new(32);
       mgr->mat_map            = shash_new(32);
+      svll_mutex_init(&mgr->llvm_q_mtx);
+      svll_cond_init(&mgr->llvm_q_cv);
+      svll_cond_init(&mgr->llvm_idle_cv);
 
       const char *e4s = getenv("NVC_SV_CORE_4S");
       mgr->force_4s = (e4s != NULL && *e4s != '\0' && atoi(e4s) > 0);
@@ -9414,6 +9452,8 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
    const core_desc_hdr_t *h = d->hdr;
    const bool wd = h->wave_dirty != 0;
 
+   if (jit != NULL && mgr->jit == NULL)
+      mgr->jit = jit;
    if (mgr->code_cache == NULL && jit != NULL) {
       mgr->code_cache = jit_get_code_cache(jit);
       mgr->jit_cache  = jit_get_jit_cache(jit);
@@ -9762,6 +9802,10 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       reg->b_epoch = 1;
       reg->b_bloom_mask = 0;
       reg->b_bloom_gen = 1;
+      for (uint32_t k = 0; k < reg->tier2_n_sbs; k++) {
+         reg->tier2_sbs[k].clean_epoch = 0;
+         reg->tier2_sbs[k].clean_gen = 0;
+      }
       memset(reg->xbit_b_epoch, 0, MAX(1u, reg->n_x_slots) * sizeof(uint64_t));
       for (uint32_t i = 0; i < h->n_comb_parts; i++) {
          uint64_t bm = 0;
@@ -11917,12 +11961,12 @@ static inline int64_t call_unit_2s_wd_mt(core_rt_region_t *reg,
    core_unit_code_t *uc = jf->code_wd;
    if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
-      fn = load_acquire(&uc->raw_fn);
-      if (fn == NULL || load_acquire(&uc->is_cold) != 0)
+      fn = load_acquire(&uc->hot_fn);
+      if (fn != NULL)
+         store_release(&jf->raw_fn_wd, fn);
+      else
          mgr_maybe_tierup(mgr, &reg->d.bc, jf->shape_idx, false, true,
                           uc, &fn, &jf->raw_fn_wd);
-      else
-         store_release(&jf->raw_fn_wd, fn);
       if (fn != NULL) {
          if (unlikely(mgr->verify_llvm))
             core_verify_call(reg, jf, false, true, false, fn);
@@ -11957,12 +12001,12 @@ static inline int64_t call_unit_4s_wd_mt(core_rt_region_t *reg,
    core_unit_code_t *uc = jf->code_wd;
    if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
-      fn = load_acquire(&uc->raw_fn);
-      if (fn == NULL || load_acquire(&uc->is_cold) != 0)
+      fn = load_acquire(&uc->hot_fn);
+      if (fn != NULL)
+         store_release(&jf->raw_fn_wd, fn);
+      else
          mgr_maybe_tierup(mgr, &reg->d.bc, jf->shape_idx, true, true,
                           uc, &fn, &jf->raw_fn_wd);
-      else
-         store_release(&jf->raw_fn_wd, fn);
       if (fn != NULL) {
          if (unlikely(mgr->verify_llvm))
             core_verify_call(reg, jf, true, true, false, fn);
@@ -13095,7 +13139,8 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          if (!mgr->code_tbl[i].used) continue;
          core_unit_code_t *uc = mgr->code_tbl[i].uc;
          if (uc->view != NULL && uc->calls > 0
-             && load_acquire(&uc->raw_fn) == NULL
+             && load_acquire(&uc->hot_fn) == NULL
+             && load_acquire(&uc->cold_fn) == NULL
              && atomic_cas(&uc->cold_queued, 0, 1)) {
             mgr_llvm_enqueue(mgr, uc->view, uc->shape_idx,
                              uc->is_4s != 0, uc->wdirty != 0,
@@ -13129,7 +13174,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       }
       mgr->llvm_q_head = 0;
       mgr->llvm_q_tail = 0;
-      mgr->llvm_stop = true;
+      store_release(&mgr->llvm_stop, true);
       svll_cond_broadcast(&mgr->llvm_q_cv);
       svll_mutex_unlock(&mgr->llvm_q_mtx);
 
@@ -13168,16 +13213,16 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          mgr->llvm_threads = NULL;
          mgr->llvm_done = NULL;
       }
+      else if (mgr->jit != NULL) {
+         jit_mark_abandoned(mgr->jit);
+      }
    }
    if (!abandoned) {
       free(mgr->llvm_q);
       mgr->llvm_q = NULL;
-      if (mgr->llvm_sync_inited) {
-         svll_cond_destroy(&mgr->llvm_idle_cv);
-         svll_cond_destroy(&mgr->llvm_q_cv);
-         svll_mutex_destroy(&mgr->llvm_q_mtx);
-         mgr->llvm_sync_inited = false;
-      }
+      svll_cond_destroy(&mgr->llvm_idle_cv);
+      svll_cond_destroy(&mgr->llvm_q_cv);
+      svll_mutex_destroy(&mgr->llvm_q_mtx);
       if (mgr->code_tbl != NULL) {
          for (uint32_t i = 0; i < mgr->code_tbl_cap; i++)
             if (mgr->code_tbl[i].used) free(mgr->code_tbl[i].uc);
@@ -13209,7 +13254,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          free(reg->mem_clean);
          free(reg->mem_blk_wr);
       }
-      if (reg->tier2_sbs != NULL) {
+      if (!abandoned && reg->tier2_sbs != NULL) {
          for (uint32_t k = 0; k < reg->tier2_n_sbs; k++) {
             free(reg->tier2_sbs[k].smaps);
             free(reg->tier2_sbs[k].dep_xmask);
@@ -13397,10 +13442,12 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->xbit_b_epoch);
       ACLEAR(reg->vhdl_interior_sigs);
       svcore_mt_reg_free(reg->mt);
-      free(reg);
+      if (!abandoned)
+         free(reg);
    }
 
-   ACLEAR(mgr->regions);
+   if (!abandoned)
+      ACLEAR(mgr->regions);
    ACLEAR(mgr->dirty_regs);
    ACLEAR(mgr->trig_regs);
    ACLEAR(mgr->commit_regs);
@@ -13437,5 +13484,6 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       }
       hash_free(mgr->vhdl_sig_reg_map);
    }
-   free(mgr);
+   if (!abandoned)
+      free(mgr);
 }
