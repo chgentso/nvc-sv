@@ -255,6 +255,18 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
                                 uint32_t offset, uint32_t count);
 void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig);
 
+// Direct 64-bit bridge hooks for svcore <-> svsim boundary bypass
+bool rt_svsim_bridge_lookup(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
+                            int32_t off, uint32_t width, uint32_t *g_out);
+bool rt_svsim_bridge_write_ab(rt_svsim_mgr_t *mgr, uint32_t g,
+                              const uint64_t *a, const uint64_t *b,
+                              uint32_t width, uint32_t nwords, bool src_2s);
+void rt_svsim_bridge_iter(rt_svsim_mgr_t *mgr,
+                          void (*cb)(rt_signal_t *sig, uint32_t g,
+                                     uint32_t width, uint32_t nwords,
+                                     bool two_state, void *arg),
+                          void *arg);
+
 // Registration from the lowered instance init code (wired to intrinsics
 // when the lowering emits them).  x_svsim_module may be called by every
 // instance with the same descriptor and returns the same module.  sigs

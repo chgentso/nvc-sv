@@ -33,6 +33,7 @@
 #include "rt/island.h"
 #include "rt/sva.h"
 #include "rt/tcheckstage.h"
+#include "svcore/core-rt.h"
 #include "svsim/svsim-census.h"
 #include "svsim/svsim-mt.h"
 #include "svsim/svsim-plan.h"
@@ -12175,6 +12176,15 @@ static void svsim_kernel_publish_range(rt_model_t *m, rt_svsim_mgr_t *mgr,
    const bool two_state = !!(h->flags & SVSIM_NET_TWO_STATE);
    const uint32_t sflags = sig->shared.flags;
 
+   if (unlikely((sflags & SIG_F_CORE_BRIDGE) != 0)
+       && !mgr->in_reset && n->nelems == 1 && n->sig_off == 0
+       && e_lo == 0 && e_hi == 1
+       && !(h->flags & SVSIM_NET_FORCED) && mgr->vholds.count == 0) {
+      if (rt_svcore_bridge_write_ab(m, sig, h->width, h->nwords,
+                                    net_a(mgr, g), net_b(mgr, g), two_state))
+         return;
+   }
+
    if (likely(h->width == 1 && n->nelems == 1
               && !(sflags & (SIG_F_PACKED | SIG_F_STD_LOGIC))
               && e_lo == 0 && e_hi == 1)) {
@@ -21001,6 +21011,79 @@ void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig)
 
    svsim_snapshot_shadows(mgr);
    (void)svsim_run_guarded(m, mgr, svsim_settle_now, NULL);
+}
+
+bool rt_svsim_bridge_lookup(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
+                            int32_t off, uint32_t width, uint32_t *g_out)
+{
+   if (mgr == NULL || sig == NULL || off != 0 || mgr->in_reset
+       || mgr->vholds.count > 0 || mgr->sig_map == NULL)
+      return false;
+   uint32_t found = SVSIM_NONE;
+   uint32_t matches = 0;
+   FOR_SIG_NETS(mgr, sig, g) {
+      matches++;
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const svsim_hotrec_t *h = &(mgr->hot[g]);
+      if (n->nelems != 1 || n->sig_off != 0 || h->width != width
+          || (h->flags & (SVSIM_NET_FORCED | SVSIM_NET_MEM))
+          || (h->aux & SVSIM_HAUX_STAGE_P))
+         return false;
+      found = g;
+   }
+   if (matches != 1 || found == SVSIM_NONE)
+      return false;
+   *g_out = found;
+   return true;
+}
+
+bool rt_svsim_bridge_write_ab(rt_svsim_mgr_t *mgr, uint32_t g,
+                              const uint64_t *a, const uint64_t *b,
+                              uint32_t width, uint32_t nwords, bool src_2s)
+{
+   if (unlikely(mgr == NULL || mgr->in_reset || mgr->vholds.count > 0))
+      return false;
+   const svsim_hotrec_t *h = &(mgr->hot[g]);
+   if (unlikely((h->flags & (SVSIM_NET_FORCED | SVSIM_NET_MEM))
+                || h->width != width || h->nwords != nwords))
+      return false;
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   const bool dst_2s = !!(h->flags & SVSIM_NET_TWO_STATE);
+   const bool changed = svsim_store_words(net_a(mgr, g), net_b(mgr, g),
+                                          a, src_2s ? NULL : b,
+                                          nwords, width, dst_2s);
+   if (changed && (h->flags & SVSIM_NET_FFW)) {
+      const size_t bytes = (size_t)nwords * sizeof(uint64_t);
+      memcpy(net_next_a(mgr, g), net_a(mgr, g), bytes);
+      if (!dst_2s)
+         memcpy(net_next_b(mgr, g), net_b(mgr, g), bytes);
+   }
+   if (changed || !h->written) {
+      svsim_mark_ex(mgr, g, true, !changed);
+      svsim_after_ingress(mgr, false);
+   }
+   return true;
+}
+
+void rt_svsim_bridge_iter(rt_svsim_mgr_t *mgr,
+                          void (*cb)(rt_signal_t *sig, uint32_t g,
+                                     uint32_t width, uint32_t nwords,
+                                     bool two_state, void *arg),
+                          void *arg)
+{
+   if (mgr == NULL || mgr->in_reset || mgr->vholds.count > 0)
+      return;
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const svsim_hotrec_t *h = &(mgr->hot[g]);
+      if (n->sig == NULL || n->nelems != 1 || n->sig_off != 0
+          || !(h->flags & SVSIM_NET_PUB)
+          || (h->flags & (SVSIM_NET_FORCED | SVSIM_NET_MEM)))
+         continue;
+      cb(n->sig, g, h->width, h->nwords,
+         !!(h->flags & SVSIM_NET_TWO_STATE), arg);
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

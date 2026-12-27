@@ -9489,6 +9489,9 @@ static void force_packed_raw(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
    if (count == 0)
       return;
 
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
+
    const uint32_t width = s->bit_width;
    assert(msb_off + count <= width);
    const int nwords = (width + 63) / 64;
@@ -9761,6 +9764,9 @@ static void update_nexus_now(rt_model_t *m, rt_nexus_t *n)
 static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
                              int offset, size_t count)
 {
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
+
    if (unlikely(s->shared.flags & SIG_F_PACKED)) {
       if (count == 0)
          return;
@@ -9859,6 +9865,8 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
 
 void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 {
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely(s->shared.flags & SIG_F_VHDL_CORE))
       rt_svcore_vhdl_on_sig_force(m, s);
 
@@ -9915,6 +9923,8 @@ void release_signal_now(rt_model_t *m, rt_signal_t *s, int offset,
 {
    // A net which is released takes the value of its drivers immediately
    // (IEEE 1800-2017 section 10.6.2)
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely(s->shared.flags & SIG_F_VHDL_CORE))
       rt_svcore_vhdl_on_sig_force(m, s);
 
@@ -10039,6 +10049,8 @@ static void flush_deferred(rt_model_t *m)
 void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                     int offset, size_t count)
 {
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    if (unlikely(s->shared.flags & SIG_F_VHDL_CORE))
       rt_svcore_vhdl_on_sig_write(m, s);
 
@@ -10281,6 +10293,8 @@ static void sched_deposit_ex(rt_model_t *m, rt_signal_t *s, const void *values,
 void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
                    int offset, size_t count, int64_t after, bool nonblock)
 {
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
    sched_deposit_ex(m, s, values, offset, count, after, nonblock, false);
 }
 
@@ -10681,6 +10695,36 @@ void watch_free(rt_model_t *m, rt_watch_t *w)
    }
 }
 
+bool rt_model_sig_only_sv_inline_watchers(const rt_signal_t *s)
+{
+   if (s == NULL || s->n_nexus != 1)
+      return false;
+   const rt_nexus_t *n = &(s->nexus);
+   if (n->n_sources > 1 || n->outputs != NULL || (n->flags & NET_F_FORCED))
+      return false;
+   if (n->pending == NULL)
+      return true;
+   if (pointer_tag(n->pending) == 1) {
+      const rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+      if (obj->kind != W_WATCH)
+         return false;
+      const rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
+      return w->inline_svcore_input || w->inline_svsim_input;
+   }
+   const rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
+   for (int i = 0; i < p->count; i++) {
+      if (p->wake[i] == NULL)
+         continue;
+      const rt_wakeable_t *obj = untag_pointer(p->wake[i], rt_wakeable_t);
+      if (obj->kind != W_WATCH)
+         return false;
+      const rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
+      if (!w->inline_svcore_input && !w->inline_svsim_input)
+         return false;
+   }
+   return true;
+}
+
 void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset,
                         int count, rt_watch_t *w)
 {
@@ -10693,6 +10737,9 @@ void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset,
    w->signals[w->next_slot++] = s;
 
    s->shared.flags &= ~SIG_F_FAST_DIRECT;
+
+   if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+      rt_svcore_bridge_teardown(m, s);
 
    if (unlikely(s->shared.flags & SIG_F_ISLAND) && !rt_island_is_input_watch(w))
       rt_island_on_watch_observer_attached(m, s, w);

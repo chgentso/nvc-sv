@@ -4603,3 +4603,4 @@ vhdl_textio_intrin1 normal,2008
 svsim_icestorm_ram1 shell
 svsim_sb_io1 shell
 svsim_inout_edge1 shell
+svcore_bridge_coalesce1 shell

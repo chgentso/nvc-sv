@@ -67,6 +67,13 @@ void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd);
 void rt_svcore_wave_detach(rt_model_t *m);
 void rt_svcore_wdirect_leave(rt_model_t *m, rt_signal_t *sig);
 
+// Direct 64-bit arena bridges (svcore <-> svcore and svcore <-> svsim)
+void rt_svcore_bridge_teardown(rt_model_t *m, rt_signal_t *sig);
+bool rt_svcore_bridge_write_ab(rt_model_t *m, rt_signal_t *sig,
+                               uint32_t width, uint32_t nwords,
+                               const uint64_t *a, const uint64_t *b,
+                               bool src_2s);
+
 // Lifecycle
 void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr);
 void rt_svcore_print_stats(rt_svcore_mgr_t *mgr);
