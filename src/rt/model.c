@@ -7597,7 +7597,7 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
    else {
       uint64_t next_t = heap_size(m->eventq_heap) > 0
          ? heap_min_key(m->eventq_heap) : TIME_HIGH;
-      if (m->svsim != NULL) {
+      if (unlikely(m->svsim != NULL)) {
          const uint64_t t_sv = rt_svsim_next_due(m->svsim);
          if (t_sv < next_t)
             next_t = t_sv;
@@ -7636,14 +7636,14 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
    (void)mtp_enter(MTP_SCHED);
 
    if (!is_delta_cycle) {
-      if (m->svsim != NULL
+      if (unlikely(m->svsim != NULL)
           && (heap_size(m->eventq_heap) == 0
               || heap_min_key(m->eventq_heap) > m->now)) {
          rt_svsim_delay_pop_due(m->svsim, m->now);
          rt_svsim_rearm_timeout(m->svsim);
+         goto done_eventq;
       }
-      while (heap_size(m->eventq_heap) > 0
-             && heap_min_key(m->eventq_heap) <= m->now) {
+      for (;;) {
          void *e = heap_extract_min(m->eventq_heap);
          switch (pointer_tag(e)) {
          case EVENT_PROCESS:
@@ -7700,7 +7700,13 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
             }
             break;
          }
+
+         if (heap_size(m->eventq_heap) == 0)
+            break;
+         else if (heap_min_key(m->eventq_heap) > m->now)
+            break;
       }
+   done_eventq: ;
    }
 
    (void)mtp_enter(MTP_DRIVERQ);
@@ -8118,15 +8124,19 @@ static bool should_stop_now(rt_model_t *m, uint64_t stop_time)
    else if (m->quiet.next_is_delta)
       return false;
 
+   else if (likely(m->svsim == NULL)) {
+      if (heap_size(m->eventq_heap) == 0)
+         return true;
+      else
+         return heap_min_key(m->eventq_heap) > stop_time;
+   }
+
    uint64_t next_t = heap_size(m->eventq_heap) > 0
       ? heap_min_key(m->eventq_heap) : TIME_HIGH;
-   if (m->svsim != NULL) {
-      const uint64_t t_sv = rt_svsim_next_due(m->svsim);
-      if (t_sv < next_t)
-         next_t = t_sv;
-   }
-   if (next_t == TIME_HIGH && heap_size(m->eventq_heap) == 0
-       && (m->svsim == NULL || rt_svsim_next_due(m->svsim) == TIME_HIGH))
+   const uint64_t t_sv = rt_svsim_next_due(m->svsim);
+   if (t_sv < next_t)
+      next_t = t_sv;
+   if (next_t == TIME_HIGH && heap_size(m->eventq_heap) == 0)
       return true;
    return next_t > stop_time;
 }
@@ -8399,37 +8409,39 @@ static void model_run_loop_body(void *arg)
    const uint64_t stop_time = ctx->stop_time;
 
    while (!should_stop_now(m, stop_time)) {
-      if (unlikely(m->svsim_mt_enabled && m->svsim != NULL
-                   && rt_svsim_mt_active(m, m->svsim))
-          && !m->quiet.next_is_delta
-          && !m->force_stop
-          && m->now > 0
-          && m->samplers == NULL
-          && m->phase_cbs[NEXT_TIME_STEP] == NULL
-          && m->phase_cbs[NEXT_CYCLE] == NULL
-          && m->phase_cbs[START_OF_PROCESSES] == NULL
-          && m->phase_cbs[END_OF_PROCESSES] == NULL
-          && m->phase_cbs[LAST_KNOWN_DELTA_CYCLE] == NULL
-          && m->phase_cbs[END_TIME_STEP] == NULL) {
-         if (rt_svsim_mt_advance(m, m->svsim, stop_time))
-            continue;
-      }
-      static int no_fast = -1;
-      if (no_fast < 0) {
-         const char *e = getenv("NVC_SVSIM_NO_FAST");
-         no_fast = e != NULL && *e != '\0' && strcmp(e, "0") != 0;
-      }
-      if (!no_fast && svsim_fast_ready(m)) {
-         const uint64_t t_sv = rt_svsim_next_due(m->svsim);
-         if (t_sv < (uint64_t)TIME_HIGH && t_sv <= stop_time
-             && !rt_svsim_next_due_touches_kernel(m->svsim)) {
-            const uint64_t t_next = svsim_peek_non_svsim_time(m, stop_time);
-            if (t_sv < t_next) {
-               (void)model_next_non_svsim_time(m, rt_svsim_timeout_fn(),
-                                               stop_time);
-               rt_svsim_disarm_timeout(m->svsim);
-               rt_svsim_run_until(m, m->svsim, t_next);
+      if (unlikely(m->svsim != NULL)) {
+         if (unlikely(m->svsim_mt_enabled
+                      && rt_svsim_mt_active(m, m->svsim))
+             && !m->quiet.next_is_delta
+             && !m->force_stop
+             && m->now > 0
+             && m->samplers == NULL
+             && m->phase_cbs[NEXT_TIME_STEP] == NULL
+             && m->phase_cbs[NEXT_CYCLE] == NULL
+             && m->phase_cbs[START_OF_PROCESSES] == NULL
+             && m->phase_cbs[END_OF_PROCESSES] == NULL
+             && m->phase_cbs[LAST_KNOWN_DELTA_CYCLE] == NULL
+             && m->phase_cbs[END_TIME_STEP] == NULL) {
+            if (rt_svsim_mt_advance(m, m->svsim, stop_time))
                continue;
+         }
+         static int no_fast = -1;
+         if (unlikely(no_fast < 0)) {
+            const char *e = getenv("NVC_SVSIM_NO_FAST");
+            no_fast = e != NULL && *e != '\0' && strcmp(e, "0") != 0;
+         }
+         if (!no_fast && svsim_fast_ready(m)) {
+            const uint64_t t_sv = rt_svsim_next_due(m->svsim);
+            if (t_sv < (uint64_t)TIME_HIGH && t_sv <= stop_time
+                && !rt_svsim_next_due_touches_kernel(m->svsim)) {
+               const uint64_t t_next = svsim_peek_non_svsim_time(m, stop_time);
+               if (t_sv < t_next) {
+                  (void)model_next_non_svsim_time(m, rt_svsim_timeout_fn(),
+                                                  stop_time);
+                  rt_svsim_disarm_timeout(m->svsim);
+                  rt_svsim_run_until(m, m->svsim, t_next);
+                  continue;
+               }
             }
          }
       }
