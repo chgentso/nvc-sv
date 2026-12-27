@@ -412,6 +412,7 @@ typedef struct _rt_island_domain {
    uint8_t                   prev_rst;
    bool                      in_sample_q;
    bool                      in_commit_q;
+   bool                      vhdl_rst_skip;
    bool                      needs_presync;
    bool                      reset_clk_edge;
    bool                      reset_rst_edge;
@@ -770,8 +771,15 @@ void rt_island_reset_all(rt_island_mgr_t *mgr);
 void rt_island_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
                                 uint8_t *flag, rt_scope_t **cutout_scopes,
                                 unsigned n_cutouts);
+typedef struct {
+   rt_signal_t *sig;
+   int32_t      bit_off;
+   uint8_t      prev_raw;
+} rt_vhdl_edge_sig_t;
+
 void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
-                         rt_signal_t *const *edge_sigs, unsigned n_edge_sigs);
+                         const rt_vhdl_edge_sig_t *edge_sigs,
+                         unsigned n_edge_sigs);
 bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab, bool first_pass, bool *progress);
 void rt_island_mark_sv_reset_edges(rt_island_mgr_t *mgr);

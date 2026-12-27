@@ -24,7 +24,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define NVC_MIR_PERSIST_ABI 6
+#define NVC_MIR_PERSIST_ABI 7
 
 enum {
    MIR_FP_ISLAND_SPEC   = (1u << 0),
@@ -48,6 +48,7 @@ typedef struct {
    uint32_t svsim_abi;
    uint32_t rtl_islands;
    uint32_t sv_engine;
+   uint32_t vhdl_engine;
    uint32_t two_state;
    uint32_t sim_threads_gt1;
    uint32_t opt_flags;

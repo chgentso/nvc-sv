@@ -4545,3 +4545,5 @@ fastpath_vhdl_ext_wave1 shell
 fastpath_9state_boundary1 shell
 vhdl_svcore_matrix1 shell
 vhdl_svcore_mt_promote1 shell
+vhdl_svcore_range_expr1 shell
+vhdl_svcore_r2_audit1 shell

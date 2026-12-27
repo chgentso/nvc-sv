@@ -991,6 +991,39 @@ static bool vc_count_type_leaves(vc_ctx_t *ctx, type_t t, uint32_t depth,
    return false;
 }
 
+static bool vc_eval_range(vc_ctx_t *ctx, tree_t rng,
+                          int64_t *left, int64_t *right, range_kind_t *dir)
+{
+   if (rng == NULL)
+      return false;
+   const range_kind_t rk = tree_subkind(rng);
+   if (rk == RANGE_EXPR) {
+      tree_t re = tree_value(rng);
+      if (tree_kind(re) == T_ATTR_REF
+          && (tree_subkind(re) == ATTR_RANGE
+              || tree_subkind(re) == ATTR_REVERSE_RANGE)) {
+         vc_type_info_t ti;
+         if (!vc_expr_type_info(ctx, tree_name(re), &ti) || !ti.is_vector)
+            return false;
+         const bool rev = (tree_subkind(re) == ATTR_REVERSE_RANGE);
+         *left  = rev ? ti.right : ti.left;
+         *right = rev ? ti.left  : ti.right;
+         if (dir != NULL)
+            *dir = (ti.is_ascending ^ rev) ? RANGE_TO : RANGE_DOWNTO;
+         return true;
+      }
+      return false;
+   }
+   if (rk != RANGE_TO && rk != RANGE_DOWNTO)
+      return false;
+   if (!vc_eval_const_int(ctx, tree_left(rng), left)
+       || !vc_eval_const_int(ctx, tree_right(rng), right))
+      return false;
+   if (dir != NULL)
+      *dir = rk;
+   return true;
+}
+
 // Resolve a T_REF / T_RECORD_REF / constant-index T_ARRAY_REF on a composite
 // signal to its contiguous leaf range [start_out, start_out + count_out).
 static bool vc_resolve_sig_leaf_range(vc_ctx_t *ctx, tree_t block, tree_t expr,
@@ -1062,10 +1095,10 @@ static bool vc_resolve_sig_leaf_range(vc_ctx_t *ctx, tree_t block, tree_t expr,
             return false;
          tree_t r = range_of(btype, 0);
          int64_t l = 0, rr = 0;
-         if (!vc_eval_const_int(ctx, tree_left(r), &l)
-             || !vc_eval_const_int(ctx, tree_right(r), &rr))
+         range_kind_t dir = RANGE_TO;
+         if (!vc_eval_range(ctx, r, &l, &rr, &dir))
             return false;
-         const bool asc = (tree_subkind(r) == RANGE_TO);
+         const bool asc = (dir == RANGE_TO);
          const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
          const int64_t epos = asc ? (idx - l) : (l - idx);
          if (epos < 0 || epos >= len)
@@ -1220,13 +1253,13 @@ static int32_t vc_lower_aggregate(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          {
             tree_t rng = tree_range(a, 0);
             int64_t lo = 0, hi = 0;
-            if (!vc_eval_const_int(ctx, tree_left(rng), &lo)
-                || !vc_eval_const_int(ctx, tree_right(rng), &hi)) {
+            range_kind_t dir = RANGE_TO;
+            if (!vc_eval_range(ctx, rng, &lo, &hi, &dir)) {
                free(bits);
                vc_fail(ctx, "aggregate non-constant range");
                return -1;
             }
-            const bool asc = (tree_subkind(rng) == RANGE_TO);
+            const bool asc = (dir == RANGE_TO);
             const int64_t rlen = asc ? (hi - lo + 1) : (lo - hi + 1);
             const uint32_t vw = ctx->r->verts.items[val].width;
             if (rlen > 0 && vw == (uint32_t)rlen) {
@@ -2056,9 +2089,9 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
                    && eti.width <= 64) {
                   tree_t rng = range_of(ct, 0);
                   int64_t l = 0, rr = 0;
-                  if (vc_eval_const_int(ctx, tree_left(rng), &l)
-                      && vc_eval_const_int(ctx, tree_right(rng), &rr)) {
-                     const bool asc = (tree_subkind(rng) == RANGE_TO);
+                  range_kind_t dir = RANGE_TO;
+                  if (vc_eval_range(ctx, rng, &l, &rr, &dir)) {
+                     const bool asc = (dir == RANGE_TO);
                      const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
                      if (len > 0 && len <= 1024) {
                         tree_t *elems = xcalloc_array((size_t)len, sizeof(tree_t));
@@ -2089,8 +2122,7 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
                               {
                                  tree_t ar = tree_range(as, 0);
                                  int64_t rl = 0, rrr = 0;
-                                 if (!vc_eval_const_int(ctx, tree_left(ar), &rl)
-                                     || !vc_eval_const_int(ctx, tree_right(ar), &rrr))
+                                 if (!vc_eval_range(ctx, ar, &rl, &rrr, NULL))
                                     ok_agg = false;
                                  else {
                                     int64_t lo = MIN(rl, rrr), hi = MAX(rl, rrr);
@@ -2204,9 +2236,9 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
              && bcnt > 1 && btype != NULL && type_is_array(btype)) {
             tree_t rng = range_of(btype, 0);
             int64_t l = 0, rr = 0;
-            if (vc_eval_const_int(ctx, tree_left(rng), &l)
-                && vc_eval_const_int(ctx, tree_right(rng), &rr)) {
-               const bool asc = (tree_subkind(rng) == RANGE_TO);
+            range_kind_t dir = RANGE_TO;
+            if (vc_eval_range(ctx, rng, &l, &rr, &dir)) {
+               const bool asc = (dir == RANGE_TO);
                const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
                if (len > 0 && (uint32_t)len == bcnt) {
                   int32_t idx_v = vc_lower_expr(ctx, idx_e, use_ssa);
@@ -2276,12 +2308,11 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          }
          tree_t rng = tree_range(expr, 0);
          int64_t left = 0, right = 0;
-         if (!vc_eval_const_int(ctx, tree_left(rng), &left)
-             || !vc_eval_const_int(ctx, tree_right(rng), &right)) {
+         range_kind_t dir = RANGE_TO;
+         if (!vc_eval_range(ctx, rng, &left, &right, &dir)) {
             vc_fail(ctx, "non-constant array slice");
             return -1;
          }
-         const range_kind_t dir = tree_subkind(rng);
          const int64_t len = (dir == RANGE_TO)
             ? (right - left + 1) : (left - right + 1);
          if (len <= 0) {
@@ -2482,10 +2513,10 @@ static bool vc_lower_composite_assign(vc_ctx_t *ctx, uint32_t dst_start,
        && type_is_array(dst_type)) {
       tree_t rng = range_of(dst_type, 0);
       int64_t l = 0, rr = 0;
-      if (!vc_eval_const_int(ctx, tree_left(rng), &l)
-          || !vc_eval_const_int(ctx, tree_right(rng), &rr))
+      range_kind_t dir = RANGE_TO;
+      if (!vc_eval_range(ctx, rng, &l, &rr, &dir))
          return vc_fail(ctx, "array aggregate non-const range");
-      const bool asc = (tree_subkind(rng) == RANGE_TO);
+      const bool asc = (dir == RANGE_TO);
       const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
       if (len <= 0 || dst_cnt % (uint32_t)len != 0)
          return vc_fail(ctx, "array aggregate len mismatch");
@@ -2689,10 +2720,10 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
                // Dynamic write to a scalarized unpacked array of scalar/vector leaves
                tree_t brng = range_of(bltype, 0);
                int64_t bl = 0, br = 0;
-               if (!vc_eval_const_int(ctx, tree_left(brng), &bl)
-                   || !vc_eval_const_int(ctx, tree_right(brng), &br))
+               range_kind_t bdir = RANGE_TO;
+               if (!vc_eval_range(ctx, brng, &bl, &br, &bdir))
                   return vc_fail_at(ctx, "unconstrained array target", target);
-               const bool basc = (tree_subkind(brng) == RANGE_TO);
+               const bool basc = (bdir == RANGE_TO);
                const int64_t blen = basc ? (br - bl + 1) : (bl - br + 1);
                if (blen <= 0 || blcount != (uint32_t)blen)
                   return vc_fail_at(ctx, "nested dynamic array target", target);
@@ -2788,10 +2819,9 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
       tree_t base_e = tree_value(target);
       tree_t rng = tree_range(target, 0);
       int64_t left = 0, right = 0;
-      if (!vc_eval_const_int(ctx, tree_left(rng), &left)
-          || !vc_eval_const_int(ctx, tree_right(rng), &right))
+      range_kind_t dir = RANGE_TO;
+      if (!vc_eval_range(ctx, rng, &left, &right, &dir))
          return vc_fail_at(ctx, "non-constant slice target", target);
-      const range_kind_t dir = tree_subkind(rng);
       const int64_t len = (dir == RANGE_TO)
          ? (right - left + 1) : (left - right + 1);
       if (len <= 0)
@@ -2913,26 +2943,8 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          tree_t decl = tree_decl(s, 0);
          tree_t rng = tree_range(s, 0);
          int64_t left = 0, right = 0;
-         range_kind_t dir = tree_subkind(rng);
-         if (dir == RANGE_EXPR) {
-            // e.g. for i in vec'range / vec'reverse_range
-            tree_t re = tree_value(rng);
-            if (tree_kind(re) == T_ATTR_REF
-                && (tree_subkind(re) == ATTR_RANGE
-                    || tree_subkind(re) == ATTR_REVERSE_RANGE)) {
-               vc_type_info_t ti;
-               if (!vc_expr_type_info(ctx, tree_name(re), &ti) || !ti.is_vector)
-                  return vc_fail(ctx, "non-static for 'range");
-               const bool rev = (tree_subkind(re) == ATTR_REVERSE_RANGE);
-               left  = rev ? ti.right : ti.left;
-               right = rev ? ti.left  : ti.right;
-               dir   = (ti.is_ascending ^ rev) ? RANGE_TO : RANGE_DOWNTO;
-            }
-            else
-               return vc_fail(ctx, "unsupported for range expr");
-         }
-         else if (!vc_eval_const_int(ctx, tree_left(rng), &left)
-                  || !vc_eval_const_int(ctx, tree_right(rng), &right))
+         range_kind_t dir = RANGE_TO;
+         if (!vc_eval_range(ctx, rng, &left, &right, &dir))
             return vc_fail(ctx, "non-constant for loop bounds");
 
          const int64_t step = (dir == RANGE_TO) ? 1 : -1;
@@ -3065,8 +3077,7 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                   if (is_slice) {
                      tree_t rng = tree_range(tgt, 0);
                      int64_t l = 0, r = 0;
-                     if (!vc_eval_const_int(ctx, tree_left(rng), &l)
-                         || !vc_eval_const_int(ctx, tree_right(rng), &r))
+                     if (!vc_eval_range(ctx, rng, &l, &r, NULL))
                         return vc_fail(ctx, "non-const mem slice write");
                      int64_t b0 = vc_idx_to_bit(&de->mem_elem_ti, l);
                      int64_t b1 = vc_idx_to_bit(&de->mem_elem_ti, r);
@@ -3114,9 +3125,9 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          if (tree_kind(tgt) == T_ARRAY_SLICE) {
             tree_t srng = tree_range(tgt, 0);
             int64_t sl = 0, sr = 0;
-            if (vc_eval_const_int(ctx, tree_left(srng), &sl)
-                && vc_eval_const_int(ctx, tree_right(srng), &sr)) {
-               int64_t slen = (tree_subkind(srng) == RANGE_TO)
+            range_kind_t sdir = RANGE_TO;
+            if (vc_eval_range(ctx, srng, &sl, &sr, &sdir)) {
+               int64_t slen = (sdir == RANGE_TO)
                   ? (sr - sl + 1) : (sl - sr + 1);
                if (slen > 0 && slen <= 1024)
                   ctx->agg_width_hint = (uint32_t)slen;
@@ -3445,8 +3456,7 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                if (tree_ranges(ch) > 0) {
                   tree_t rng = tree_range(ch, 0);
                   int64_t lo = 0, hi = 0;
-                  if (!vc_eval_const_int(ctx, tree_left(rng), &lo)
-                      || !vc_eval_const_int(ctx, tree_right(rng), &hi))
+                  if (!vc_eval_range(ctx, rng, &lo, &hi, NULL))
                      goto case_fail;
                   if (lo > hi) { int64_t t = lo; lo = hi; hi = t; }
                   const bool sgn = ctx->r->verts.items[sel].is_signed != 0;
@@ -4460,8 +4470,7 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
             int32_t fsidx = vc_find_sig_in_block(ctx, child, fdecl);
             tree_t rng = tree_range(formal_e, 0);
             int64_t l = 0, r = 0;
-            if (fsidx < 0 || !vc_eval_const_int(ctx, tree_left(rng), &l)
-                || !vc_eval_const_int(ctx, tree_right(rng), &r))
+            if (fsidx < 0 || !vc_eval_range(ctx, rng, &l, &r, NULL))
                return vc_fail(ctx, "unsupported formal slice");
             const vc_type_info_t *fti = &(ctx->sigs.items[fsidx].ti);
             int64_t b0 = vc_idx_to_bit(fti, l), b1 = vc_idx_to_bit(fti, r);
@@ -4642,8 +4651,7 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
             tree_t rng = tree_range(act, 0);
             int64_t l = 0, r = 0;
             if (!vc_resolve_sig_leaf_range(ctx, parent, tree_value(act), &bs, &bc, NULL)
-                || bc != 1 || !vc_eval_const_int(ctx, tree_left(rng), &l)
-                || !vc_eval_const_int(ctx, tree_right(rng), &r))
+                || bc != 1 || !vc_eval_range(ctx, rng, &l, &r, NULL))
                return vc_fail_at(ctx, "unsupported actual slice out", act);
             const int32_t asidx = (int32_t)bs;
             const vc_type_info_t *ati = &(ctx->sigs.items[asidx].ti);
@@ -5380,6 +5388,24 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
    if (r->latches.count != 0)
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   if (r->flags & CORE_REG_VHDL_PROMOTABLE) {
+      // Undriven uninitialized std_logic nets ('U') that are read inside the
+      // region can feed NUMERIC_STD metavalue-warning ops (COERCE_2S) whose
+      // 2-state output hides the 'U'; keep such regions in Mode B (P2-R2-1).
+      for (unsigned vi = 0; vi < r->verts.count; vi++) {
+         const core_vert_t *v = &(r->verts.items[vi]);
+         if (v->op != CORE_OP_NET_RD || v->a < 0)
+            continue;
+         const int32_t nid = core_net_find(r, v->a);
+         const core_net_t *net = &(r->nets.items[nid]);
+         if ((net->flags & CORE_NET_INIT_STD_U) && !net->is_mem
+             && !(net->flags & (CORE_NET_INPUT | CORE_NET_FF))
+             && net->driver_v < 0 && net->init_v < 0) {
+            r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+            break;
+         }
+      }
+   }
 
 cleanup:
    free(ctx.sig_val);

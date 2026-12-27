@@ -17,7 +17,7 @@ mkdir cand ref
   && grep -q 'VHDL-CORE: lowered .*U_DUT' elab.log \
   && NVC_SV_CORE_STATS=1 nvc --std=2008 -r --stop-time=1us vhdl_svcore_u_prop1_tb \
     > raw_out.txt 2> err.txt \
-  && grep -v '^SVCORE-' raw_out.txt > out.txt || true \
+  && { grep -v '^SVCORE-' raw_out.txt > out.txt || true; } \
   && grep -q 'SVCORE-VHDL: promoted=0 demoted=0 mode=mode_b' raw_out.txt)
 
 # The unreset FF and metavalue propagation must match the islands exactly

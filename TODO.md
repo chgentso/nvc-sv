@@ -174,7 +174,7 @@ See GATE-LEVEL.md.
 
 ## VHDL
 
-- VHDL `svcore` dual-mode promotion requires every bound FF and memory bit to be strictly `'0'`/`'1'` and unforced, with no external-name interior observers attached; regions whose state contains uninitialized/unknown bits remain in exact 9-state Mode B (retried with bounded exponential backoff during reset warmup), because the 4-state core cannot reproduce VHDL 9-state metavalue warnings and `NUMERIC_STD` FALSE-on-metavalue results. Clocked process-local variables with persistent state and latches also keep a region non-promotable.
+- VHDL `svcore` dual-mode promotion requires every bound FF and memory bit to be strictly `'0'`/`'1'` and unforced, with no external-name interior observers attached; regions whose state contains uninitialized/unknown bits (including large uninitialized `std_logic_vector` RAMs whose full address space is never written during warmup) remain in exact 9-state Mode B (retried with bounded exponential backoff during reset warmup), because the 4-state core cannot reproduce VHDL 9-state metavalue warnings and `NUMERIC_STD` FALSE-on-metavalue results. Clocked process-local variables with persistent state, latches, and read undriven uninitialized `std_logic` nets also keep a region non-promotable.
 - A signal parameter of array type given by individual association of several elements inside a subprogram body, with non-static choices, with gaps in an unconstrained range, or with an unresolved `out`/`inout` actual also driven directly by the same process is not supported.
 
 - VHDL-1987 (`--std=1987`) is not supported.

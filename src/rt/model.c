@@ -6561,6 +6561,12 @@ static void async_fast_all_drivers(rt_model_t *m, void *arg)
 static void async_pseudo_source(rt_model_t *m, void *arg)
 {
    rt_source_t *src = arg;
+   if (src->u.pseudo.nexus != NULL && src->u.pseudo.nexus->signal != NULL) {
+      if (src->tag == SOURCE_FORCING)
+         rt_svcore_vhdl_on_sig_force(m, src->u.pseudo.nexus->signal);
+      else if (src->tag == SOURCE_DEPOSIT && !src->internal_pub)
+         rt_svcore_vhdl_on_sig_write(m, src->u.pseudo.nexus->signal);
+   }
    update_pseudo_source(m, src);
 }
 
@@ -9292,6 +9298,7 @@ void release_signal_now(rt_model_t *m, rt_signal_t *s, int offset,
 {
    // A net which is released takes the value of its drivers immediately
    // (IEEE 1800-2017 section 10.6.2)
+   rt_svcore_vhdl_on_sig_force(m, s);
 
    RT_LOCK(s->lock);
 
@@ -9557,9 +9564,13 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
    }
 }
 
-void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
-                   int offset, size_t count, int64_t after, bool nonblock)
+static void sched_deposit_ex(rt_model_t *m, rt_signal_t *s, const void *values,
+                             int offset, size_t count, int64_t after,
+                             bool nonblock, bool internal_pub)
 {
+   if (after == 0 && !internal_pub)
+      rt_svcore_vhdl_on_sig_write(m, s);
+
    RT_LOCK(s->lock);
 
    if (unlikely(s->shared.flags & SIG_F_PACKED)) {
@@ -9628,6 +9639,7 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
       rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
 
       rt_source_t *src = get_pseudo_source(m, target, SOURCE_DEPOSIT);
+      src->internal_pub = internal_pub ? 1u : 0u;
 
       waveform_t *w = alloc_waveform(m);
       w->when  = m->now + after;
@@ -9645,6 +9657,12 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
 
       vptr += n->width * n->size;
    }
+}
+
+void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
+                   int offset, size_t count, int64_t after, bool nonblock)
+{
+   sched_deposit_ex(m, s, values, offset, count, after, nonblock, false);
 }
 
 static inline bool nexus_direct_publish_ok(const rt_nexus_t *n)
@@ -9759,7 +9777,7 @@ void sched_island_publish(rt_model_t *m, rt_signal_t *s, const void *values,
    RT_LOCK(s->lock);
 
    if (unlikely(s->shared.flags & SIG_F_PACKED) || unlikely(count == 0)) {
-      sched_deposit(m, s, values, offset, count, 0, false);
+      sched_deposit_ex(m, s, values, offset, count, 0, false, true);
       return;
    }
 
@@ -9772,7 +9790,7 @@ void sched_island_publish(rt_model_t *m, rt_signal_t *s, const void *values,
          isl_pub_enqueue(m, n, values, (uint32_t)n->width * n->size);
          return;
       }
-      sched_deposit(m, s, values, offset, count, 0, false);
+      sched_deposit_ex(m, s, values, offset, count, 0, false, true);
       return;
    }
 
@@ -9786,8 +9804,8 @@ void sched_island_publish(rt_model_t *m, rt_signal_t *s, const void *values,
       if (likely(nexus_direct_publish_ok(n)))
          isl_pub_enqueue(m, n, vptr, nbytes);
       else
-         sched_deposit(m, s, vptr, (int)(n->offset / n->size), n->width,
-                       0, false);
+         sched_deposit_ex(m, s, vptr, (int)(n->offset / n->size), n->width,
+                          0, false, true);
 
       vptr += nbytes;
    }
