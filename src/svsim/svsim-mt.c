@@ -47,31 +47,29 @@ static inline void svsim_mt_park(svsim_mt_t *mt, uint32_t expected_seq)
       __atomic_add_fetch(&mt->n_worker_parks, 1u, __ATOMIC_RELAXED);
    __atomic_add_fetch(&mt->parked_count, 1u, __ATOMIC_SEQ_CST);
 #ifdef __linux__
-   if (__atomic_load_n(&mt->epoch_seq, __ATOMIC_ACQUIRE) == expected_seq
-       && !__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE)) {
+   if (__atomic_load_n(&mt->epoch_seq, __ATOMIC_SEQ_CST) == expected_seq
+       && !__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST)) {
       syscall(SYS_futex, &mt->epoch_seq, FUTEX_WAIT_PRIVATE,
               expected_seq, NULL, NULL, 0);
    }
 #elif defined(__MINGW32__)
    EnterCriticalSection(&mt->park_mtx);
-   while (__atomic_load_n(&mt->epoch_seq, __ATOMIC_ACQUIRE) == expected_seq
-          && !__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE))
+   while (__atomic_load_n(&mt->epoch_seq, __ATOMIC_SEQ_CST) == expected_seq
+          && !__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))
       SleepConditionVariableCS(&mt->park_cv, &mt->park_mtx, INFINITE);
    LeaveCriticalSection(&mt->park_mtx);
 #else
    pthread_mutex_lock(&mt->park_mtx);
-   while (__atomic_load_n(&mt->epoch_seq, __ATOMIC_ACQUIRE) == expected_seq
-          && !__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE))
+   while (__atomic_load_n(&mt->epoch_seq, __ATOMIC_SEQ_CST) == expected_seq
+          && !__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))
       pthread_cond_wait(&mt->park_cv, &mt->park_mtx);
    pthread_mutex_unlock(&mt->park_mtx);
 #endif
    __atomic_sub_fetch(&mt->parked_count, 1u, __ATOMIC_RELAXED);
 }
 
-static inline void svsim_mt_wake_all(svsim_mt_t *mt)
+static inline void svsim_mt_wake_all_force(svsim_mt_t *mt)
 {
-   if (__atomic_load_n(&mt->parked_count, __ATOMIC_SEQ_CST) == 0u)
-      return;
 #ifdef __linux__
    syscall(SYS_futex, &mt->epoch_seq, FUTEX_WAKE_PRIVATE, INT_MAX,
            NULL, NULL, 0);
@@ -86,12 +84,19 @@ static inline void svsim_mt_wake_all(svsim_mt_t *mt)
 #endif
 }
 
+static inline void svsim_mt_wake_all(svsim_mt_t *mt)
+{
+   if (__atomic_load_n(&mt->parked_count, __ATOMIC_SEQ_CST) == 0u)
+      return;
+   svsim_mt_wake_all_force(mt);
+}
+
 static inline void svsim_mt_cpu_pause(void)
 {
 #if defined(__x86_64__) || defined(__i386__)
    __builtin_ia32_pause();
 #elif defined(__aarch64__)
-   __asm__ __volatile__("yield" ::: "memory");
+   __asm__ __volatile__("yield; isb" ::: "memory");
 #else
    spin_wait();
 #endif
@@ -872,6 +877,38 @@ static void svsim_mt_drain_dst_outboxes(svsim_mt_t *mt, uint32_t dst)
    }
 }
 
+typedef struct {
+   rt_svsim_mgr_t  *mgr;
+   svsim_mt_tile_t *tile;
+   uint64_t         horizon;
+} svsim_mt_exec_ctx_t;
+
+static void svsim_mt_exec_tile_cb(void *arg)
+{
+   svsim_mt_exec_ctx_t *ctx = arg;
+   svsim_mt_rt_exec_tile_epoch(ctx->mgr, ctx->tile, ctx->horizon);
+}
+
+static inline void svsim_mt_exec_tile_guarded(svsim_mt_t *mt,
+                                              svsim_mt_tile_t *tile,
+                                              uint64_t horizon)
+{
+   if (likely(mt->jit != NULL)) {
+      svsim_mt_exec_ctx_t ctx = {
+         .mgr     = mt->mgr,
+         .tile    = tile,
+         .horizon = horizon,
+      };
+      if (unlikely(!jit_run_guarded(mt->jit, svsim_mt_exec_tile_cb, &ctx))) {
+         svsim_mt_rt_clear_tls();
+         tile->hit_error = true;
+      }
+   }
+   else {
+      svsim_mt_rt_exec_tile_epoch(mt->mgr, tile, horizon);
+   }
+}
+
 static void *svsim_mt_worker_entry(void *arg)
 {
    mspace_stack_limit(MSPACE_CURRENT_FRAME);
@@ -884,7 +921,7 @@ static void *svsim_mt_worker_entry(void *arg)
    for (;;) {
       bool got_work = false;
       for (int spin = 0; spin < SVSIM_MT_SPIN_ITERS; spin++) {
-         if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE))) {
+         if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))) {
             jit_exit_thread();
             return NULL;
          }
@@ -898,7 +935,7 @@ static void *svsim_mt_worker_entry(void *arg)
       }
 
       if (!got_work) {
-         if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE))) {
+         if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))) {
             jit_exit_thread();
             return NULL;
          }
@@ -906,11 +943,16 @@ static void *svsim_mt_worker_entry(void *arg)
          continue;
       }
 
+      if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))) {
+         jit_exit_thread();
+         return NULL;
+      }
+
       // Phase 1: execute tile epoch up to horizon
       tile->sent_msg = false;
       if (tile->active_in_epoch) {
          const uint64_t horizon = mt->epoch_horizon;
-         svsim_mt_rt_exec_tile_epoch(mt->mgr, tile, horizon);
+         svsim_mt_exec_tile_guarded(mt, tile, horizon);
       }
 
       // Sense barrier before parallel per-dst outbox drain (skipped if no msgs)
@@ -1690,6 +1732,7 @@ void svsim_mt_reset(svsim_mt_t *mt)
       tile->ff_chg.count = 0;
       tile->commits.count = 0;
       tile->sequdp_chg.count = 0;
+      svsim_mt_rt_clear_tile_queued(mt->mgr, tile);
       tile->stage_q.count = 0;
       tile->tc_dirty.count = 0;
       tile->pubq.count = 0;
@@ -1735,8 +1778,9 @@ void svsim_mt_destroy(svsim_mt_t *mt)
 
    svsim_mt_print_stats(mt);
 
-   __atomic_store_n(&mt->stop, 1u, __ATOMIC_RELEASE);
-   svsim_mt_wake_all(mt);
+   __atomic_store_n(&mt->stop, 1u, __ATOMIC_SEQ_CST);
+   __atomic_add_fetch(&mt->epoch_seq, 1u, __ATOMIC_SEQ_CST);
+   svsim_mt_wake_all_force(mt);
 
    for (uint32_t t = 1; t < mt->n_tiles; t++) {
       svsim_mt_tile_t *tile = &(mt->tiles[t]);
@@ -1850,6 +1894,7 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
 
    // Expose the earliest external kernel event (popping any leading svsim
    // timeout callbacks; we will re-arm a fresh timeout before returning).
+   svsim_mt_rt_disarm_dly(mgr);
    const uint64_t t_next_kernel =
       model_next_non_svsim_time(m, svsim_mt_rt_timeout_fn(), stop_time);
 
@@ -1902,8 +1947,13 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          if (clamp == 0) mt->n_cut_clamped++;
          else if (clamp == 1) mt->n_bdy_clamped++;
          else mt->n_kern_clamped++;
-         if (t_horizon > t_min)
-            mt->horizon_sum_fs += (t_horizon - t_min);
+         if (t_horizon < TIME_HIGH && t_horizon > t_min) {
+            const uint64_t delta = t_horizon - t_min;
+            if (delta <= UINT64_MAX - mt->horizon_sum_fs)
+               mt->horizon_sum_fs += delta;
+            else
+               mt->horizon_sum_fs = UINT64_MAX;
+         }
       }
 
       uint32_t n_active = 0;
@@ -1940,7 +1990,7 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          tile->sent_msg = false;
          tlab_t *saved_tlab = tile->tlab;
          tile->tlab = rt_svsim_model_tlab(m);
-         svsim_mt_rt_exec_tile_epoch(mgr, tile, t_horizon);
+         svsim_mt_exec_tile_guarded(mt, tile, t_horizon);
          tile->tlab = saved_tlab;
       }
       else if (n_active == 2 && top_nets <= 4u) {
@@ -1953,7 +2003,7 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
             tile->sent_msg = false;
             tlab_t *saved_tlab = tile->tlab;
             tile->tlab = rt_svsim_model_tlab(m);
-            svsim_mt_rt_exec_tile_epoch(mgr, tile, t_horizon);
+            svsim_mt_exec_tile_guarded(mt, tile, t_horizon);
             tile->tlab = saved_tlab;
          }
       }
@@ -1966,13 +2016,13 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          __atomic_store_n(&mt->phase1_rem, n_tiles, __ATOMIC_RELAXED);
          __atomic_store_n(&mt->workers_rem, n_tiles - 1u, __ATOMIC_RELAXED);
          const uint32_t cur_seq =
-            __atomic_add_fetch(&mt->epoch_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&mt->epoch_seq, 1u, __ATOMIC_SEQ_CST);
          svsim_mt_wake_all(mt);
 
          mt->tiles[0].sent_msg = false;
          if (mt->tiles[0].active_in_epoch) {
             mt->tiles[0].tlab = rt_svsim_model_tlab(m);
-            svsim_mt_rt_exec_tile_epoch(mgr, &(mt->tiles[0]), t_horizon);
+            svsim_mt_exec_tile_guarded(mt, &(mt->tiles[0]), t_horizon);
          }
 
          bool need_drain;
@@ -2073,11 +2123,19 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
             tile->viols.count = 0;
          }
          qsort(vs, total_viols, sizeof(svsim_mt_viol_sort_t), cmp_viol_sort);
+         bool force_stopped = false;
          for (uint32_t i = 0; i < total_viols; i++) {
             model_svsim_mt_set_now(m, vs[i].v.now);
             svsim_mt_rt_report_viol(m, &(vs[i].v));
+            if (unlikely(model_svsim_mt_force_stopped(m))) {
+               max_exec = vs[i].v.now;
+               force_stopped = true;
+               break;
+            }
          }
          free(vs);
+         if (unlikely(force_stopped))
+            break;
       }
 
       if (unlikely(any_err)) {

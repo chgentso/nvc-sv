@@ -364,7 +364,9 @@ static inline void svsim_mt_dslot_push_q(svsim_mt_tile_t *tile,
    if (likely(!tile->mt->dly_bdy[q])) {
       const uint64_t sd = tile->mt->dly_safe[q];
       if (sd != TIME_HIGH) {
-         const uint64_t sw = (sd > TIME_HIGH - when) ? TIME_HIGH : (when + sd);
+         const uint64_t sw = (when >= (uint64_t)TIME_HIGH
+                              || sd > (uint64_t)TIME_HIGH - when)
+            ? (uint64_t)TIME_HIGH : (when + sd);
          if (sw < ds->min_safe) {
             ds->min_safe = sw;
             svsim_mt_safe_heap_push(tile, sw, when);
@@ -404,6 +406,9 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
 void svsim_mt_rt_flush_stats(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile);
 void svsim_mt_rt_flush_pubq(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile);
 void svsim_mt_rt_arm_earliest(rt_svsim_mgr_t *mgr);
+void svsim_mt_rt_disarm_dly(rt_svsim_mgr_t *mgr);
+void svsim_mt_rt_clear_tls(void);
+void svsim_mt_rt_clear_tile_queued(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile);
 void svsim_mt_rt_report_viol(rt_model_t *m, const svsim_mt_viol_t *v);
 bool svsim_mt_rt_can_advance(rt_svsim_mgr_t *mgr);
 rt_event_fn_t svsim_mt_rt_timeout_fn(void);
