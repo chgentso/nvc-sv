@@ -536,6 +536,61 @@ DLLEXPORT void __nvc_unpack(jit_scalar_t aval, jit_scalar_t bval,
 DLLEXPORT void *__nvc_mspace_alloc(uintptr_t size, jit_anchor_t *anchor);
 DLLEXPORT void _debug_out(intptr_t val, int32_t reg);
 
+typedef enum {
+   JIT_DIRECT_NONE = 0,
+   JIT_DIRECT_BYTE_VEC_EQ,
+   JIT_DIRECT_BYTE_VEC_NEQ,
+   JIT_DIRECT_STD_TO_X01,
+   JIT_DIRECT_IEEE_TO_INT_U,
+   JIT_DIRECT_IEEE_TO_INT_S,
+   JIT_DIRECT_IEEE_CMP_U_EQ,
+   JIT_DIRECT_IEEE_CMP_U_NEQ,
+   JIT_DIRECT_IEEE_CMP_U_LT,
+   JIT_DIRECT_IEEE_CMP_U_LEQ,
+   JIT_DIRECT_IEEE_CMP_U_GT,
+   JIT_DIRECT_IEEE_CMP_U_GEQ,
+   JIT_DIRECT_IEEE_CMP_S_EQ,
+   JIT_DIRECT_IEEE_CMP_S_NEQ,
+   JIT_DIRECT_IEEE_CMP_S_LT,
+   JIT_DIRECT_IEEE_CMP_S_LEQ,
+   JIT_DIRECT_IEEE_CMP_S_GT,
+   JIT_DIRECT_IEEE_CMP_S_GEQ,
+   JIT_DIRECT_IEEE_PLUS_U,
+   JIT_DIRECT_IEEE_PLUS_S,
+   JIT_DIRECT_IEEE_MINUS_U,
+   JIT_DIRECT_IEEE_MINUS_S,
+   JIT_DIRECT_IEEE_TO_UNSIGNED,
+   JIT_DIRECT_IEEE_TO_SIGNED,
+   JIT_DIRECT_IEEE_RESIZE_U,
+   JIT_DIRECT_IEEE_RESIZE_S,
+} jit_direct_kind_t;
+
+jit_direct_kind_t jit_classify_direct_intrinsic(ident_t name);
+
+DLLEXPORT int8_t __nvc_byte_vec_eq(const uint8_t *lp, int64_t llen,
+                                   const uint8_t *rp, int64_t rlen);
+DLLEXPORT int64_t __nvc_ieee_to_int(jit_func_t *func, jit_anchor_t *anchor,
+                                    tlab_t *tlab, const uint8_t *p,
+                                    int64_t left, int64_t len,
+                                    int32_t is_signed);
+DLLEXPORT int8_t __nvc_ieee_cmp_vec(jit_func_t *func, jit_anchor_t *anchor,
+                                    tlab_t *tlab, const uint8_t *lp,
+                                    int64_t lleft, int64_t llen,
+                                    const uint8_t *rp, int64_t rleft,
+                                    int64_t rlen, int32_t op_and_sign);
+DLLEXPORT void __nvc_ieee_addsub(jit_func_t *func, jit_anchor_t *anchor,
+                                 jit_scalar_t *args_out, tlab_t *tlab,
+                                 const uint8_t *lp, int64_t lleft,
+                                 int64_t llen, const uint8_t *rp,
+                                 int64_t rleft, int64_t rlen, int32_t mode);
+DLLEXPORT void __nvc_ieee_to_vec(jit_func_t *func, jit_anchor_t *anchor,
+                                 jit_scalar_t *args_out, tlab_t *tlab,
+                                 int64_t val, int64_t size,
+                                 int32_t is_signed);
+DLLEXPORT void __nvc_ieee_resize(jit_scalar_t *args_out, tlab_t *tlab,
+                                 const uint8_t *p, int64_t len,
+                                 int64_t newsize, int32_t is_signed);
+
 void fast_sched_waveform(jit_anchor_t *anchor, sig_shared_t *shared,
                          int32_t offset, int32_t count, jit_scalar_t value,
                          int64_t after, int64_t reject, bool scalar);
