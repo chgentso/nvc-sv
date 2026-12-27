@@ -4731,25 +4731,28 @@ void svcore_clear_pending_precompile(void)
 }
 
 static void svcore_collect_precompile_units(core_design_t *d,
-                                            precompile_list_t *out)
+                                            precompile_list_t *out,
+                                            int mode)
 {
-   A(precompile_unit_t) units = AINIT;
+   A(precompile_unit_t) units_2s = AINIT;
+   A(precompile_unit_t) units_4s = AINIT;
    hset_t *seen_syms = hset_new(64);
    for (unsigned i = 0; i < d->regions.count; i++) {
       const core_region_t *r = d->regions.items[i];
       const core_sched_t *s = r->sched;
       if (r->opaques.count > 0 || s == NULL || s->failed)
          continue;
+      const bool pre_4s = !r->two_state_mode;
 #define ADD(list, field) \
       for (unsigned k = 0; k < s->list.count; k++) { \
          const typeof(s->list.items[0]) *u = &(s->list.items[k]); \
          if (u->sym_2s != NULL && !hset_contains(seen_syms, u->sym_2s)) { \
             hset_insert(seen_syms, u->sym_2s); \
-            APUSH(units, ((precompile_unit_t){ u->sym_2s, u->mir_nodes_2s })); \
+            APUSH(units_2s, ((precompile_unit_t){ u->sym_2s, u->mir_nodes_2s })); \
          } \
-         if (u->sym_4s != NULL && !hset_contains(seen_syms, u->sym_4s)) { \
+         if (pre_4s && u->sym_4s != NULL && !hset_contains(seen_syms, u->sym_4s)) { \
             hset_insert(seen_syms, u->sym_4s); \
-            APUSH(units, ((precompile_unit_t){ u->sym_4s, u->mir_nodes_4s })); \
+            APUSH(units_4s, ((precompile_unit_t){ u->sym_4s, u->mir_nodes_4s })); \
          } \
       }
       ADD(comb_parts, comb);
@@ -4757,24 +4760,47 @@ static void svcore_collect_precompile_units(core_design_t *d,
       ADD(ff_banks, ff);
       ADD(mw_banks, mw);
 #undef ADD
+      if (!pre_4s) {
+         for (unsigned ai = 0; ai < s->arst_domains.count; ai++) {
+            const core_arst_domain_t *ad = &(s->arst_domains.items[ai]);
+            for (unsigned k = 0; k < ad->mw_bank_ids.count; k++) {
+               const uint32_t mb_i = ad->mw_bank_ids.items[k];
+               if (mb_i < s->mw_banks.count) {
+                  const core_memwr_bank_t *mb = &(s->mw_banks.items[mb_i]);
+                  if (mb->sym_4s != NULL && !hset_contains(seen_syms, mb->sym_4s)) {
+                     hset_insert(seen_syms, mb->sym_4s);
+                     APUSH(units_4s, ((precompile_unit_t){ mb->sym_4s, mb->mir_nodes_4s }));
+                  }
+               }
+            }
+         }
+      }
       for (unsigned k = 0; k < s->arst_banks.count; k++) {
          const core_arst_bank_t *a = &(s->arst_banks.items[k]);
          if (a->sym_4s != NULL && !hset_contains(seen_syms, a->sym_4s)) {
             hset_insert(seen_syms, a->sym_4s);
-            APUSH(units, ((precompile_unit_t){ a->sym_4s, a->mir_nodes_4s }));
+            APUSH(units_4s, ((precompile_unit_t){ a->sym_4s, a->mir_nodes_4s }));
          }
       }
    }
    hset_free(seen_syms);
 
-   if (units.count > 0) {
-      // Biggest first, so that the long units do not end up last
-      qsort(units.items, units.count, sizeof(precompile_unit_t),
+   // Pack all _2s units contiguously before any _4s units so hot _2s code
+   // stays together in earlier JIT slabs without interleaved _4s bodies.
+   if (units_2s.count > 0) {
+      qsort(units_2s.items, units_2s.count, sizeof(precompile_unit_t),
             precompile_cmp);
-      for (unsigned i = 0; i < units.count; i++)
-         APUSH(*out, units.items[i].sym);
+      for (unsigned i = 0; i < units_2s.count; i++)
+         APUSH(*out, units_2s.items[i].sym);
    }
-   ACLEAR(units);
+   if (units_4s.count > 0) {
+      qsort(units_4s.items, units_4s.count, sizeof(precompile_unit_t),
+            precompile_cmp);
+      for (unsigned i = 0; i < units_4s.count; i++)
+         APUSH(*out, units_4s.items[i].sym);
+   }
+   ACLEAR(units_2s);
+   ACLEAR(units_4s);
 }
 
 static unsigned svcore_precompile_list(const ident_t *names, unsigned count,
@@ -4817,7 +4843,7 @@ void svcore_queue_precompile_design(core_design_t *d)
    if (d == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
       return;
 
-   svcore_collect_precompile_units(d, &pending_precompile);
+   svcore_collect_precompile_units(d, &pending_precompile, mode);
    pending_precompile_mode = mode;
 }
 
@@ -4846,7 +4872,7 @@ void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
       return;
 
    precompile_list_t names = AINIT;
-   svcore_collect_precompile_units(d, &names);
+   svcore_collect_precompile_units(d, &names, mode);
    if (names.count > 0) {
       uint64_t us = 0;
       const unsigned queued =
