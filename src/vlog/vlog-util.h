@@ -158,6 +158,26 @@ bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path);
 
 bool vlog_sva_clock_eq(vlog_node_t a, vlog_node_t b);
 int vlog_sva_collect_clocks(vlog_node_t spec, vlog_node_t *clks, int max_clks);
+
+// Per-bit pull-down / pull-up / xor-constant transforms for svsim input port
+// links (matching pure 1-bit functions such as (x === 1'bz) ? 1'b0 : x).
+typedef enum {
+   VLOG_LINK_XF_NONE = 0,
+   VLOG_LINK_XF_PD   = (1u << 0),   // (x === 1'bz) ? 1'b0 : x
+   VLOG_LINK_XF_PU   = (1u << 1),   // (x === 1'bz) ? 1'b1 : x
+   VLOG_LINK_XF_XOR0 = (1u << 2),   // ^ 1'b0 (Z/X -> X)
+   VLOG_LINK_XF_XOR1 = (1u << 3),   // ^ 1'b1 (invert, Z/X -> X)
+} vlog_link_xform_t;
+
+vlog_node_t vlog_unwrap_port_link_xform(vlog_node_t expr, unsigned *xform_out);
+vlog_node_t vlog_unwrap_port_link_xform_ex(vlog_node_t expr,
+                                           unsigned *xform_out,
+                                           bool allow_wide_xor_const);
+
+// Conservative constant-expression truth evaluation (handles numbers, strings,
+// parameters, ==/!=/===/!== across widths, &&, ||, and !).
+bool vlog_eval_const_num(vlog_node_t expr, number_t *out);
+bool vlog_eval_const_truth(vlog_node_t expr, bool *is_true);
 int vlog_sva_find_clock(vlog_node_t ev, vlog_node_t *clks, int nclks);
 
 #endif  // _VLOG_UTIL_H

@@ -517,6 +517,55 @@ static void m2_check_init_stmt(vlog_node_t stmt, m2_check_t *mc)
       for (int i = 0; i < vlog_stmts(stmt); i++)
          m2_check_init_stmt(vlog_stmt(stmt, i), mc);
       break;
+   case V_IF:
+      for (unsigned i = 0; i < vlog_conds(stmt); i++) {
+         vlog_node_t c = vlog_cond(stmt, i);
+         if (vlog_has_value(c)) {
+            bool ct = false;
+            if (!vlog_eval_const_truth(vlog_value(c), &ct)) {
+               mc->ok = false;
+               return;
+            }
+            if (!ct)
+               continue;
+         }
+         for (unsigned j = 0; j < vlog_stmts(c); j++)
+            m2_check_init_stmt(vlog_stmt(c, j), mc);
+         return;
+      }
+      break;
+   case V_FOR_LOOP:
+      {
+         vlog_node_t init = vlog_left(stmt);
+         vlog_node_t lvar = NULL;
+         if (vlog_kind(init) == V_FOR_INIT && vlog_stmts(init) == 1) {
+            vlog_node_t is0 = vlog_stmt(init, 0);
+            if (vlog_kind(is0) == V_BASSIGN
+                && vlog_kind(vlog_target(is0)) == V_REF
+                && vlog_has_ref(vlog_target(is0)))
+               lvar = vlog_ref(vlog_target(is0));
+         }
+         if (lvar == NULL) {
+            mc->ok = false;
+            return;
+         }
+         hset_t *saved_locals = mc->local_vars;
+         hset_t *inner = hset_new(16);
+         const void *k;
+         hash_iter_t it = HASH_BEGIN;
+         while (hset_iter(saved_locals, &it, &k))
+            hset_insert(inner, k);
+         hset_insert(inner, lvar);
+         mc->local_vars = inner;
+         m2_check_subtree(vlog_left(stmt), mc);
+         m2_check_subtree(vlog_value(stmt), mc);
+         m2_check_subtree(vlog_right(stmt), mc);
+         for (int i = 0; i < vlog_stmts(stmt) && mc->ok; i++)
+            m2_check_init_stmt(vlog_stmt(stmt, i), mc);
+         mc->local_vars = saved_locals;
+         hset_free(inner);
+      }
+      break;
    case V_BASSIGN:
       m2_check_subtree(vlog_target(stmt), mc);
       m2_check_subtree(vlog_value(stmt), mc);

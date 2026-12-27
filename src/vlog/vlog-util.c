@@ -4193,3 +4193,407 @@ int vlog_sva_collect_clocks(vlog_node_t spec, vlog_node_t *clks, int max_clks)
    vlog_visit(vlog_value(spec), vlog_sva_collect_cb, &c);
    return c.nclks;
 }
+
+static bool util_eval_const_num(vlog_node_t v, number_t *out, int depth)
+{
+   if (v == NULL || depth > 16)
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      if (vlog_flags(v) & VLOG_F_FILL)
+         return false;
+      *out = vlog_number(v);
+      return true;
+   case V_STRING:
+      *out = vlog_number(v);
+      return true;
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      {
+         vlog_node_t d = vlog_ref(v);
+         if ((vlog_kind(d) == V_PARAM_DECL || vlog_kind(d) == V_LOCALPARAM)
+             && !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
+             && vlog_ranges(d) == 0
+             && !vlog_is_real(d)
+             && vlog_has_value(d)) {
+            if (!util_eval_const_num(vlog_value(d), out, depth + 1))
+               return false;
+            vlog_node_t vt = vlog_has_type(d) ? vlog_type(d) : NULL;
+            vlog_node_t dt = vlog_get_type(d);
+            if (dt != NULL && !type_is_four_state(dt)
+                && !number_is_defined(*out))
+               return false;
+            if (vt != NULL
+                && (!is_implicit_data_type(vt) || vlog_ranges(vt) > 0)) {
+               const bool is_str = dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+                  && vlog_subkind(dt) == DT_STRING;
+               if (!is_str) {
+                  const unsigned dw = vlog_width(d);
+                  const unsigned nw = number_width(*out);
+                  const bool ns = number_signed(*out);
+                  if (nw > dw || ns != vlog_is_signed(d) || (ns && nw != dw))
+                     return false;
+               }
+            }
+            else if (vt != NULL) {
+               const vlog_flags_t sign =
+                  vlog_flags(vt) & (VLOG_F_SIGNED | VLOG_F_UNSIGNED);
+               if (sign != 0
+                   && number_signed(*out) != !!(sign & VLOG_F_SIGNED))
+                  return false;
+            }
+            return true;
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+static bool util_num_truth(number_t n, bool *is_true)
+{
+   if (!number_is_defined(n))
+      return false;
+   const unsigned nw = (number_width(n) + 63u) / 64u;
+   for (unsigned i = 0; i < nw; i++) {
+      uint64_t a = 0, b = 0;
+      number_word(n, i, &a, &b);
+      if (a != 0) {
+         *is_true = true;
+         return true;
+      }
+   }
+   *is_true = false;
+   return true;
+}
+
+static bool util_num_eq_bits(number_t a, number_t b, bool case_eq, bool *eq)
+{
+   if (!case_eq && (!number_is_defined(a) || !number_is_defined(b)))
+      return false;
+   const unsigned wa = number_width(a);
+   const unsigned wb = number_width(b);
+   if (case_eq && (number_signed(a) || number_signed(b)) && wa != wb)
+      return false;
+
+   const unsigned w = MAX(wa, wb);
+   const bool sext = number_signed(a) && number_signed(b);
+   const unsigned nw = (w + 63u) / 64u;
+   const unsigned nwa = (wa + 63u) / 64u;
+   const unsigned nwb = (wb + 63u) / 64u;
+
+   uint64_t a_ext_a = 0, a_ext_b = 0;
+   if (sext && wa > 0) {
+      const vlog_logic_t msb = number_bit(a, wa - 1u);
+      a_ext_a = (msb == LOGIC_1 || msb == LOGIC_X) ? ~UINT64_C(0) : 0;
+      a_ext_b = (msb == LOGIC_X || msb == LOGIC_Z) ? ~UINT64_C(0) : 0;
+   }
+   uint64_t b_ext_a = 0, b_ext_b = 0;
+   if (sext && wb > 0) {
+      const vlog_logic_t msb = number_bit(b, wb - 1u);
+      b_ext_a = (msb == LOGIC_1 || msb == LOGIC_X) ? ~UINT64_C(0) : 0;
+      b_ext_b = (msb == LOGIC_X || msb == LOGIC_Z) ? ~UINT64_C(0) : 0;
+   }
+
+   for (unsigned i = 0; i < nw; i++) {
+      uint64_t aa = a_ext_a, ab = a_ext_b;
+      if (i < nwa) {
+         number_word(a, i, &aa, &ab);
+         if ((i + 1u) * 64u > wa) {
+            const unsigned rem = wa & 63u;
+            if (rem > 0) {
+               const uint64_t mask = (UINT64_C(1) << rem) - 1u;
+               aa = (aa & mask) | (a_ext_a & ~mask);
+               ab = (ab & mask) | (a_ext_b & ~mask);
+            }
+         }
+      }
+      uint64_t ba = b_ext_a, bb = b_ext_b;
+      if (i < nwb) {
+         number_word(b, i, &ba, &bb);
+         if ((i + 1u) * 64u > wb) {
+            const unsigned rem = wb & 63u;
+            if (rem > 0) {
+               const uint64_t mask = (UINT64_C(1) << rem) - 1u;
+               ba = (ba & mask) | (b_ext_a & ~mask);
+               bb = (bb & mask) | (b_ext_b & ~mask);
+            }
+         }
+      }
+      if (aa != ba || ab != bb) {
+         *eq = false;
+         return true;
+      }
+   }
+   *eq = true;
+   return true;
+}
+
+static bool util_eval_const_truth(vlog_node_t expr, bool *is_true, int depth)
+{
+   if (expr == NULL || depth > 16)
+      return false;
+
+   number_t n;
+   if (util_eval_const_num(expr, &n, depth))
+      return util_num_truth(n, is_true);
+
+   switch (vlog_kind(expr)) {
+   case V_UNARY:
+      if (vlog_subkind(expr) == V_UNARY_NOT) {
+         bool t = false;
+         if (util_eval_const_truth(vlog_value(expr), &t, depth + 1)) {
+            *is_true = !t;
+            return true;
+         }
+      }
+      return false;
+   case V_BINARY:
+      {
+         const vlog_binary_t op = vlog_subkind(expr);
+         if (op == V_BINARY_LOG_EQ || op == V_BINARY_LOG_NEQ
+             || op == V_BINARY_CASE_EQ || op == V_BINARY_CASE_NEQ) {
+            number_t la, ra;
+            bool eq = false;
+            const bool is_case =
+               (op == V_BINARY_CASE_EQ || op == V_BINARY_CASE_NEQ);
+            if (util_eval_const_num(vlog_left(expr), &la, depth + 1)
+                && util_eval_const_num(vlog_right(expr), &ra, depth + 1)
+                && util_num_eq_bits(la, ra, is_case, &eq)) {
+               *is_true = (op == V_BINARY_LOG_NEQ || op == V_BINARY_CASE_NEQ)
+                  ? !eq : eq;
+               return true;
+            }
+            return false;
+         }
+         if (op == V_BINARY_LOG_AND) {
+            bool lt = false, rt = false;
+            const bool lk = util_eval_const_truth(vlog_left(expr), &lt,
+                                                  depth + 1);
+            if (!lk)
+               return false;
+            if (!lt) {
+               *is_true = false;
+               return true;
+            }
+            if (!util_eval_const_truth(vlog_right(expr), &rt, depth + 1))
+               return false;
+            *is_true = rt;
+            return true;
+         }
+         if (op == V_BINARY_LOG_OR) {
+            bool lt = false, rt = false;
+            const bool lk = util_eval_const_truth(vlog_left(expr), &lt,
+                                                  depth + 1);
+            if (!lk)
+               return false;
+            if (lt) {
+               *is_true = true;
+               return true;
+            }
+            if (!util_eval_const_truth(vlog_right(expr), &rt, depth + 1))
+               return false;
+            *is_true = rt;
+            return true;
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+bool vlog_eval_const_num(vlog_node_t expr, number_t *out)
+{
+   return util_eval_const_num(expr, out, 0);
+}
+
+bool vlog_eval_const_truth(vlog_node_t expr, bool *is_true)
+{
+   return util_eval_const_truth(expr, is_true, 0);
+}
+
+static bool is_single_bit_z(vlog_node_t v)
+{
+   number_t n;
+   if (!util_eval_const_num(v, &n, 0))
+      return false;
+   return number_width(n) == 1 && number_bit(n, 0) == LOGIC_Z;
+}
+
+static bool is_single_bit_01(vlog_node_t v, unsigned *bit_out,
+                             bool require_1bit)
+{
+   number_t n;
+   if (!util_eval_const_num(v, &n, 0) || !number_is_defined(n))
+      return false;
+   if (require_1bit && number_width(n) != 1)
+      return false;
+   const unsigned nw = (number_width(n) + 63u) / 64u;
+   uint64_t a0 = 0, b0 = 0;
+   if (nw > 0)
+      number_word(n, 0, &a0, &b0);
+   if (a0 > 1u)
+      return false;
+   for (unsigned i = 1; i < nw; i++) {
+      uint64_t ai = 0, bi = 0;
+      number_word(n, i, &ai, &bi);
+      if (ai != 0)
+         return false;
+   }
+   *bit_out = (unsigned)(a0 & 1u);
+   return true;
+}
+
+static bool is_ref_to(vlog_node_t v, vlog_node_t decl)
+{
+   return v != NULL && vlog_kind(v) == V_REF && vlog_has_ref(v)
+      && vlog_ref(v) == decl;
+}
+
+static bool is_func_ret_ref(vlog_node_t v, vlog_node_t fn)
+{
+   if (v == NULL || vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return false;
+   vlog_node_t d = vlog_ref(v);
+   if (d == fn)
+      return true;
+   return vlog_kind(d) == V_VAR_DECL && vlog_ident(d) == vlog_ident(fn);
+}
+
+// Match pure 1-input 1-bit pull-down / pull-up function body:
+//   fn = (x === 1'bz) ? 1'b0 : x;   (or 1'b1 for pull-up, or !== swapped)
+static unsigned match_pull_func(vlog_node_t fn)
+{
+   if (fn == NULL || vlog_kind(fn) != V_FUNC_DECL)
+      return VLOG_LINK_XF_NONE;
+   if (vlog_ports(fn) != 1 || vlog_width(fn) != 1)
+      return VLOG_LINK_XF_NONE;
+
+   vlog_node_t port = vlog_port(fn, 0);
+   if ((vlog_kind(port) != V_TF_PORT_DECL && vlog_kind(port) != V_PORT_DECL)
+       || vlog_subkind(port) != V_PORT_INPUT
+       || vlog_width(port) != 1)
+      return VLOG_LINK_XF_NONE;
+
+   if (!vlog_has_type(fn) || !vlog_has_type(port)
+       || !type_is_four_state(vlog_get_type(fn))
+       || !type_is_four_state(vlog_get_type(port)))
+      return VLOG_LINK_XF_NONE;
+
+   const int ndecls = vlog_decls(fn);
+   for (int i = 0; i < ndecls; i++) {
+      if (vlog_has_value(vlog_decl(fn, i)))
+         return VLOG_LINK_XF_NONE;
+   }
+
+   if (vlog_stmts(fn) != 1)
+      return VLOG_LINK_XF_NONE;
+   vlog_node_t st = vlog_stmt(fn, 0);
+   while (vlog_kind(st) == V_SEQ_BLOCK) {
+      if (vlog_decls(st) > 0 || vlog_stmts(st) != 1)
+         return VLOG_LINK_XF_NONE;
+      st = vlog_stmt(st, 0);
+   }
+
+   vlog_node_t rhs = NULL;
+   if (vlog_kind(st) == V_BASSIGN && !vlog_has_delay(st)
+       && is_func_ret_ref(vlog_target(st), fn))
+      rhs = vlog_value(st);
+   else if (vlog_kind(st) == V_RETURN && vlog_has_value(st))
+      rhs = vlog_value(st);
+   else
+      return VLOG_LINK_XF_NONE;
+
+   if (rhs == NULL || vlog_kind(rhs) != V_COND_EXPR)
+      return VLOG_LINK_XF_NONE;
+
+   vlog_node_t cond = vlog_value(rhs);
+   if (vlog_kind(cond) != V_BINARY)
+      return VLOG_LINK_XF_NONE;
+
+   const vlog_binary_t op = vlog_subkind(cond);
+   if (op != V_BINARY_CASE_EQ && op != V_BINARY_CASE_NEQ)
+      return VLOG_LINK_XF_NONE;
+
+   const bool match_lr = is_ref_to(vlog_left(cond), port)
+      && is_single_bit_z(vlog_right(cond));
+   const bool match_rl = is_single_bit_z(vlog_left(cond))
+      && is_ref_to(vlog_right(cond), port);
+   if (!match_lr && !match_rl)
+      return VLOG_LINK_XF_NONE;
+
+   vlog_node_t t_arm = vlog_left(rhs);
+   vlog_node_t f_arm = vlog_right(rhs);
+   vlog_node_t z_arm = (op == V_BINARY_CASE_EQ) ? t_arm : f_arm;
+   vlog_node_t d_arm = (op == V_BINARY_CASE_EQ) ? f_arm : t_arm;
+
+   if (!is_ref_to(d_arm, port))
+      return VLOG_LINK_XF_NONE;
+
+   unsigned zbit = 0;
+   if (!is_single_bit_01(z_arm, &zbit, false))
+      return VLOG_LINK_XF_NONE;
+
+   return zbit ? VLOG_LINK_XF_PU : VLOG_LINK_XF_PD;
+}
+
+vlog_node_t vlog_unwrap_port_link_xform_ex(vlog_node_t expr,
+                                           unsigned *xform_out,
+                                           bool allow_wide_xor_const)
+{
+   unsigned xf = VLOG_LINK_XF_NONE;
+   vlog_node_t cur = expr;
+
+   while (cur != NULL) {
+      if (vlog_kind(cur) == V_BINARY && vlog_subkind(cur) == V_BINARY_XOR) {
+         if (xf != VLOG_LINK_XF_NONE)
+            return NULL;
+         if (!allow_wide_xor_const && vlog_width(cur) != 1)
+            return NULL;
+         unsigned cbit = 0;
+         if (is_single_bit_01(vlog_right(cur), &cbit, !allow_wide_xor_const))
+            cur = vlog_left(cur);
+         else if (is_single_bit_01(vlog_left(cur), &cbit,
+                                   !allow_wide_xor_const))
+            cur = vlog_right(cur);
+         else
+            return NULL;
+         if (vlog_width(cur) != 1)
+            return NULL;
+         xf |= cbit ? VLOG_LINK_XF_XOR1 : VLOG_LINK_XF_XOR0;
+         continue;
+      }
+      if (vlog_kind(cur) == V_USER_FCALL && vlog_params(cur) == 1
+          && vlog_has_ref(cur)) {
+         if (xf & (VLOG_LINK_XF_PD | VLOG_LINK_XF_PU))
+            return NULL;
+         if (vlog_width(cur) != 1)
+            return NULL;
+         const unsigned pxf = match_pull_func(vlog_ref(cur));
+         if (pxf == VLOG_LINK_XF_NONE)
+            return NULL;
+         xf |= pxf;
+         cur = vlog_param(cur, 0);
+         if (cur == NULL || vlog_width(cur) != 1)
+            return NULL;
+         continue;
+      }
+      break;
+   }
+
+   if (xf == VLOG_LINK_XF_NONE || cur == NULL || vlog_width(cur) != 1)
+      return NULL;
+
+   if (xform_out != NULL)
+      *xform_out = xf;
+   return cur;
+}
+
+vlog_node_t vlog_unwrap_port_link_xform(vlog_node_t expr, unsigned *xform_out)
+{
+   return vlog_unwrap_port_link_xform_ex(expr, xform_out, false);
+}

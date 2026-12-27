@@ -920,9 +920,16 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
             continue;
          for (uint32_t j = 0; j < ip->nwrites; j++) {
             const island_sig_t *s = &(isl->sigs[ip->writes[j]]);
+            const bool sole_inout = s->port != NULL
+               && vlog_kind(s->port) == V_PORT_DECL
+               && vlog_subkind(s->port) == V_PORT_INOUT
+               && svsim_plan_current() != NULL
+               && svsim_plan_inout_mode(svsim_plan_current(), m->body,
+                                        s->port) == SVSIM_INOUT_SOLE_DRIVER;
             const bool in_port = s->port != NULL
                && vlog_kind(s->port) == V_PORT_DECL
-               && vlog_subkind(s->port) != V_PORT_OUTPUT;
+               && vlog_subkind(s->port) != V_PORT_OUTPUT
+               && !sole_inout;
             if (kernel_w[ip->writes[j]] || in_port) {
                eject_proc(m, p, SVSIM_EJ_SHARED_WRITE);
                changed = true;
@@ -1554,19 +1561,25 @@ static void obs_scan_cb(vlog_node_t v, void *arg)
          // link (vlog_lower_port_link): observed, not child ports
          const int nparts = vlog_params(value);
          for (int k = 0; k < nparts; k++) {
+            vlog_node_t part = vlog_param(value, k);
+            unsigned xf = 0;
+            vlog_node_t unwrapped = vlog_unwrap_port_link_xform(part, &xf);
             bool part_slice = false;
-            vlog_node_t root =
-               port_conn_scalar_root(vlog_param(value, k), &part_slice);
+            vlog_node_t root = port_conn_scalar_root(
+               unwrapped != NULL ? unwrapped : part, &part_slice);
             if (root != NULL)
                obs_add(rs, root, part_slice, 0);
          }
          continue;
       }
+      unsigned xf = 0;
+      vlog_node_t unwrapped = vlog_unwrap_port_link_xform_ex(value, &xf, true);
       bool is_slice = false;
-      vlog_node_t root = port_conn_scalar_root(value, &is_slice);
+      vlog_node_t root = port_conn_scalar_root(
+         unwrapped != NULL ? unwrapped : value, &is_slice);
       if (root == NULL)
          continue;
-      obs_add(rs, root, is_slice, cnt);
+      obs_add(rs, root, is_slice, unwrapped != NULL ? 0 : cnt);
    }
 }
 
@@ -1586,6 +1599,27 @@ static bool concat_part_const(vlog_node_t v)
    return false;
 }
 
+static bool link_part_ok(svsim_model_t *m, ref_scan_t *rs, vlog_node_t part,
+                         bool allow_xform, bool allow_wide_xor)
+{
+   if (concat_part_const(part))
+      return true;
+   unsigned xf = 0;
+   vlog_node_t unwrapped = allow_xform
+      ? vlog_unwrap_port_link_xform_ex(part, &xf, allow_wide_xor) : NULL;
+   bool is_slice = false;
+   vlog_node_t root = port_conn_scalar_root(
+      unwrapped != NULL ? unwrapped : part, &is_slice);
+   if (root == NULL)
+      return false;
+   vlog_node_t decl = vlog_ref(root);
+   if (net_of_decl(rs->decl_net, decl) >= 0)
+      return true;
+   else if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+      decl = vlog_ref(decl);
+   return obs_of_decl(m, decl) != NULL;
+}
+
 // Whether every part of concatenation V is a constant literal, a net, or a
 // constant select of a net the descriptor lists (a net of the cones or an
 // observer)
@@ -1593,19 +1627,7 @@ static bool concat_link_parts(svsim_model_t *m, ref_scan_t *rs, vlog_node_t v)
 {
    const int nparts = vlog_params(v);
    for (int k = 0; k < nparts; k++) {
-      vlog_node_t part = vlog_param(v, k);
-      if (concat_part_const(part))
-         continue;
-      bool is_slice = false;
-      vlog_node_t root = port_conn_scalar_root(part, &is_slice);
-      if (root == NULL)
-         return false;
-      vlog_node_t decl = vlog_ref(root);
-      if (net_of_decl(rs->decl_net, decl) >= 0)
-         continue;
-      else if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
-         decl = vlog_ref(decl);
-      if (obs_of_decl(m, decl) == NULL)
+      if (!link_part_ok(m, rs, vlog_param(v, k), true, false))
          return false;
    }
    return true;
@@ -1653,6 +1675,15 @@ static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
             // (svsim_kernel_observed)
             m->n_conn_link++;
             continue;
+         }
+         if (cnt > 0 && vlog_kind(value) != V_CONCAT) {
+            unsigned xf = 0;
+            vlog_node_t unwrapped =
+               vlog_unwrap_port_link_xform_ex(value, &xf, true);
+            if (unwrapped != NULL && link_part_ok(m, rs, value, true, true)) {
+               m->n_conn_link++;
+               continue;
+            }
          }
          bool is_slice = false;
          vlog_node_t root = cnt > 0 ? port_conn_scalar_root(value, &is_slice)
@@ -3216,10 +3247,18 @@ static void finish_net_flags(svsim_model_t *m)
       const bool written = net->writers.count > 0;
 
       const vlog_node_t port = net->sig->port;
+      const svsim_inout_mode_t iom = (port != NULL
+                                      && vlog_kind(port) == V_PORT_DECL
+                                      && vlog_subkind(port) == V_PORT_INOUT
+                                      && svsim_plan_current() != NULL)
+         ? svsim_plan_inout_mode(svsim_plan_current(), m->body, port)
+         : SVSIM_INOUT_BIDIR;
       const bool in_port = port != NULL && vlog_kind(port) == V_PORT_DECL
-         && vlog_subkind(port) == V_PORT_INPUT;
+         && (vlog_subkind(port) == V_PORT_INPUT
+             || iom == SVSIM_INOUT_READ_ONLY);
       const bool out_port = port != NULL && vlog_kind(port) == V_PORT_DECL
-         && vlog_subkind(port) == V_PORT_OUTPUT;
+         && (vlog_subkind(port) == V_PORT_OUTPUT
+             || iom == SVSIM_INOUT_SOLE_DRIVER);
 
       (void)in_port;
 

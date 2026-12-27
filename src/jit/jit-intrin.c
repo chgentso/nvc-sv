@@ -5154,6 +5154,142 @@ static void std_textio_shrink(jit_func_t *func, jit_anchor_t *anchor,
    args[0].pointer = NULL;
 }
 
+static void std_textio_write(jit_func_t *func, jit_anchor_t *anchor,
+                             jit_scalar_t *args, tlab_t *tlab)
+{
+   ffi_uarray_t **line = args[2].pointer;
+   const char *value = args[3].pointer;
+   const int64_t val_len = ffi_array_length(args[5].integer);
+   const bool left_just = args[6].integer == 1;
+   const int64_t field = args[7].integer;
+
+   const int64_t width = val_len > field ? val_len : field;
+   ffi_uarray_t *old = *line;
+
+   if (old == NULL) {
+      jit_anchor_t frame = { .caller = anchor, .func = func };
+      jit_thread_local_t *thread = jit_thread_local();
+      thread->anchor = &frame;
+      if (unlikely(width > INT32_MAX))
+         jit_msg(NULL, DIAG_FATAL, "STD.TEXTIO.WRITE line length %"PRIi64
+                 " exceeds POSITIVE'HIGH (%d)", width, INT32_MAX);
+      ffi_uarray_t *u = mspace_alloc(tlab->mspace,
+                                     sizeof(ffi_uarray_t) + (size_t)width);
+      thread->anchor = NULL;
+      char *dst = (char *)(u + 1);
+      if (width > 0) {
+         const int64_t pad = width - val_len;
+         if (left_just) {
+            if (val_len > 0)
+               memcpy(dst, value, (size_t)val_len);
+            if (pad > 0)
+               memset(dst + val_len, ' ', (size_t)pad);
+         }
+         else {
+            if (pad > 0)
+               memset(dst, ' ', (size_t)pad);
+            if (val_len > 0)
+               memcpy(dst + pad, value, (size_t)val_len);
+         }
+      }
+      u->ptr = dst;
+      u->dims[0].left = 1;
+      u->dims[0].length = width;
+      *line = u;
+      args[0].pointer = NULL;
+      return;
+   }
+
+   if (width == 0) {
+      args[0].pointer = NULL;
+      return;
+   }
+
+   const int64_t old_len = ffi_array_length(old->dims[0].length);
+   jit_anchor_t frame = { .caller = anchor, .func = func };
+   jit_thread_local_t *thread = jit_thread_local();
+   thread->anchor = &frame;
+   if (unlikely(width > INT32_MAX || old_len > INT32_MAX - width)) {
+      const int64_t len = (old_len <= INT64_MAX - width)
+         ? old_len + width : width;
+      jit_msg(NULL, DIAG_FATAL, "STD.TEXTIO.WRITE line length %"PRIi64
+              " exceeds POSITIVE'HIGH (%d)", len, INT32_MAX);
+   }
+   const int64_t new_len = old_len + width;
+   ffi_uarray_t *u = mspace_alloc(tlab->mspace,
+                                  sizeof(ffi_uarray_t) + (size_t)new_len);
+   thread->anchor = NULL;
+   char *dst = (char *)(u + 1);
+   if (old_len > 0)
+      memcpy(dst, old->ptr, (size_t)old_len);
+
+   char *out = dst + old_len;
+   const int64_t pad = width - val_len;
+   if (left_just) {
+      if (val_len > 0)
+         memcpy(out, value, (size_t)val_len);
+      if (pad > 0)
+         memset(out + val_len, ' ', (size_t)pad);
+   }
+   else {
+      if (pad > 0)
+         memset(out, ' ', (size_t)pad);
+      if (val_len > 0)
+         memcpy(out + pad, value, (size_t)val_len);
+   }
+
+   u->ptr = dst;
+   u->dims[0].left = 1;
+   u->dims[0].length = new_len;
+   *line = u;
+   args[0].pointer = NULL;
+}
+
+static void nvc_text_util_int_to_string(jit_func_t *func, jit_anchor_t *anchor,
+                                        jit_scalar_t *args, tlab_t *tlab)
+{
+   static const char digits2[200] =
+      "0001020304050607080910111213141516171819"
+      "2021222324252627282930313233343536373839"
+      "4041424344454647484950515253545556575859"
+      "6061626364656667686970717273747576777879"
+      "8081828384858687888990919293949596979899";
+
+   const int64_t x = args[1].integer;
+   const bool neg = x < 0;
+   uint64_t v = neg ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
+
+   char buf[24];
+   char *p = buf + sizeof(buf);
+   while (v >= 100) {
+      const uint64_t q = v / 100;
+      const unsigned r = (unsigned)(v - q * 100) * 2;
+      p -= 2;
+      p[0] = digits2[r];
+      p[1] = digits2[r + 1];
+      v = q;
+   }
+   if (v >= 10) {
+      const unsigned r = (unsigned)v * 2;
+      p -= 2;
+      p[0] = digits2[r];
+      p[1] = digits2[r + 1];
+   }
+   else
+      *--p = (char)('0' + v);
+
+   if (neg)
+      *--p = '-';
+
+   const int64_t len = (buf + sizeof(buf)) - p;
+   char *result = __tlab_alloc(tlab, (size_t)len, 8);
+   memcpy(result, p, (size_t)len);
+
+   args[0].pointer = result;
+   args[1].integer = 1;
+   args[2].integer = len;
+}
+
 #define UU "36IEEE.NUMERIC_STD.UNRESOLVED_UNSIGNED"
 #define U "25IEEE.NUMERIC_STD.UNSIGNED"
 #define US "34IEEE.NUMERIC_STD.UNRESOLVED_SIGNED"
@@ -5343,6 +5479,21 @@ static void svsim_link_const(jit_func_t *func, jit_anchor_t *caller,
                                         (uint64_t)args[3].integer,
                                         (uint64_t)args[4].integer,
                                         (uint64_t)args[5].integer);
+}
+
+static void svsim_link_xform(jit_func_t *func, jit_anchor_t *caller,
+                             jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].pointer = x_svsim_link_xform((uint32_t)args[0].integer,
+                                        (uint32_t)args[1].integer,
+                                        (uint64_t)args[2].integer,
+                                        (uint64_t)args[3].integer,
+                                        (uint64_t)args[4].integer,
+                                        (uint64_t)args[5].integer,
+                                        (uint64_t)args[6].integer,
+                                        (uint64_t)args[7].integer,
+                                        (uint64_t)args[8].integer,
+                                        (uint64_t)args[9].integer);
 }
 
 static void svsim_nba_delay(jit_func_t *func, jit_anchor_t *caller,
@@ -8264,6 +8415,9 @@ static jit_intrinsic_t intrinsic_list[] = {
    { MR "EXP(R)R", ieee_math_exp },
    { TI "CONSUME(" LN "N)", std_textio_consume },
    { TI "SHRINK(" LN "N)", std_textio_shrink },
+   { TI "WRITE(" LN "S15STD.TEXTIO.SIDE16STD.TEXTIO.WIDTH)", std_textio_write },
+   { "NVC.TEXT_UTIL.INT_TO_STRING(21NVC.TEXT_UTIL.T_INT64)S",
+     nvc_text_util_int_to_string },
    { SA "\"+\"(" AU AU ")" AU, synopsys_plus_unsigned },
    { SA "\"+\"(" AU AU ")V", synopsys_plus_unsigned },
    { SU "\"+\"(VV)V", synopsys_plus_unsigned },
@@ -8386,6 +8540,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       svsim_mark_i = NULL, svsim_inst_new_i = NULL, svsim_bind_i = NULL,
       svsim_chunk_i = NULL, svsim_touch_i = NULL, svsim_glitch_i = NULL,
       svsim_delay_i = NULL, svsim_link_i = NULL, svsim_link_const_i = NULL,
+      svsim_link_xform_i = NULL,
       svsim_nba_delay_i = NULL,
       svcore_register_i = NULL, svcore_bind_i = NULL, svcore_bind_sva_i = NULL,
       svcore_find_region_i = NULL, svcore_register_shell_i = NULL,
@@ -8467,6 +8622,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svsim_nba_delay_i  = ident_new("__svsim_nba_delay");
          svsim_link_i       = ident_new("__svsim_link");
          svsim_link_const_i = ident_new("__svsim_link_const");
+         svsim_link_xform_i = ident_new("__svsim_link_xform");
          svcore_register_i        = ident_new("__svcore_register");
          svcore_bind_i            = ident_new("__svcore_bind");
          svcore_bind_sva_i        = ident_new("__svcore_bind_sva");
@@ -8563,6 +8719,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svsim_link;
    else if (name == svsim_link_const_i)
       return svsim_link_const;
+   else if (name == svsim_link_xform_i)
+      return svsim_link_xform;
    else if (name == svcore_register_i)
       return svcore_register;
    else if (name == svcore_bind_i)

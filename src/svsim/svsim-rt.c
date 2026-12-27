@@ -12933,6 +12933,10 @@ typedef struct {
    uint64_t const_mask; // Constant bit positions (SVSIM_LINK_IN only)
    uint64_t const_a;    // Constant A-plane bits (masked by const_mask)
    uint64_t const_b;    // Constant B-plane bits (masked by const_mask)
+   uint64_t pd_mask;    // Per-bit pull-down: z -> 0 (SVSIM_LINK_IN only)
+   uint64_t pu_mask;    // Per-bit pull-up:   z -> 1 (SVSIM_LINK_IN only)
+   uint64_t xor0_mask;  // Per-bit ^ 1'b0: z/x -> x (SVSIM_LINK_IN only)
+   uint64_t xor1_mask;  // Per-bit ^ 1'b1: inv, z/x -> x (SVSIM_LINK_IN only)
    uint32_t lsb[64];    // Least significant bit of each dynamic part
    uint32_t pw[64];     // Width of each dynamic part
 } svsim_link_t;
@@ -12961,8 +12965,24 @@ static int32_t svsim_link_chunk(void *aux, svsim_inst_ctx_t *ctx,
          const uint64_t *ea = LINK_A(k + 1);
          const uint64_t *eb = (const uint64_t *)((const char *)ea + pd);
          const uint64_t m = svsim_link_mask(l->pw[k]);
-         a |= (*ea & m) << l->lsb[k];
-         b |= (*eb & m) << l->lsb[k];
+         const unsigned shift = l->lsb[k];
+         uint64_t va = *ea & m;
+         uint64_t vb = *eb & m;
+         const uint64_t pdm = (l->pd_mask >> shift) & m;
+         const uint64_t pum = (l->pu_mask >> shift) & m;
+         if (pdm | pum) {
+            const uint64_t z = ~va & vb;
+            va |= z & pum;
+            vb &= ~(z & (pdm | pum));
+         }
+         const uint64_t x0m = (l->xor0_mask >> shift) & m;
+         const uint64_t x1m = (l->xor1_mask >> shift) & m;
+         if (x0m | x1m) {
+            const uint64_t xm = x0m | x1m;
+            va = (va & ~xm) | (((va ^ x1m) | vb) & xm);
+         }
+         a |= va << shift;
+         b |= vb << shift;
       }
       if (((*pa ^ a) | (*pb ^ b)) & pmask) {
          *pa = (*pa & ~pmask) | a;
@@ -12989,9 +13009,11 @@ static int32_t svsim_link_chunk(void *aux, svsim_inst_ctx_t *ctx,
    return SVSIM_OK;
 }
 
-void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
+void *x_svsim_link_xform(uint32_t dir, uint32_t width, uint64_t starts,
                          uint64_t const_mask, uint64_t const_a,
-                         uint64_t const_b)
+                         uint64_t const_b, uint64_t pd_mask,
+                         uint64_t pu_mask, uint64_t xor0_mask,
+                         uint64_t xor1_mask)
 {
    // STARTS has bit i set where a dynamic part starts (its least significant
    // bit) in a port of WIDTH bits; CONST_MASK marks constant bit positions
@@ -13001,7 +13023,9 @@ void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
    if (width == 0 || width > 64 || !((starts | const_mask) & 1)
        || (starts & ~pmask) != 0 || (const_mask & ~pmask) != 0
        || (starts & const_mask) != 0
-       || (dir != SVSIM_LINK_IN && const_mask != 0))
+       || (dir != SVSIM_LINK_IN
+           && (const_mask | pd_mask | pu_mask | xor0_mask | xor1_mask) != 0)
+       || ((pd_mask | pu_mask | xor0_mask | xor1_mask) & (~pmask | const_mask)))
       fatal_trace("invalid svsim port link layout");
 
    const_a &= const_mask;
@@ -13017,6 +13041,12 @@ void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
       key ^= const_a * UINT64_C(0x94d049bb133111eb);
       key ^= const_b * UINT64_C(0x517cc1b727220a95);
    }
+   if (pd_mask | pu_mask | xor0_mask | xor1_mask) {
+      key ^= pd_mask * UINT64_C(0xd6e8feb86659fd93);
+      key ^= pu_mask * UINT64_C(0xa5a3564e27f886e9);
+      key ^= xor0_mask * UINT64_C(0x2545f4914f6cdd1d);
+      key ^= xor1_mask * UINT64_C(0x9e3779b185ebca87);
+   }
    rt_svsim_module_t *mod = NULL;
    for (uint64_t k = key;; k++) {
       // Open addressing on collisions of the layout key
@@ -13028,6 +13058,10 @@ void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
          l->const_mask = const_mask;
          l->const_a = const_a;
          l->const_b = const_b;
+         l->pd_mask = pd_mask;
+         l->pu_mask = pu_mask;
+         l->xor0_mask = xor0_mask;
+         l->xor1_mask = xor1_mask;
          uint32_t pos[64], pw[64], n = 0;
          for (uint32_t i = 0; i < width; ) {
             if (const_mask & (UINT64_C(1) << i)) {
@@ -13087,7 +13121,9 @@ void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
          mstarts |= UINT64_C(1) << l->lsb[j];
       if (l->dir == dir && l->width == width && mstarts == starts
           && l->const_mask == const_mask && l->const_a == const_a
-          && l->const_b == const_b) {
+          && l->const_b == const_b && l->pd_mask == pd_mask
+          && l->pu_mask == pu_mask && l->xor0_mask == xor0_mask
+          && l->xor1_mask == xor1_mask) {
          mod = m;
          break;
       }
@@ -13098,9 +13134,17 @@ void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
    return ctx;
 }
 
+void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
+                         uint64_t const_mask, uint64_t const_a,
+                         uint64_t const_b)
+{
+   return x_svsim_link_xform(dir, width, starts, const_mask, const_a, const_b,
+                             0, 0, 0, 0);
+}
+
 void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts)
 {
-   return x_svsim_link_const(dir, width, starts, 0, 0, 0);
+   return x_svsim_link_xform(dir, width, starts, 0, 0, 0, 0, 0, 0, 0);
 }
 
 void *x_svsim_inst_new(void *module)
