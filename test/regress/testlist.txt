@@ -4542,3 +4542,10 @@ svcore_par1      shell
 vlog_skip_lower1 shell
 vlog_skip_lower_bind1 verilog
 mixed_skip_lower_ename1 shell
+svsim_param_ff_dce1 shell
+svsim_wheel_pulse1 shell
+svsim_spec_cond_wire1 shell
+svsim_lut_const_in1 shell
+svsim_multi_write_lut1 shell
+svsim_fast_regions1 shell
+svsim_stage_4state1 shell

@@ -213,7 +213,8 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
          flags |= MIR_FP_ACCESS_FULL;
       if (access_has_non_cover_specs()
           || ((fp->sv_engine == SV_ENGINE_CORE
-               || fp->sv_engine == SV_ENGINE_AUTO)
+               || fp->sv_engine == SV_ENGINE_AUTO
+               || fp->sv_engine == SV_ENGINE_FAST)
               && (access_has_wave_specs() || access_has_implied_full())))
          flags |= MIR_FP_ACCESS_SPECS;
       if (opt_get_str(OPT_LOWER_VERBOSE) != NULL)

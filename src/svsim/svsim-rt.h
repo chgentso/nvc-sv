@@ -160,9 +160,21 @@ void rt_svsim_delay_sched_test(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t bits,
 bool rt_svsim_delay_next_due(const rt_svsim_mgr_t *mgr, uint64_t *when_out);
 void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now);
 
+// Single-thread svsim-only time-step fast-forward (model_run)
+rt_event_fn_t rt_svsim_timeout_fn(void);
+uint64_t rt_svsim_next_due(const rt_svsim_mgr_t *mgr);
+bool rt_svsim_next_due_touches_kernel(const rt_svsim_mgr_t *mgr);
+void rt_svsim_disarm_timeout(rt_svsim_mgr_t *mgr);
+void rt_svsim_rearm_timeout(rt_svsim_mgr_t *mgr);
+bool rt_svsim_take_tc_violated(rt_svsim_mgr_t *mgr);
+bool rt_svsim_can_fast_forward(const rt_svsim_mgr_t *mgr);
+void rt_svsim_run_until(rt_model_t *m, rt_svsim_mgr_t *mgr, uint64_t t_limit);
+bool rt_svsim_ok(const rt_svsim_mgr_t *mgr);
+
 // Time zero (model.c reset_scope/reset loop)
 void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr);
 void rt_svsim_adopt_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr);
+void rt_svsim_prune_unused_pub(rt_svsim_mgr_t *mgr);
 void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr);
 bool rt_svsim_mt_active(rt_model_t *m, rt_svsim_mgr_t *mgr);
 bool rt_svsim_mt_advance(rt_model_t *m, rt_svsim_mgr_t *mgr,

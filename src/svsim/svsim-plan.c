@@ -100,6 +100,7 @@ typedef struct _plan_block {
    bool         shim;      // Generated shim for a VHDL entity
    bool         iface;
    hash_t      *marks;     // Declaration -> obs_t for this instance
+   hash_t      *drivers;   // Declaration -> continuous drivers (module root)
    struct _plan_block *next_same_body;
    struct _plan_block *parent;   // Enclosing Verilog instance or scope
 } plan_block_t;
@@ -140,7 +141,6 @@ struct _svsim_plan {
    A(obs_t *)        obs_pool;
    hset_t           *bodies;   // Bodies scanned
    hset_t           *port_nets;
-   hash_t           *drivers;  // Declaration -> continuous drivers
    hash_t           *body_first;   // Body -> first plan_block_t
    A(href_t)         hrefs;
    bool              dumpvars;     // Every signal
@@ -703,27 +703,30 @@ static bool value_is_procedural(vlog_node_t v)
    return c.procedural;
 }
 
-static void add_driver(svsim_plan_t *p, vlog_node_t decl, const loc_t *loc)
+static void add_driver(svsim_plan_t *p, hash_t *drivers, vlog_node_t decl,
+                       const loc_t *loc)
 {
    if ((decl = plan_decl(decl)) == NULL)
       return;
 
-   const uintptr_t n = (uintptr_t)hash_get(p->drivers, decl) + 1;
-   hash_put(p->drivers, decl, (void *)n);
+   // Counted per body: instance bodies can share declaration nodes, and
+   // each instance drives its own copy of the net
+   const uintptr_t n = (uintptr_t)hash_get(drivers, decl) + 1;
+   hash_put(drivers, decl, (void *)n);
    if (n == 2)
       mark(p, decl, ACCESS_RW, OBS_MULTI_DRIVER, loc);
 }
 
-static void count_driver(svsim_plan_t *p, vlog_node_t target)
+static void count_driver(svsim_plan_t *p, hash_t *drivers, vlog_node_t target)
 {
    if (vlog_kind(target) == V_CONCAT) {
       const int nparams = vlog_params(target);
       for (int i = 0; i < nparams; i++)
-         count_driver(p, vlog_param(target, i));
+         count_driver(p, drivers, vlog_param(target, i));
    }
    else if (vlog_kind(target) == V_REF && vlog_has_ref(target)) {
       // A select drives only some of the bits: not counted
-      add_driver(p, vlog_ref(target), vlog_loc(target));
+      add_driver(p, drivers, vlog_ref(target), vlog_loc(target));
    }
 }
 
@@ -822,7 +825,7 @@ static void mark_inout_actuals(svsim_plan_t *p, tree_t b, vlog_node_t body)
       hash_free(insts);
 }
 
-static void scan_body(svsim_plan_t *p, vlog_node_t body)
+static void scan_body(svsim_plan_t *p, plan_block_t *pb, vlog_node_t body)
 {
    if (hset_contains(p->bodies, body))
       return;
@@ -855,6 +858,16 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
       }
    }
 
+   plan_block_t *owner = pb;
+   while (owner->parent != NULL
+          && (vlog_flags(owner->body) & VLOG_F_GEN_BODY))
+      owner = owner->parent;
+   plan_block_t *first_owner = hash_get(p->body_first, owner->body);
+   if (first_owner != NULL)
+      owner = first_owner;
+   if (owner->drivers == NULL)
+      owner->drivers = hash_new(MAX(16, vlog_decls(owner->body) * 2));
+   hash_t *drivers = owner->drivers;
    const int ndecls = vlog_decls(body);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
@@ -879,7 +892,7 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
          if (vlog_is_real(d) || vlog_is_dynamic_type(vlog_get_type(d)))
             mark(p, d, ACCESS_RW, OBS_KERNEL_TYPE, vlog_loc(d));
          if (vlog_has_value(d)) {
-            add_driver(p, d, vlog_loc(d));
+            add_driver(p, drivers, d, vlog_loc(d));
             scan_tree(p, d, vlog_value(d),
                       value_is_procedural(vlog_value(d)));
          }
@@ -923,7 +936,7 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
       vlog_node_t s = vlog_stmt(body, i);
       switch (vlog_kind(s)) {
       case V_ASSIGN:
-         count_driver(p, vlog_target(s));
+         count_driver(p, drivers, vlog_target(s));
          scan_tree(p, s, s, vlog_has_delay(s)
                    || value_is_procedural(vlog_value(s)));
          break;
@@ -996,7 +1009,7 @@ static void walk_block(svsim_plan_t *p, tree_t b, const char *ppath,
       }
 
       if (first == NULL) {
-         scan_body(p, body);
+         scan_body(p, pb, body);
          mark_inout_actuals(p, b, body);
       }
    }
@@ -1169,7 +1182,6 @@ svsim_plan_t *svsim_plan_build(tree_t top)
    p->kernel    = hash_new(64);
    p->bodies    = hset_new(256);
    p->port_nets = hset_new(256);
-   p->drivers   = hash_new(1024);
    p->body_first = hash_new(256);
 
    const int ntops = tree_stmts(top);
@@ -1200,6 +1212,8 @@ void svsim_plan_free(svsim_plan_t *p)
    for (int i = 0; i < p->blocks.count; i++) {
       if (p->blocks.items[i]->marks != NULL)
          hash_free(p->blocks.items[i]->marks);
+      if (p->blocks.items[i]->drivers != NULL)
+         hash_free(p->blocks.items[i]->drivers);
       free(p->blocks.items[i]->path);
       free(p->blocks.items[i]);
    }
@@ -1241,7 +1255,6 @@ void svsim_plan_free(svsim_plan_t *p)
 
    hash_free(p->block_map);
    hash_free(p->obs);
-   hash_free(p->drivers);
    hash_free(p->body_first);
    hset_free(p->bodies);
    hset_free(p->port_nets);
@@ -1360,7 +1373,11 @@ static access_level_t block_level_ex(svsim_plan_t *p, const plan_block_t *pb,
 
    if (pb->iface)
       CONSIDER(ACCESS_READ, OBS_INTERFACE, NULL);
-   if (p->dumpvars || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb)))
+   // $dumpvars is a no-op unless a waveform dump is active, so a dormant
+   // or conditional call must not pin internal nets (as in svcore)
+   const bool wave = access_has_wave_specs();
+   if (wave && (p->dumpvars
+                || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb))))
       CONSIDER(ACCESS_READ, OBS_DUMPVARS, &(p->dumpvars_loc));
 
    if (level < ACCESS_RW && access_has_specs()) {
@@ -1375,7 +1392,7 @@ static access_level_t block_level_ex(svsim_plan_t *p, const plan_block_t *pb,
          && vlog_ranges(decl) > 0;
       const access_level_t ol = memory
          ? access_match_memory(tb_get(tb), decl, &spec)
-         : access_match_path(tb_get(tb), &spec);
+         : access_match_path_ex(tb_get(tb), wave, &spec);
       if (ol > level) {
          level = ol;
          *kind = OBS_OPTION;
