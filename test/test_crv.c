@@ -3425,6 +3425,7 @@ END_TEST
 
 START_TEST(test_engine_default)
 {
+   crv_reset_env();
    unsetenv("NVC_CRV_ENGINE");
    ck_assert_int_eq(crv_engine(), CRV_ENGINE_AUTO);
 }
@@ -3441,8 +3442,9 @@ START_TEST(test_engine_env)
       { "sat", CRV_ENGINE_SAT }, { "auto", CRV_ENGINE_AUTO },
    };
 
-   // Each case in its own process: the setting is read once
+   // Reset cached env state so CK_NOFORK (Windows) re-reads NVC_CRV_ENGINE
    const int i = _i;
+   crv_reset_env();
    setenv("NVC_CRV_ENGINE", cases[i].name, 1);
    ck_assert_int_eq(crv_engine(), cases[i].engine);
    ck_assert_str_eq(crv_engine_name(cases[i].engine), cases[i].name);
@@ -3456,21 +3458,30 @@ START_TEST(test_engine_env)
    ck_assert(crv_solve(c));
    ck_assert_int_gt(crv_value(c, x), 60000);
    crv_free(c);
+
+   unsetenv("NVC_CRV_ENGINE");
+   crv_reset_env();
 }
 END_TEST
 
 START_TEST(test_engine_unknown)
 {
+   crv_reset_env();
    setenv("NVC_CRV_ENGINE", "no-such-engine", 1);
    ck_assert_int_eq(crv_engine(), CRV_ENGINE_AUTO);
+   unsetenv("NVC_CRV_ENGINE");
+   crv_reset_env();
 }
 END_TEST
 
 START_TEST(test_engine_legacy)
 {
    // The engine of release 0.18.0 is gone: a note and the default
+   crv_reset_env();
    setenv("NVC_CRV_ENGINE", "legacy", 1);
    ck_assert_int_eq(crv_engine(), CRV_ENGINE_AUTO);
+   unsetenv("NVC_CRV_ENGINE");
+   crv_reset_env();
 }
 END_TEST
 
@@ -3753,10 +3764,8 @@ END_TEST
 START_TEST(test_stats_site)
 {
    // Calls are summed per site and the table can be written to a file
-   char path[] = "/tmp/nvc-crv-stats-XXXXXX";
-   const int fd = mkstemp(path);
-   ck_assert_int_ge(fd, 0);
-   close(fd);
+   char *path = nvc_temp_file();
+   crv_reset_env();
    setenv("NVC_CRV_STATS", path, 1);
    ck_assert(crv_stats_enabled());
 
@@ -3802,6 +3811,9 @@ START_TEST(test_stats_site)
    }
    fclose(f);
    unlink(path);
+   free(path);
+   unsetenv("NVC_CRV_STATS");
+   crv_reset_env();
    ck_assert_int_eq(n, 2);
 }
 END_TEST

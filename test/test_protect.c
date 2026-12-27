@@ -416,6 +416,26 @@ START_TEST(test_rights_eval)
 END_TEST
 
 #ifdef HAVE_MBEDTLS
+static char *make_temp_path(const char *prefix, const char *suffix)
+{
+   static unsigned seq = 0;
+   const char *dir = getenv("TMPDIR");
+   if (dir == NULL || *dir == '\0') dir = getenv("TEMP");
+   if (dir == NULL || *dir == '\0') dir = getenv("TMP");
+   if (dir == NULL || *dir == '\0') dir = "/tmp";
+
+   char *path = xasprintf("%s/%s_%ld_%u%s", dir, prefix, (long)getpid(),
+                          seq++, suffix ? suffix : "");
+   for (char *p = path; *p != '\0'; p++) {
+      if (*p == '\\')
+         *p = '/';
+   }
+   FILE *f = fopen(path, "wb");
+   ck_assert_ptr_nonnull(f);
+   fclose(f);
+   return path;
+}
+
 START_TEST(test_ciphers_and_digests)
 {
    test_rng_t r;
@@ -424,10 +444,7 @@ START_TEST(test_ciphers_and_digests)
    mbedtls_pk_context pk;
    gen_rsa_key(&r, &pk, 2048);
 
-   char pem_path[] = "/tmp/nvc_prot_test_XXXXXX";
-   int fd = mkstemp(pem_path);
-   ck_assert_int_ge(fd, 0);
-   close(fd);
+   char *pem_path = make_temp_path("nvc_prot_test", NULL);
    write_key_pem(pem_path, &pk);
 
    protect_cleanup();
@@ -533,6 +550,7 @@ START_TEST(test_ciphers_and_digests)
    free(miss);
 
    unlink(pem_path);
+   free(pem_path);
    mbedtls_pk_free(&pk);
    rng_free(&r);
 }
@@ -547,16 +565,10 @@ START_TEST(test_multi_keyblock_and_toml_manifest)
    gen_rsa_key(&r, &pk1, 2048);
    gen_rsa_key(&r, &pk2, 2048);
 
-   char pem2_path[] = "/tmp/nvc_prot_k2_XXXXXX";
-   int fd = mkstemp(pem2_path);
-   ck_assert_int_ge(fd, 0);
-   close(fd);
+   char *pem2_path = make_temp_path("nvc_prot_k2", NULL);
    write_key_pem(pem2_path, &pk2);
 
-   char toml_path[] = "/tmp/nvc_prot_m_XXXXXX.toml";
-   int tfd = mkstemps(toml_path, 5);
-   ck_assert_int_ge(tfd, 0);
-   close(tfd);
+   char *toml_path = make_temp_path("nvc_prot_m", ".toml");
    FILE *tf = fopen(toml_path, "wb");
    ck_assert_ptr_nonnull(tf);
    fprintf(tf,
@@ -707,6 +719,8 @@ START_TEST(test_multi_keyblock_and_toml_manifest)
    protect_cleanup();
    unlink(toml_path);
    unlink(pem2_path);
+   free(toml_path);
+   free(pem2_path);
    mbedtls_pk_free(&pk1);
    mbedtls_pk_free(&pk2);
    rng_free(&r);

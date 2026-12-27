@@ -209,6 +209,7 @@ typedef enum {
 
 crv_engine_t crv_engine(void);
 void crv_set_engine(crv_engine_t engine);
+void crv_reset_env(void);
 bool crv_engine_available(crv_engine_t engine);
 const char *crv_engine_name(crv_engine_t engine);
 
