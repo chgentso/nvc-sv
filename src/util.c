@@ -929,17 +929,19 @@ void term_init(void)
    if (!is_tty) {
       // Handle running under MinTty
       HANDLE hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
-      const size_t size = sizeof(FILE_NAME_INFO) + sizeof(WCHAR) * MAX_PATH;
-      FILE_NAME_INFO *nameinfo = malloc(size);
-      if (!GetFileInformationByHandleEx(hStdOut, FileNameInfo, nameinfo, size))
-         fatal_win32("GetFileInformationByHandle");
-
-      if ((wcsncmp(nameinfo->FileName, L"\\msys-", 6) == 0
-           || wcsncmp(nameinfo->FileName, L"\\cygwin-", 8) == 0)
-          && wcsstr(nameinfo->FileName, L"pty") != NULL)
-         is_tty = true;
-
-      free(nameinfo);
+      if (hStdOut != NULL && hStdOut != INVALID_HANDLE_VALUE) {
+         const size_t size = sizeof(FILE_NAME_INFO) + sizeof(WCHAR) * MAX_PATH;
+         FILE_NAME_INFO *nameinfo = malloc(size);
+         if (nameinfo != NULL
+             && GetFileInformationByHandleEx(hStdOut, FileNameInfo,
+                                             nameinfo, size)) {
+            if ((wcsncmp(nameinfo->FileName, L"\\msys-", 6) == 0
+                 || wcsncmp(nameinfo->FileName, L"\\cygwin-", 8) == 0)
+                && wcsstr(nameinfo->FileName, L"pty") != NULL)
+               is_tty = true;
+         }
+         free(nameinfo);
+      }
    }
 #endif
 
