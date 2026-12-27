@@ -1396,6 +1396,8 @@ static void code_load_pe(code_blob_t *blob, const void *data, size_t size)
          case IMAGE_REL_ARM64_BRANCH26:
             {
                void *veneer = code_emit_trampoline(blob, ptr);
+               if (blob->overflow)
+                  return;
                const ptrdiff_t pcrel = (veneer - patch) >> 2;
                *(uint32_t *)patch &= ~0x3ffffff;
                *(uint32_t *)patch |= pcrel & 0x3ffffff;
@@ -1436,7 +1438,12 @@ static void code_load_pe(code_blob_t *blob, const void *data, size_t size)
                         relocs[j].Type, name);
          }
       }
+   }
 
+   if (blob->overflow)
+      return;
+
+   for (int i = 0; i < imghdr->NumberOfSections; i++) {
       if (strncmp((const char *)sections[i].Name, ".pdata",
                   IMAGE_SIZEOF_SHORT_NAME) == 0) {
          assert(sections[i].SizeOfRawData % sizeof(RUNTIME_FUNCTION) == 0);
@@ -1585,6 +1592,8 @@ static void code_load_macho(code_blob_t *blob, const void *data, size_t size)
          case ARM64_RELOC_BRANCH26:
             {
                void *veneer = code_emit_trampoline(blob, ptr);
+               if (blob->overflow)
+                  return;
                const ptrdiff_t pcrel = (veneer - patch) >> 2;
                debug_reloc(blob, patch, "ARM64_RELOC_BRANCH26 %s PC%+"PRIiPTR,
                            name, pcrel);
@@ -1868,6 +1877,8 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
          case R_AARCH64_CALL26:
             {
                void *veneer = code_emit_trampoline(blob, ptr);
+               if (blob->overflow)
+                  return;
                const ptrdiff_t pcrel = (veneer + r->r_addend - patch) >> 2;
                *(uint32_t *)patch &= ~0x3ffffff;
                *(uint32_t *)patch |= pcrel & 0x3ffffff;
@@ -1928,6 +1939,8 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
                   // saves the TOC pointer and the NOP following the
                   // call is replaced with a load that restores it
                   target = code_emit_trampoline(blob, ptr);
+                  if (blob->overflow)
+                     return;
 
                   uint32_t *next = (uint32_t *)patch + 1;
                   if (*next != 0x60000000)

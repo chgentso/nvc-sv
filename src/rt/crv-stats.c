@@ -189,6 +189,7 @@ void crv_reset_env(void)
    {
       SCOPED_LOCK(stats_lock);
       mode = -1;
+      forced = false;
       free(stats_file);
       stats_file = NULL;
    }
