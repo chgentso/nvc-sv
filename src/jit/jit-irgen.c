@@ -2475,6 +2475,11 @@ static void irgen_funnel_word(jit_irgen_t *g, jit_value_t dst, jit_value_t src,
                                  0));
       j_shr(g, dst, lo, shift);
 
+      // Avoid shifting by 64 (UB/poison) when shift == 0
+      irgen_label_t *no_hi = irgen_alloc_label(g);
+      j_cmp(g, JIT_CC_EQ, shift, jit_value_from_int64(0));
+      j_jump(g, JIT_CC_T, no_hi);
+
       jit_value_t next = irgen_alloc_temp(g);
       j_add(g, next, word, jit_value_from_int64(1));
 
@@ -2490,6 +2495,7 @@ static void irgen_funnel_word(jit_irgen_t *g, jit_value_t dst, jit_value_t src,
       jit_value_t up = irgen_alloc_temp(g);
       j_shl(g, up, hi, back);
       j_or(g, dst, dst, up);
+      irgen_bind_label(g, no_hi);
    }
 
    if (chunk < 64)
@@ -4079,7 +4085,7 @@ static void irgen_op_package_scope(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t locus = irgen_get_arg(g, n, 0);
    j_send(g, 0, locus);
-   j_send(g, 2, jit_value_from_int64(0));
+   j_send(g, 1, jit_value_from_int64(0));
    j_send(g, 2, jit_value_from_int64(SCOPE_PACKAGE));
 
    macro_exit(g, JIT_EXIT_PUSH_SCOPE);

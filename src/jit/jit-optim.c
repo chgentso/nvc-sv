@@ -583,7 +583,7 @@ static void jit_lvn_add(jit_ir_t *ir, lvn_state_t *state)
       lvn_kill_flags(state);
 
    int64_t lhs, rhs;
-   if (lvn_can_fold(ir, state, &lhs, &rhs)) {
+   if (ir->cc == JIT_CC_NONE && lvn_can_fold(ir, state, &lhs, &rhs)) {
 #define FOLD_ADD(type) do {                                             \
          type result;                                                   \
          if (!__builtin_add_overflow(lhs, rhs, &result)) {              \
@@ -598,7 +598,7 @@ static void jit_lvn_add(jit_ir_t *ir, lvn_state_t *state)
 
    lvn_commute_const(ir, state);
 
-   if (lvn_is_const(ir->arg2, state, &rhs) && rhs == 0) {
+   if (ir->cc == JIT_CC_NONE && lvn_is_const(ir->arg2, state, &rhs) && rhs == 0) {
       lvn_convert_mov(ir, state, LVN_REG(ir->arg1.reg));
       return;
    }
@@ -612,7 +612,7 @@ static void jit_lvn_sub(jit_ir_t *ir, lvn_state_t *state)
       lvn_kill_flags(state);
 
    int64_t lhs, rhs;
-   if (lvn_can_fold(ir, state, &lhs, &rhs)) {
+   if (ir->cc == JIT_CC_NONE && lvn_can_fold(ir, state, &lhs, &rhs)) {
 #define FOLD_SUB(type) do {                                             \
          type result;                                                   \
          if (!__builtin_sub_overflow(lhs, rhs, &result)) {              \
@@ -625,7 +625,7 @@ static void jit_lvn_sub(jit_ir_t *ir, lvn_state_t *state)
 #undef FOLD_SUB
    }
 
-   if (lvn_is_const(ir->arg2, state, &rhs) && rhs == 0) {
+   if (ir->cc == JIT_CC_NONE && lvn_is_const(ir->arg2, state, &rhs) && rhs == 0) {
       lvn_convert_mov(ir, state, LVN_REG(ir->arg1.reg));
       return;
    }
@@ -1472,8 +1472,10 @@ static void lscan_walk_cfg(jit_func_t *f, jit_cfg_t *cfg, int bi,
 
    jit_block_t *b = &(cfg->blocks[bi]);
 
-   for (size_t bit = -1; mask_iter(&b->livein, &bit);)
-      lscan_grow_range(bit, li, b->first);
+   for (size_t bit = -1; mask_iter(&b->livein, &bit);) {
+      if (bit < (size_t)f->nregs)
+         lscan_grow_range(bit, li, b->first);
+   }
 
    for (int i = b->first; i <= b->last; i++) {
       jit_ir_t *ir = &(f->irbuf[i]);
@@ -1488,8 +1490,10 @@ static void lscan_walk_cfg(jit_func_t *f, jit_cfg_t *cfg, int bi,
          lscan_grow_range(ir->arg2.reg, li, i);
    }
 
-   for (size_t bit = -1; mask_iter(&b->liveout, &bit); )
-      lscan_grow_range(bit, li, b->last);
+   for (size_t bit = -1; mask_iter(&b->liveout, &bit); ) {
+      if (bit < (size_t)f->nregs)
+         lscan_grow_range(bit, li, b->last);
+   }
 
    for (int i = 0; i < b->out.count; i++) {
       const int next = jit_get_edge(&(b->out), i);
