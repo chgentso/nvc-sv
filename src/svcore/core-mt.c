@@ -206,7 +206,7 @@ void svcore_mt_lazy_init(svcore_mt_lazy_t *lz, bool eligible)
 }
 
 bool svcore_mt_lazy_record_st(svcore_mt_lazy_t *lz, uint64_t dt_ns,
-                              bool valid_sample)
+                              bool valid_sample, bool jit_ready)
 {
    if (!lz->eligible || lz->tried)
       return false;
@@ -219,7 +219,7 @@ bool svcore_mt_lazy_record_st(svcore_mt_lazy_t *lz, uint64_t dt_ns,
    if (lz->st_epochs < warmup)
       return false;
    if (!valid_sample) {
-      if (lz->st_epochs >= (uint64_t)warmup + 1024u) {
+      if (jit_ready && ++lz->invalid_epochs >= 1024u) {
          lz->tried    = 1u;
          lz->bypassed = 1u;
       }

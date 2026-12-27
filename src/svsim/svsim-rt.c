@@ -21885,14 +21885,16 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
    };
 
    if (pedges.count > 0) {
-      // Disable V1_ONLY / INLINE_MARK so LUTs never write global v1_dirty_luts
-      // or global mgr->l0 during parallel epochs.
-      svsim_luts_drop_fast(mgr, true);
       svsim_flush_val1_to_arena(mgr);
 
       // Pre-probe all LUTs and FFLUTs on thread 0 so parallel tiles run 100%
       // native C evaluators without falling back to JIT for unprobed cells.
       svsim_run_guarded(m, mgr, svsim_mt_preprobe_inner, NULL);
+
+      // Disable V1_ONLY / INLINE_MARK after pre-probing so newly probed LUTs
+      // do not re-set SVSIM_LUT_INLINE_MARK or write global v1_dirty_luts /
+      // mgr->l0 during parallel epochs.
+      svsim_luts_drop_fast(mgr, true);
 
       jit_t *jit = rt_island_model_jit(m);
       mgr->mt = svsim_mt_create(mgr, jit, &graph, (uint32_t)req_threads);

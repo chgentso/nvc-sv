@@ -12703,11 +12703,13 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       }
       if (unlikely(mt_calibrating)) {
          const uint64_t dt_ns = get_timestamp_ns() - mt_st_t0;
+         const bool jit_ready = (reg->st_nba_steps >= 110
+                                 && !mgr_llvm_busy(mgr));
          const bool valid = (n_clk_bks >= mt_min_bks && any_state_changed
-                             && reg->st_nba_steps >= 110
-                             && !mgr_llvm_busy(mgr));
+                             && jit_ready);
          if (reg->mt == NULL) {
-            if (svcore_mt_lazy_record_st(&reg->mt_lazy, dt_ns, valid)) {
+            if (svcore_mt_lazy_record_st(&reg->mt_lazy, dt_ns, valid,
+                                         jit_ready)) {
                svcore_mt_init_region(mgr, rt_island_model_jit(m), reg);
                svcore_mt_seed_from_lazy(reg->mt, &reg->mt_lazy);
             }

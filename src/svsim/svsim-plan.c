@@ -23,6 +23,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "svsim/svsim-plan.h"
+#include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -157,7 +158,8 @@ struct _svsim_plan {
    hset_t           *hdl_seen;     // Packages / external subrs checked for uvm_hdl_*
    bool              has_runtime_hdl;
    bool              has_uvm_hdl;
-   bool              inout_modes_ready;
+   nvc_lock_t        inout_lock;
+   uint8_t           inout_modes_ready;
    bool              finalised;
 };
 
@@ -2398,9 +2400,13 @@ svsim_inout_mode_t svsim_plan_inout_mode(const svsim_plan_t *p,
 {
    if (p == NULL || body == NULL || port_decl == NULL)
       return SVSIM_INOUT_BIDIR;
-   if (!p->inout_modes_ready) {
-      compute_inout_modes((svsim_plan_t *)p);
-      ((svsim_plan_t *)p)->inout_modes_ready = true;
+   if (!load_acquire(&p->inout_modes_ready)) {
+      svsim_plan_t *mp = (svsim_plan_t *)p;
+      SCOPED_LOCK(mp->inout_lock);
+      if (!load_acquire(&mp->inout_modes_ready)) {
+         compute_inout_modes(mp);
+         store_release(&mp->inout_modes_ready, 1);
+      }
    }
    if (p->inout_modes == NULL)
       return SVSIM_INOUT_BIDIR;
