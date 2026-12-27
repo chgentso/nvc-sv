@@ -11702,6 +11702,8 @@ static void arm_trigger(rt_model_t *m, rt_trigger_t *t, rt_wakeable_t *obj)
          int32_t offset = t->args[1].integer;
 
          s->shared.flags &= ~SIG_F_FAST_DIRECT;
+         if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+            rt_svcore_bridge_teardown(m, s);
          if (unlikely(s->shared.flags & SIG_F_ISLAND))
             rt_island_on_observer_attached(m, s);
          rt_nexus_t *n = split_nexus(m, s, offset, 1);
@@ -11716,6 +11718,8 @@ static void arm_trigger(rt_model_t *m, rt_trigger_t *t, rt_wakeable_t *obj)
 
             ss->flags &= ~SIG_F_FAST_DIRECT;
             rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+            if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+               rt_svcore_bridge_teardown(m, s);
             if (unlikely(s->shared.flags & SIG_F_ISLAND))
                rt_island_on_observer_attached(m, s);
 
@@ -11732,6 +11736,8 @@ static void arm_trigger(rt_model_t *m, rt_trigger_t *t, rt_wakeable_t *obj)
          int32_t count = t->args[2].integer;
 
          s->shared.flags &= ~SIG_F_FAST_DIRECT;
+         if (unlikely(s->shared.flags & SIG_F_CORE_BRIDGE))
+            rt_svcore_bridge_teardown(m, s);
          if (unlikely(s->shared.flags & SIG_F_ISLAND))
             rt_island_on_observer_attached(m, s);
          if (unlikely(s->shared.flags & SIG_F_PACKED))

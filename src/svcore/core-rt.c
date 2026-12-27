@@ -8409,9 +8409,10 @@ void rt_svcore_wave_detach(rt_model_t *m)
 ////////////////////////////////////////////////////////////////////////////////
 // Direct 64-Bit Arena Bridges (svcore <-> svcore and svcore <-> svsim)
 
-static inline bool bridge_sync_sig_shadow(rt_signal_t *sig, uint32_t width,
-                                          uint32_t nwords, const uint64_t *a,
-                                          const uint64_t *b, bool src_2s)
+static inline bool bridge_sync_sig_shadow_ex(rt_signal_t *sig, uint32_t width,
+                                             uint32_t nwords, const uint64_t *a,
+                                             const uint64_t *b, bool src_2s,
+                                             bool do_write)
 {
    if (sig->shared.flags & SIG_F_PACKED) {
       const bool is4 = (sig->shared.flags & SIG_F_PACKED4) != 0;
@@ -8423,16 +8424,13 @@ static inline bool bridge_sync_sig_shadow(rt_signal_t *sig, uint32_t width,
          const uint64_t av = a[w] & wm;
          const uint64_t bv = (src_2s || b == NULL) ? 0 : (b[w] & wm);
          if (dst_a[w] != av) {
-            dst_a[w] = av;
+            if (do_write)
+               dst_a[w] = av;
             changed = true;
          }
-         if (dst_b != NULL) {
-            if (dst_b[w] != bv) {
+         if (dst_b != NULL && dst_b[w] != bv) {
+            if (do_write)
                dst_b[w] = bv;
-               changed = true;
-            }
-         }
-         else if (bv != 0) {
             changed = true;
          }
       }
@@ -8443,14 +8441,15 @@ static inline bool bridge_sync_sig_shadow(rt_signal_t *sig, uint32_t width,
          | ((src_2s || b == NULL) ? 0u : ((b[0] & 1u) << 1)));
       if (sig->shared.data[0] == nv)
          return false;
-      sig->shared.data[0] = nv;
+      if (do_write)
+         sig->shared.data[0] = nv;
       return true;
    }
    uint8_t stack_buf[256];
    uint8_t *tmp = (width <= sizeof(stack_buf)) ? stack_buf : xmalloc(width);
    encode_ab_to_bytes(a, b, width, nwords, src_2s, false, false, tmp);
    const bool changed = (memcmp(sig->shared.data, tmp, width) != 0);
-   if (changed)
+   if (changed && do_write)
       memcpy(sig->shared.data, tmp, width);
    if (tmp != stack_buf)
       free(tmp);
@@ -8535,21 +8534,26 @@ static bool bridge_deliver_ab(rt_model_t *m, core_bridge_t *br,
                               const uint64_t *a, const uint64_t *b,
                               bool src_2s)
 {
-   const bool changed = bridge_sync_sig_shadow(br->sig, br->width, br->nwords,
-                                               a, b, src_2s);
-   if (br->nwords > 1u && !changed)
-      return false;
-   for (uint32_t k = 0; k < br->n_dsts; k++)
-      bridge_deliver_to_svcore(m, &(br->dsts[k]), a, b, src_2s);
    if (br->has_svsim_dst) {
+      if (!bridge_sync_sig_shadow_ex(br->sig, br->width, br->nwords,
+                                     a, b, src_2s, false))
+         return false;
       rt_svsim_mgr_t *svm = *rt_svsim_model_ref(m);
       if (unlikely(!rt_svsim_bridge_write_ab(svm, br->svsim_dst_g, a, b,
                                              br->width, br->nwords, src_2s))) {
          rt_svcore_bridge_teardown(m, br->sig);
          publish_ab_to_signal_ex(m, br->sig, 0, a, b, br->width, br->nwords,
                                  src_2s, false, false, false, false);
+         return true;
       }
+      bridge_sync_sig_shadow_ex(br->sig, br->width, br->nwords,
+                                a, b, src_2s, true);
    }
+   else if (!bridge_sync_sig_shadow_ex(br->sig, br->width, br->nwords,
+                                       a, b, src_2s, true))
+      return false;
+   for (uint32_t k = 0; k < br->n_dsts; k++)
+      bridge_deliver_to_svcore(m, &(br->dsts[k]), a, b, src_2s);
    return true;
 }
 
@@ -8567,11 +8571,26 @@ bool rt_svcore_bridge_write_ab(rt_model_t *m, rt_signal_t *sig,
    if (br == NULL || !br->active || br->src_reg != NULL
        || br->width != width || br->nwords != nwords)
       return false;
-   const bool changed = bridge_sync_sig_shadow(sig, width, nwords, a, b, src_2s);
-   if (nwords > 1u && !changed)
+   const bool changed = bridge_sync_sig_shadow_ex(sig, width, nwords,
+                                                  a, b, src_2s, true);
+   if (!changed)
       return true;
-   for (uint32_t k = 0; k < br->n_dsts; k++)
-      bridge_deliver_to_svcore(m, &(br->dsts[k]), a, b, src_2s);
+   for (uint32_t k = 0; k < br->n_dsts; k++) {
+      core_bridge_dst_t *dst = &(br->dsts[k]);
+      core_rt_region_t *dreg = dst->reg;
+      if (unlikely(dreg->in_trig_q || dreg->n_triggered_clks > 0
+                   || dreg->triggered_arst_x.count > 0)) {
+         if (!dreg->in_dirty[dst->in_idx]) {
+            dreg->in_dirty[dst->in_idx] = 1;
+            APUSH(dreg->dirty_ins, dst->in_idx);
+         }
+         if (unlikely(dreg->n_unfired_astars > 0 && !dreg->mgr->in_reset))
+            dreg->in_event_seen[dst->in_idx] = 1;
+         mgr_enqueue_dirty(dreg);
+      }
+      else
+         bridge_deliver_to_svcore(m, dst, a, b, src_2s);
+   }
    return true;
 }
 
@@ -8603,17 +8622,12 @@ void rt_svcore_bridge_teardown(rt_model_t *m, rt_signal_t *sig)
          if (reg->mat_bridge != NULL)
             reg->mat_bridge[mi] = NULL;
       }
-      sync_ab_silent(sig, 0, reg->state_a + br->src_slot,
-                     reg->state_b + br->src_slot, br->width, br->nwords,
-                     br->src_2s);
-      if (reg->pub_sh_ok != NULL)
+      if (br->nwords > 1u && reg->pub_sh_ok != NULL)
          reg->pub_sh_ok[br->src_entry >> 6] &=
             ~(UINT64_C(1) << (br->src_entry & 63u));
    }
-   else {
-      memcpy(sig->shared.data + sig->shared.size, sig->shared.data,
-             sig->shared.size);
-   }
+   memcpy(sig->shared.data + sig->shared.size, sig->shared.data,
+          sig->shared.size);
 }
 
 static void svcore_teardown_all_bridges(rt_model_t *m, rt_svcore_mgr_t *mgr)
@@ -8802,7 +8816,7 @@ static void svcore_build_bridges(rt_model_t *m, rt_svcore_mgr_t *mgr)
          if (dm->prod_kind == CORE_PROD_INPUT
              && dm->prod_idx < h->n_inputs
              && sig == reg->in_sigs[dm->prod_idx].sig
-             && reg->in_sigs[dm->prod_idx].offset == 0)
+             && reg->mat_sigs[i].offset == reg->in_sigs[dm->prod_idx].offset)
             continue;
          uintptr_t pc = (uintptr_t)hash_get(prod_cnt, sig);
          hash_put(prod_cnt, sig, (void *)(pc + 1u));
@@ -8899,7 +8913,7 @@ static void svcore_build_bridges(rt_model_t *m, rt_svcore_mgr_t *mgr)
          if (dm->prod_kind == CORE_PROD_INPUT
              && dm->prod_idx < h->n_inputs
              && sig == reg->in_sigs[dm->prod_idx].sig
-             && reg->in_sigs[dm->prod_idx].offset == 0)
+             && reg->mat_sigs[i].offset == reg->in_sigs[dm->prod_idx].offset)
             continue;
          if (hash_get(mgr->bridge_map, sig) != NULL)
             continue;

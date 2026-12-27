@@ -16290,16 +16290,16 @@ static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
             const svsim_ccone_desc_t *ccd = &(d->ccones[cc->local]);
             const uint32_t cg = inst->net_ids[d->edges[ccd->edge].net];
             if (mgr->nets[cg].sig != NULL)
-               mgr->nets[cg].sig->shared.flags |= SIG_F_EXT_READ;
+               mgr->nets[cg].sig->shared.flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
             for (uint32_t r = 0; r < ccd->nreads; r++) {
                const uint32_t g = inst->net_ids[d->list[ccd->reads + r]];
                if (mgr->nets[g].sig != NULL)
-                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ;
+                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
             }
             for (uint32_t r = 0; r < ccd->ndis_nets; r++) {
                const uint32_t g = inst->net_ids[d->list[ccd->dis_nets + r]];
                if (mgr->nets[g].sig != NULL)
-                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ;
+                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
             }
          }
       }
@@ -16322,7 +16322,7 @@ static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
             for (uint32_t r = 0; r < cd->nreads; r++) {
                const uint32_t g = inst->net_ids[d->list[cd->reads + r]];
                if (mgr->nets[g].sig != NULL)
-                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ;
+                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ | SIG_F_EXT_NONCORE;
             }
          }
       }
