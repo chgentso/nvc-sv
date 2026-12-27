@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit.h"
+#include "jit/jit-cache.h"
 #include "jit/jit-code.h"
 #include "jit/jit-priv.h"
 #include "mir/mir-node.h"
@@ -47,6 +48,54 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __MINGW32__
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef CRITICAL_SECTION   svll_mutex_t;
+typedef CONDITION_VARIABLE svll_cond_t;
+static inline void svll_mutex_init(svll_mutex_t *m)    { InitializeCriticalSection(m); }
+static inline void svll_mutex_destroy(svll_mutex_t *m) { DeleteCriticalSection(m); }
+static inline void svll_mutex_lock(svll_mutex_t *m)    { EnterCriticalSection(m); }
+static inline void svll_mutex_unlock(svll_mutex_t *m)  { LeaveCriticalSection(m); }
+static inline void svll_cond_init(svll_cond_t *c)      { InitializeConditionVariable(c); }
+static inline void svll_cond_destroy(svll_cond_t *c)   { (void)c; }
+static inline void svll_cond_signal(svll_cond_t *c)    { WakeConditionVariable(c); }
+static inline void svll_cond_broadcast(svll_cond_t *c) { WakeAllConditionVariable(c); }
+static inline void svll_cond_wait(svll_cond_t *c, svll_mutex_t *m) {
+   SleepConditionVariableCS(c, m, INFINITE);
+}
+static inline void svll_cond_timedwait_ms(svll_cond_t *c, svll_mutex_t *m, uint32_t ms) {
+   SleepConditionVariableCS(c, m, ms);
+}
+#else
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+typedef pthread_mutex_t svll_mutex_t;
+typedef pthread_cond_t  svll_cond_t;
+static inline void svll_mutex_init(svll_mutex_t *m)    { pthread_mutex_init(m, NULL); }
+static inline void svll_mutex_destroy(svll_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void svll_mutex_lock(svll_mutex_t *m)    { pthread_mutex_lock(m); }
+static inline void svll_mutex_unlock(svll_mutex_t *m)  { pthread_mutex_unlock(m); }
+static inline void svll_cond_init(svll_cond_t *c)      { pthread_cond_init(c, NULL); }
+static inline void svll_cond_destroy(svll_cond_t *c)   { pthread_cond_destroy(c); }
+static inline void svll_cond_signal(svll_cond_t *c)    { pthread_cond_signal(c); }
+static inline void svll_cond_broadcast(svll_cond_t *c) { pthread_cond_broadcast(c); }
+static inline void svll_cond_wait(svll_cond_t *c, svll_mutex_t *m) {
+   pthread_cond_wait(c, m);
+}
+static inline void svll_cond_timedwait_ms(svll_cond_t *c, svll_mutex_t *m, uint32_t ms) {
+   struct timespec ts;
+   clock_gettime(CLOCK_REALTIME, &ts);
+   ts.tv_sec += ms / 1000u;
+   ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
+   if (ts.tv_nsec >= 1000000000L) {
+      ts.tv_sec += 1;
+      ts.tv_nsec -= 1000000000L;
+   }
+   (void)pthread_cond_timedwait(c, m, &ts);
+}
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
@@ -1906,13 +1955,17 @@ static inline const char *desc_str(const core_desc_view_t *v, uint32_t off)
 // Runtime Structures
 
 typedef struct {
-   void      *raw_fn;
-   uint32_t   calls;
-   uint8_t    queued;
-   uint8_t    cache_probed;
-   uint8_t    is_4s;
-   uint8_t    wdirty;
-   uint8_t    digest[32];
+   void                 *raw_fn;
+   uint32_t              calls;
+   uint8_t               cold_queued;
+   uint8_t               hot_queued;
+   uint8_t               is_cold;
+   uint8_t               cache_probed;   // 0=unprobed, 1=probing, 2=done
+   uint8_t               is_4s;
+   uint8_t               wdirty;
+   uint8_t               digest[32];
+   const core_bc_view_t *view;
+   uint32_t              shape_idx;
 } core_unit_code_t;
 
 typedef struct {
@@ -1925,7 +1978,12 @@ typedef struct {
    uint32_t              shape_idx;
    bool                  is_4s;
    bool                  wdirty;
+   bool                  cold_o0;
+   bool                  upgrade_hot;
+   bool                  is_t2;
    core_unit_code_t     *uc;
+   core_bc_t2_desc_t    *t2_desc;
+   void                **t2_fn_out;
 } core_llvm_job_t;
 
 typedef struct {
@@ -2362,8 +2420,13 @@ struct _rt_svcore_mgr {
    uint32_t              llvm_q_head;
    uint32_t              llvm_q_tail;
    uint32_t              llvm_q_cap;
-   nvc_lock_t            llvm_q_lock;
+   uint32_t              llvm_in_flight;
+   svll_mutex_t          llvm_q_mtx;
+   svll_cond_t           llvm_q_cv;
+   svll_cond_t           llvm_idle_cv;
+   bool                  llvm_sync_inited;
    nvc_thread_t        **llvm_threads;
+   uint8_t              *llvm_done;
    unsigned              llvm_nthreads;
    bool                  llvm_stop;
    bool                  verify_llvm;
@@ -2558,9 +2621,11 @@ static uint32_t code_tbl_hash(const uint8_t d[32], uint8_t is_4s, uint8_t wdirty
 }
 
 static core_unit_code_t *mgr_get_unit_code(rt_svcore_mgr_t *mgr,
-                                           const core_bc_shape_t *sh,
+                                           const core_bc_view_t *view,
+                                           uint32_t shape_idx,
                                            bool is_4s, bool wdirty)
 {
+   const core_bc_shape_t *sh = &view->shapes[shape_idx];
    const uint8_t f4 = is_4s ? 1u : 0u;
    const uint8_t wd = wdirty ? 1u : 0u;
    SCOPED_LOCK(mgr->code_tbl_lock);
@@ -2589,6 +2654,8 @@ static core_unit_code_t *mgr_get_unit_code(rt_svcore_mgr_t *mgr,
    core_unit_code_t *uc = xcalloc(sizeof(core_unit_code_t));
    uc->is_4s = f4;
    uc->wdirty = wd;
+   uc->view = view;
+   uc->shape_idx = shape_idx;
    memcpy(uc->digest, sh->digest, 32u);
    mgr->code_tbl[h].uc = uc;
    mgr->code_tbl[h].used = 1u;
@@ -2596,57 +2663,141 @@ static core_unit_code_t *mgr_get_unit_code(rt_svcore_mgr_t *mgr,
    return uc;
 }
 
+static void mgr_llvm_sync_init(rt_svcore_mgr_t *mgr)
+{
+   if (mgr->llvm_sync_inited) return;
+   svll_mutex_init(&mgr->llvm_q_mtx);
+   svll_cond_init(&mgr->llvm_q_cv);
+   svll_cond_init(&mgr->llvm_idle_cv);
+   mgr->llvm_sync_inited = true;
+}
+
+static void mgr_llvm_run_job(rt_svcore_mgr_t *mgr, const core_llvm_job_t *job)
+{
+   if (job->is_t2) {
+      bool hit = false;
+      void *fn = svcore_llvm_compile_tier2_sb(
+         mgr->code_cache, mgr->jit_cache, job->view, job->t2_desc, &hit);
+      if (fn != NULL && job->t2_fn_out != NULL)
+         store_release(job->t2_fn_out, fn);
+      if (job->t2_desc != NULL) {
+         core_bc_t2_desc_free(job->t2_desc);
+         free(job->t2_desc);
+      }
+      return;
+   }
+   void *cur = load_acquire(&job->uc->raw_fn);
+   const bool cur_cold = load_acquire(&job->uc->is_cold) != 0;
+   if (cur == NULL || (job->upgrade_hot && cur_cold)) {
+      bool hit = false;
+      void *fn = svcore_llvm_compile_unit_tier(
+         mgr->code_cache, mgr->jit_cache, job->view, job->shape_idx,
+         job->is_4s, job->wdirty, job->cold_o0, job->upgrade_hot, &hit);
+      if (fn != NULL) {
+         if (job->cold_o0) {
+            // Only publish cold code if hot hasn't already landed
+            if (load_acquire(&job->uc->raw_fn) == NULL) {
+               store_release(&job->uc->is_cold, 1);
+               store_release(&job->uc->raw_fn, fn);
+            }
+         }
+         else {
+            store_release(&job->uc->is_cold, 0);
+            store_release(&job->uc->raw_fn, fn);
+         }
+      }
+   }
+}
+
+typedef struct {
+   rt_svcore_mgr_t *mgr;
+   unsigned         idx;
+} svll_worker_arg_t;
+
 static void *mgr_llvm_worker(void *arg)
 {
-   rt_svcore_mgr_t *mgr = arg;
+   svll_worker_arg_t *wa = arg;
+   rt_svcore_mgr_t *mgr = wa->mgr;
+   const unsigned idx = wa->idx;
+   free(wa);
+
    for (;;) {
-      nvc_lock(&mgr->llvm_q_lock);
-      if (mgr->llvm_q_head < mgr->llvm_q_tail) {
-         core_llvm_job_t job = mgr->llvm_q[mgr->llvm_q_head++];
-         nvc_unlock(&mgr->llvm_q_lock);
-         if (load_acquire(&job.uc->raw_fn) == NULL) {
-            bool hit = false;
-            void *fn = svcore_llvm_compile_unit(
-               mgr->code_cache, mgr->jit_cache, job.view, job.shape_idx,
-               job.is_4s, job.wdirty, false, &hit);
-            if (fn != NULL)
-               store_release(&job.uc->raw_fn, fn);
-         }
-         continue;
+      svll_mutex_lock(&mgr->llvm_q_mtx);
+      while (mgr->llvm_q_head >= mgr->llvm_q_tail && !mgr->llvm_stop)
+         svll_cond_wait(&mgr->llvm_q_cv, &mgr->llvm_q_mtx);
+      if (mgr->llvm_stop && mgr->llvm_q_head >= mgr->llvm_q_tail) {
+         store_release(&mgr->llvm_done[idx], 1);
+         svll_cond_broadcast(&mgr->llvm_idle_cv);
+         svll_mutex_unlock(&mgr->llvm_q_mtx);
+         break;
       }
-      const bool stop = mgr->llvm_stop;
-      nvc_unlock(&mgr->llvm_q_lock);
-      if (stop) break;
-      thread_sleep(50);
+      core_llvm_job_t job = mgr->llvm_q[mgr->llvm_q_head++];
+      mgr->llvm_in_flight++;
+      svll_mutex_unlock(&mgr->llvm_q_mtx);
+
+      mgr_llvm_run_job(mgr, &job);
+
+      svll_mutex_lock(&mgr->llvm_q_mtx);
+      mgr->llvm_in_flight--;
+      if (mgr->llvm_q_head >= mgr->llvm_q_tail && mgr->llvm_in_flight == 0)
+         svll_cond_broadcast(&mgr->llvm_idle_cv);
+      svll_mutex_unlock(&mgr->llvm_q_mtx);
    }
    return NULL;
 }
 
-static void mgr_llvm_enqueue(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
-                             uint32_t shape_idx, bool is_4s, bool wdirty,
-                             core_unit_code_t *uc)
+static void mgr_llvm_enqueue_job(rt_svcore_mgr_t *mgr, core_llvm_job_t job)
 {
-   if (mgr->code_cache == NULL) return;
-   if (mgr->sync_llvm) {
-      if (load_acquire(&uc->raw_fn) == NULL) {
-         bool hit = false;
-         void *fn = svcore_llvm_compile_unit(
-            mgr->code_cache, mgr->jit_cache, view, shape_idx,
-            is_4s, wdirty, false, &hit);
-         if (fn != NULL)
-            store_release(&uc->raw_fn, fn);
+   if (mgr->code_cache == NULL) {
+      if (job.t2_desc != NULL) {
+         core_bc_t2_desc_free(job.t2_desc);
+         free(job.t2_desc);
       }
       return;
    }
-   SCOPED_LOCK(mgr->llvm_q_lock);
+   const int nworkers = opt_get_int(OPT_JIT_WORKERS);
+   const bool async = opt_get_int(OPT_JIT_ASYNC) != 0;
+   if (mgr->sync_llvm || (!async && nworkers >= 0)) {
+      if (nworkers == 0 && async && !mgr->sync_llvm) {
+         if (job.t2_desc != NULL) {
+            core_bc_t2_desc_free(job.t2_desc);
+            free(job.t2_desc);
+         }
+         return;
+      }
+      mgr_llvm_run_job(mgr, &job);
+      return;
+   }
+   if (nworkers <= 0) {
+      if (job.t2_desc != NULL) {
+         core_bc_t2_desc_free(job.t2_desc);
+         free(job.t2_desc);
+      }
+      return;
+   }
+
+   mgr_llvm_sync_init(mgr);
+   svll_mutex_lock(&mgr->llvm_q_mtx);
+   if (mgr->llvm_stop) {
+      svll_mutex_unlock(&mgr->llvm_q_mtx);
+      if (job.t2_desc != NULL) {
+         core_bc_t2_desc_free(job.t2_desc);
+         free(job.t2_desc);
+      }
+      return;
+   }
    if (mgr->llvm_threads == NULL) {
-      unsigned nt = MIN(4u, MAX(1u, thread_max_workers() > 1u
-                                ? thread_max_workers() - 1u : 1u));
+      unsigned nt = MIN((unsigned)nworkers, MAX(1u, thread_max_workers()));
       mgr->llvm_nthreads = nt;
       mgr->llvm_threads = xcalloc_array(nt, sizeof(nvc_thread_t *));
-      for (unsigned i = 0; i < nt; i++)
-         mgr->llvm_threads[i] = thread_create(mgr_llvm_worker, mgr,
+      mgr->llvm_done = xcalloc_array(nt, 1);
+      for (unsigned i = 0; i < nt; i++) {
+         svll_worker_arg_t *wa = xmalloc(sizeof(svll_worker_arg_t));
+         wa->mgr = mgr;
+         wa->idx = i;
+         mgr->llvm_threads[i] = thread_create(mgr_llvm_worker, wa,
                                               "svcore-ll-%u", i);
+      }
    }
    if (mgr->llvm_q_tail >= mgr->llvm_q_cap) {
       const uint32_t live = mgr->llvm_q_tail - mgr->llvm_q_head;
@@ -2662,10 +2813,102 @@ static void mgr_llvm_enqueue(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
          mgr->llvm_q_cap = ncap;
       }
    }
-   mgr->llvm_q[mgr->llvm_q_tail++] = (core_llvm_job_t){
+   mgr->llvm_q[mgr->llvm_q_tail++] = job;
+   svll_cond_signal(&mgr->llvm_q_cv);
+   svll_mutex_unlock(&mgr->llvm_q_mtx);
+}
+
+static void mgr_llvm_enqueue(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
+                             uint32_t shape_idx, bool is_4s, bool wdirty,
+                             bool cold_o0, bool upgrade_hot,
+                             core_unit_code_t *uc)
+{
+   mgr_llvm_enqueue_job(mgr, (core_llvm_job_t){
       .view = view, .shape_idx = shape_idx,
-      .is_4s = is_4s, .wdirty = wdirty, .uc = uc,
-   };
+      .is_4s = is_4s, .wdirty = wdirty,
+      .cold_o0 = cold_o0, .upgrade_hot = upgrade_hot,
+      .is_t2 = false, .uc = uc,
+   });
+}
+
+static void *mgr_probe_cache_once(rt_svcore_mgr_t *mgr, core_unit_code_t *uc,
+                                  const core_bc_shape_t *sh,
+                                  bool is_4s, bool wdirty)
+{
+   uint8_t st = load_acquire(&uc->cache_probed);
+   if (st == 0) {
+      if (atomic_cas(&uc->cache_probed, 0, 1)) {
+         bool is_cold = false;
+         void *fn = svcore_llvm_try_load_cached_tier(
+            mgr->code_cache, mgr->jit_cache, sh, is_4s, wdirty, &is_cold);
+         if (fn != NULL) {
+            store_release(&uc->is_cold, is_cold ? 1u : 0u);
+            store_release(&uc->raw_fn, fn);
+         }
+         store_release(&uc->cache_probed, 2);
+         return fn;
+      }
+      st = load_acquire(&uc->cache_probed);
+   }
+   while (st == 1) {
+      spin_wait();
+      st = load_acquire(&uc->cache_probed);
+   }
+   return load_acquire(&uc->raw_fn);
+}
+
+static void mgr_maybe_tierup(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
+                             uint32_t shape_idx, bool is_4s, bool wdirty,
+                             core_unit_code_t *uc, void **fn_inout,
+                             void **slot_p)
+{
+   const int cfg_thresh = opt_get_int(OPT_JIT_THRESHOLD);
+   if (cfg_thresh <= 0)
+      return;
+   const uint32_t cold_thresh = (cfg_thresh >= 10) ? 10u : (uint32_t)cfg_thresh;
+   const uint32_t hot_thresh  = (cfg_thresh >= 100) ? (uint32_t)cfg_thresh : 100u;
+   const core_bc_shape_t *sh = &view->shapes[shape_idx];
+
+   void *fn = load_acquire(&uc->raw_fn);
+   if (fn == NULL)
+      fn = mgr_probe_cache_once(mgr, uc, sh, is_4s, wdirty);
+
+   const bool is_cold = (fn != NULL) && (load_acquire(&uc->is_cold) != 0);
+   if (fn != NULL && !is_cold) {
+      store_release(slot_p, fn);
+      *fn_inout = fn;
+      return;
+   }
+
+   const uint32_t c = atomic_fetch_add(&uc->calls, 1u) + 1u;
+   if (fn == NULL) {
+      if (c == 1u && svcore_llvm_was_hot(mgr->jit_cache, sh, is_4s, wdirty)
+          && atomic_cas(&uc->hot_queued, 0, 1)) {
+         mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
+         fn = load_acquire(&uc->raw_fn);
+      }
+      else if (c >= hot_thresh && atomic_cas(&uc->hot_queued, 0, 1)) {
+         svcore_llvm_mark_hot(mgr->jit_cache, sh, is_4s, wdirty);
+         mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
+         fn = load_acquire(&uc->raw_fn);
+      }
+      else if (c >= cold_thresh && atomic_cas(&uc->cold_queued, 0, 1)) {
+         mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, true, false, uc);
+         fn = load_acquire(&uc->raw_fn);
+      }
+   }
+   else if (is_cold && c >= hot_thresh && atomic_cas(&uc->hot_queued, 0, 1)) {
+      if (opt_get_int(OPT_JIT_LOG))
+         debugf("svcore_llvm kind=%u %s%s is hot: recompiling with optimisation",
+                sh->kind, is_4s ? "4s" : "2s", wdirty ? "_wd" : "");
+      svcore_llvm_mark_hot(mgr->jit_cache, sh, is_4s, wdirty);
+      mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
+      fn = load_acquire(&uc->raw_fn);
+   }
+
+   if (fn != NULL && load_acquire(&uc->is_cold) == 0)
+      store_release(slot_p, fn);
+   *fn_inout = fn;
 }
 
 static void core_verify_call(core_rt_region_t *reg, core_jit_fn_t *jf,
@@ -2757,28 +3000,15 @@ static __attribute__((noinline)) int64_t core_dispatch_slow(
    core_unit_code_t *uc = wdirty ? jf->code_wd : jf->code;
    void **slot_p = wdirty ? &jf->raw_fn_wd : &jf->raw_fn;
    void *fn = uc ? load_acquire(&uc->raw_fn) : NULL;
-   if (fn == NULL && uc != NULL && mgr != NULL && mgr->code_cache != NULL
+   if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
-      const core_bc_shape_t *sh = &reg->d.bc.shapes[jf->shape_idx];
-      if (!load_acquire(&uc->cache_probed)) {
-         store_release(&uc->cache_probed, 1);
-         fn = svcore_llvm_try_load_cached(mgr->code_cache, mgr->jit_cache,
-                                          sh, is_4s, wdirty);
-         if (fn != NULL)
-            store_release(&uc->raw_fn, fn);
-      }
-      if (fn == NULL) {
-         const uint32_t thresh = (uint32_t)opt_get_int(OPT_JIT_THRESHOLD);
-         const uint32_t c = atomic_fetch_add(&uc->calls, 1u) + 1u;
-         if (c >= thresh && atomic_cas(&uc->queued, 0, 1)) {
-            svcore_llvm_mark_hot(mgr->jit_cache, sh, is_4s, wdirty);
-            mgr_llvm_enqueue(mgr, &reg->d.bc, jf->shape_idx, is_4s, wdirty, uc);
-            fn = load_acquire(&uc->raw_fn);
-         }
-      }
+      if (fn == NULL || load_acquire(&uc->is_cold) != 0)
+         mgr_maybe_tierup(mgr, &reg->d.bc, jf->shape_idx, is_4s, wdirty,
+                          uc, &fn, slot_p);
+      else
+         store_release(slot_p, fn);
    }
    if (fn != NULL) {
-      store_release(slot_p, fn);
       if (unlikely(mgr != NULL && mgr->verify_llvm))
          core_verify_call(reg, jf, is_4s, wdirty, is_bank, fn);
       if (!is_bank && !is_4s && !wdirty)
@@ -4339,7 +4569,13 @@ static inline bool tier2_sb_can_run_2s(const core_rt_region_t *reg,
 
 static inline bool tier2_sb_ready(core_rt_region_t *reg, core_tier2_sb_t *sb)
 {
-   (void)reg; (void)sb;
+   (void)reg;
+   if (likely(sb->ready))
+      return true;
+   if (load_acquire(&sb->fn.raw_fn) != NULL) {
+      sb->ready = true;
+      return true;
+   }
    return false;
 }
 
@@ -4348,13 +4584,179 @@ static inline int64_t call_tier2_sb(core_rt_region_t *reg, core_tier2_sb_t *sb,
                                     uint64_t *mwd_ptr, jit_scalar_t *args,
                                     tlab_t *tlab)
 {
-   (void)reg; (void)sb; (void)todo; (void)fd; (void)mwd_ptr; (void)args; (void)tlab;
-   return 1;
+   (void)args; (void)tlab;
+   void *fn = load_acquire(&sb->fn.raw_fn);
+   return ((svcore_tier2_sb_fn_t)fn)(reg->state_a, reg->mem_a, reg->mem_b,
+                                     reg->mem_clean, todo, fd, reg->ran_steps,
+                                     mwd_ptr, (const uint32_t *const *)sb->smaps);
 }
 
 static void tier2_try_build(core_rt_region_t *reg)
 {
    reg->tier2_tried = true;
+   rt_svcore_mgr_t *mgr = reg->mgr;
+   if (mgr == NULL || mgr->code_cache == NULL || mgr->verify_llvm
+       || (reg->mt != NULL && !reg->mt->mt_bypass)
+       || reg->wdirty_bmap != NULL)
+      return;
+   if (!reg->bank_mask_ok && !reg->bank_dyn_mask_ok)
+      return;
+
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+   if (!h->step_gating_ok || h->n_steps < 2u || h->n_steps > CORE_BC_TIER2_MAX_STEPS
+       || reg->smw > 4u)
+      return;
+
+   core_tier2_sb_t tmp[CORE_TIER2_MAX_SBS];
+   core_bc_t2_desc_t *tmp_desc[CORE_TIER2_MAX_SBS] = { 0 };
+   uint32_t nsbs = 0;
+
+   const uint64_t max_4s = (reg->st_nba_steps / 20u) + 8u;
+   uint32_t si = 0;
+   while (si < h->n_steps && nsbs < CORE_TIER2_MAX_SBS) {
+      const uint32_t run_start = si;
+      while (si < h->n_steps) {
+         const core_desc_step_t *st = &(d->steps[si]);
+         if (st->kind != CORE_STEP_COMB)
+            break;
+         const core_desc_comb_t *cp = &(d->comb_parts[st->idx]);
+         if (cp->is_scc || cp->bc_shape_idx >= d->bc.n_shapes)
+            break;
+         if (!reg->two_state_mode && reg->comb_4s_cnt[st->idx] > max_4s)
+            break;
+         si++;
+      }
+      const uint32_t run_len = si - run_start;
+      if (run_len >= 2u) {
+         core_tier2_sb_t sb = {
+            .start_si = run_start,
+            .end_si   = si,
+            .smaps    = xcalloc_array(run_len, sizeof(void *)),
+         };
+         if (!reg->two_state_mode && reg->xmw > 0)
+            sb.dep_xmask = xcalloc_array(reg->xmw, sizeof(uint64_t));
+
+         core_bc_t2_desc_t *td = xcalloc(sizeof(core_bc_t2_desc_t));
+         td->n_steps = run_len;
+         td->steps = xcalloc_array(run_len, sizeof(core_bc_t2_step_t));
+         A(uint64_t) ff_pool = AINIT;
+         A(uint64_t) succ_pool = AINIT;
+
+         for (uint32_t k = run_start; k < si; k++) {
+            const uint32_t rel = k - run_start;
+            const core_desc_step_t *st = &(d->steps[k]);
+            const core_desc_comb_t *cp = &(d->comb_parts[st->idx]);
+            const core_bc_shape_t *sh = &d->bc.shapes[cp->bc_shape_idx];
+            sb.smaps[rel] = reg->comb_2s[st->idx].smap;
+            if (sb.dep_xmask != NULL) {
+               const core_desc_smask_t dm = cp->dep_mask;
+               for (uint32_t m = 0; m < dm.n_w; m++) {
+                  const uint64_t wv = d->u64_pool[dm.off + m];
+                  sb.dep_xmask[(uint32_t)dm.lo_w + m] |= wv;
+                  sb.dep_bloom64 |= wv;
+               }
+               if (cp->x_bit != CORE_NO_SLOT && reg->n_x_slots > 0) {
+                  const uint32_t eff_xb = cp->x_bit < reg->n_x_slots
+                     ? cp->x_bit : (reg->n_x_slots - 1u);
+                  const uint32_t xw = eff_xb >> 6;
+                  const uint64_t xb = UINT64_C(1) << (eff_xb & 63u);
+                  sb.dep_xmask[xw] |= xb;
+                  sb.dep_bloom64 |= xb;
+               }
+            }
+
+            core_bc_t2_step_t *ts = &td->steps[rel];
+            ts->shape_idx = cp->bc_shape_idx;
+            ts->si = k;
+            ts->step_gated = h->step_gating_ok ? 1u : 0u;
+            ts->chg_count = (uint8_t)MIN(st->chg_count, CORE_BC_MAX_CHG_GROUPS);
+            for (uint32_t g = 0; g < ts->chg_count; g++) {
+               const uint32_t gi = st->chg_off + g;
+               const core_desc_chg_grp_t *cg = &(d->chg_grps[gi]);
+               ts->chg_flags[g] = cg->flags;
+               ts->chg_back[g] = reg->chg_has_back[gi];
+               ts->mw_mask[g] = reg->chg_mw_mask[gi];
+               if (reg->bank_mask_ok) {
+                  ts->ff_lo_w[g] = 0;
+                  ts->ff_pool_off[g] = ff_pool.count;
+                  uint32_t nw = 0;
+                  for (uint32_t fk = 0; fk < 4u; fk++) {
+                     if (reg->chg_ff_mask[gi][fk] != 0) nw = fk + 1u;
+                  }
+                  for (uint32_t fk = 0; fk < nw; fk++)
+                     APUSH(ff_pool, reg->chg_ff_mask[gi][fk]);
+                  ts->ff_n_w[g] = nw;
+               }
+               else if (reg->bank_dyn_mask_ok) {
+                  const core_desc_smask_t fsm = reg->chg_ff_smask[gi];
+                  ts->ff_lo_w[g] = fsm.lo_w;
+                  ts->ff_pool_off[g] = ff_pool.count;
+                  ts->ff_n_w[g] = fsm.n_w;
+                  for (uint32_t fk = 0; fk < fsm.n_w; fk++)
+                     APUSH(ff_pool, reg->bank_mask_pool[fsm.off + fk]);
+               }
+               const core_desc_smask_t ssm = cg->succ;
+               ts->succ_lo_w[g] = ssm.lo_w;
+               ts->succ_pool_off[g] = succ_pool.count;
+               ts->succ_n_w[g] = ssm.n_w;
+               for (uint32_t sk = 0; sk < ssm.n_w; sk++)
+                  APUSH(succ_pool, d->u64_pool[ssm.off + sk]);
+            }
+            (void)sh;
+         }
+         td->n_ff_pool = ff_pool.count;
+         td->ff_pool = ff_pool.items;
+         td->n_succ_pool = succ_pool.count;
+         td->succ_pool = succ_pool.items;
+
+         // Canonical digest covering shapes, step indices, and routing masks
+         const size_t t_steps = (size_t)td->n_steps * sizeof(core_bc_t2_step_t);
+         const size_t t_ff = (size_t)td->n_ff_pool * sizeof(uint64_t);
+         const size_t t_su = (size_t)td->n_succ_pool * sizeof(uint64_t);
+         const size_t t_sh = (size_t)td->n_steps * 32u;
+         const size_t tot = 12u + t_sh + t_steps + t_ff + t_su;
+         uint8_t *hbuf LOCAL = xmalloc(tot);
+         uint8_t *hp = hbuf;
+         uint32_t hdr[3] = { td->n_steps, td->n_ff_pool, td->n_succ_pool };
+         memcpy(hp, hdr, 12u); hp += 12u;
+         for (uint32_t rel = 0; rel < td->n_steps; rel++) {
+            memcpy(hp, d->bc.shapes[td->steps[rel].shape_idx].digest, 32u);
+            hp += 32u;
+         }
+         memcpy(hp, td->steps, t_steps); hp += t_steps;
+         if (t_ff) { memcpy(hp, td->ff_pool, t_ff); hp += t_ff; }
+         if (t_su) { memcpy(hp, td->succ_pool, t_su); hp += t_su; }
+         jit_cache_sha256(hbuf, tot, td->digest);
+
+         tmp[nsbs] = sb;
+         tmp_desc[nsbs] = td;
+         nsbs++;
+      }
+      else {
+         si++;
+      }
+   }
+
+   if (nsbs == 0)
+      return;
+
+   reg->tier2_sbs = xmalloc_array(nsbs, sizeof(core_tier2_sb_t));
+   memcpy(reg->tier2_sbs, tmp, nsbs * sizeof(core_tier2_sb_t));
+   reg->tier2_n_sbs = nsbs;
+   reg->tier2_sb_at = xmalloc_array(h->n_steps, sizeof(int16_t));
+   for (uint32_t i = 0; i < h->n_steps; i++)
+      reg->tier2_sb_at[i] = -1;
+
+   for (uint32_t k = 0; k < nsbs; k++) {
+      reg->tier2_sb_at[reg->tier2_sbs[k].start_si] = (int16_t)k;
+      mgr_llvm_enqueue_job(mgr, (core_llvm_job_t){
+         .view = &d->bc,
+         .is_t2 = true,
+         .t2_desc = tmp_desc[k],
+         .t2_fn_out = &reg->tier2_sbs[k].fn.raw_fn,
+      });
+   }
 }
 
 static inline __attribute__((always_inline)) bool eval_region_steps_ex(
@@ -8999,10 +9401,9 @@ static void bind_unit_fn(rt_svcore_mgr_t *mgr, const core_bc_view_t *bc,
    jf->is_4s     = is_4s ? 1u : 0u;
    jf->smap      = (smap_off != CORE_NO_SLOT) ? (u32_pool + smap_off) : NULL;
    if (shape_idx < bc->n_shapes) {
-      const core_bc_shape_t *sh = &bc->shapes[shape_idx];
-      jf->code = mgr_get_unit_code(mgr, sh, is_4s, false);
+      jf->code = mgr_get_unit_code(mgr, bc, shape_idx, is_4s, false);
       if (has_wd)
-         jf->code_wd = mgr_get_unit_code(mgr, sh, is_4s, true);
+         jf->code_wd = mgr_get_unit_code(mgr, bc, shape_idx, is_4s, true);
    }
 }
 
@@ -9403,7 +9804,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       }
       reg->dirty = false;
       const uint32_t mt_nthreads = (uint32_t)opt_get_int(OPT_SIM_THREADS);
-      const bool mt_elig = (mt_nthreads > 1u && h->step_gating_ok
+      const bool mt_elig = (!mgr->verify_llvm && mt_nthreads > 1u && h->step_gating_ok
                             && (reg->bank_mask_ok || reg->bank_dyn_mask_ok)
                             && (h->n_steps >= 32u || h->n_ff_banks >= 16u));
       svcore_mt_lazy_init(&reg->mt_lazy, mt_elig);
@@ -11505,35 +11906,26 @@ static inline int64_t call_unit_2s_wd_mt(core_rt_region_t *reg,
 {
    (void)args; (void)tlab;
    void *fn = load_acquire(&jf->raw_fn_wd);
-   if (likely(fn != NULL))
+   if (likely(fn != NULL)) {
+      if (unlikely(reg->mgr != NULL && reg->mgr->verify_llvm))
+         core_verify_call(reg, jf, false, true, false, fn);
       return ((svcore_step_2s_wd_fn_t)fn)(reg->state_a, reg->mem_a, reg->mem_b,
                                           reg->mem_clean, w->wdirty_bmap,
                                           w->wdirty_list, jf->smap);
+   }
    rt_svcore_mgr_t *mgr = reg->mgr;
    core_unit_code_t *uc = jf->code_wd;
    if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
       fn = load_acquire(&uc->raw_fn);
-      if (fn == NULL) {
-         const core_bc_shape_t *sh = &reg->d.bc.shapes[jf->shape_idx];
-         if (!load_acquire(&uc->cache_probed)) {
-            store_release(&uc->cache_probed, 1);
-            fn = svcore_llvm_try_load_cached(mgr->code_cache, mgr->jit_cache,
-                                             sh, false, true);
-            if (fn != NULL) store_release(&uc->raw_fn, fn);
-         }
-         if (fn == NULL) {
-            const uint32_t c = atomic_fetch_add(&uc->calls, 1u) + 1u;
-            if (c >= (uint32_t)opt_get_int(OPT_JIT_THRESHOLD)
-                && atomic_cas(&uc->queued, 0, 1)) {
-               svcore_llvm_mark_hot(mgr->jit_cache, sh, false, true);
-               mgr_llvm_enqueue(mgr, &reg->d.bc, jf->shape_idx, false, true, uc);
-               fn = load_acquire(&uc->raw_fn);
-            }
-         }
-      }
-      if (fn != NULL) {
+      if (fn == NULL || load_acquire(&uc->is_cold) != 0)
+         mgr_maybe_tierup(mgr, &reg->d.bc, jf->shape_idx, false, true,
+                          uc, &fn, &jf->raw_fn_wd);
+      else
          store_release(&jf->raw_fn_wd, fn);
+      if (fn != NULL) {
+         if (unlikely(mgr->verify_llvm))
+            core_verify_call(reg, jf, false, true, false, fn);
          return ((svcore_step_2s_wd_fn_t)fn)(reg->state_a, reg->mem_a, reg->mem_b,
                                              reg->mem_clean, w->wdirty_bmap,
                                              w->wdirty_list, jf->smap);
@@ -11554,35 +11946,26 @@ static inline int64_t call_unit_4s_wd_mt(core_rt_region_t *reg,
 {
    (void)args; (void)tlab;
    void *fn = load_acquire(&jf->raw_fn_wd);
-   if (likely(fn != NULL))
+   if (likely(fn != NULL)) {
+      if (unlikely(reg->mgr != NULL && reg->mgr->verify_llvm))
+         core_verify_call(reg, jf, true, true, false, fn);
       return ((svcore_step_4s_wd_fn_t)fn)(reg->state_a, reg->state_b, reg->mem_a,
                                           reg->mem_b, w->wdirty_bmap,
                                           w->wdirty_list, jf->smap);
+   }
    rt_svcore_mgr_t *mgr = reg->mgr;
    core_unit_code_t *uc = jf->code_wd;
    if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
       fn = load_acquire(&uc->raw_fn);
-      if (fn == NULL) {
-         const core_bc_shape_t *sh = &reg->d.bc.shapes[jf->shape_idx];
-         if (!load_acquire(&uc->cache_probed)) {
-            store_release(&uc->cache_probed, 1);
-            fn = svcore_llvm_try_load_cached(mgr->code_cache, mgr->jit_cache,
-                                             sh, true, true);
-            if (fn != NULL) store_release(&uc->raw_fn, fn);
-         }
-         if (fn == NULL) {
-            const uint32_t c = atomic_fetch_add(&uc->calls, 1u) + 1u;
-            if (c >= (uint32_t)opt_get_int(OPT_JIT_THRESHOLD)
-                && atomic_cas(&uc->queued, 0, 1)) {
-               svcore_llvm_mark_hot(mgr->jit_cache, sh, true, true);
-               mgr_llvm_enqueue(mgr, &reg->d.bc, jf->shape_idx, true, true, uc);
-               fn = load_acquire(&uc->raw_fn);
-            }
-         }
-      }
-      if (fn != NULL) {
+      if (fn == NULL || load_acquire(&uc->is_cold) != 0)
+         mgr_maybe_tierup(mgr, &reg->d.bc, jf->shape_idx, true, true,
+                          uc, &fn, &jf->raw_fn_wd);
+      else
          store_release(&jf->raw_fn_wd, fn);
+      if (fn != NULL) {
+         if (unlikely(mgr->verify_llvm))
+            core_verify_call(reg, jf, true, true, false, fn);
          return ((svcore_step_4s_wd_fn_t)fn)(reg->state_a, reg->state_b, reg->mem_a,
                                              reg->mem_b, w->wdirty_bmap,
                                              w->wdirty_list, jf->smap);
@@ -12303,7 +12686,7 @@ static void svcore_mt_init_region(rt_svcore_mgr_t *mgr, jit_t *jit,
    uint32_t nthreads = (uint32_t)opt_get_int(OPT_SIM_THREADS);
    if (mgr != NULL && mgr->mt_pool != NULL)
       nthreads = MIN(nthreads, mgr->mt_pool->nthreads);
-   if (nthreads <= 1u || !h->step_gating_ok
+   if (nthreads <= 1u || (mgr != NULL && mgr->verify_llvm) || !h->step_gating_ok
        || !(reg->bank_mask_ok || reg->bank_dyn_mask_ok)
        || (h->n_steps < 32u && h->n_ff_banks < 16u))
       return;
@@ -12699,23 +13082,108 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
    if (mgr == NULL)
       return;
 
-   // Join background workers before releasing any region structures.
-   if (mgr->llvm_threads != NULL) {
-      nvc_lock(&mgr->llvm_q_lock);
-      mgr->llvm_stop = true;
-      nvc_unlock(&mgr->llvm_q_lock);
-      for (unsigned i = 0; i < mgr->llvm_nthreads; i++)
-         thread_join(mgr->llvm_threads[i]);
-      free(mgr->llvm_threads);
-      mgr->llvm_threads = NULL;
+   // Optional cache drain (NVC_JIT_CACHE_DRAIN=<seconds>): enqueue cold O0
+   // jobs for executed-but-uncompiled shapes and wait up to <seconds> for completion.
+   const char *drain_env = getenv("NVC_JIT_CACHE_DRAIN");
+   const int drain_secs = drain_env != NULL ? atoi(drain_env) : 0;
+   const bool do_drain = drain_secs > 0 && mgr->code_cache != NULL
+      && mgr->jit_cache != NULL && opt_get_int(OPT_JIT_CACHE)
+      && opt_get_int(OPT_JIT_WORKERS) > 0 && opt_get_int(OPT_JIT_ASYNC);
+
+   if (do_drain && mgr->code_tbl != NULL) {
+      for (uint32_t i = 0; i < mgr->code_tbl_cap; i++) {
+         if (!mgr->code_tbl[i].used) continue;
+         core_unit_code_t *uc = mgr->code_tbl[i].uc;
+         if (uc->view != NULL && uc->calls > 0
+             && load_acquire(&uc->raw_fn) == NULL
+             && atomic_cas(&uc->cold_queued, 0, 1)) {
+            mgr_llvm_enqueue(mgr, uc->view, uc->shape_idx,
+                             uc->is_4s != 0, uc->wdirty != 0,
+                             true, false, uc);
+         }
+      }
    }
-   free(mgr->llvm_q);
-   mgr->llvm_q = NULL;
-   if (mgr->code_tbl != NULL) {
-      for (uint32_t i = 0; i < mgr->code_tbl_cap; i++)
-         if (mgr->code_tbl[i].used) free(mgr->code_tbl[i].uc);
-      free(mgr->code_tbl);
-      mgr->code_tbl = NULL;
+
+   bool abandoned = false;
+   if (mgr->llvm_threads != NULL) {
+      if (do_drain) {
+         const uint64_t deadline = get_timestamp_us() + (uint64_t)drain_secs * 1000000u;
+         svll_mutex_lock(&mgr->llvm_q_mtx);
+         while (mgr->llvm_q_head < mgr->llvm_q_tail || mgr->llvm_in_flight > 0) {
+            const uint64_t now = get_timestamp_us();
+            if (now >= deadline) break;
+            const uint64_t rem_ms = MIN((uint64_t)50u, (deadline - now + 999u) / 1000u);
+            svll_cond_timedwait_ms(&mgr->llvm_idle_cv, &mgr->llvm_q_mtx, (uint32_t)MAX(1u, rem_ms));
+         }
+         svll_mutex_unlock(&mgr->llvm_q_mtx);
+      }
+
+      // Drop unstarted queued jobs immediately and signal stop.
+      svll_mutex_lock(&mgr->llvm_q_mtx);
+      for (uint32_t i = mgr->llvm_q_head; i < mgr->llvm_q_tail; i++) {
+         if (mgr->llvm_q[i].t2_desc != NULL) {
+            core_bc_t2_desc_free(mgr->llvm_q[i].t2_desc);
+            free(mgr->llvm_q[i].t2_desc);
+            mgr->llvm_q[i].t2_desc = NULL;
+         }
+      }
+      mgr->llvm_q_head = 0;
+      mgr->llvm_q_tail = 0;
+      mgr->llvm_stop = true;
+      svll_cond_broadcast(&mgr->llvm_q_cv);
+      svll_mutex_unlock(&mgr->llvm_q_mtx);
+
+      // Wait up to 200 ms grace period (matching jit_pool_stop_and_join).
+      const uint64_t grace_end = get_timestamp_us() + 200000u;
+      for (;;) {
+         bool all_done = true;
+         for (unsigned i = 0; i < mgr->llvm_nthreads; i++) {
+            if (mgr->llvm_threads[i] != NULL && !load_acquire(&mgr->llvm_done[i]))
+               all_done = false;
+         }
+         if (all_done || get_timestamp_us() >= grace_end)
+            break;
+         svll_mutex_lock(&mgr->llvm_q_mtx);
+         svll_cond_timedwait_ms(&mgr->llvm_idle_cv, &mgr->llvm_q_mtx, 5u);
+         svll_mutex_unlock(&mgr->llvm_q_mtx);
+      }
+
+      for (unsigned i = 0; i < mgr->llvm_nthreads; i++) {
+         if (mgr->llvm_threads[i] == NULL) continue;
+         if (load_acquire(&mgr->llvm_done[i])) {
+            thread_join(mgr->llvm_threads[i]);
+            mgr->llvm_threads[i] = NULL;
+         }
+         else {
+            if (!thread_abandon(mgr->llvm_threads[i]))
+               thread_join(mgr->llvm_threads[i]);
+            else
+               abandoned = true;
+            mgr->llvm_threads[i] = NULL;
+         }
+      }
+      if (!abandoned) {
+         free(mgr->llvm_threads);
+         free(mgr->llvm_done);
+         mgr->llvm_threads = NULL;
+         mgr->llvm_done = NULL;
+      }
+   }
+   if (!abandoned) {
+      free(mgr->llvm_q);
+      mgr->llvm_q = NULL;
+      if (mgr->llvm_sync_inited) {
+         svll_cond_destroy(&mgr->llvm_idle_cv);
+         svll_cond_destroy(&mgr->llvm_q_cv);
+         svll_mutex_destroy(&mgr->llvm_q_mtx);
+         mgr->llvm_sync_inited = false;
+      }
+      if (mgr->code_tbl != NULL) {
+         for (uint32_t i = 0; i < mgr->code_tbl_cap; i++)
+            if (mgr->code_tbl[i].used) free(mgr->code_tbl[i].uc);
+         free(mgr->code_tbl);
+         mgr->code_tbl = NULL;
+      }
    }
    svcore_mt_pool_free(mgr->mt_pool);
    mgr->mt_pool = NULL;
@@ -12749,7 +13217,8 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          free(reg->tier2_sbs);
       }
       free(reg->tier2_sb_at);
-      free(reg->desc_buf);
+      if (!abandoned)
+         free(reg->desc_buf);
       free(reg->state_a);
       free(reg->state_b);
       free(reg->next_a);

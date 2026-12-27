@@ -149,8 +149,13 @@ static bool svcore_want_optsize(bool hot)
    return env != NULL && (strcmp(env, "Os") == 0 || strcmp(env, "os") == 0);
 }
 
-static const char *svcore_opt_pipeline(bool hot, LLVMCodeGenOptLevel *cg_out)
+static const char *svcore_opt_pipeline(bool hot, bool cold_o0,
+                                       LLVMCodeGenOptLevel *cg_out)
 {
+   if (cold_o0) {
+      *cg_out = LLVMCodeGenLevelNone;
+      return NULL;   // Skip LLVMRunPasses completely (~8-10x faster compile)
+   }
    if (!hot) {
       *cg_out = LLVMCodeGenLevelNone;
       return "default<O0>,function(early-cse)";
@@ -182,7 +187,8 @@ static const char *svcore_opt_pipeline(bool hot, LLVMCodeGenOptLevel *cg_out)
 const char *svcore_llvm_opt_tier_name(bool hot)
 {
    LLVMCodeGenOptLevel cg;
-   return svcore_opt_pipeline(hot, &cg);
+   const char *p = svcore_opt_pipeline(hot, false, &cg);
+   return p ? p : "O0";
 }
 
 static bool svcore_should_opt_hot(const core_bc_shape_t *sh, bool force_hot)
@@ -197,20 +203,49 @@ static bool svcore_should_opt_hot(const core_bc_shape_t *sh, bool force_hot)
    return true;
 }
 
-static void svcore_make_cache_key(const core_bc_shape_t *sh, bool is_4s,
-                                  bool wdirty, bool hot,
+static void svcore_get_target_info(jit_cache_t *cache,
+                                   const char **triple_out,
+                                   const char **cpu_out,
+                                   const char **features_out)
+{
+   if (cache != NULL) {
+      jit_cache_target_info(cache, triple_out, cpu_out, features_out);
+      if (*triple_out != NULL && (*triple_out)[0] != '\0')
+         return;
+   }
+   static char *s_triple = NULL;
+   static char *s_cpu = NULL;
+   static char *s_features = NULL;
+   INIT_ONCE({
+      jit_llvm_native_setup();
+      char *t = LLVMGetDefaultTargetTriple();
+      char *c = LLVMGetHostCPUName();
+      char *f = LLVMGetHostCPUFeatures();
+      s_triple   = xstrdup(t ? t : "");
+      s_cpu      = xstrdup(c ? c : "");
+      s_features = xstrdup(f ? f : "");
+      LLVMDisposeMessage(t);
+      LLVMDisposeMessage(c);
+      LLVMDisposeMessage(f);
+   });
+   *triple_out   = s_triple;
+   *cpu_out      = s_cpu;
+   *features_out = s_features;
+}
+
+static void svcore_make_cache_key(jit_cache_t *cache,
+                                  const core_bc_shape_t *sh, bool is_4s,
+                                  bool wdirty, bool hot, bool cold_o0,
                                   jit_cache_key_t *key_out)
 {
-   char *triple = LLVMGetDefaultTargetTriple();
-   char *cpu = LLVMGetHostCPUName();
-   char *features = LLVMGetHostCPUFeatures();
-
    LLVMCodeGenOptLevel cg = LLVMCodeGenLevelDefault;
-   const char *pipe = svcore_opt_pipeline(hot, &cg);
+   const char *pipe = svcore_opt_pipeline(hot, cold_o0, &cg);
+   const char *pipe_key = pipe ? pipe : "cold-O0";
    const uint8_t spec_byte = (uint8_t)((is_4s ? 1u : 0u)
                                        | (wdirty ? 2u : 0u)
                                        | (hot ? 4u : 0u)
-                                       | (svcore_want_optsize(hot) ? 8u : 0u));
+                                       | (svcore_want_optsize(hot) ? 8u : 0u)
+                                       | (cold_o0 ? 16u : 0u));
    const uint32_t preserve_fp =
 #ifdef PRESERVE_FRAME_POINTER
       1u;
@@ -218,6 +253,19 @@ static void svcore_make_cache_key(const core_bc_shape_t *sh, bool is_4s,
       0u;
 #endif
 #define SVCORE_RELOC_MODE LLVMRelocPIC
+
+   if (cache != NULL) {
+      jit_cache_svcore_key(cache, SVCORE_DIRECT_ABI_VERSION,
+                           (uint32_t)SVCORE_CODE_MODEL,
+                           (uint32_t)SVCORE_RELOC_MODE,
+                           (uint8_t)preserve_fp, pipe_key,
+                           spec_byte, (uint8_t)sh->kind,
+                           sh->digest, key_out);
+      return;
+   }
+
+   const char *triple = NULL, *cpu = NULL, *features = NULL;
+   svcore_get_target_info(NULL, &triple, &cpu, &features);
 
    char *prefix LOCAL = xasprintf(
       "NVC_SVCORE_LLVM_V1:%u:" PACKAGE_VERSION ":" NVC_SV_VERSION ":"
@@ -229,7 +277,7 @@ static void svcore_make_cache_key(const core_bc_shape_t *sh, bool is_4s,
       SVCORE_DIRECT_ABI_VERSION, jit_cache_binary_id(),
       triple, cpu, features,
       (unsigned)SVCORE_CODE_MODEL, (unsigned)SVCORE_RELOC_MODE,
-      preserve_fp, pipe, (unsigned)spec_byte);
+      preserve_fp, pipe_key, (unsigned)spec_byte);
 
    const size_t plen = strlen(prefix);
    const size_t tot = plen + 32u + 1u;
@@ -238,10 +286,6 @@ static void svcore_make_cache_key(const core_bc_shape_t *sh, bool is_4s,
    buf[plen] = (uint8_t)sh->kind;
    memcpy(buf + plen + 1u, sh->digest, 32u);
    jit_cache_sha256(buf, tot, key_out->bytes);
-
-   LLVMDisposeMessage(triple);
-   LLVMDisposeMessage(cpu);
-   LLVMDisposeMessage(features);
 }
 
 static uint64_t svcore_hint_hash(const core_bc_shape_t *sh, bool is_4s, bool wdirty)
@@ -283,7 +327,8 @@ static void add_enum_attr(LLVMContextRef ctx, LLVMValueRef fn, int idx,
 }
 
 static void add_ptr_attrs(LLVMContextRef ctx, LLVMValueRef fn, int p_idx,
-                          bool nonnull, bool readonly, bool writeonly)
+                          unsigned align, bool nonnull, bool readonly,
+                          bool writeonly)
 {
    add_enum_attr(ctx, fn, p_idx, "noalias", 0);
 #ifdef LLVM_HAS_CAPTURES
@@ -291,7 +336,7 @@ static void add_ptr_attrs(LLVMContextRef ctx, LLVMValueRef fn, int p_idx,
 #else
    add_enum_attr(ctx, fn, p_idx, "nocapture", 0);
 #endif
-   add_enum_attr(ctx, fn, p_idx, "align", 8);   // NEVER align 64!
+   add_enum_attr(ctx, fn, p_idx, "align", align);   // NEVER align 64!
    if (nonnull)   add_enum_attr(ctx, fn, p_idx, "nonnull", 0);
    if (readonly)  add_enum_attr(ctx, fn, p_idx, "readonly", 0);
    if (writeonly) add_enum_attr(ctx, fn, p_idx, "writeonly", 0);
@@ -559,14 +604,14 @@ static LLVMValueRef load_slot_off(lv_ctx_t *c, uint32_t r)
 {
    if (!c->use_smap)
       return c_u64(c, r);
-   if (c->smap_cache[r] != NULL)
+   if (c->smap_cache != NULL && c->smap_cache[r] != NULL)
       return c->smap_cache[r];
    LLVMValueRef idx = c_u64(c, r);
    LLVMValueRef ptr = LLVMBuildInBoundsGEP2(c->b, c->t_i32, c->p_smap, &idx, 1, "");
    LLVMValueRef ld = LLVMBuildLoad2(c->b, c->t_i32, ptr, "");
    mark_invariant_load(c, ld);
    LLVMValueRef off = LLVMBuildZExt(c->b, ld, c->t_i64, "");
-   if (c->branch_depth == 0)
+   if (c->branch_depth == 0 && c->smap_cache != NULL)
       c->smap_cache[r] = off;
    return off;
 }
@@ -2657,8 +2702,67 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
 ////////////////////////////////////////////////////////////////////////////////
 // Full Unit Module Builder & Object Compiler
 
-static void *emit_unit_to_obj(const core_bc_view_t *view, uint32_t shape_idx,
-                              bool is_4s, bool wdirty, bool hot,
+static const void *emit_mod_to_obj(jit_cache_t *cache, LLVMModuleRef mod,
+                                     LLVMValueRef fn, bool hot, bool cold_o0,
+                                     size_t *obj_sz_out,
+                                     LLVMMemoryBufferRef *buf_out)
+{
+   jit_llvm_native_setup();
+   const char *triple = NULL, *cpu = NULL, *features = NULL;
+   svcore_get_target_info(cache, &triple, &cpu, &features);
+   char *err = NULL;
+   LLVMTargetRef target = NULL;
+   if (LLVMGetTargetFromTriple(triple, &target, &err))
+      fatal("core-emit-llvm: failed to get target for %s: %s", triple, err);
+
+   LLVMCodeGenOptLevel cg_opt = LLVMCodeGenLevelDefault;
+   const char *pipeline = svcore_opt_pipeline(hot, cold_o0, &cg_opt);
+   if (svcore_want_optsize(hot) && !cold_o0) {
+      const unsigned os_k = LLVMGetEnumAttributeKindForName("optsize", 7);
+      if (os_k != 0)
+         LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+                                 LLVMCreateEnumAttribute(LLVMGetModuleContext(mod), os_k, 0));
+   }
+   LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
+      target, triple, cpu, features, cg_opt, SVCORE_RELOC_MODE, SVCORE_CODE_MODEL);
+
+   LLVMTargetDataRef td = LLVMCreateTargetDataLayout(tm);
+   LLVMSetModuleDataLayout(mod, td);
+   LLVMDisposeTargetData(td);
+
+#if LLVM_HAS_PASS_BUILDER
+   if (pipeline != NULL) {
+      LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
+      LLVMPassBuilderOptionsSetDebugLogging(opts, false);
+      LLVMPassBuilderOptionsSetLoopVectorization(opts, false);
+      LLVMPassBuilderOptionsSetLoopInterleaving(opts, false);
+      LLVMPassBuilderOptionsSetSLPVectorization(opts, false);
+      LLVMPassBuilderOptionsSetLoopUnrolling(opts, false);
+      LLVMPassBuilderOptionsSetCallGraphProfile(opts, false);
+      LLVMErrorRef pe = LLVMRunPasses(mod, pipeline, tm, opts);
+      if (pe != NULL) {
+         char *msg = LLVMGetErrorMessage(pe);
+         fatal("core-emit-llvm: pass pipeline '%s' failed: %s", pipeline, msg);
+      }
+      LLVMDisposePassBuilderOptions(opts);
+   }
+#endif
+
+   LLVMMemoryBufferRef obj_buf = NULL;
+   if (LLVMTargetMachineEmitToMemoryBuffer(tm, mod, LLVMObjectFile, &err, &obj_buf))
+      fatal("core-emit-llvm: emit object failed: %s", err);
+
+   const void *obj_data = LLVMGetBufferStart(obj_buf);
+   *obj_sz_out = LLVMGetBufferSize(obj_buf);
+   *buf_out = obj_buf;
+
+   LLVMDisposeTargetMachine(tm);
+   return obj_data;
+}
+
+static void *emit_unit_to_obj(jit_cache_t *cache,
+                              const core_bc_view_t *view, uint32_t shape_idx,
+                              bool is_4s, bool wdirty, bool hot, bool cold_o0,
                               size_t *obj_sz_out, LLVMMemoryBufferRef *buf_out)
 {
    const core_bc_shape_t *sh = &view->shapes[shape_idx];
@@ -2752,28 +2856,32 @@ static void *emit_unit_to_obj(const core_bc_view_t *view, uint32_t shape_idx,
       c.fn, LLVMAttributeFunctionIndex,
       LLVMCreateStringAttribute(c.ctx, "frame-pointer", 13, "all", 3));
 #endif
+   LLVMAddAttributeAtIndex(
+      c.fn, LLVMAttributeFunctionIndex,
+      LLVMCreateStringAttribute(c.ctx, "no-jump-tables", 14, "true", 4));
 
-   // Pitfall #2: Param attributes (NEVER nonnull on mem_* or !use_smap smap; align 8!)
+   // Param attributes: NEVER nonnull on mem_* or empty smap; align(4) on uint32_t*!
+   const bool smap_nonnull = use_smap && sh->n_smap > 0;
    if (!is_bank && !is_4s) {
       c.p_state_a   = LLVMGetParam(c.fn, 0);
       c.p_mem_a     = LLVMGetParam(c.fn, 1);
       c.p_mem_b     = LLVMGetParam(c.fn, 2);
       c.p_mem_clean = LLVMGetParam(c.fn, 3);
-      add_ptr_attrs(c.ctx, c.fn, 1, true,  false, false);
-      add_ptr_attrs(c.ctx, c.fn, 2, false, true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 3, false, true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 4, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 1, 8, true,  false, false);
+      add_ptr_attrs(c.ctx, c.fn, 2, 8, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 3, 8, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 4, 8, false, true,  false);
       if (c.wdirty) {
          c.p_wdirty_bmap = LLVMGetParam(c.fn, 4);
          c.p_wdirty_list = LLVMGetParam(c.fn, 5);
          c.p_smap        = LLVMGetParam(c.fn, 6);
-         add_ptr_attrs(c.ctx, c.fn, 5, true, false, false);
-         add_ptr_attrs(c.ctx, c.fn, 6, true, false, false);
-         add_ptr_attrs(c.ctx, c.fn, 7, use_smap, true, false);
+         add_ptr_attrs(c.ctx, c.fn, 5, 8, true, false, false);
+         add_ptr_attrs(c.ctx, c.fn, 6, 4, true, false, false);
+         add_ptr_attrs(c.ctx, c.fn, 7, 4, smap_nonnull, true, false);
       }
       else {
          c.p_smap = LLVMGetParam(c.fn, 4);
-         add_ptr_attrs(c.ctx, c.fn, 5, use_smap, true, false);
+         add_ptr_attrs(c.ctx, c.fn, 5, 4, smap_nonnull, true, false);
       }
    }
    else if (!is_bank && is_4s) {
@@ -2781,21 +2889,21 @@ static void *emit_unit_to_obj(const core_bc_view_t *view, uint32_t shape_idx,
       c.p_state_b = LLVMGetParam(c.fn, 1);
       c.p_mem_a   = LLVMGetParam(c.fn, 2);
       c.p_mem_b   = LLVMGetParam(c.fn, 3);
-      add_ptr_attrs(c.ctx, c.fn, 1, true,  false, false);
-      add_ptr_attrs(c.ctx, c.fn, 2, true,  false, false);
-      add_ptr_attrs(c.ctx, c.fn, 3, false, true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 4, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 1, 8, true,  false, false);
+      add_ptr_attrs(c.ctx, c.fn, 2, 8, true,  false, false);
+      add_ptr_attrs(c.ctx, c.fn, 3, 8, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 4, 8, false, true,  false);
       if (c.wdirty) {
          c.p_wdirty_bmap = LLVMGetParam(c.fn, 4);
          c.p_wdirty_list = LLVMGetParam(c.fn, 5);
          c.p_smap        = LLVMGetParam(c.fn, 6);
-         add_ptr_attrs(c.ctx, c.fn, 5, true, false, false);
-         add_ptr_attrs(c.ctx, c.fn, 6, true, false, false);
-         add_ptr_attrs(c.ctx, c.fn, 7, use_smap, true, false);
+         add_ptr_attrs(c.ctx, c.fn, 5, 8, true, false, false);
+         add_ptr_attrs(c.ctx, c.fn, 6, 4, true, false, false);
+         add_ptr_attrs(c.ctx, c.fn, 7, 4, smap_nonnull, true, false);
       }
       else {
          c.p_smap = LLVMGetParam(c.fn, 4);
-         add_ptr_attrs(c.ctx, c.fn, 5, use_smap, true, false);
+         add_ptr_attrs(c.ctx, c.fn, 5, 4, smap_nonnull, true, false);
       }
    }
    else if (is_bank && !is_4s) {
@@ -2805,12 +2913,12 @@ static void *emit_unit_to_obj(const core_bc_view_t *view, uint32_t shape_idx,
       c.p_mem_b     = LLVMGetParam(c.fn, 3);
       c.p_mem_clean = LLVMGetParam(c.fn, 4);
       c.p_smap      = LLVMGetParam(c.fn, 5);
-      add_ptr_attrs(c.ctx, c.fn, 1, true,  true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 2, true,  false, true);
-      add_ptr_attrs(c.ctx, c.fn, 3, false, true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 4, false, true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 5, false, true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 6, use_smap, true, false);
+      add_ptr_attrs(c.ctx, c.fn, 1, 8, true,  true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 2, 8, true,  false, true);
+      add_ptr_attrs(c.ctx, c.fn, 3, 8, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 4, 8, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 5, 8, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 6, 4, smap_nonnull, true, false);
    }
    else {
       c.p_state_a = LLVMGetParam(c.fn, 0);
@@ -2820,13 +2928,13 @@ static void *emit_unit_to_obj(const core_bc_view_t *view, uint32_t shape_idx,
       c.p_mem_a   = LLVMGetParam(c.fn, 4);
       c.p_mem_b   = LLVMGetParam(c.fn, 5);
       c.p_smap    = LLVMGetParam(c.fn, 6);
-      add_ptr_attrs(c.ctx, c.fn, 1, true,  true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 2, true,  true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 3, true,  false, true);
-      add_ptr_attrs(c.ctx, c.fn, 4, true,  false, true);
-      add_ptr_attrs(c.ctx, c.fn, 5, false, true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 6, false, true,  false);
-      add_ptr_attrs(c.ctx, c.fn, 7, use_smap, true, false);
+      add_ptr_attrs(c.ctx, c.fn, 1, 8, true,  true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 2, 8, true,  true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 3, 8, true,  false, true);
+      add_ptr_attrs(c.ctx, c.fn, 4, 8, true,  false, true);
+      add_ptr_attrs(c.ctx, c.fn, 5, 8, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 6, 8, false, true,  false);
+      add_ptr_attrs(c.ctx, c.fn, 7, 4, smap_nonnull, true, false);
    }
 
    if (use_smap && sh->n_smap > 0)
@@ -3039,71 +3147,17 @@ static void *emit_unit_to_obj(const core_bc_view_t *view, uint32_t shape_idx,
       fatal_trace("core-emit-llvm: LLVM verification failed (shape=%u is_4s=%d)", shape_idx, is_4s);
 #endif
 
-   // Per-thread TargetMachine with host CPU & features (Stage 1 empirical win!)
-   jit_llvm_native_setup();
-   char *triple = LLVMGetDefaultTargetTriple();
-   char *cpu = LLVMGetHostCPUName();
-   char *features = LLVMGetHostCPUFeatures();
-   char *err = NULL;
-   LLVMTargetRef target = NULL;
-   if (LLVMGetTargetFromTriple(triple, &target, &err))
-      fatal("core-emit-llvm: failed to get target for %s: %s", triple, err);
-
-   LLVMCodeGenOptLevel cg_opt = LLVMCodeGenLevelDefault;
-   const char *pipeline = svcore_opt_pipeline(hot, &cg_opt);
-   if (svcore_want_optsize(hot)) {
-      const unsigned os_k = LLVMGetEnumAttributeKindForName("optsize", 7);
-      if (os_k != 0)
-         LLVMAddAttributeAtIndex(c.fn, LLVMAttributeFunctionIndex,
-                                 LLVMCreateEnumAttribute(c.ctx, os_k, 0));
-   }
-   LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-      target, triple, cpu, features, cg_opt, SVCORE_RELOC_MODE, SVCORE_CODE_MODEL);
-   LLVMDisposeMessage(triple);
-   LLVMDisposeMessage(cpu);
-   LLVMDisposeMessage(features);
-
-   LLVMTargetDataRef td = LLVMCreateTargetDataLayout(tm);
-   LLVMSetModuleDataLayout(c.mod, td);
-   LLVMDisposeTargetData(td);
-
-#if LLVM_HAS_PASS_BUILDER
-   LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
-   LLVMPassBuilderOptionsSetDebugLogging(opts, false);
-   LLVMPassBuilderOptionsSetLoopVectorization(opts, false);
-   LLVMPassBuilderOptionsSetLoopInterleaving(opts, false);
-   LLVMPassBuilderOptionsSetSLPVectorization(opts, false);
-   LLVMPassBuilderOptionsSetLoopUnrolling(opts, false);
-   LLVMPassBuilderOptionsSetCallGraphProfile(opts, false);
-   LLVMErrorRef pe = LLVMRunPasses(c.mod, pipeline, tm, opts);
-   if (pe != NULL) {
-      char *msg = LLVMGetErrorMessage(pe);
-      fatal("core-emit-llvm: pass pipeline '%s' failed: %s", pipeline, msg);
-   }
-   LLVMDisposePassBuilderOptions(opts);
-#endif
-
-   LLVMMemoryBufferRef obj_buf = NULL;
-   if (LLVMTargetMachineEmitToMemoryBuffer(tm, c.mod, LLVMObjectFile, &err, &obj_buf))
-      fatal("core-emit-llvm: emit object failed: %s", err);
-
-   const void *obj_data = LLVMGetBufferStart(obj_buf);
-   *obj_sz_out = LLVMGetBufferSize(obj_buf);
-   *buf_out = obj_buf;
-
-   LLVMDisposeTargetMachine(tm);
+   const void *obj_data = emit_mod_to_obj(cache, c.mod, c.fn, hot, cold_o0,
+                                          obj_sz_out, buf_out);
    LLVMDisposeBuilder(c.b);
    LLVMDisposeModule(c.mod);
    LLVMContextDispose(c.ctx);
    return (void *)obj_data;
 }
 
-static void *load_obj_into_code_cache(code_cache_t *code, const core_bc_shape_t *sh,
-                                      bool is_4s, bool wdirty,
-                                      const void *obj_data, size_t obj_sz)
+static void *load_obj_into_code_cache_named(code_cache_t *code, ident_t name,
+                                            const void *obj_data, size_t obj_sz)
 {
-   ident_t name = ident_sprintf("$svcore_k%u_%s%s", (unsigned)sh->kind,
-                                is_4s ? "4s" : "2s", wdirty ? "_wd" : "");
    void *entry = NULL;
    for (unsigned tries = 0; tries < 4; tries++) {
       const size_t hint = MAX((size_t)4096, obj_sz * 2u * (tries + 1u));
@@ -3118,44 +3172,79 @@ static void *load_obj_into_code_cache(code_cache_t *code, const core_bc_shape_t 
    return entry;
 }
 
-void *svcore_llvm_try_load_cached(code_cache_t *code, jit_cache_t *cache,
-                                  const core_bc_shape_t *sh,
-                                  bool is_4s, bool wdirty)
+static void *load_obj_into_code_cache(code_cache_t *code, const core_bc_shape_t *sh,
+                                      bool is_4s, bool wdirty,
+                                      const void *obj_data, size_t obj_sz)
 {
+   ident_t name = ident_sprintf("$svcore_k%u_%s%s", (unsigned)sh->kind,
+                                is_4s ? "4s" : "2s", wdirty ? "_wd" : "");
+   return load_obj_into_code_cache_named(code, name, obj_data, obj_sz);
+}
+
+void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
+                                       const core_bc_shape_t *sh,
+                                       bool is_4s, bool wdirty,
+                                       bool *is_cold_out)
+{
+   if (is_cold_out != NULL) *is_cold_out = false;
    if (code == NULL || cache == NULL || !jit_cache_enabled(cache))
       return NULL;
 
    const bool hot = svcore_should_opt_hot(sh, false);
    jit_cache_key_t key;
-   svcore_make_cache_key(sh, is_4s, wdirty, hot, &key);
    void *data = NULL;
    size_t size = 0;
-   if (!jit_cache_lookup(cache, &key, &data, &size))
-      return NULL;
-   void *entry = load_obj_into_code_cache(code, sh, is_4s, wdirty, data, size);
-   free(data);
-   if (opt_get_int(OPT_JIT_LOG))
-      debugf("svcore_llvm kind=%u %s%s [%s] [cache hit]",
-             sh->kind, is_4s ? "4s" : "2s", wdirty ? "_wd" : "",
-             hot ? "opt" : "O0");
-   return entry;
+
+   // First check hot/normal tier
+   svcore_make_cache_key(cache, sh, is_4s, wdirty, hot, false, &key);
+   if (jit_cache_lookup(cache, &key, &data, &size)) {
+      void *entry = load_obj_into_code_cache(code, sh, is_4s, wdirty, data, size);
+      free(data);
+      if (opt_get_int(OPT_JIT_LOG))
+         debugf("svcore_llvm kind=%u %s%s [%s] [cache hit]",
+                sh->kind, is_4s ? "4s" : "2s", wdirty ? "_wd" : "",
+                hot ? "opt" : "O0");
+      return entry;
+   }
+
+   // Fall back to cold O0 tier if present
+   svcore_make_cache_key(cache, sh, is_4s, wdirty, false, true, &key);
+   if (jit_cache_lookup(cache, &key, &data, &size)) {
+      void *entry = load_obj_into_code_cache(code, sh, is_4s, wdirty, data, size);
+      free(data);
+      if (is_cold_out != NULL) *is_cold_out = true;
+      if (opt_get_int(OPT_JIT_LOG))
+         debugf("svcore_llvm kind=%u %s%s [cache hit] [cold]",
+                sh->kind, is_4s ? "4s" : "2s", wdirty ? "_wd" : "");
+      return entry;
+   }
+   return NULL;
 }
 
-void *svcore_llvm_compile_unit(code_cache_t *code, jit_cache_t *cache,
-                               const core_bc_view_t *view, uint32_t shape_idx,
-                               bool is_4s, bool wdirty, bool force_hot,
-                               bool *was_hit_out)
+void *svcore_llvm_try_load_cached(code_cache_t *code, jit_cache_t *cache,
+                                  const core_bc_shape_t *sh,
+                                  bool is_4s, bool wdirty)
+{
+   bool is_cold = false;
+   return svcore_llvm_try_load_cached_tier(code, cache, sh, is_4s, wdirty, &is_cold);
+}
+
+void *svcore_llvm_compile_unit_tier(code_cache_t *code, jit_cache_t *cache,
+                                    const core_bc_view_t *view,
+                                    uint32_t shape_idx, bool is_4s,
+                                    bool wdirty, bool cold_o0,
+                                    bool force_hot, bool *was_hit_out)
 {
    if (was_hit_out != NULL) *was_hit_out = false;
    if (code == NULL) return NULL;
    const core_bc_shape_t *sh = &view->shapes[shape_idx];
-   const bool hot = svcore_should_opt_hot(sh, force_hot);
+   const bool hot = cold_o0 ? false : svcore_should_opt_hot(sh, force_hot);
    const bool cache_on = cache != NULL && jit_cache_enabled(cache);
 
    jit_cache_key_t key;
    bool claimed = false;
    if (cache_on) {
-      svcore_make_cache_key(sh, is_4s, wdirty, hot, &key);
+      svcore_make_cache_key(cache, sh, is_4s, wdirty, hot, cold_o0, &key);
       void *data = NULL;
       size_t size = 0;
       if (jit_cache_lookup_or_claim(cache, &key, NULL, &data, &size, &claimed)) {
@@ -3165,7 +3254,7 @@ void *svcore_llvm_compile_unit(code_cache_t *code, jit_cache_t *cache,
          if (opt_get_int(OPT_JIT_LOG))
             debugf("svcore_llvm kind=%u %s%s [%s] [cache hit]",
                    sh->kind, is_4s ? "4s" : "2s", wdirty ? "_wd" : "",
-                   hot ? "opt" : "O0");
+                   cold_o0 ? "cold" : (hot ? "opt" : "O0"));
          return entry;
       }
    }
@@ -3173,8 +3262,8 @@ void *svcore_llvm_compile_unit(code_cache_t *code, jit_cache_t *cache,
    const uint64_t t0 = opt_get_int(OPT_JIT_LOG) ? get_timestamp_us() : 0;
    size_t obj_sz = 0;
    LLVMMemoryBufferRef obj_buf = NULL;
-   const void *obj_data = emit_unit_to_obj(view, shape_idx, is_4s, wdirty, hot,
-                                           &obj_sz, &obj_buf);
+   const void *obj_data = emit_unit_to_obj(cache, view, shape_idx, is_4s, wdirty,
+                                           hot, cold_o0, &obj_sz, &obj_buf);
    if (cache_on && obj_sz > 0)
       jit_cache_store(cache, &key, obj_data, obj_sz, NULL);
    if (claimed)
@@ -3185,7 +3274,340 @@ void *svcore_llvm_compile_unit(code_cache_t *code, jit_cache_t *cache,
    if (opt_get_int(OPT_JIT_LOG))
       debugf("svcore_llvm kind=%u %s%s at %p [%zu bytes in %"PRIu64" us] [%s] [cache miss]",
              sh->kind, is_4s ? "4s" : "2s", wdirty ? "_wd" : "", entry,
-             obj_sz, get_timestamp_us() - t0, hot ? "opt" : "O0");
+             obj_sz, get_timestamp_us() - t0,
+             cold_o0 ? "O0 cold" : (hot ? "opt" : "O0"));
+   return entry;
+}
+
+void *svcore_llvm_compile_unit(code_cache_t *code, jit_cache_t *cache,
+                               const core_bc_view_t *view, uint32_t shape_idx,
+                               bool is_4s, bool wdirty, bool force_hot,
+                               bool *was_hit_out)
+{
+   return svcore_llvm_compile_unit_tier(code, cache, view, shape_idx, is_4s,
+                                        wdirty, false, force_hot, was_hit_out);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Direct Inlined Tier-2 Superblock Megakernel (core_bc -> single __nvc_entry)
+
+static void t2_or_const_word(lv_ctx_t *c, LLVMValueRef ptr, uint32_t widx,
+                             uint64_t mask)
+{
+   LLVMValueRef off = c_u64(c, widx);
+   LLVMValueRef cur = load_u64_at(c, ptr, off, false);
+   LLVMValueRef nxt = u_or(c, cur, c_u64(c, mask));
+   store_u64_at(c, ptr, off, nxt);
+}
+
+void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
+                                   const core_bc_view_t *view,
+                                   const core_bc_t2_desc_t *desc,
+                                   bool *was_hit_out)
+{
+   if (was_hit_out != NULL) *was_hit_out = false;
+   if (code == NULL || desc == NULL || desc->n_steps == 0)
+      return NULL;
+
+   const bool cache_on = cache != NULL && jit_cache_enabled(cache);
+   const uint32_t preserve_fp =
+#ifdef PRESERVE_FRAME_POINTER
+      1u;
+#else
+      0u;
+#endif
+   LLVMCodeGenOptLevel cg_opt = LLVMCodeGenLevelDefault;
+   const char *pipe = svcore_opt_pipeline(true, false, &cg_opt);
+   const char *pipe_key = pipe ? pipe : "O2";
+
+   jit_cache_key_t key;
+   bool claimed = false;
+   ident_t sb_name = ident_sprintf("$svcore_t2sb_%u_%u",
+                                   desc->steps[0].si,
+                                   desc->steps[desc->n_steps - 1u].si + 1u);
+   if (cache_on) {
+      jit_cache_svcore_sb_key(cache, SVCORE_DIRECT_ABI_VERSION,
+                              (uint32_t)SVCORE_CODE_MODEL,
+                              (uint32_t)SVCORE_RELOC_MODE,
+                              (uint8_t)preserve_fp, pipe_key,
+                              desc->digest, &key);
+      void *data = NULL;
+      size_t size = 0;
+      if (jit_cache_lookup_or_claim(cache, &key, NULL, &data, &size, &claimed)) {
+         void *entry = load_obj_into_code_cache_named(code, sb_name, data, size);
+         free(data);
+         if (was_hit_out != NULL) *was_hit_out = true;
+         if (opt_get_int(OPT_JIT_LOG))
+            debugf("svcore_llvm t2sb n=%u [cache hit]", desc->n_steps);
+         return entry;
+      }
+   }
+
+   const uint64_t t0 = opt_get_int(OPT_JIT_LOG) ? get_timestamp_us() : 0;
+
+   lv_ctx_t c = {
+      .ctx    = LLVMContextCreate(),
+      .view   = view,
+      .is_4s  = false,
+      .wdirty = false,
+   };
+   c.mod = LLVMModuleCreateWithNameInContext("svcore_t2sb", c.ctx);
+   c.b   = LLVMCreateBuilderInContext(c.ctx);
+
+   c.t_i1  = LLVMInt1TypeInContext(c.ctx);
+   c.t_i8  = LLVMInt8TypeInContext(c.ctx);
+   c.t_i16 = LLVMInt16TypeInContext(c.ctx);
+   c.t_i32 = LLVMInt32TypeInContext(c.ctx);
+   c.t_i64 = LLVMInt64TypeInContext(c.ctx);
+   c.t_ptr = LLVMPointerTypeInContext(c.ctx, 0);
+
+   c.c0      = LLVMConstInt(c.t_i64, 0, false);
+   c.c1      = LLVMConstInt(c.t_i64, 1, false);
+   c.call1   = LLVMConstInt(c.t_i64, UINT64_MAX, false);
+   c.c_false = LLVMConstInt(c.t_i1, 0, false);
+   c.c_true  = LLVMConstInt(c.t_i1, 1, false);
+   c.c_i32_0 = LLVMConstInt(c.t_i32, 0, false);
+   c.c_i32_1 = LLVMConstInt(c.t_i32, 1, false);
+
+   c.md_inv_kind   = LLVMGetMDKindIDInContext(c.ctx, "invariant.load", 14);
+   c.md_inv_node   = LLVMMDNodeInContext2(c.ctx, NULL, 0);
+   c.md_prof_kind  = LLVMGetMDKindIDInContext(c.ctx, "prof", 4);
+   c.md_cold_taken = make_branch_weights(c.ctx, 1, 100000);
+   c.md_hot_taken  = make_branch_weights(c.ctx, 100000, 1);
+
+   LLVMTypeRef ptys[9];
+   for (unsigned i = 0; i < 9; i++) ptys[i] = c.t_ptr;
+   LLVMTypeRef fnty = LLVMFunctionType(c.t_i64, ptys, 9, false);
+   c.fn = LLVMAddFunction(c.mod, "__nvc_entry", fnty);
+   LLVMSetFunctionCallConv(c.fn, LLVMCCallConv);
+   LLVMSetLinkage(c.fn, LLVMExternalLinkage);
+
+   add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "nounwind", 0);
+   add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "willreturn", 0);
+   add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "nofree", 0);
+   add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "nosync", 0);
+#ifdef LLVM_UWTABLE_HAS_ARGUMENT
+   add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "uwtable", 2);
+#else
+   add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "uwtable", 0);
+#endif
+#ifdef PRESERVE_FRAME_POINTER
+   LLVMAddAttributeAtIndex(
+      c.fn, LLVMAttributeFunctionIndex,
+      LLVMCreateStringAttribute(c.ctx, "frame-pointer", 13, "all", 3));
+#endif
+   LLVMAddAttributeAtIndex(
+      c.fn, LLVMAttributeFunctionIndex,
+      LLVMCreateStringAttribute(c.ctx, "no-jump-tables", 14, "true", 4));
+
+   c.p_state_a   = LLVMGetParam(c.fn, 0);
+   c.p_mem_a     = LLVMGetParam(c.fn, 1);
+   c.p_mem_b     = LLVMGetParam(c.fn, 2);
+   c.p_mem_clean = LLVMGetParam(c.fn, 3);
+   LLVMValueRef p_todo  = LLVMGetParam(c.fn, 4);
+   LLVMValueRef p_fd    = LLVMGetParam(c.fn, 5);
+   LLVMValueRef p_ran   = LLVMGetParam(c.fn, 6);
+   LLVMValueRef p_mwd   = LLVMGetParam(c.fn, 7);
+   LLVMValueRef p_smaps = LLVMGetParam(c.fn, 8);
+
+   add_ptr_attrs(c.ctx, c.fn, 1, 8, true,  false, false);
+   add_ptr_attrs(c.ctx, c.fn, 2, 8, false, true,  false);
+   add_ptr_attrs(c.ctx, c.fn, 3, 8, false, true,  false);
+   add_ptr_attrs(c.ctx, c.fn, 4, 8, false, true,  false);
+   add_ptr_attrs(c.ctx, c.fn, 5, 8, true,  false, false);
+   add_ptr_attrs(c.ctx, c.fn, 6, 8, true,  false, false);
+   add_ptr_attrs(c.ctx, c.fn, 7, 8, true,  false, false);
+   add_ptr_attrs(c.ctx, c.fn, 8, 8, true,  false, false);
+   add_ptr_attrs(c.ctx, c.fn, 9, 8, true,  true,  false);
+
+   LLVMBasicBlockRef entry_bb = LLVMAppendBasicBlockInContext(c.ctx, c.fn, "entry");
+   LLVMPositionBuilderAtEnd(c.b, entry_bb);
+   LLVMValueRef v_flags = LLVMBuildAlloca(c.b, c.t_i64, "t2_fl");
+   LLVMBuildStore(c.b, c.c0, v_flags);
+
+   LLVMBasicBlockRef *bail_bbs = xcalloc_array(desc->n_steps, sizeof(LLVMBasicBlockRef));
+   c.branch_depth = 1; // Do not cache smap across per-step conditional blocks
+
+   for (uint32_t k = 0; k < desc->n_steps; k++) {
+      const core_bc_t2_step_t *ts = &desc->steps[k];
+      const core_bc_shape_t *sh = &view->shapes[ts->shape_idx];
+      const uint32_t si = ts->si;
+      const uint32_t w = si >> 6;
+      const uint64_t bmask = UINT64_C(1) << (si & 63u);
+
+      LLVMBasicBlockRef run_bb  = LLVMAppendBasicBlockInContext(c.ctx, c.fn, "t2_r");
+      LLVMBasicBlockRef next_bb = LLVMAppendBasicBlockInContext(c.ctx, c.fn, "t2_n");
+
+      LLVMValueRef tw = load_u64_at(&c, p_todo, c_u64(&c, w), false);
+      LLVMValueRef is_set = u_nz(&c, u_and(&c, tw, c_u64(&c, bmask)));
+      LLVMBuildCondBr(c.b, is_set, run_bb, next_bb);
+
+      LLVMPositionBuilderAtEnd(c.b, run_bb);
+      store_u64_at(&c, p_todo, c_u64(&c, w), u_and(&c, tw, c_u64(&c, ~bmask)));
+
+      c.sh            = sh;
+      c.ins           = view->ins + sh->ins_off;
+      c.u32p          = view->u32_pool + sh->u32_off;
+      c.u64p          = view->u64_pool + sh->u64_off;
+      c.scc_outs      = view->scc_outs + sh->scc_out_off;
+      c.use_smap      = (sh->flags & CBC_SHAPE_SMAP) != 0;
+      c.two_state_reg = (sh->flags & CBC_SHAPE_TWO_STATE_REG) != 0;
+      c.n_smap        = sh->n_smap;
+      c.smap_cache    = NULL;
+      c.bail_bb       = NULL;
+      c.any_chg       = c.c0;
+      c.any_out_b     = c.c0;
+      c.any_b_chg     = c.c0;
+      c.mw_en_mask    = c.c0;
+      for (uint32_t g = 0; g < CORE_BC_MAX_CHG_GROUPS; g++) c.chg_grp[g] = c.c0;
+      c.track_changed = (sh->n_chg_groups > 0 || !ts->step_gated || ts->chg_count > 0);
+
+      if (c.use_smap) {
+         LLVMValueRef kidx = c_u64(&c, k);
+         LLVMValueRef sp = LLVMBuildInBoundsGEP2(c.b, c.t_ptr, p_smaps, &kidx, 1, "");
+         LLVMValueRef ld = LLVMBuildLoad2(c.b, c.t_ptr, sp, "");
+         mark_invariant_load(&c, ld);
+         c.p_smap = ld;
+      }
+      else {
+         c.p_smap = NULL;
+      }
+
+      uint32_t tot_words = 0;
+      for (uint32_t i = 0; i < sh->n_ins; i++)
+         if (c.ins[i].dst != CORE_BC_NO_REG)
+            tot_words += core_bc_nwords(c.ins[i].width);
+      c.regs = xcalloc_array(MAX(1u, sh->n_regs), sizeof(lv_val_t));
+      c.wbuf = xcalloc_array(MAX(1u, tot_words), sizeof(LLVMValueRef));
+      LLVMValueRef *wp = c.wbuf;
+      for (uint32_t i = 0; i < sh->n_ins; i++) {
+         const uint32_t d = c.ins[i].dst;
+         if (d == CORE_BC_NO_REG) continue;
+         const uint32_t bw = c.ins[i].width > 0 ? c.ins[i].width : 1u;
+         const uint32_t nw = core_bc_nwords(bw);
+         c.regs[d].width = bw;
+         c.regs[d].nw = nw;
+         c.regs[d].a = wp; wp += nw;
+      }
+
+      for (uint32_t pc = 0; pc < sh->n_ins; pc++)
+         emit_bc_ins(&c, &c.ins[pc], false);
+
+      bail_bbs[k] = c.bail_bb;
+
+      LLVMValueRef fl_ok = LLVMBuildLoad2(c.b, c.t_i64, v_flags, "");
+      LLVMBuildStore(c.b, u_add(&c, fl_ok, c_u64(&c, UINT64_C(1) << 16)), v_flags);
+
+      if (ts->chg_count > 0) {
+         const bool multi_grp = (ts->step_gated && sh->n_chg_groups > 0);
+         bool step_any_back = false;
+         LLVMValueRef any_c = c.c_false;
+         for (uint32_t g = 0; g < ts->chg_count; g++) {
+            LLVMValueRef ghit;
+            if (multi_grp)
+               ghit = (g < sh->n_chg_groups) ? u_nz(&c, c.chg_grp[g]) : c.c_false;
+            else
+               ghit = u_nz(&c, c.any_chg);
+            any_c = b_or(&c, any_c, ghit);
+            if (is_c_false(&c, ghit))
+               continue;
+            LLVMBasicBlockRef gdo_bb  = LLVMAppendBasicBlockInContext(c.ctx, c.fn, "t2_g");
+            LLVMBasicBlockRef gnxt_bb = LLVMAppendBasicBlockInContext(c.ctx, c.fn, "t2_gn");
+            LLVMBuildCondBr(c.b, ghit, gdo_bb, gnxt_bb);
+            LLVMPositionBuilderAtEnd(c.b, gdo_bb);
+
+            uint64_t add_fl = 2u;
+            if (ts->chg_flags[g] & 1u) {
+               add_fl |= 4u;
+               t2_or_const_word(&c, p_ran, w, bmask);
+            }
+            if (ts->chg_flags[g] & 2u) add_fl |= 8u;
+            if (ts->chg_flags[g] & 4u) add_fl |= 16u;
+            if (ts->chg_back[g]) {
+               add_fl |= 32u;
+               step_any_back = true;
+            }
+            LLVMValueRef fl = LLVMBuildLoad2(c.b, c.t_i64, v_flags, "");
+            LLVMBuildStore(c.b, u_or(&c, fl, c_u64(&c, add_fl)), v_flags);
+
+            for (uint32_t fk = 0; fk < ts->ff_n_w[g]; fk++) {
+               const uint64_t m = desc->ff_pool[ts->ff_pool_off[g] + fk];
+               if (m != 0)
+                  t2_or_const_word(&c, p_fd, ts->ff_lo_w[g] + fk, m);
+            }
+            if (ts->mw_mask[g] != 0)
+               t2_or_const_word(&c, p_mwd, 0u, ts->mw_mask[g]);
+            for (uint32_t sk = 0; sk < ts->succ_n_w[g]; sk++) {
+               const uint64_t m = desc->succ_pool[ts->succ_pool_off[g] + sk];
+               if (m != 0)
+                  t2_or_const_word(&c, p_todo, ts->succ_lo_w[g] + sk, m);
+            }
+            LLVMBuildBr(c.b, gnxt_bb);
+            LLVMPositionBuilderAtEnd(c.b, gnxt_bb);
+         }
+         if (step_any_back) {
+            LLVMBasicBlockRef back_ret = LLVMAppendBasicBlockInContext(c.ctx, c.fn, "t2_bk");
+            LLVMValueRef fl = LLVMBuildLoad2(c.b, c.t_i64, v_flags, "");
+            LLVMValueRef bhit = u_nz(&c, u_and(&c, fl, c_u64(&c, 32u)));
+            build_cond_br_prof(&c, bhit, back_ret, next_bb, c.md_cold_taken);
+            LLVMPositionBuilderAtEnd(c.b, back_ret);
+            LLVMBuildRet(c.b, fl);
+         }
+         else {
+            LLVMBuildBr(c.b, next_bb);
+         }
+      }
+      else {
+         LLVMBuildBr(c.b, next_bb);
+      }
+
+      free(c.regs);
+      free(c.wbuf);
+      c.regs = NULL;
+      c.wbuf = NULL;
+      LLVMPositionBuilderAtEnd(c.b, next_bb);
+   }
+
+   LLVMBuildRet(c.b, LLVMBuildLoad2(c.b, c.t_i64, v_flags, ""));
+
+   // Emit cold transactional bail blocks at the end of the function
+   for (uint32_t k = 0; k < desc->n_steps; k++) {
+      if (bail_bbs[k] == NULL) continue;
+      const uint32_t si = desc->steps[k].si;
+      const uint32_t w = si >> 6;
+      const uint64_t bmask = UINT64_C(1) << (si & 63u);
+      LLVMPositionBuilderAtEnd(c.b, bail_bbs[k]);
+      t2_or_const_word(&c, p_todo, w, bmask);
+      LLVMValueRef fl = LLVMBuildLoad2(c.b, c.t_i64, v_flags, "");
+      LLVMBuildRet(c.b, u_or(&c, fl, c_u64(&c, UINT64_C(1) | ((uint64_t)si << 8))));
+      LLVMBasicBlockRef last = LLVMGetLastBasicBlock(c.fn);
+      if (last != bail_bbs[k])
+         LLVMMoveBasicBlockAfter(bail_bbs[k], last);
+   }
+   free(bail_bbs);
+
+#ifdef DEBUG
+   if (LLVMVerifyModule(c.mod, LLVMPrintMessageAction, NULL))
+      fatal_trace("core-emit-llvm: tier2 sb LLVM verification failed");
+#endif
+
+   size_t obj_sz = 0;
+   LLVMMemoryBufferRef obj_buf = NULL;
+   const void *obj_data = emit_mod_to_obj(cache, c.mod, c.fn, true, false,
+                                          &obj_sz, &obj_buf);
+   if (cache_on && obj_sz > 0)
+      jit_cache_store(cache, &key, obj_data, obj_sz, NULL);
+   if (claimed)
+      jit_cache_release_claim(cache, &key);
+
+   void *entry = load_obj_into_code_cache_named(code, sb_name, obj_data, obj_sz);
+   LLVMDisposeMemoryBuffer(obj_buf);
+   LLVMDisposeBuilder(c.b);
+   LLVMDisposeModule(c.mod);
+   LLVMContextDispose(c.ctx);
+   if (opt_get_int(OPT_JIT_LOG))
+      debugf("svcore_llvm t2sb n=%u at %p [%zu bytes in %"PRIu64" us] [opt] [cache miss]",
+             desc->n_steps, entry, obj_sz, get_timestamp_us() - t0);
    return entry;
 }
 
@@ -3224,15 +3646,15 @@ static void *bc_pc_worker(void *arg)
       const bool hot = svcore_should_opt_hot(sh, false);
 
       jit_cache_key_t key;
-      svcore_make_cache_key(sh, is_4s, wdirty, hot, &key);
+      svcore_make_cache_key(st->cache, sh, is_4s, wdirty, hot, false, &key);
       if (jit_cache_exists(st->cache, &key)) {
          relaxed_add(&st->hits, 1);
          continue;
       }
       size_t obj_sz = 0;
       LLVMMemoryBufferRef obj_buf = NULL;
-      const void *obj_data = emit_unit_to_obj(&st->view, si, is_4s, wdirty, hot,
-                                              &obj_sz, &obj_buf);
+      const void *obj_data = emit_unit_to_obj(st->cache, &st->view, si, is_4s, wdirty,
+                                              hot, false, &obj_sz, &obj_buf);
       if (obj_sz > 0)
          jit_cache_store(st->cache, &key, obj_data, obj_sz, NULL);
       LLVMDisposeMemoryBuffer(obj_buf);
@@ -3267,7 +3689,7 @@ unsigned svcore_llvm_precompile_buf(jit_cache_t *cache,
          continue;
       const bool hot = svcore_should_opt_hot(sh, false);
       jit_cache_key_t key;
-      svcore_make_cache_key(sh, is_4s, wdirty, hot, &key);
+      svcore_make_cache_key(cache, sh, is_4s, wdirty, hot, false, &key);
       if (jit_cache_exists(cache, &key)) {
          pre_hits++;
          continue;

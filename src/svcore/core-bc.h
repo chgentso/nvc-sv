@@ -25,6 +25,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define SVCORE_DIRECT_ABI_VERSION 1u
 #define CORE_BC_SCC_MAX_ITERS     16u
@@ -364,15 +366,79 @@ typedef struct {
    uint8_t reserved;
 } core_llvm_spec_t;
 
+typedef int64_t (*svcore_tier2_sb_fn_t)(uint64_t *state_a,
+                                        uint64_t *const *mem_a,
+                                        uint64_t *const *mem_b,
+                                        uint64_t *const *mem_clean,
+                                        uint64_t *todo,
+                                        uint64_t *fd,
+                                        uint64_t *ran_steps,
+                                        uint64_t *mwd,
+                                        const uint32_t *const *smaps);
+
+#define CORE_BC_TIER2_MAX_STEPS 64u
+
+typedef struct {
+   uint32_t shape_idx;
+   uint32_t si;
+   uint8_t  chg_count;
+   uint8_t  step_gated;
+   uint8_t  pad[2];
+   uint32_t chg_flags[CORE_BC_MAX_CHG_GROUPS];
+   uint8_t  chg_back[CORE_BC_MAX_CHG_GROUPS];
+   uint32_t ff_lo_w[CORE_BC_MAX_CHG_GROUPS];
+   uint32_t ff_n_w[CORE_BC_MAX_CHG_GROUPS];
+   uint32_t ff_pool_off[CORE_BC_MAX_CHG_GROUPS];
+   uint64_t mw_mask[CORE_BC_MAX_CHG_GROUPS];
+   uint32_t succ_lo_w[CORE_BC_MAX_CHG_GROUPS];
+   uint32_t succ_n_w[CORE_BC_MAX_CHG_GROUPS];
+   uint32_t succ_pool_off[CORE_BC_MAX_CHG_GROUPS];
+} core_bc_t2_step_t;
+
+typedef struct {
+   uint8_t             digest[32];
+   uint32_t            n_steps;
+   uint32_t            n_ff_pool;
+   uint32_t            n_succ_pool;
+   core_bc_t2_step_t  *steps;
+   uint64_t           *ff_pool;
+   uint64_t           *succ_pool;
+} core_bc_t2_desc_t;
+
+static inline void core_bc_t2_desc_free(core_bc_t2_desc_t *td)
+{
+   if (td == NULL) return;
+   free(td->steps);
+   free(td->ff_pool);
+   free(td->succ_pool);
+   memset(td, 0, sizeof(*td));
+}
+
 #ifdef ENABLE_LLVM
 void *svcore_llvm_compile_unit(code_cache_t *code, jit_cache_t *cache,
                                const core_bc_view_t *view, uint32_t shape_idx,
                                bool is_4s, bool wdirty, bool force_hot,
                                bool *was_hit_out);
 
+void *svcore_llvm_compile_unit_tier(code_cache_t *code, jit_cache_t *cache,
+                                    const core_bc_view_t *view,
+                                    uint32_t shape_idx, bool is_4s,
+                                    bool wdirty, bool cold_o0,
+                                    bool force_hot, bool *was_hit_out);
+
 void *svcore_llvm_try_load_cached(code_cache_t *code, jit_cache_t *cache,
                                   const core_bc_shape_t *sh,
                                   bool is_4s, bool wdirty);
+
+void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
+                                       const core_bc_shape_t *sh,
+                                       bool is_4s, bool wdirty,
+                                       bool *is_cold_out);
+
+void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
+                                   const core_bc_view_t *view,
+                                   const core_bc_t2_desc_t *desc,
+                                   bool *was_hit_out);
 
 bool svcore_llvm_was_hot(jit_cache_t *cache, const core_bc_shape_t *sh,
                          bool is_4s, bool wdirty);
@@ -403,12 +469,48 @@ static inline void *svcore_llvm_compile_unit(code_cache_t *code,
    return NULL;
 }
 
+static inline void *svcore_llvm_compile_unit_tier(code_cache_t *code,
+                                                  jit_cache_t *cache,
+                                                  const core_bc_view_t *view,
+                                                  uint32_t shape_idx,
+                                                  bool is_4s, bool wdirty,
+                                                  bool cold_o0, bool force_hot,
+                                                  bool *was_hit_out)
+{
+   (void)code; (void)cache; (void)view; (void)shape_idx;
+   (void)is_4s; (void)wdirty; (void)cold_o0; (void)force_hot;
+   if (was_hit_out != NULL) *was_hit_out = false;
+   return NULL;
+}
+
 static inline void *svcore_llvm_try_load_cached(code_cache_t *code,
                                                 jit_cache_t *cache,
                                                 const core_bc_shape_t *sh,
                                                 bool is_4s, bool wdirty)
 {
    (void)code; (void)cache; (void)sh; (void)is_4s; (void)wdirty;
+   return NULL;
+}
+
+static inline void *svcore_llvm_try_load_cached_tier(code_cache_t *code,
+                                                     jit_cache_t *cache,
+                                                     const core_bc_shape_t *sh,
+                                                     bool is_4s, bool wdirty,
+                                                     bool *is_cold_out)
+{
+   (void)code; (void)cache; (void)sh; (void)is_4s; (void)wdirty;
+   if (is_cold_out != NULL) *is_cold_out = false;
+   return NULL;
+}
+
+static inline void *svcore_llvm_compile_tier2_sb(code_cache_t *code,
+                                                 jit_cache_t *cache,
+                                                 const core_bc_view_t *view,
+                                                 const core_bc_t2_desc_t *desc,
+                                                 bool *was_hit_out)
+{
+   (void)code; (void)cache; (void)view; (void)desc;
+   if (was_hit_out != NULL) *was_hit_out = false;
    return NULL;
 }
 

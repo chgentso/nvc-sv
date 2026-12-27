@@ -4682,6 +4682,7 @@ void svcore_clear_pending_precompile(void)
 {
    ACLEAR(pending_precompile);
    pending_precompile_mode = 0;
+   svcore_bc_clear_pending_precompile();
 }
 
 void svcore_queue_precompile_design(core_design_t *d)
@@ -4776,7 +4777,17 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
          tot_nodes += ab->mir_nodes_4s;
          if (ab->mir_nodes_4s > max_4s) max_4s = ab->mir_nodes_4s;
       }
+   }
 
+   // Specialize count == 1 singleton shapes to direct constant offsets (use_smap = false)
+   // while keeping count >= 2 shapes shared across instances with smap[].
+   if (share_en)
+      svcore_bc_specialize_singletons(d);
+
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      core_region_t *r = d->regions.items[i];
+      if (r->opaques.count > 0 || r->sched == NULL || r->sched->failed)
+         continue;
       if (r->desc_blob == NULL) {
          r->desc_blob = svcore_build_desc(r, &r->desc_size);
          r->desc_built = true;

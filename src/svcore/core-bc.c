@@ -3104,6 +3104,39 @@ static uint32_t bc_dedup_hash(uint8_t kind, uint8_t flags, const uint8_t d[32])
    return (uint32_t)(h ^ (h >> 32));
 }
 
+static void bc_compute_shape_digest(core_bc_unit_kind_t kind, uint8_t flags,
+                                    uint8_t n_chg_groups, uint32_t n_regs,
+                                    const core_bc_ins_t *ins, uint32_t n_ins,
+                                    const uint32_t *u32p, uint32_t n_u32,
+                                    const uint64_t *u64p, uint32_t n_u64,
+                                    const core_bc_scc_out_t *scc_outs,
+                                    uint32_t n_scc_outs, uint32_t n_smap,
+                                    uint32_t mw_stride, uint8_t digest[32])
+{
+   const size_t hdr_bytes = 11u * sizeof(uint32_t);
+   const size_t ins_bytes = (size_t)n_ins * sizeof(core_bc_ins_t);
+   const size_t u32_bytes = (size_t)n_u32 * sizeof(uint32_t);
+   const size_t u64_bytes = (size_t)n_u64 * sizeof(uint64_t);
+   const size_t scc_bytes = (size_t)n_scc_outs * sizeof(core_bc_scc_out_t);
+   const size_t tot = hdr_bytes + ins_bytes + u32_bytes + u64_bytes + scc_bytes;
+   uint8_t *hbuf = xmalloc(tot);
+   uint32_t hvals[11] = {
+      (uint32_t)kind, (uint32_t)flags, (uint32_t)n_chg_groups,
+      n_regs, n_ins, n_u32, n_u64,
+      n_scc_outs, n_smap,
+      mw_stride, SVCORE_DIRECT_ABI_VERSION
+   };
+   uint8_t *hp = hbuf;
+   memcpy(hp, hvals, hdr_bytes); hp += hdr_bytes;
+   if (ins_bytes) { memcpy(hp, ins, ins_bytes); hp += ins_bytes; }
+   if (u32_bytes) { memcpy(hp, u32p, u32_bytes); hp += u32_bytes; }
+   if (u64_bytes) { memcpy(hp, u64p, u64_bytes); hp += u64_bytes; }
+   if (scc_bytes) { memcpy(hp, scc_outs, scc_bytes); hp += scc_bytes; }
+
+   jit_cache_sha256(hbuf, tot, digest);
+   free(hbuf);
+}
+
 static uint32_t bc_finish_shape(bc_emit_t *be, bc_dedup_t *dd,
                                 core_bc_unit_kind_t kind, uint8_t flags,
                                 uint8_t n_chg_groups, uint32_t mw_stride,
@@ -3118,29 +3151,14 @@ static uint32_t bc_finish_shape(bc_emit_t *be, bc_dedup_t *dd,
    }
 
    // Hash canonical normalized shape + pools with SHA-256
-   const size_t hdr_bytes = 11u * sizeof(uint32_t);
-   const size_t ins_bytes = (size_t)be->tmp.n_ins * sizeof(core_bc_ins_t);
-   const size_t u32_bytes = (size_t)be->tmp.n_u32 * sizeof(uint32_t);
-   const size_t u64_bytes = (size_t)be->tmp.n_u64 * sizeof(uint64_t);
-   const size_t scc_bytes = (size_t)be->tmp.n_scc_outs * sizeof(core_bc_scc_out_t);
-   const size_t tot = hdr_bytes + ins_bytes + u32_bytes + u64_bytes + scc_bytes;
-   uint8_t *hbuf = xmalloc(tot);
-   uint32_t hvals[11] = {
-      (uint32_t)kind, (uint32_t)flags, (uint32_t)n_chg_groups,
-      be->n_regs, be->tmp.n_ins, be->tmp.n_u32, be->tmp.n_u64,
-      be->tmp.n_scc_outs, be->use_smap ? be->sm.smap_vals.count : 0u,
-      mw_stride, SVCORE_DIRECT_ABI_VERSION
-   };
-   uint8_t *hp = hbuf;
-   memcpy(hp, hvals, hdr_bytes); hp += hdr_bytes;
-   if (ins_bytes) { memcpy(hp, be->tmp.ins, ins_bytes); hp += ins_bytes; }
-   if (u32_bytes) { memcpy(hp, be->tmp.u32_pool, u32_bytes); hp += u32_bytes; }
-   if (u64_bytes) { memcpy(hp, be->tmp.u64_pool, u64_bytes); hp += u64_bytes; }
-   if (scc_bytes) { memcpy(hp, be->tmp.scc_outs, scc_bytes); hp += scc_bytes; }
-
    uint8_t digest[32];
-   jit_cache_sha256(hbuf, tot, digest);
-   free(hbuf);
+   bc_compute_shape_digest(kind, flags, n_chg_groups, be->n_regs,
+                           be->tmp.ins, be->tmp.n_ins,
+                           be->tmp.u32_pool, be->tmp.n_u32,
+                           be->tmp.u64_pool, be->tmp.n_u64,
+                           be->tmp.scc_outs, be->tmp.n_scc_outs,
+                           be->use_smap ? be->sm.smap_vals.count : 0u,
+                           mw_stride, digest);
 
    // Copy smap out if shared
    if (be->use_smap && smap_out != NULL) {
@@ -3740,6 +3758,181 @@ void svcore_bc_build_region(core_region_t *r, bool share_en,
    r->bc_buf = out;
 }
 
+typedef struct {
+   uint8_t  digest[32];
+   uint8_t  kind;
+   uint8_t  flags;
+   uint32_t freq;
+} bc_freq_ent_t;
+
+typedef struct {
+   bc_freq_ent_t *slots;
+   uint32_t       cap;
+   uint32_t       count;
+} bc_freq_t;
+
+static void bc_freq_inc(bc_freq_t *ft, const core_bc_shape_t *sh)
+{
+   if ((ft->count + 1u) * 2u >= ft->cap) {
+      const uint32_t ncap = MAX(256u, ft->cap * 2u);
+      bc_freq_ent_t *ns = xcalloc_array(ncap, sizeof(bc_freq_ent_t));
+      for (uint32_t k = 0; k < ft->cap; k++) {
+         if (ft->slots[k].freq == 0) continue;
+         uint32_t h = bc_dedup_hash(ft->slots[k].kind, ft->slots[k].flags,
+                                    ft->slots[k].digest) & (ncap - 1u);
+         while (ns[h].freq != 0) h = (h + 1u) & (ncap - 1u);
+         ns[h] = ft->slots[k];
+      }
+      free(ft->slots);
+      ft->slots = ns;
+      ft->cap = ncap;
+   }
+   uint32_t h = bc_dedup_hash(sh->kind, sh->flags, sh->digest) & (ft->cap - 1u);
+   while (ft->slots[h].freq != 0) {
+      if (ft->slots[h].kind == sh->kind && ft->slots[h].flags == sh->flags
+          && memcmp(ft->slots[h].digest, sh->digest, 32) == 0) {
+         ft->slots[h].freq++;
+         return;
+      }
+      h = (h + 1u) & (ft->cap - 1u);
+   }
+   memcpy(ft->slots[h].digest, sh->digest, 32);
+   ft->slots[h].kind = sh->kind;
+   ft->slots[h].flags = sh->flags;
+   ft->slots[h].freq = 1u;
+   ft->count++;
+}
+
+static uint32_t bc_freq_get(const bc_freq_t *ft, const core_bc_shape_t *sh)
+{
+   if (ft->cap == 0) return 0;
+   uint32_t h = bc_dedup_hash(sh->kind, sh->flags, sh->digest) & (ft->cap - 1u);
+   while (ft->slots[h].freq != 0) {
+      if (ft->slots[h].kind == sh->kind && ft->slots[h].flags == sh->flags
+          && memcmp(ft->slots[h].digest, sh->digest, 32) == 0)
+         return ft->slots[h].freq;
+      h = (h + 1u) & (ft->cap - 1u);
+   }
+   return 0;
+}
+
+static void bc_specialize_one_shape(core_bc_buf_t *b, uint32_t si,
+                                    core_u32_list_t *smap_list)
+{
+   core_bc_shape_t *sh = &b->shapes[si];
+   if (!(sh->flags & CBC_SHAPE_SMAP))
+      return;
+   const uint32_t *smap = smap_list->items;
+   const uint32_t n_smap = smap_list->count;
+   (void)n_smap;
+   assert(n_smap == sh->n_smap);
+
+   core_bc_ins_t *ins = b->ins + sh->ins_off;
+   uint32_t *u32p = b->u32_pool + sh->u32_off;
+   const uint64_t *u64p = b->u64_pool + sh->u64_off;
+   core_bc_scc_out_t *scc_outs = b->scc_outs + sh->scc_out_off;
+
+   for (uint32_t i = 0; i < sh->n_ins; i++) {
+      core_bc_ins_t *in = &ins[i];
+      switch (in->op) {
+      case CBC_LOAD_STATE:
+         if (!(in->flags & CBC_F_SCC_FB)) {
+            assert(in->a < n_smap);
+            in->a = smap[in->a];
+         }
+         break;
+      case CBC_MEM_RD:
+      case CBC_STORE_STATE:
+      case CBC_LATCH_UPD:
+      case CBC_STORE_NEXT:
+         assert(in->a < n_smap);
+         in->a = smap[in->a];
+         break;
+      case CBC_MEM_WR:
+         assert(in->a < sh->n_u32);
+         assert(u32p[in->a] < n_smap);
+         u32p[in->a] = smap[u32p[in->a]];
+         break;
+      default:
+         break;
+      }
+   }
+   for (uint32_t k = 0; k < sh->n_scc_outs; k++) {
+      assert(scc_outs[k].slot < n_smap);
+      scc_outs[k].slot = smap[scc_outs[k].slot];
+   }
+
+   sh->flags &= (uint8_t)~CBC_SHAPE_SMAP;
+   sh->n_smap = 0;
+   bc_compute_shape_digest((core_bc_unit_kind_t)sh->kind, sh->flags,
+                           sh->n_chg_groups, sh->n_regs,
+                           ins, sh->n_ins, u32p, sh->n_u32,
+                           u64p, sh->n_u64, scc_outs, sh->n_scc_outs,
+                           0u, sh->mw_stride, sh->digest);
+   smap_list->count = 0;
+}
+
+void svcore_bc_specialize_singletons(core_design_t *d)
+{
+   if (d == NULL) return;
+   bc_freq_t ft = { 0 };
+
+   // Pass 1: count design-wide frequency per emitted unit (not per deduped shape).
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      core_region_t *r = d->regions.items[i];
+      core_sched_t *s = r->sched;
+      if (r->opaques.count > 0 || s == NULL || s->failed || r->bc_buf == NULL)
+         continue;
+      const core_bc_buf_t *b = r->bc_buf;
+      for (unsigned p = 0; p < s->comb_parts.count; p++)
+         bc_freq_inc(&ft, &b->shapes[s->comb_parts.items[p].bc_shape_idx]);
+      for (unsigned l = 0; l < s->latch_steps.count; l++)
+         bc_freq_inc(&ft, &b->shapes[s->latch_steps.items[l].bc_shape_idx]);
+      for (unsigned k = 0; k < s->ff_banks.count; k++)
+         bc_freq_inc(&ft, &b->shapes[s->ff_banks.items[k].bc_shape_idx]);
+      for (unsigned m = 0; m < s->mw_banks.count; m++)
+         bc_freq_inc(&ft, &b->shapes[s->mw_banks.items[m].bc_shape_idx]);
+      for (unsigned a = 0; a < s->arst_banks.count; a++)
+         bc_freq_inc(&ft, &b->shapes[s->arst_banks.items[a].bc_shape_idx]);
+   }
+
+   // Pass 2: specialize count == 1 shapes to direct constant slot offsets.
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      core_region_t *r = d->regions.items[i];
+      core_sched_t *s = r->sched;
+      if (r->opaques.count > 0 || s == NULL || s->failed || r->bc_buf == NULL)
+         continue;
+      core_bc_buf_t *b = r->bc_buf;
+      for (unsigned p = 0; p < s->comb_parts.count; p++) {
+         core_comb_part_t *cp = &s->comb_parts.items[p];
+         if (bc_freq_get(&ft, &b->shapes[cp->bc_shape_idx]) == 1u)
+            bc_specialize_one_shape(b, cp->bc_shape_idx, &cp->smap_2s);
+      }
+      for (unsigned l = 0; l < s->latch_steps.count; l++) {
+         core_latch_step_t *ls = &s->latch_steps.items[l];
+         if (bc_freq_get(&ft, &b->shapes[ls->bc_shape_idx]) == 1u)
+            bc_specialize_one_shape(b, ls->bc_shape_idx, &ls->smap_2s);
+      }
+      for (unsigned k = 0; k < s->ff_banks.count; k++) {
+         core_ff_bank_t *bk = &s->ff_banks.items[k];
+         if (bc_freq_get(&ft, &b->shapes[bk->bc_shape_idx]) == 1u)
+            bc_specialize_one_shape(b, bk->bc_shape_idx, &bk->smap_2s);
+      }
+      for (unsigned m = 0; m < s->mw_banks.count; m++) {
+         core_memwr_bank_t *mb = &s->mw_banks.items[m];
+         if (bc_freq_get(&ft, &b->shapes[mb->bc_shape_idx]) == 1u)
+            bc_specialize_one_shape(b, mb->bc_shape_idx, &mb->smap_2s);
+      }
+      for (unsigned a = 0; a < s->arst_banks.count; a++) {
+         core_arst_bank_t *ab = &s->arst_banks.items[a];
+         if (bc_freq_get(&ft, &b->shapes[ab->bc_shape_idx]) == 1u)
+            bc_specialize_one_shape(b, ab->bc_shape_idx, &ab->smap_4s);
+      }
+   }
+
+   free(ft.slots);
+}
+
 void svcore_bc_free_region(core_region_t *r)
 {
    if (r == NULL || r->bc_buf == NULL)
@@ -3891,8 +4084,14 @@ static unsigned bc_precompile_queue_now(uint64_t *elapsed_us_out)
    const uint64_t t0 = get_timestamp_us();
    unsigned nworkers = MIN(8u, MAX(1u, thread_max_workers()));
    const char *env = getenv("NVC_JIT_WORKERS");
-   if (env != NULL && *env != '\0' && atoi(env) > 0)
-      nworkers = (unsigned)atoi(env);
+   if (env != NULL && *env != '\0') {
+      const int req = atoi(env);
+      if (req <= 0) {
+         svcore_bc_clear_pending_precompile();
+         return 0;
+      }
+      nworkers = (unsigned)req;
+   }
 
    // Build a lightweight jit_cache_t matching runtime config
    jit_t *jit = jit_new(NULL, NULL);

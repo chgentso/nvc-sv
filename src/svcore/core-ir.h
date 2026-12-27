@@ -963,6 +963,7 @@ void svcore_clear_pending_precompile(void);
 // core-bc.c
 void svcore_bc_build_region(core_region_t *r, bool share_en,
                             uint32_t *shared_out, uint32_t *emitted_out);
+void svcore_bc_specialize_singletons(core_design_t *d);
 void svcore_bc_free_region(core_region_t *r);
 void svcore_bc_init_precompile(core_design_t *d, int mode);
 void svcore_bc_run_precompile(void);

@@ -26,22 +26,22 @@ export NVC_JIT_CACHE_DIR="$CDIR"
 # Short run: the units stay cold and are compiled without optimisation
 NVC_JIT_WORKERS=2 NVC_JIT_CACHE_DRAIN=60 \
     nvc-sv -r svcore_cold3 > cold.out 2> cold.log
-grep -q 'svsim_core_comb_0_4s.*O0 cold.*\[cache miss\]' cold.log
+grep -q 'svcore_llvm kind=0 4s.*\[O0 cold\] \[cache miss\]' cold.log
 
 # Long run: the cold code is loaded, found hot and replaced
 NVC_JIT_WORKERS=2 NVC_JIT_CACHE_DRAIN=60 \
     nvc-sv -r svcore_cold3 +n=300 > hot.out 2> hot.log
 diff -u ref.out hot.out
-grep -q 'svsim_core_comb_0_2s.*\[cache hit\] \[cold\] \[mir\]' hot.log
-grep -q 'svsim_core_comb_0_2s.* is hot: recompiling with optimisation' hot.log
-grep 'svsim_core_comb_0_2s.*\[cache miss\]' hot.log > hot.miss
+grep -q 'svcore_llvm kind=0 2s.*\[cache hit\] \[cold\]' hot.log
+grep -q 'svcore_llvm kind=0 2s.* is hot: recompiling with optimisation' hot.log
+grep 'svcore_llvm kind=0 2s.*\[cache miss\]' hot.log > hot.miss
 ! grep -q 'O0' hot.miss
 
 # The next long run starts with the optimised code
 NVC_JIT_WORKERS=2 nvc-sv -r svcore_cold3 +n=300 > again.out 2> again.log
 diff -u ref.out again.out
-grep -q 'svsim_core_comb_0_2s.*\[cache hit\]' again.log
-! grep -q 'svsim_core_comb_0_2s.*\[cold\]' again.log
-! grep -q 'svsim_core_comb_0_2s.*\[cache miss\]' again.log
+grep -q 'svcore_llvm kind=0 2s.*\[cache hit\]' again.log
+! grep -q 'svcore_llvm kind=0 2s.*\[cold\]' again.log
+! grep -q '\[cache miss\]' again.log
 
 rm -rf "$CDIR" "$(pwd)/jcache_ref"
