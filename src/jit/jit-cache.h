@@ -136,6 +136,8 @@ void jit_cache_clear(void);
 
 bool jit_cache_was_hot(jit_cache_t *cache, const jit_func_t *f);
 void jit_cache_mark_hot(jit_cache_t *cache, const jit_func_t *f);
+bool jit_cache_was_hot_hash(jit_cache_t *cache, uint64_t h);
+void jit_cache_mark_hot_hash(jit_cache_t *cache, uint64_t h);
 void jit_cache_save_hints(jit_cache_t *cache);
 
 void jit_cache_hex(const jit_cache_key_t *key, char out[65]);

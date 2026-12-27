@@ -2658,6 +2658,17 @@ void jit_tier_recompile(jit_func_t *f,
    (*cgen)(f->jit, f->handle, tier->context);
 }
 
+void *jit_find_tier_context(jit_t *j, void (*cgen)(jit_t *, jit_handle_t, void *))
+{
+   if (j == NULL)
+      return NULL;
+   for (jit_tier_t *t = j->tiers; t != NULL; t = t->next) {
+      if (t->plugin.cgen == cgen)
+         return t->context;
+   }
+   return NULL;
+}
+
 void jit_add_tier(jit_t *j, int threshold, const jit_plugin_t *plugin)
 {
    assert(threshold > 0);

@@ -419,7 +419,7 @@ typedef struct _code_cache code_cache_t;
 typedef struct _code_span code_span_t;
 typedef struct _patch_list patch_list_t;
 
-typedef struct {
+typedef struct _code_blob_hdr {
    code_span_t  *span;
    jit_func_t   *func;
    uint8_t      *wptr;
@@ -506,9 +506,11 @@ code_blob_t *code_blob_new(code_cache_t *code, ident_t name, size_t hint);
 void code_blob_emit(code_blob_t *blob, const uint8_t *bytes, size_t len);
 void code_blob_align(code_blob_t *blob, unsigned align);
 void code_blob_finalise(code_blob_t *blob, jit_entry_fn_t *entry);
+void code_blob_finalise_raw(code_blob_t *blob, void **entry);
 void code_blob_mark(code_blob_t *blob, jit_label_t label);
 void code_blob_patch(code_blob_t *blob, jit_label_t label, code_patch_fn_t fn);
 void code_load_object(code_blob_t *blob, const void *data, size_t size);
+void *jit_find_tier_context(jit_t *j, void (*cgen)(jit_t *, jit_handle_t, void *));
 
 #ifdef DEBUG
 __attribute__((format(printf, 2, 3)))

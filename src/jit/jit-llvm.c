@@ -1523,7 +1523,7 @@ static void llvm_dump_value(const char *tag, LLVMValueRef value)
 }
 #endif
 
-static void llvm_native_setup(void)
+void jit_llvm_native_setup(void)
 {
    static nvc_lock_t init_lock = 0;
    static bool initialised = false;
@@ -1550,6 +1550,11 @@ static void llvm_native_setup(void)
 
       store_release(&initialised, true);
    }
+}
+
+static inline void llvm_native_setup(void)
+{
+   jit_llvm_native_setup();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -5886,4 +5891,16 @@ void jit_register_llvm_plugin(jit_t *j)
       jit_add_tier(j, threshold, &jit_llvm);
    else if (threshold < 0)
       warnf("invalid NVC_JIT_THRESOLD setting %d", threshold);
+}
+
+code_cache_t *jit_get_code_cache(jit_t *j)
+{
+   llvm_jit_state_t *st = jit_find_tier_context(j, jit_llvm_cgen);
+   return st != NULL ? st->code : NULL;
+}
+
+jit_cache_t *jit_get_jit_cache(jit_t *j)
+{
+   llvm_jit_state_t *st = jit_find_tier_context(j, jit_llvm_cgen);
+   return st != NULL ? st->cache : NULL;
 }

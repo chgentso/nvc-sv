@@ -848,7 +848,7 @@ code_blob_t *code_blob_new(code_cache_t *code, ident_t name, size_t hint)
    return blob;
 }
 
-void code_blob_finalise(code_blob_t *blob, jit_entry_fn_t *entry)
+void code_blob_finalise_raw(code_blob_t *blob, void **entry)
 {
    code_span_t *span = blob->span;
    code_cache_t *code = span->owner;
@@ -900,7 +900,7 @@ void code_blob_finalise(code_blob_t *blob, jit_entry_fn_t *entry)
 
    thread_wx_mode(WX_EXECUTE);
 
-   store_release(entry, (jit_entry_fn_t)span->entry);
+   store_release(entry, span->entry);
 
    DEBUG_ONLY(relaxed_add(&code->used, span_size));
 
@@ -911,6 +911,14 @@ void code_blob_finalise(code_blob_t *blob, jit_entry_fn_t *entry)
 
    if (opt_get_int(OPT_PERF_MAP))
       code_write_perf_map(span);
+}
+
+void code_blob_finalise(code_blob_t *blob, jit_entry_fn_t *entry)
+{
+   void *raw = NULL;
+   code_blob_finalise_raw(blob, &raw);
+   if (raw != NULL)
+      store_release(entry, (jit_entry_fn_t)raw);
 }
 
 __attribute__((cold, noinline))
@@ -1295,6 +1303,19 @@ static void code_load_pe(code_blob_t *blob, const void *data, size_t size)
          case IMAGE_REL_AMD64_ADDR32NB:
             *(uint32_t *)patch += (uint32_t)(ptr - (void *)blob->span->base);
             break;
+         case IMAGE_REL_AMD64_REL32:
+         case IMAGE_REL_AMD64_REL32_1:
+         case IMAGE_REL_AMD64_REL32_2:
+         case IMAGE_REL_AMD64_REL32_3:
+         case IMAGE_REL_AMD64_REL32_4:
+         case IMAGE_REL_AMD64_REL32_5:
+            {
+               const ptrdiff_t adj = (ptrdiff_t)(relocs[j].Type - IMAGE_REL_AMD64_REL32);
+               const ptrdiff_t pcrel = (uint8_t *)ptr - ((uint8_t *)patch + 4 + adj);
+               assert(pcrel >= INT32_MIN && pcrel <= INT32_MAX);
+               *(uint32_t *)patch += (uint32_t)pcrel;
+            }
+            break;
 #elif defined ARCH_ARM64
          case IMAGE_REL_ARM64_BRANCH26:
             {
@@ -1483,6 +1504,20 @@ static void code_load_macho(code_blob_t *blob, const void *data, size_t size)
             break;
          case X86_64_RELOC_BRANCH:
             *(uint32_t *)patch += (uint32_t)(ptr - patch - 4);
+            break;
+         case X86_64_RELOC_SIGNED:
+         case X86_64_RELOC_SIGNED_1:
+         case X86_64_RELOC_SIGNED_2:
+         case X86_64_RELOC_SIGNED_4:
+            {
+               ptrdiff_t adj = 0;
+               if (rel->r_type == X86_64_RELOC_SIGNED_1) adj = 1;
+               else if (rel->r_type == X86_64_RELOC_SIGNED_2) adj = 2;
+               else if (rel->r_type == X86_64_RELOC_SIGNED_4) adj = 4;
+               const ptrdiff_t pcrel = (uint8_t *)ptr - ((uint8_t *)patch + 4 + adj);
+               assert(pcrel >= INT32_MIN && pcrel <= INT32_MAX);
+               *(uint32_t *)patch += (uint32_t)pcrel;
+            }
             break;
 #endif
          default:

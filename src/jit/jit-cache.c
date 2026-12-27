@@ -687,6 +687,31 @@ static void hint_load_locked(jit_cache_t *cache)
    free(hashes);
 }
 
+bool jit_cache_was_hot_hash(jit_cache_t *cache, uint64_t h)
+{
+   if (cache == NULL || !opt_get_int(OPT_JIT_CACHE))
+      return false;
+
+   h = h ?: 1;
+   SCOPED_LOCK(cache->lock);
+   if (!cache->hints_loaded)
+      hint_load_locked(cache);
+   return hint_tab_find(cache, h);
+}
+
+void jit_cache_mark_hot_hash(jit_cache_t *cache, uint64_t h)
+{
+   if (cache == NULL || !opt_get_int(OPT_JIT_CACHE))
+      return;
+
+   h = h ?: 1;
+   SCOPED_LOCK(cache->lock);
+   if (!cache->hints_loaded)
+      hint_load_locked(cache);
+   if (cache->enabled && hint_tab_insert(cache, h))
+      APUSH(cache->hint_new, h);
+}
+
 bool jit_cache_was_hot(jit_cache_t *cache, const jit_func_t *f)
 {
    if (cache == NULL || f->name == NULL || !opt_get_int(OPT_JIT_CACHE))
@@ -1745,7 +1770,7 @@ bool jit_cache_lookup_or_claim(jit_cache_t *cache, const jit_cache_key_t *key,
       if (jit_cache_lookup(cache, key, data_out, size_out))
          return true;
 
-      if (!jit_cache_enabled(cache) || jit_is_shutdown(jit))
+      if (!jit_cache_enabled(cache) || (jit != NULL && jit_is_shutdown(jit)))
          return false;
 
       cache_mutex_lock(&cache->inflight_mtx);
@@ -1757,7 +1782,8 @@ bool jit_cache_lookup_or_claim(jit_cache_t *cache, const jit_cache_key_t *key,
       }
 
       bool waited = false;
-      while (cache_inflight_find(cache, key) >= 0 && !jit_is_shutdown(jit)) {
+      while (cache_inflight_find(cache, key) >= 0
+             && !(jit != NULL && jit_is_shutdown(jit))) {
          waited = true;
          cache_cond_wait(&cache->inflight_cv, &cache->inflight_mtx);
       }
