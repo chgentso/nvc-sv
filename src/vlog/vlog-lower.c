@@ -59221,6 +59221,65 @@ static mir_value_t vlog_svsim_apply_tri_pull(vlog_gen_t *g, mir_value_t val,
    return mir_build_pack(g->mu, t_vec4, tmp);
 }
 
+static void vlog_svsim_lower_init_stmt(vlog_gen_t *g, vlog_node_t stmt);
+
+static void vlog_svsim_lower_init_for(vlog_gen_t *g, vlog_node_t v)
+{
+   mir_comment(g->mu, "Begin svsim init for loop");
+
+   vlog_node_t init = vlog_left(v);
+   assert(vlog_kind(init) == V_FOR_INIT);
+
+   vlog_lower_locals(g, init);
+   if (vlog_stmts(init) == 1) {
+      vlog_node_t is0 = vlog_stmt(init, 0);
+      if (vlog_kind(is0) == V_BASSIGN
+          && vlog_kind(vlog_target(is0)) == V_REF
+          && vlog_has_ref(vlog_target(is0))) {
+         vlog_node_t lvar = vlog_ref(vlog_target(is0));
+         if (vlog_kind(lvar) == V_VAR_DECL) {
+            int hops;
+            mir_value_t existing = mir_search_object(g->mu, lvar, &hops);
+            if (mir_is_null(existing) || hops > 0)
+               vlog_lower_one_local(g, lvar, vlog_ident(lvar));
+         }
+      }
+   }
+
+   gen_stack_t gs = {};
+   vlog_lower_stmts(g, init, &gs);
+
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t step_bb = mir_add_block(g->mu);
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_block_t exit_bb = mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+   mir_value_t expr = vlog_lower_rvalue(g, vlog_value(v));
+   mir_value_t test = vlog_lower_test(g, expr);
+   mir_build_cond(g->mu, test, body_bb, exit_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++)
+      vlog_svsim_lower_init_stmt(g, vlog_stmt(v, i));
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, step_bb);
+
+   mir_set_cursor(g->mu, step_bb, MIR_APPEND);
+   vlog_node_t step = vlog_right(v);
+   assert(vlog_kind(step) == V_FOR_STEP);
+   const int nstep = vlog_stmts(step);
+   for (int i = 0; i < nstep; i++)
+      vlog_lower_rvalue(g, vlog_stmt(step, i));
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
+   mir_comment(g->mu, "End svsim init for loop");
+}
+
 static void vlog_svsim_lower_init_stmt(vlog_gen_t *g, vlog_node_t stmt)
 {
    switch (vlog_kind(stmt)) {
@@ -59246,24 +59305,7 @@ static void vlog_svsim_lower_init_stmt(vlog_gen_t *g, vlog_node_t stmt)
       }
       break;
    case V_FOR_LOOP:
-      {
-         vlog_node_t init = vlog_left(stmt);
-         if (vlog_kind(init) == V_FOR_INIT && vlog_stmts(init) == 1) {
-            vlog_node_t is0 = vlog_stmt(init, 0);
-            if (vlog_kind(is0) == V_BASSIGN
-                && vlog_kind(vlog_target(is0)) == V_REF
-                && vlog_has_ref(vlog_target(is0))) {
-               vlog_node_t lvar = vlog_ref(vlog_target(is0));
-               int hops;
-               mir_value_t existing = mir_search_object(g->mu, lvar, &hops);
-               if (vlog_kind(lvar) == V_VAR_DECL
-                   && (mir_is_null(existing) || hops > 0))
-                  vlog_lower_one_local(g, lvar, vlog_ident(lvar));
-            }
-         }
-         gen_stack_t gs = {};
-         vlog_lower_for_loop(g, stmt, &gs);
-      }
+      vlog_svsim_lower_init_for(g, stmt);
       break;
    case V_BASSIGN:
       vlog_assign_variable(g, vlog_target(stmt), MIR_NULL_VALUE,
@@ -60550,7 +60592,8 @@ static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
          unsigned xf = VLOG_LINK_XF_NONE;
          vlog_node_t pe = p;
          if (pkind == V_PORT_INPUT) {
-            vlog_node_t unwrapped = vlog_unwrap_port_link_xform(p, &xf);
+            vlog_node_t unwrapped = vlog_unwrap_port_link_xform_ex(
+               p, &xf, vk != V_CONCAT && ti->size == 1);
             if (unwrapped != NULL)
                pe = unwrapped;
          }

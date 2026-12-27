@@ -170,6 +170,9 @@ typedef enum {
 } vlog_link_xform_t;
 
 vlog_node_t vlog_unwrap_port_link_xform(vlog_node_t expr, unsigned *xform_out);
+vlog_node_t vlog_unwrap_port_link_xform_ex(vlog_node_t expr,
+                                           unsigned *xform_out,
+                                           bool allow_wide_xor_const);
 
 // Conservative constant-expression truth evaluation (handles numbers, strings,
 // parameters, ==/!=/===/!== across widths, &&, ||, and !).

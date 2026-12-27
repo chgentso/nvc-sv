@@ -969,7 +969,7 @@ static bool init_expr_const_ex(vlog_node_t v, const init_lvars_t *loop_vars)
 
 static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
                          hset_t *seen_decls, init_lvars_t *loop_vars,
-                         int *n_assigns)
+                         int64_t iter_mult, int *n_assigns)
 {
    switch (vlog_kind(stmt)) {
    case V_EMPTY:
@@ -979,7 +979,7 @@ static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
          return false;
       for (int i = 0; i < vlog_stmts(stmt); i++) {
          if (!init_stmt_ok(ctx, vlog_stmt(stmt, i), seen_decls, loop_vars,
-                           n_assigns))
+                           iter_mult, n_assigns))
             return false;
       }
       return true;
@@ -996,14 +996,14 @@ static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
                continue;
             for (unsigned j = 0; j < vlog_stmts(c); j++) {
                if (!init_stmt_ok(ctx, vlog_stmt(c, j), seen_decls, loop_vars,
-                                 n_assigns))
+                                 iter_mult, n_assigns))
                   return false;
             }
             return true;
          }
          for (unsigned j = 0; j < vlog_stmts(c); j++) {
             if (!init_stmt_ok(ctx, vlog_stmt(c, j), seen_decls, loop_vars,
-                              n_assigns))
+                              iter_mult, n_assigns))
                return false;
          }
          return true;
@@ -1015,14 +1015,20 @@ static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
          int64_t iters = 0;
          if (!init_for_loop_bounds(stmt, &lvar, &iters))
             return false;
+         if (init_lvars_has(loop_vars, lvar))
+            return false;
+         if (iters < 0 || iter_mult > 4096
+             || (iters > 0 && iter_mult > 4096 / iters))
+            return false;
          if (loop_vars->count >= 8)
             return false;
+         const int64_t next_mult = (iters == 0) ? 0 : iter_mult * iters;
          const int saved_n = loop_vars->count;
          loop_vars->items[loop_vars->count++] = lvar;
          bool ok = true;
          for (int i = 0; i < vlog_stmts(stmt) && ok; i++)
             ok = init_stmt_ok(ctx, vlog_stmt(stmt, i), seen_decls, loop_vars,
-                              n_assigns);
+                              next_mult, n_assigns);
          loop_vars->count = saved_n;
          return ok;
       }
@@ -1035,6 +1041,8 @@ static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
          vlog_node_t t = vlog_target(stmt);
          if (vlog_kind(t) == V_REF && vlog_has_ref(t)) {
             vlog_node_t d = vlog_ref(t);
+            if (init_lvars_has(loop_vars, d))
+               return false;
             if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d))
                return false;
 
@@ -1054,7 +1062,8 @@ static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
              && vlog_has_ref(vlog_value(t))
              && init_expr_const_ex(vlog_param(t, 0), loop_vars)) {
             vlog_node_t d = vlog_ref(vlog_value(t));
-            if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d))
+            if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d)
+                || vlog_ranges(d) != 1)
                return false;
 
             const int idx = find_sig_idx(ctx, d);
@@ -1122,7 +1131,7 @@ static bool init_block_ok(const analyze_ctx_t *ctx, vlog_node_t s)
    init_lvars_t loop_vars = {};
    int n_assigns = 0;
    const bool ok = init_stmt_ok(ctx, vlog_stmt(s, 0), seen, &loop_vars,
-                                &n_assigns) && n_assigns > 0;
+                                1, &n_assigns) && n_assigns > 0;
    hset_free(seen);
    return ok;
 }
@@ -2432,9 +2441,12 @@ static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
    vlog_node_t lvar = vlog_ref(itgt);
    if (vlog_kind(lvar) != V_VAR_DECL && vlog_kind(lvar) != V_LOCAL_DECL)
       return false;
+   if (vlog_width(lvar) != 32 || !vlog_is_signed(lvar))
+      return false;
 
    int64_t start = 0;
-   if (!gen_eval_const(vlog_value(is0), NULL, &start))
+   if (!gen_eval_const(vlog_value(is0), NULL, &start)
+       || start < -65536 || start > 65536)
       return false;
 
    if (vlog_kind(cond) != V_BINARY)
@@ -2448,8 +2460,11 @@ static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
        || !vlog_has_ref(vlog_left(cond))
        || vlog_ref(vlog_left(cond)) != lvar)
       return false;
+   if (!vlog_is_signed(vlog_left(cond)) || !vlog_is_signed(vlog_right(cond)))
+      return false;
    int64_t limit = 0;
-   if (!gen_eval_const(vlog_right(cond), NULL, &limit))
+   if (!gen_eval_const(vlog_right(cond), NULL, &limit)
+       || limit < -65536 || limit > 65536)
       return false;
 
    vlog_node_t ss0 = vlog_stmt(step, 0);
@@ -2484,7 +2499,7 @@ static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
    else
       return false;
 
-   if (delta == 0)
+   if (delta == 0 || delta < -65536 || delta > 65536)
       return false;
 
    int64_t iters = 0;
@@ -6514,7 +6529,12 @@ static bool body_all_inputs_d0(vlog_node_t body)
       if (!vlog_has_ref(pr))
          continue;
       vlog_node_t pd = vlog_ref(pr);
-      if (vlog_kind(pd) == V_PORT_DECL && vlog_subkind(pd) == V_PORT_INPUT) {
+      if (vlog_kind(pd) == V_PORT_DECL
+          && (vlog_subkind(pd) == V_PORT_INPUT
+              || (vlog_subkind(pd) == V_PORT_INOUT
+                  && svsim_plan_current() != NULL
+                  && svsim_plan_inout_mode(svsim_plan_current(), body, pd)
+                     == SVSIM_INOUT_READ_ONLY))) {
          any_in = true;
          if (!(mask & (UINT64_C(1) << p)))
             return false;
@@ -7514,12 +7534,13 @@ static void dly_scan_cb(vlog_node_t v, void *arg)
    }
 }
 
-static bool init_loop_vars_clean(const analyze_ctx_t *ctx, vlog_node_t stmt)
+static bool init_loop_vars_clean(const analyze_ctx_t *ctx, uint32_t self_idx,
+                                 vlog_node_t stmt)
 {
    switch (vlog_kind(stmt)) {
    case V_SEQ_BLOCK:
       for (int i = 0; i < vlog_stmts(stmt); i++) {
-         if (!init_loop_vars_clean(ctx, vlog_stmt(stmt, i)))
+         if (!init_loop_vars_clean(ctx, self_idx, vlog_stmt(stmt, i)))
             return false;
       }
       return true;
@@ -7534,7 +7555,7 @@ static bool init_loop_vars_clean(const analyze_ctx_t *ctx, vlog_node_t stmt)
                continue;
          }
          for (unsigned j = 0; j < vlog_stmts(c); j++) {
-            if (!init_loop_vars_clean(ctx, vlog_stmt(c, j)))
+            if (!init_loop_vars_clean(ctx, self_idx, vlog_stmt(c, j)))
                return false;
          }
          return true;
@@ -7546,14 +7567,34 @@ static bool init_loop_vars_clean(const analyze_ctx_t *ctx, vlog_node_t stmt)
          if (!init_for_loop_bounds(stmt, &lvar, NULL))
             return false;
          if (vlog_kind(lvar) == V_VAR_DECL) {
-            const int idx = find_sig_idx(ctx, lvar);
-            if (idx >= 0 && (ctx->sigs[idx].ext_read
-                             || ctx->sigs[idx].ext_written
-                             || ctx->sigs[idx].driver_count > 0))
+            svsim_plan_t *plan = svsim_plan_current();
+            if (plan == NULL
+                || !svsim_plan_body_hidden(plan, ctx->body, lvar))
                return false;
+            const int idx = find_sig_idx(ctx, lvar);
+            if (idx >= 0) {
+               if (ctx->sigs[idx].ext_read
+                   || ctx->sigs[idx].ext_written
+                   || ctx->sigs[idx].driver_count > 0
+                   || ctx->sigs[idx].init_write_count > 0)
+                  return false;
+               for (uint32_t k = 0; k < ctx->nprocs; k++) {
+                  if (k == self_idx)
+                     continue;
+                  const proc_meta_t *q = &(ctx->procs[k]);
+                  for (unsigned r = 0; r < q->reads.count; r++) {
+                     if (q->reads.items[r] == (uint32_t)idx)
+                        return false;
+                  }
+                  for (unsigned w = 0; w < q->writes.count; w++) {
+                     if (q->writes.items[w] == (uint32_t)idx)
+                        return false;
+                  }
+               }
+            }
          }
          for (int i = 0; i < vlog_stmts(stmt); i++) {
-            if (!init_loop_vars_clean(ctx, vlog_stmt(stmt, i)))
+            if (!init_loop_vars_clean(ctx, self_idx, vlog_stmt(stmt, i)))
                return false;
          }
          return true;
@@ -7576,7 +7617,7 @@ static void check_init_procs(analyze_ctx_t *ctx)
       if (!p->eligible || !p->init)
          continue;
 
-      bool conflict = !init_loop_vars_clean(ctx, vlog_stmt(p->stmt, 0));
+      bool conflict = !init_loop_vars_clean(ctx, i, vlog_stmt(p->stmt, 0));
       for (unsigned j = 0; j < p->writes.count && !conflict; j++) {
          const uint32_t si = p->writes.items[j];
          const bool is_mem = ctx->sigs[si].nelems > 1;

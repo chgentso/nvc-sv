@@ -1573,7 +1573,7 @@ static void obs_scan_cb(vlog_node_t v, void *arg)
          continue;
       }
       unsigned xf = 0;
-      vlog_node_t unwrapped = vlog_unwrap_port_link_xform(value, &xf);
+      vlog_node_t unwrapped = vlog_unwrap_port_link_xform_ex(value, &xf, true);
       bool is_slice = false;
       vlog_node_t root = port_conn_scalar_root(
          unwrapped != NULL ? unwrapped : value, &is_slice);
@@ -1600,13 +1600,13 @@ static bool concat_part_const(vlog_node_t v)
 }
 
 static bool link_part_ok(svsim_model_t *m, ref_scan_t *rs, vlog_node_t part,
-                         bool allow_xform)
+                         bool allow_xform, bool allow_wide_xor)
 {
    if (concat_part_const(part))
       return true;
    unsigned xf = 0;
    vlog_node_t unwrapped = allow_xform
-      ? vlog_unwrap_port_link_xform(part, &xf) : NULL;
+      ? vlog_unwrap_port_link_xform_ex(part, &xf, allow_wide_xor) : NULL;
    bool is_slice = false;
    vlog_node_t root = port_conn_scalar_root(
       unwrapped != NULL ? unwrapped : part, &is_slice);
@@ -1627,7 +1627,7 @@ static bool concat_link_parts(svsim_model_t *m, ref_scan_t *rs, vlog_node_t v)
 {
    const int nparts = vlog_params(v);
    for (int k = 0; k < nparts; k++) {
-      if (!link_part_ok(m, rs, vlog_param(v, k), true))
+      if (!link_part_ok(m, rs, vlog_param(v, k), true, false))
          return false;
    }
    return true;
@@ -1678,8 +1678,9 @@ static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
          }
          if (cnt > 0 && vlog_kind(value) != V_CONCAT) {
             unsigned xf = 0;
-            vlog_node_t unwrapped = vlog_unwrap_port_link_xform(value, &xf);
-            if (unwrapped != NULL && link_part_ok(m, rs, value, true)) {
+            vlog_node_t unwrapped =
+               vlog_unwrap_port_link_xform_ex(value, &xf, true);
+            if (unwrapped != NULL && link_part_ok(m, rs, value, true, true)) {
                m->n_conn_link++;
                continue;
             }

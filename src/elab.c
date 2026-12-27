@@ -7621,10 +7621,12 @@ static uint64_t elab_compute_inst_d0_mask(vlog_node_t mod, vlog_node_t inst,
 
       int pidx = -1;
       bool is_in = false;
+      bool is_strict_in = false;
       if (is_udp && !seen_named) {
          if ((int)p < nports) {
             pidx = (int)p;
             is_in = (pidx > 0);
+            is_strict_in = (pidx > 0);
          }
       }
       else if (vlog_has_ident(pc)) {
@@ -7637,6 +7639,8 @@ static uint64_t elab_compute_inst_d0_mask(vlog_node_t mod, vlog_node_t inst,
                is_in = (vlog_kind(pd) == V_PORT_DECL
                         && (vlog_subkind(pd) == V_PORT_INPUT
                             || vlog_subkind(pd) == V_PORT_INOUT));
+               is_strict_in = (vlog_kind(pd) == V_PORT_DECL
+                               && vlog_subkind(pd) == V_PORT_INPUT);
                break;
             }
          }
@@ -7649,6 +7653,8 @@ static uint64_t elab_compute_inst_d0_mask(vlog_node_t mod, vlog_node_t inst,
             is_in = (vlog_kind(pd) == V_PORT_DECL
                      && (vlog_subkind(pd) == V_PORT_INPUT
                          || vlog_subkind(pd) == V_PORT_INOUT));
+            is_strict_in = (vlog_kind(pd) == V_PORT_DECL
+                            && vlog_subkind(pd) == V_PORT_INPUT);
          }
       }
 
@@ -7659,7 +7665,7 @@ static uint64_t elab_compute_inst_d0_mask(vlog_node_t mod, vlog_node_t inst,
 
       if (!vlog_has_value(pc)
           || elab_expr_is_const_or_d0(vlog_value(pc), ctx->d0_nets)
-          || elab_sdf_net_port_all_pos(sdf, pidx))
+          || (is_strict_in && elab_sdf_net_port_all_pos(sdf, pidx)))
          d0_mask |= UINT64_C(1) << pidx;
    }
 

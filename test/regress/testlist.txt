@@ -4600,3 +4600,4 @@ svcore_mt_lazy1 shell
 svsim_mt_lookahead1 shell
 svsim_icestorm_ram1 shell
 svsim_sb_io1 shell
+svsim_inout_edge1 shell
