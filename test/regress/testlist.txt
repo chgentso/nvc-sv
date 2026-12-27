@@ -4591,3 +4591,4 @@ mir_div_min1 verilog
 jit_exp_neg1 verilog
 mir_real_sub_nan1 verilog
 svsim_dclk_lut_v1 shell
+svsim_mt_lookahead1 shell

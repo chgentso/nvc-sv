@@ -4143,6 +4143,7 @@ void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now)
             svsim_mt_dslot_recycle(tile, ds);
          }
       }
+      svsim_mt_mark_popped(mt, now);
       return;
    }
 
@@ -21737,7 +21738,7 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
                   svsim_mt_dslot_t *tds = svsim_mt_dslot_get(tile, when,
                                                              mt->dly_bdy[q] != 0,
                                                              mig_now);
-                  APUSH(tds->nets, q);
+                  svsim_mt_dslot_push_q(tile, tds, q, when);
                }
                svsim_dslot_recycle(mgr, ds);
                ds = next;
@@ -21761,7 +21762,7 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
             svsim_mt_dslot_t *tds = svsim_mt_dslot_get(tile, when,
                                                        mt->dly_bdy[q] != 0,
                                                        mig_now);
-            APUSH(tds->nets, q);
+            svsim_mt_dslot_push_q(tile, tds, q, when);
          }
          svsim_dslot_recycle(mgr, ds);
       }
@@ -21973,7 +21974,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
       d->bits  = bits;
       d->flags |= SVSIM_DLY_VALID;
       tile->st_dly_sched++;
-      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
+      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); svsim_mt_dslot_push_q(tile, tds_, q, when); }
       return;
    }
 
@@ -21987,7 +21988,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
          d->due  = when;
          d->bits = bits;
          tile->st_dly_sched++;
-         { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
+         { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); svsim_mt_dslot_push_q(tile, tds_, q, when); }
          return;
       }
       if (d->bits == bits)
@@ -22002,7 +22003,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
       d->flags |= SVSIM_DLY_DEEP;
       tile->st_dly_sched++;
       tile->st_dly_deep++;
-      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
+      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); svsim_mt_dslot_push_q(tile, tds_, q, when); }
       return;
    }
 
@@ -22069,7 +22070,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
       d->bits  = bits;
       d->flags |= SVSIM_DLY_VALID;
       tile->st_dly_sched++;
-      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
+      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); svsim_mt_dslot_push_q(tile, tds_, q, when); }
       return;
    }
 
@@ -22091,7 +22092,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
    d->flags |= SVSIM_DLY_DEEP;
    tile->st_dly_sched++;
    tile->st_dly_deep++;
-   { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
+   { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); svsim_mt_dslot_push_q(tile, tds_, q, when); }
 }
 
 static void svsim_mt_forward(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
@@ -22374,7 +22375,7 @@ static void svsim_mt_flush_stages(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
                   svsim_mt_dslot_t *tds =
                      svsim_mt_dslot_get(tile, when,
                                         mgr->mt->dly_bdy[dq] != 0, now);
-                  APUSH(tds->nets, dq);
+                  svsim_mt_dslot_push_q(tile, tds, dq, when);
                   continue;
                }
             }
