@@ -118,10 +118,14 @@ void rt_svcore_attach_vhdl_mode_b(rt_model_t *m, rt_scope_t *root_scope,
                                   const char *root_name,
                                   tree_t *cutout_blocks, unsigned n_cutouts,
                                   tree_t *obs_procs, unsigned n_obs);
+bool rt_svcore_has_vhdl_active(const rt_svcore_mgr_t *mgr);
+bool rt_svcore_has_vhdl_tick(const rt_svcore_mgr_t *mgr);
 void rt_svcore_vhdl_tick(rt_model_t *m, rt_svcore_mgr_t *mgr, bool settled);
 void rt_svcore_vhdl_pre_island(rt_model_t *m, rt_svcore_mgr_t *mgr);
 void rt_svcore_vhdl_on_sig_force(rt_model_t *m, rt_signal_t *sig);
 void rt_svcore_vhdl_on_sig_write(rt_model_t *m, rt_signal_t *sig);
 void rt_svcore_vhdl_on_observer_attached(rt_model_t *m, rt_signal_t *sig);
+void rt_svcore_vhdl_on_observer_attached_from(rt_model_t *m, rt_signal_t *sig,
+                                               const uint8_t *owner_mute);
 
 #endif  // _SVCORE_CORE_RT_H

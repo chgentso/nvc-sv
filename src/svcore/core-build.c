@@ -116,7 +116,7 @@ static inline uint64_t width_mask64(uint32_t w)
    return w >= 64 ? UINT64_MAX : (w == 0 ? 0 : ((UINT64_C(1) << w) - 1));
 }
 
-static void core_region_free(core_region_t *r)
+void core_region_free(core_region_t *r)
 {
    if (r == NULL)
       return;
@@ -403,6 +403,15 @@ const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out)
    if (root_name_out != NULL)
       *root_name_out = e->region->root_name;
    return &(e->region->cutouts.items[e->cutout_idx]);
+}
+
+core_region_t *svcore_find_cutout_region(tree_t block)
+{
+   if (current_design == NULL || block == NULL)
+      return NULL;
+   svcore_ensure_active_maps(current_design);
+   core_cutout_entry_t *e = hash_get(current_design->cutout_map, block);
+   return e != NULL ? e->region : NULL;
 }
 
 const core_obs_block_t *svcore_find_obs_block(tree_t block,

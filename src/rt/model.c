@@ -6770,10 +6770,13 @@ static void async_pseudo_source(rt_model_t *m, void *arg)
 {
    rt_source_t *src = arg;
    if (src->u.pseudo.nexus != NULL && src->u.pseudo.nexus->signal != NULL) {
-      if (src->tag == SOURCE_FORCING)
-         rt_svcore_vhdl_on_sig_force(m, src->u.pseudo.nexus->signal);
-      else if (src->tag == SOURCE_DEPOSIT && !src->internal_pub)
-         rt_svcore_vhdl_on_sig_write(m, src->u.pseudo.nexus->signal);
+      rt_signal_t *sig = src->u.pseudo.nexus->signal;
+      if (unlikely(sig->shared.flags & SIG_F_VHDL_CORE)) {
+         if (src->tag == SOURCE_FORCING)
+            rt_svcore_vhdl_on_sig_force(m, sig);
+         else if (src->tag == SOURCE_DEPOSIT && !src->internal_pub)
+            rt_svcore_vhdl_on_sig_write(m, sig);
+      }
    }
    update_pseudo_source(m, src);
 }
@@ -7776,7 +7779,7 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
    if (m->shuffle)
       deferq_shuffle(&m->procq);
 
-   if (unlikely(m->svcore != NULL))
+   if (unlikely(m->svcore != NULL && rt_svcore_has_vhdl_active(m->svcore)))
       rt_svcore_vhdl_pre_island(m, m->svcore);
 
  fast_proc_delta:
@@ -8012,7 +8015,7 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
    }
 
  next_delta:
-   if (m->svcore != NULL)
+   if (unlikely(m->svcore != NULL && rt_svcore_has_vhdl_tick(m->svcore)))
       rt_svcore_vhdl_tick(m, m->svcore, !m->quiet.next_is_delta);
    if (unlikely(m->checker_verify))
       rt_checker_verify_step_end(m);
@@ -9821,7 +9824,8 @@ static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
 void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                   int offset, size_t count)
 {
-   rt_svcore_vhdl_on_sig_force(m, s);
+   if (unlikely(s->shared.flags & SIG_F_VHDL_CORE))
+      rt_svcore_vhdl_on_sig_force(m, s);
 
    if (unlikely(m->mixed_bridges != NULL))
       mixed_bridge_force(m, s, values, offset, count);
@@ -9855,7 +9859,8 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
 
 void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 {
-   rt_svcore_vhdl_on_sig_force(m, s);
+   if (unlikely(s->shared.flags & SIG_F_VHDL_CORE))
+      rt_svcore_vhdl_on_sig_force(m, s);
 
    if (unlikely(m->mixed_bridges != NULL))
       mixed_bridge_release(m, s, offset, count);
@@ -9910,7 +9915,8 @@ void release_signal_now(rt_model_t *m, rt_signal_t *s, int offset,
 {
    // A net which is released takes the value of its drivers immediately
    // (IEEE 1800-2017 section 10.6.2)
-   rt_svcore_vhdl_on_sig_force(m, s);
+   if (unlikely(s->shared.flags & SIG_F_VHDL_CORE))
+      rt_svcore_vhdl_on_sig_force(m, s);
 
    RT_LOCK(s->lock);
 
@@ -10033,7 +10039,8 @@ static void flush_deferred(rt_model_t *m)
 void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                     int offset, size_t count)
 {
-   rt_svcore_vhdl_on_sig_write(m, s);
+   if (unlikely(s->shared.flags & SIG_F_VHDL_CORE))
+      rt_svcore_vhdl_on_sig_write(m, s);
 
    RT_LOCK(s->lock);
 
@@ -10180,7 +10187,7 @@ static void sched_deposit_ex(rt_model_t *m, rt_signal_t *s, const void *values,
                              int offset, size_t count, int64_t after,
                              bool nonblock, bool internal_pub)
 {
-   if (after == 0 && !internal_pub)
+   if (after == 0 && !internal_pub && unlikely(s->shared.flags & SIG_F_VHDL_CORE))
       rt_svcore_vhdl_on_sig_write(m, s);
 
    RT_LOCK(s->lock);
@@ -10688,7 +10695,10 @@ void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset,
    s->shared.flags &= ~SIG_F_FAST_DIRECT;
 
    if (unlikely(s->shared.flags & SIG_F_ISLAND) && !rt_island_is_input_watch(w))
-      rt_island_on_observer_attached(m, s);
+      rt_island_on_watch_observer_attached(m, s, w);
+   else if (unlikely(s->shared.flags & SIG_F_VHDL_CORE)
+            && !rt_island_is_input_watch(w))
+      rt_svcore_vhdl_on_observer_attached(m, s);
 
    if (unlikely(s->shared.flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
