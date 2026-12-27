@@ -1937,6 +1937,11 @@ typedef struct {
    uint64_t prev_b;
 } core_clk_wgrp_t;
 
+typedef struct {
+   int32_t  in_idx;
+   uint32_t bit;
+} core_dom_in_t;
+
 typedef struct _core_rt_region core_rt_region_t;
 
 typedef struct {
@@ -2161,6 +2166,22 @@ struct _core_rt_region {
    uint32_t         *in_clk_dom_off;
    uint32_t         *in_clk_dom_cnt;
    A(uint32_t)       in_clk_dom_pool;
+   core_dom_in_t    *clk_dom_in;
+   core_dom_in_t    *arst_dom_in;
+   uint32_t         *in_dom_clk_off;
+   uint32_t         *in_dom_clk_cnt;
+   A(uint32_t)       in_dom_clk_pool;
+   uint32_t         *in_dom_arst_off;
+   uint32_t         *in_dom_arst_cnt;
+   A(uint32_t)       in_dom_arst_pool;
+   uint8_t          *prim_clk_dirty;
+   A(uint32_t)       dirty_prim_clks;
+   uint8_t          *prim_arst_dirty;
+   A(uint32_t)       dirty_prim_arsts;
+   bool              has_unmapped_prim_clk;
+   bool              has_unmapped_prim_arst;
+   bool              clk_check_all;
+   bool              rst_check_all;
    uint8_t          *ff_feeds_deriv_clk;
    uint8_t          *ff_feeds_deriv_arst;
    bool              deriv_clk_always;
@@ -3285,6 +3306,60 @@ static bool vhdl_input_clean(rt_model_t *m, const core_rt_region_t *reg,
 static bool vhdl_core_has_x_taint(const core_rt_region_t *reg);
 static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg);
 
+static inline void queue_input_clk_doms(core_rt_region_t *reg, uint32_t idx,
+                                        const core_desc_io_t *io)
+{
+   reg->clk_in_changed = true;
+   if (unlikely(reg->clk_check_all || reg->has_unmapped_prim_clk
+                || (io->flags & CORE_IO_WR_PROC) != 0)) {
+      reg->clk_check_all = true;
+      return;
+   }
+   const uint32_t off = reg->in_dom_clk_off[idx];
+   const uint32_t cnt = reg->in_dom_clk_cnt[idx];
+   for (uint32_t k = 0; k < cnt; k++) {
+      const uint32_t di = reg->in_dom_clk_pool.items[off + k];
+      if (!reg->prim_clk_dirty[di]) {
+         reg->prim_clk_dirty[di] = 1;
+         APUSH(reg->dirty_prim_clks, di);
+      }
+   }
+}
+
+static inline void queue_input_arst_doms(core_rt_region_t *reg, uint32_t idx,
+                                         const core_desc_io_t *io)
+{
+   reg->rst_in_changed = true;
+   if (unlikely(reg->rst_check_all || reg->has_unmapped_prim_arst
+                || (io->flags & CORE_IO_WR_PROC) != 0)) {
+      reg->rst_check_all = true;
+      return;
+   }
+   const uint32_t off = reg->in_dom_arst_off[idx];
+   const uint32_t cnt = reg->in_dom_arst_cnt[idx];
+   for (uint32_t k = 0; k < cnt; k++) {
+      const uint32_t di = reg->in_dom_arst_pool.items[off + k];
+      if (!reg->prim_arst_dirty[di]) {
+         reg->prim_arst_dirty[di] = 1;
+         APUSH(reg->dirty_prim_arsts, di);
+      }
+   }
+}
+
+static inline void clear_prim_dom_queues(core_rt_region_t *reg)
+{
+   reg->clk_in_changed = false;
+   reg->rst_in_changed = false;
+   reg->clk_check_all = false;
+   reg->rst_check_all = false;
+   for (unsigned k = 0; k < reg->dirty_prim_clks.count; k++)
+      reg->prim_clk_dirty[reg->dirty_prim_clks.items[k]] = 0;
+   reg->dirty_prim_clks.count = 0;
+   for (unsigned k = 0; k < reg->dirty_prim_arsts.count; k++)
+      reg->prim_arst_dirty[reg->dirty_prim_arsts.items[k]] = 0;
+   reg->dirty_prim_arsts.count = 0;
+}
+
 static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
 {
    const core_desc_io_t *io = &(reg->d.inputs[idx]);
@@ -3329,12 +3404,12 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
                return true;
             }
          }
-         if (unlikely(reg->two_state_mode
-                      && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0)) {
+         if (reg->two_state_mode
+             && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0) {
             if (io->flags & CORE_IO_CLOCK)
-               reg->clk_in_changed = true;
+               queue_input_clk_doms(reg, idx, io);
             if (io->flags & CORE_IO_ASYNC_RST)
-               reg->rst_in_changed = true;
+               queue_input_arst_doms(reg, idx, io);
             return true;
          }
          return false;
@@ -3392,12 +3467,12 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          }
       }
       if (!changed
-          && unlikely(reg->two_state_mode
-                      && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0)) {
+          && reg->two_state_mode
+          && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0) {
          if (io->flags & CORE_IO_CLOCK)
-            reg->clk_in_changed = true;
+            queue_input_clk_doms(reg, idx, io);
          if (io->flags & CORE_IO_ASYNC_RST)
-            reg->rst_in_changed = true;
+            queue_input_arst_doms(reg, idx, io);
          return true;
       }
    }
@@ -3441,9 +3516,9 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          }
       }
       if (io->flags & CORE_IO_CLOCK)
-         reg->clk_in_changed = true;
+         queue_input_clk_doms(reg, idx, io);
       if (io->flags & CORE_IO_ASYNC_RST)
-         reg->rst_in_changed = true;
+         queue_input_arst_doms(reg, idx, io);
       if (reg->d.hdr->step_gating_ok)
          desc_smask_or(reg->dirty_steps, reg->d.u64_pool, io->dirty_steps);
       mark_dirty_banks(reg, io->cons_ff_off, io->cons_ff_count,
@@ -3677,7 +3752,7 @@ static inline bool unit_can_run_2s(const core_rt_region_t *reg,
                                    uint32_t grp_off, uint32_t grp_count,
                                    core_bail_state_t *bs)
 {
-   if (unlikely(reg->two_state_mode))
+   if (reg->two_state_mode)
       return bail_allow_2s(bs);
    if (likely(bs->clean_val == 2)) {
       if (likely(bs->clean_epoch == reg->has_x_set_epoch))
@@ -4758,18 +4833,19 @@ static int32_t find_input_for_slot(const core_desc_view_t *d, uint32_t slot,
    return -1;
 }
 
-static uint8_t read_prim_dom_bit4(const core_rt_region_t *reg,
-                                  uint32_t slot, uint32_t bit)
+static inline uint8_t read_prim_dom_in_bit4(const core_rt_region_t *reg,
+                                            core_dom_in_t di,
+                                            uint32_t slot, uint32_t bit)
 {
-   if (unlikely(reg->two_state_mode)) {
-      uint32_t ib = 0;
-      const int32_t in_idx = find_input_for_slot(&(reg->d), slot, bit, &ib);
-      if (in_idx >= 0) {
-         const core_desc_io_t *io = &(reg->d.inputs[in_idx]);
-         const rt_signal_t *sig = reg->in_sigs[in_idx].sig;
-         if (sig != NULL)
-            return read_raw_sig_bit4(sig, reg->in_sigs[in_idx].offset,
-                                     io->width, ib, false);
+   if (reg->two_state_mode && di.in_idx >= 0) {
+      const core_sig_bind_t *sb = &(reg->in_sigs[di.in_idx]);
+      const rt_signal_t *sig = sb->sig;
+      if (likely(sig != NULL)) {
+         const core_desc_io_t *io = &(reg->d.inputs[di.in_idx]);
+         if (likely(io->width == 1
+                    && !(sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC))))
+            return sig->shared.data[sb->offset] & 3u;
+         return read_raw_sig_bit4(sig, sb->offset, io->width, di.bit, false);
       }
    }
    return read_state_bit4(reg, slot, bit);
@@ -4815,12 +4891,30 @@ static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
       return any;
    }
 
-   const uint32_t *list = reg->prim_clk_doms.items;
-   const unsigned count = reg->prim_clk_doms.count;
+   const bool check_all = reg->clk_check_all || reg->has_unmapped_prim_clk;
+   const uint32_t *list;
+   unsigned count;
+   if (likely(!check_all)) {
+      list = reg->dirty_prim_clks.items;
+      count = reg->dirty_prim_clks.count;
+      for (unsigned k = 0; k < count; k++)
+         reg->prim_clk_dirty[list[k]] = 0;
+      reg->dirty_prim_clks.count = 0;
+   }
+   else {
+      reg->clk_check_all = false;
+      for (unsigned k = 0; k < reg->dirty_prim_clks.count; k++)
+         reg->prim_clk_dirty[reg->dirty_prim_clks.items[k]] = 0;
+      reg->dirty_prim_clks.count = 0;
+      list = reg->prim_clk_doms.items;
+      count = reg->prim_clk_doms.count;
+   }
+
    for (unsigned k = 0; k < count; k++) {
       const uint32_t i = list[k];
       const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
-      const uint8_t cur = read_prim_dom_bit4(reg, cd->clk_slot, cd->clk_bit);
+      const uint8_t cur = read_prim_dom_in_bit4(reg, reg->clk_dom_in[i],
+                                                cd->clk_slot, cd->clk_bit);
       const uint8_t old = reg->prev_clk[i];
       if (cur != old) {
          reg->prev_clk[i] = cur;
@@ -4887,12 +4981,30 @@ static bool check_arst_domains(core_rt_region_t *reg, bool want_derived)
       return any;
    }
 
-   const uint32_t *list = reg->prim_arst_doms.items;
-   const unsigned count = reg->prim_arst_doms.count;
+   const bool check_all = reg->rst_check_all || reg->has_unmapped_prim_arst;
+   const uint32_t *list;
+   unsigned count;
+   if (likely(!check_all)) {
+      list = reg->dirty_prim_arsts.items;
+      count = reg->dirty_prim_arsts.count;
+      for (unsigned k = 0; k < count; k++)
+         reg->prim_arst_dirty[list[k]] = 0;
+      reg->dirty_prim_arsts.count = 0;
+   }
+   else {
+      reg->rst_check_all = false;
+      for (unsigned k = 0; k < reg->dirty_prim_arsts.count; k++)
+         reg->prim_arst_dirty[reg->dirty_prim_arsts.items[k]] = 0;
+      reg->dirty_prim_arsts.count = 0;
+      list = reg->prim_arst_doms.items;
+      count = reg->prim_arst_doms.count;
+   }
+
    for (unsigned k = 0; k < count; k++) {
       const uint32_t i = list[k];
       const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
-      const uint8_t cur = read_prim_dom_bit4(reg, ad->rst_slot, ad->rst_bit);
+      const uint8_t cur = read_prim_dom_in_bit4(reg, reg->arst_dom_in[i],
+                                                ad->rst_slot, ad->rst_bit);
       const uint8_t old = reg->prev_rst[i];
       if (cur != old) {
          reg->prev_rst[i] = cur;
@@ -5849,8 +5961,7 @@ static void vhdl_core_pack_state(rt_model_t *m, core_rt_region_t *reg)
    if (reg->mw_bank_en_mask != NULL)
       memset(reg->mw_bank_en_mask, 0, MAX(1u, h->n_mw_banks) * sizeof(uint64_t));
    reg->mw_last_en_mask = 0;
-   reg->clk_in_changed = false;
-   reg->rst_in_changed = false;
+   clear_prim_dom_queues(reg);
    reg->deriv_clk_step_chg = false;
    reg->deriv_arst_step_chg = false;
    reg->deriv_clk_ff_chg = false;
@@ -7924,6 +8035,22 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->in_pure_clk        = xcalloc_array(MAX(1u, h->n_inputs), 1);
    reg->in_clk_dom_off     = xcalloc_array(MAX(1u, h->n_inputs), sizeof(uint32_t));
    reg->in_clk_dom_cnt     = xcalloc_array(MAX(1u, h->n_inputs), sizeof(uint32_t));
+   reg->clk_dom_in         = xmalloc_array(MAX(1u, h->n_clk_domains), sizeof(core_dom_in_t));
+   reg->arst_dom_in        = xmalloc_array(MAX(1u, h->n_arst_domains), sizeof(core_dom_in_t));
+   reg->in_dom_clk_off     = xcalloc_array(MAX(1u, h->n_inputs), sizeof(uint32_t));
+   reg->in_dom_clk_cnt     = xcalloc_array(MAX(1u, h->n_inputs), sizeof(uint32_t));
+   reg->in_dom_arst_off    = xcalloc_array(MAX(1u, h->n_inputs), sizeof(uint32_t));
+   reg->in_dom_arst_cnt    = xcalloc_array(MAX(1u, h->n_inputs), sizeof(uint32_t));
+   reg->prim_clk_dirty     = xcalloc_array(MAX(1u, h->n_clk_domains), 1);
+   reg->prim_arst_dirty    = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
+   for (uint32_t i = 0; i < MAX(1u, h->n_clk_domains); i++) {
+      reg->clk_dom_in[i].in_idx = -1;
+      reg->clk_dom_in[i].bit = 0;
+   }
+   for (uint32_t i = 0; i < MAX(1u, h->n_arst_domains); i++) {
+      reg->arst_dom_in[i].in_idx = -1;
+      reg->arst_dom_in[i].bit = 0;
+   }
    reg->ff_feeds_out       = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_feeds_deriv_clk = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_feeds_deriv_arst = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
@@ -7963,6 +8090,31 @@ void *x_svcore_register(const void *desc_blob, size_t size)
       }
       else {
          APUSH(reg->prim_clk_doms, i);
+         uint32_t ib = 0;
+         const int32_t in_idx = find_input_for_slot(&(reg->d), cd->clk_slot,
+                                                    cd->clk_bit, &ib);
+         reg->clk_dom_in[i].in_idx = in_idx;
+         reg->clk_dom_in[i].bit = ib;
+         if (in_idx >= 0 && (reg->d.inputs[in_idx].flags & CORE_IO_CLOCK) != 0)
+            reg->in_dom_clk_cnt[in_idx]++;
+         else
+            reg->has_unmapped_prim_clk = true;
+      }
+   }
+   if (reg->prim_clk_doms.count > 0 && !reg->has_unmapped_prim_clk) {
+      uint32_t off = 0;
+      for (uint32_t i = 0; i < h->n_inputs; i++) {
+         reg->in_dom_clk_off[i] = off;
+         off += reg->in_dom_clk_cnt[i];
+         reg->in_dom_clk_cnt[i] = 0;
+      }
+      ARESERVE(reg->in_dom_clk_pool, off);
+      reg->in_dom_clk_pool.count = off;
+      for (unsigned k = 0; k < reg->prim_clk_doms.count; k++) {
+         const uint32_t di = reg->prim_clk_doms.items[k];
+         const int32_t in_idx = reg->clk_dom_in[di].in_idx;
+         reg->in_dom_clk_pool.items[reg->in_dom_clk_off[in_idx]
+                                    + reg->in_dom_clk_cnt[in_idx]++] = di;
       }
    }
    // Group derived clock domains by 64-bit state word slot (e.g. PLIC kid_clk[1..32])
@@ -8027,6 +8179,31 @@ void *x_svcore_register(const void *desc_blob, size_t size)
       }
       else {
          APUSH(reg->prim_arst_doms, i);
+         uint32_t ib = 0;
+         const int32_t in_idx = find_input_for_slot(&(reg->d), ad->rst_slot,
+                                                    ad->rst_bit, &ib);
+         reg->arst_dom_in[i].in_idx = in_idx;
+         reg->arst_dom_in[i].bit = ib;
+         if (in_idx >= 0 && (reg->d.inputs[in_idx].flags & CORE_IO_ASYNC_RST) != 0)
+            reg->in_dom_arst_cnt[in_idx]++;
+         else
+            reg->has_unmapped_prim_arst = true;
+      }
+   }
+   if (reg->prim_arst_doms.count > 0 && !reg->has_unmapped_prim_arst) {
+      uint32_t off = 0;
+      for (uint32_t i = 0; i < h->n_inputs; i++) {
+         reg->in_dom_arst_off[i] = off;
+         off += reg->in_dom_arst_cnt[i];
+         reg->in_dom_arst_cnt[i] = 0;
+      }
+      ARESERVE(reg->in_dom_arst_pool, off);
+      reg->in_dom_arst_pool.count = off;
+      for (unsigned k = 0; k < reg->prim_arst_doms.count; k++) {
+         const uint32_t di = reg->prim_arst_doms.items[k];
+         const int32_t in_idx = reg->arst_dom_in[di].in_idx;
+         reg->in_dom_arst_pool.items[reg->in_dom_arst_off[in_idx]
+                                     + reg->in_dom_arst_cnt[in_idx]++] = di;
       }
    }
    if (reg->deriv_arst_doms.count > 0) {
@@ -9184,8 +9361,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       }
       for (unsigned k = 0; k < 64; k++)
          reg->b_chg_ring[k] = UINT16_MAX;
-      reg->clk_in_changed = false;
-      reg->rst_in_changed = false;
+      clear_prim_dom_queues(reg);
       reg->deriv_clk_ff_chg = false;
       reg->deriv_arst_ff_chg = false;
       reg->in_dirty_q = false;
@@ -9653,7 +9829,8 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
          const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
          const uint8_t cur = (cd->is_derived & CORE_DOM_DERIVED)
             ? read_state_bit4(reg, cd->clk_slot, cd->clk_bit)
-            : read_prim_dom_bit4(reg, cd->clk_slot, cd->clk_bit);
+            : read_prim_dom_in_bit4(reg, reg->clk_dom_in[i],
+                                    cd->clk_slot, cd->clk_bit);
          reg->prev_clk[i] = cur;
 
          bool has_init_edge = false;
@@ -9669,15 +9846,13 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
          else if (cd->is_derived & CORE_DOM_DERIVED)
             ;
          else {
-            uint32_t ib = 0;
-            const int32_t in_idx = find_input_for_slot(d, cd->clk_slot,
-                                                       cd->clk_bit, &ib);
-            if (in_idx >= 0) {
-               const rt_signal_t *sig = reg->in_sigs[in_idx].sig;
+            const core_dom_in_t di = reg->clk_dom_in[i];
+            if (di.in_idx >= 0) {
+               const rt_signal_t *sig = reg->in_sigs[di.in_idx].sig;
                if (sig != NULL && rt_model_has_init_event(mgr->model, sig)) {
-                  const core_desc_io_t *io = &(d->inputs[in_idx]);
-                  init_v = read_sig_last_bit4(sig, reg->in_sigs[in_idx].offset,
-                                              io->width, ib, false);
+                  const core_desc_io_t *io = &(d->inputs[di.in_idx]);
+                  init_v = read_sig_last_bit4(sig, reg->in_sigs[di.in_idx].offset,
+                                              io->width, di.bit, false);
                   has_init_edge = (cur != init_v);
                }
             }
@@ -9707,7 +9882,8 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
          const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
          const uint8_t cur = (ad->is_derived & CORE_DOM_DERIVED)
             ? read_state_bit4(reg, ad->rst_slot, ad->rst_bit)
-            : read_prim_dom_bit4(reg, ad->rst_slot, ad->rst_bit);
+            : read_prim_dom_in_bit4(reg, reg->arst_dom_in[i],
+                                    ad->rst_slot, ad->rst_bit);
          reg->prev_rst[i] = cur;
 
          bool has_init_edge = false;
@@ -9720,15 +9896,13 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
             }
          }
          else {
-            uint32_t ib = 0;
-            const int32_t in_idx = find_input_for_slot(d, ad->rst_slot,
-                                                       ad->rst_bit, &ib);
-            if (in_idx >= 0) {
-               const rt_signal_t *sig = reg->in_sigs[in_idx].sig;
+            const core_dom_in_t di = reg->arst_dom_in[i];
+            if (di.in_idx >= 0) {
+               const rt_signal_t *sig = reg->in_sigs[di.in_idx].sig;
                if (sig != NULL && rt_model_has_init_event(mgr->model, sig)) {
-                  const core_desc_io_t *io = &(d->inputs[in_idx]);
-                  init_v = read_sig_last_bit4(sig, reg->in_sigs[in_idx].offset,
-                                              io->width, ib, false);
+                  const core_desc_io_t *io = &(d->inputs[di.in_idx]);
+                  init_v = read_sig_last_bit4(sig, reg->in_sigs[di.in_idx].offset,
+                                              io->width, di.bit, false);
                   has_init_edge = (cur != init_v);
                }
             }
@@ -9756,8 +9930,7 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
       reg->dirty_ins.count = 0;
       memset(reg->in_dirty, 0, MAX(1u, h->n_inputs));
       memset(reg->in_event_seen, 0, MAX(1u, h->n_inputs));
-      reg->clk_in_changed = false;
-      reg->rst_in_changed = false;
+      clear_prim_dom_queues(reg);
       reg->deriv_clk_ff_chg = false;
       reg->deriv_arst_ff_chg = false;
       reg->in_dirty_q = false;
@@ -12604,6 +12777,18 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->in_clk_dom_off);
       free(reg->in_clk_dom_cnt);
       ACLEAR(reg->in_clk_dom_pool);
+      free(reg->clk_dom_in);
+      free(reg->arst_dom_in);
+      free(reg->in_dom_clk_off);
+      free(reg->in_dom_clk_cnt);
+      ACLEAR(reg->in_dom_clk_pool);
+      free(reg->in_dom_arst_off);
+      free(reg->in_dom_arst_cnt);
+      ACLEAR(reg->in_dom_arst_pool);
+      free(reg->prim_clk_dirty);
+      ACLEAR(reg->dirty_prim_clks);
+      free(reg->prim_arst_dirty);
+      ACLEAR(reg->dirty_prim_arsts);
       free(reg->in_feeds_out);
       free(reg->ff_feeds_out);
       free(reg->ff_feeds_deriv_clk);
