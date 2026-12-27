@@ -609,8 +609,13 @@ number_t number_from_string(const char *bytes, size_t len)
 number_t number_from_int(int64_t value)
 {
    int width = 32;
-   if (value < INT32_MIN || value > INT32_MAX)
-      width = ilog2(llabs(value)) + 1;
+   if (value < INT32_MIN || value > INT32_MAX) {
+      const uint64_t mag = value < 0
+         ? (uint64_t)(-(value + 1)) + 1 : (uint64_t)value;
+      const int bits = 64 - __builtin_clzll(mag);
+      const bool exact_pow2 = (mag & (mag - 1)) == 0;
+      width = (value < 0 && exact_pow2) ? bits : bits + 1;
+   }
 
    bignum_t *result;
    bignum_scratch(width, true, 1, &result);
@@ -922,10 +927,39 @@ number_t number_add(number_t a, number_t b)
    bignum_t *left, *right;
    bignum_for_binary(a, b, &left, &right);
 
-   assert(bignum_words(left) == 1);  // TODO
+   const int nwords = bignum_words(left);
+   uint64_t *abits = bignum_abits(left);
+   const uint64_t *rabits = bignum_abits(right);
+   const uint64_t *lbbits = bignum_bbits(left);
+   const uint64_t *rbbits = bignum_bbits(right);
+   uint64_t *bbits = bignum_bbits(left);
 
-   bignum_abits(left)[0] += bignum_abits(right)[0];
-   bignum_bbits(right)[0] |= bignum_bbits(right)[0];
+   bool unknown = false;
+   for (int i = 0; i < nwords; i++)
+      unknown |= (lbbits[i] | rbbits[i]) != 0;
+
+   if (unknown) {
+      for (int i = 0; i < nwords; i++) {
+         abits[i] = ~UINT64_C(0);
+         bbits[i] = ~UINT64_C(0);
+      }
+   }
+   else {
+      uint64_t carry = 0;
+      for (int i = 0; i < nwords; i++) {
+         const __uint128_t sum = (__uint128_t)abits[i] + rabits[i] + carry;
+         abits[i] = (uint64_t)sum;
+         carry = (uint64_t)(sum >> 64);
+         bbits[i] = 0;
+      }
+   }
+
+   const int rem = left->width % 64;
+   if (rem != 0) {
+      const uint64_t mask = (UINT64_C(1) << rem) - 1;
+      abits[nwords - 1] &= mask;
+      bbits[nwords - 1] &= mask;
+   }
 
    return number_intern(left);
 }
