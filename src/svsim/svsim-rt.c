@@ -17185,6 +17185,13 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
    // Build old_group -> new_group map and remap ff[].group[0..1]
    uint32_t *gmap LOCAL = xmalloc_array(MAX(old_ng, 1u), sizeof(uint32_t));
    for (uint32_t og = 0; og < old_ng; og++) {
+      const svsim_egroup_t *old_eg = &(mgr->dclk_orig_groups[og]);
+      if (old_eg->mem_lo == old_eg->mem_hi
+          && old_eg->cc_lo == old_eg->cc_hi) {
+         // Pruned empty edge group has no entries in meg/new_groups
+         gmap[og] = SVSIM_NONE;
+         continue;
+      }
       const svsim_hotrec_t *h = &(mgr->hot[old_rnet[og]]);
       uint32_t mapped = SVSIM_NONE;
       for (uint32_t k = h->eg_lo; k < h->eg_hi; k++) {
