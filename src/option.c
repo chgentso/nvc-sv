@@ -321,6 +321,20 @@ static size_t get_sparse_threshold_env(void)
    return (size_t)(val * mult);
 }
 
+static int get_jit_tier2_env(void)
+{
+   const char *e = getenv("NVC_JIT_TIER2");
+   if (e == NULL || *e == '\0')
+      return JIT_TIER2_AUTO;
+   if (strcmp(e, "off") == 0 || strcmp(e, "0") == 0 || strcmp(e, "false") == 0)
+      return JIT_TIER2_OFF;
+   if (strcmp(e, "on") == 0 || strcmp(e, "1") == 0 || strcmp(e, "true") == 0)
+      return JIT_TIER2_ON;
+   if (strcmp(e, "auto") == 0)
+      return JIT_TIER2_AUTO;
+   return JIT_TIER2_AUTO;
+}
+
 void set_default_options(void)
 {
    opt_set_int(OPT_RT_STATS, 0);
@@ -418,6 +432,11 @@ void set_default_options(void)
    opt_set_int(OPT_SV_ENGINE, get_sv_engine_env());
    opt_set_int(OPT_VHDL_ENGINE, get_vhdl_engine_env());
    opt_set_int(OPT_LOWER_THREADS, get_lower_threads_env());
+   const int fast_compile = get_bool_env("NVC_FAST_COMPILE", 0);
+   opt_set_int(OPT_FAST_COMPILE, fast_compile);
+   opt_set_int(OPT_JIT_TIER2, fast_compile ? JIT_TIER2_OFF : get_jit_tier2_env());
+   if (fast_compile)
+      opt_set_int(OPT_JIT_REOPT_THRESHOLD, 0);
 }
 
 bool opt_black_box_allowed(const char *lib)

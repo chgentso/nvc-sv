@@ -526,7 +526,7 @@ static void llvm_verify_module(LLVMModuleRef module)
 }
 
 static void llvm_optimise(LLVMModuleRef module, LLVMTargetMachineRef target,
-                          llvm_opt_level_t olevel)
+                          llvm_opt_level_t olevel, bool tier2_vec)
 {
    assert(olevel >= LLVM_O0 && olevel <= LLVM_O3);
 
@@ -535,8 +535,8 @@ static void llvm_optimise(LLVMModuleRef module, LLVMTargetMachineRef target,
    LLVMPassBuilderOptionsSetDebugLogging(options, false);
    LLVMPassBuilderOptionsSetLoopVectorization(options, false);
    LLVMPassBuilderOptionsSetLoopInterleaving(options, false);
-   LLVMPassBuilderOptionsSetSLPVectorization(options, false);
-   LLVMPassBuilderOptionsSetLoopUnrolling(options, false);
+   LLVMPassBuilderOptionsSetSLPVectorization(options, tier2_vec);
+   LLVMPassBuilderOptionsSetLoopUnrolling(options, tier2_vec);
    LLVMPassBuilderOptionsSetCallGraphProfile(options, false);
 
    const char *passes[] = {
@@ -4564,6 +4564,16 @@ static bool jit_is_island_func(const jit_func_t *f)
 // without optimisation
 #define JIT_HUGE_IRS 32768
 
+static bool jit_is_tier2_mega_func(const jit_func_t *f)
+{
+   if (f == NULL || f->name == NULL)
+      return false;
+
+   const char *name = istr(f->name);
+   return strstr(name, ".$svsim_core_mega_") != NULL
+      || strstr(name, ".$svsim_core_sb_") != NULL;
+}
+
 static llvm_opt_level_t jit_llvm_base_olevel(const jit_func_t *f, bool *huge)
 {
    // Huge generated processes (e.g. large register decoders) trigger
@@ -4572,6 +4582,8 @@ static llvm_opt_level_t jit_llvm_base_olevel(const jit_func_t *f, bool *huge)
    // island function compiled like that is compiled again with optimisation
    // once it turns out hot: see jit_llvm_reopt_stub
    *huge = f->nirs > JIT_HUGE_IRS;
+   if (opt_get_int(OPT_FAST_COMPILE))
+      return LLVM_O0;
    return (!*huge && jit_is_island_func(f)) ? LLVM_O2 : LLVM_O0;
 }
 
@@ -5399,9 +5411,11 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    llvm_dump_module(obj.module, f->name, "initial");
    llvm_verify_module(obj.module);
-   const llvm_opt_level_t olevel = unopt ? LLVM_O0
+   const bool fast_compile = opt_get_int(OPT_FAST_COMPILE) != 0;
+   const bool tier2_vec = !unopt && !fast_compile && jit_is_tier2_mega_func(f);
+   const llvm_opt_level_t olevel = (unopt || fast_compile) ? LLVM_O0
       : (is_island ? LLVM_O2 : (obj.opt_hint > 0 ? LLVM_O1 : LLVM_O0));
-   llvm_optimise(obj.module, obj.target, olevel);
+   llvm_optimise(obj.module, obj.target, olevel, tier2_vec);
    llvm_dump_module(obj.module, f->name, "final");
 
    if (jit_is_shutdown(f->jit)) {

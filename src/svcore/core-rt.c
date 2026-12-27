@@ -4351,9 +4351,10 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
    const core_desc_ff_bank_t *bk = &(d->ff_banks[bkid]);
    core_bail_state_t *bs = &(reg->ff_bail[bkid]);
    bool ran_2s = false;
+   int64_t ret_2s = 0;
    if (!f4 && unit_can_run_2s(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
-      const int64_t bailed = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
-      if (likely(bailed == 0)) {
+      ret_2s = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+      if (likely((ret_2s & 1) == 0)) {
          bail_on_ok(bs);
          reg->st_ff_2s++;
          reg->ff_bank_4s[bkid] = 0;
@@ -4364,6 +4365,11 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
          bail_on_bail(bs);
          reg->st_ff_bails++;
       }
+   }
+   if (ran_2s && (ret_2s & 2) == 0 && !reg->ff_bank_pending[bkid]
+       && !xbit_test(reg, bk->x_bit) && reg->n_unfired_astars == 0) {
+      reg->st_ff_unchanged++;
+      return;
    }
    if (!ran_2s) {
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
@@ -9811,8 +9817,8 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    tlab_t *tlab = core_tlab;
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
-      const int64_t bailed = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
-         if (likely(bailed == 0)) {
+      const int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+         if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             w->st_ff_2s++;
             if (unlikely(mt->presample_4s[bkid] != 0))
@@ -9847,8 +9853,8 @@ void svcore_rt_mt_sample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    tlab_t *tlab = core_tlab;
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
-      const int64_t bailed = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
-      if (likely(bailed == 0)) {
+      const int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+      if (likely((ret & 1) == 0)) {
          bail_on_ok(bs);
          w->st_ff_2s++;
          if (unlikely(reg->ff_bank_4s[bkid] != 0))

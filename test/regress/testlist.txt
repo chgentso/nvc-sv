@@ -4545,3 +4545,5 @@ mixed_skip_lower_ename1 shell
 fastpath_vis_force1 shell
 svcore_guarded_mem_x1 shell
 svcore_guarded_mux_x1 shell
+svcore_icg_fold1 shell
+cli_fast_compile1 shell

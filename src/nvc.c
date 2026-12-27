@@ -468,6 +468,8 @@ enum {
    OPT_CLI_ACCESS,
    OPT_CLI_ACCESS_FILE,
    OPT_CLI_ACCESS_REPORT,
+   OPT_CLI_FAST_COMPILE,
+   OPT_CLI_JIT_TIER2,
    OPT_CLI_STATUS_FILE,
    OPT_CLI_IEEE_WARN_LIMIT,
    OPT_CLI_DUMP_ARRAYS_BITS,
@@ -588,6 +590,26 @@ static void parse_formal_lv_slots_option(const char *arg)
       fatal("invalid $bold$--formal-lv-slots$$ option '%s' "
             "(expected 2..64)", arg);
    opt_set_int(OPT_FORMAL_LV_SLOTS, (int)val);
+}
+
+static void parse_jit_tier2_option(const char *arg)
+{
+   if (strcmp(arg, "auto") == 0)
+      opt_set_int(OPT_JIT_TIER2, JIT_TIER2_AUTO);
+   else if (strcmp(arg, "on") == 0)
+      opt_set_int(OPT_JIT_TIER2, JIT_TIER2_ON);
+   else if (strcmp(arg, "off") == 0)
+      opt_set_int(OPT_JIT_TIER2, JIT_TIER2_OFF);
+   else
+      fatal("invalid $bold$--jit-tier2$$ option '%s' "
+            "(expected auto, on, or off)", arg);
+}
+
+static void enable_fast_compile_mode(void)
+{
+   opt_set_int(OPT_FAST_COMPILE, 1);
+   opt_set_int(OPT_JIT_TIER2, JIT_TIER2_OFF);
+   opt_set_int(OPT_JIT_REOPT_THRESHOLD, 0);
 }
 
 static void parse_jit_cache_option(const char *arg, bool *want_clear)
@@ -2034,6 +2056,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "2state",          optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",    no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
       { "no-2state-time0", no_argument,       0, OPT_CLI_NO_TWO_STATE_TIME0 },
+      { "fast-compile",    no_argument,       0, OPT_CLI_FAST_COMPILE },
+      { "jit-tier2",       required_argument, 0, OPT_CLI_JIT_TIER2 },
       { "island-spec",     no_argument,       0, OPT_CLI_ISLAND_SPEC },
       { "no-island-spec",  no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
       { "no-specify",      no_argument,       0, OPT_CLI_NO_SPECIFY },
@@ -2161,6 +2185,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_NO_TWO_STATE_TIME0:
          set_two_state_time0(false);
+         break;
+      case OPT_CLI_FAST_COMPILE:
+         enable_fast_compile_mode();
+         break;
+      case OPT_CLI_JIT_TIER2:
+         parse_jit_tier2_option(optarg);
          break;
       case OPT_CLI_ISLAND_SPEC:
          opt_set_int(OPT_ISLAND_SPEC, 1);
@@ -2480,7 +2510,9 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          state->model = NULL;
       }
    }
-   if (mir_released) {
+   if (opt_get_int(OPT_FAST_COMPILE))
+      svcore_clear_pending_precompile();
+   else if (mir_released) {
       if (persisted && svcore_has_pending_precompile()
           && mir_persist_open(state->work, e, state->mir))
          svcore_run_deferred_precompile(state->mir);
@@ -2733,6 +2765,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "jit-cache",     required_argument, 0, OPT_CLI_JIT_CACHE },
       { "no-jit-cache",  no_argument,       0, OPT_CLI_NO_JIT_CACHE },
       { "jit-cache-dir", required_argument, 0, OPT_CLI_JIT_CACHE_DIR },
+      { "fast-compile",  no_argument,       0, OPT_CLI_FAST_COMPILE },
+      { "jit-tier2",     required_argument, 0, OPT_CLI_JIT_TIER2 },
       { "island-fast",   no_argument,       0, OPT_CLI_ISLAND_FAST },
       { "no-island-fast",no_argument,       0, OPT_CLI_NO_ISLAND_FAST },
       { "no-island-spec",no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
@@ -2895,6 +2929,12 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_JIT_CACHE_DIR:
          opt_set_str(OPT_JIT_CACHE_DIR, optarg);
+         break;
+      case OPT_CLI_FAST_COMPILE:
+         enable_fast_compile_mode();
+         break;
+      case OPT_CLI_JIT_TIER2:
+         parse_jit_tier2_option(optarg);
          break;
       case OPT_CLI_ISLAND_FAST:
          opt_set_int(OPT_ISLAND_FAST, 1);
@@ -4589,6 +4629,14 @@ static void usage(void)
              "@(...) block that waits only on level events once at time "
              "zero, as the change from x does in four-state (override with "
              "NVC_2STATE_TIME0=0)" },
+           { "--fast-compile",
+             "Minimise cold compile and elaboration latency for short-test "
+             "regression farms (LLVM -O0 JIT, no Tier-2 superblocks, no "
+             "elaboration precompile; override with NVC_FAST_COMPILE=1)" },
+           { "--jit-tier2={auto,on,off}",
+             "Control lazy Tier-2 _2s superblock/megakernel JIT compilation "
+             "(default auto: triggers after 2000 active clock edges; "
+             "override with NVC_JIT_TIER2)" },
            { "--no-specify",
              "Ignore Verilog specify blocks: module path delays, specparams "
              "used for timing and all timing checks (default: honoured)" },
@@ -4996,6 +5044,8 @@ int main(int argc, char **argv)
       { "jit-cache",     required_argument, 0, OPT_CLI_JIT_CACHE },
       { "no-jit-cache",  no_argument,       0, OPT_CLI_NO_JIT_CACHE },
       { "jit-cache-dir", required_argument, 0, OPT_CLI_JIT_CACHE_DIR },
+      { "fast-compile",  no_argument,       0, OPT_CLI_FAST_COMPILE },
+      { "jit-tier2",     required_argument, 0, OPT_CLI_JIT_TIER2 },
       { "rtl-islands",   optional_argument, 0, OPT_CLI_RTL_ISLANDS },
       { "sv-engine",     required_argument, 0, OPT_CLI_SV_ENGINE },
       { "vhdl-engine",   required_argument, 0, OPT_CLI_VHDL_ENGINE },
@@ -5003,6 +5053,8 @@ int main(int argc, char **argv)
       { "2state",        optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",  no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
       { "no-2state-time0", no_argument,     0, OPT_CLI_NO_TWO_STATE_TIME0 },
+      { "fast-compile",  no_argument,       0, OPT_CLI_FAST_COMPILE },
+      { "jit-tier2",     required_argument, 0, OPT_CLI_JIT_TIER2 },
       { "strict-timing-checks", no_argument, 0, OPT_CLI_STRICT_TIMING_CHECKS },
       { "no-specify",    no_argument,       0, OPT_CLI_NO_SPECIFY },
       { "no-timing-checks", no_argument,    0, OPT_CLI_NO_TIMING_CHECKS },
@@ -5122,6 +5174,12 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_NO_TWO_STATE_TIME0:
          set_two_state_time0(false);
+         break;
+      case OPT_CLI_FAST_COMPILE:
+         enable_fast_compile_mode();
+         break;
+      case OPT_CLI_JIT_TIER2:
+         parse_jit_tier2_option(optarg);
          break;
       case OPT_CLI_NO_SPECIFY:
          opt_set_int(OPT_NO_SPECIFY, 1);

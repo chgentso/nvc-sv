@@ -2421,7 +2421,9 @@ bool svcore_schedule_region(core_region_t *r)
             const core_ff_bank_t *bk = &(s->ff_banks.items[cur_bank]);
             const uint32_t max_ffs = has_rst
                ? CORE_RST_FF_BANK_MAX_FFS : CORE_UNRST_FF_BANK_MAX_FFS;
-            const uint32_t mod_split_min = has_rst ? 48u : 24u;
+            const bool single_thr = (opt_get_int(OPT_SIM_THREADS) <= 1);
+            const uint32_t mod_split_min = single_thr
+               ? (has_rst ? 192u : 128u) : (has_rst ? 48u : 24u);
             const bool mod_changed = (mlen != cur_mod_len)
                || (mlen > 0 && cur_hier != NULL
                    && memcmp(hn, cur_hier, mlen) != 0);

@@ -488,7 +488,7 @@ static int64_t call_core_ff_2s(jit_t *jit, ident_t sym, uint64_t *sa,
    jit_scalar_t res = {};
    ck_assert(jit_try_call(jit, h, &res, sa, test_zero_words, na, ma, mb,
                           test_zero_mclean, NULL));
-   return res.integer;
+   return res.integer & 1;
 }
 
 static int64_t call_core_ff_4s(jit_t *jit, ident_t sym, uint64_t *sa,

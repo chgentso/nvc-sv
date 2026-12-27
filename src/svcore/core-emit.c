@@ -4097,6 +4097,10 @@ static void emit_ff_bank(emit_ctx_t *ec, core_ff_bank_t *bk, bool is_4s)
    ec->cur_kind = SHAPE_FF;
 
    begin_unit(ec, sym, is_4s, true);
+   if (!is_4s) {
+      ec->track_changed = true;
+      ec->n_chg_groups = 0;
+   }
 
    uint32_t next_pos = bk->next_off;
    for (unsigned i = 0; i < bk->ff_ids.count; i++) {
@@ -4107,6 +4111,7 @@ static void emit_ff_bank(emit_ctx_t *ec, core_ff_bank_t *bk, bool is_4s)
 
       eval_t dv = get_vert_val(ec, ff->d_v);
       eval_t cur = alloc_eval(ec, net->width);
+      mir_value_t *old_qa = !is_4s ? pool_alloc(ec, nw) : NULL;
 
       if (ff->en_v >= 0) {
          eval_t en = get_vert_val(ec, ff->en_v);
@@ -4118,6 +4123,7 @@ static void emit_ff_bank(emit_ctx_t *ec, core_ff_bank_t *bk, bool is_4s)
          }
          for (uint32_t w = 0; w < nw; w++) {
             mir_value_t qa = load_word(ec, ec->p_state_a, slot + w);
+            if (!is_4s) old_qa[w] = qa;
             cur.a[w] = u64_sel(ec, en_t, dv.a[w], qa);
             if (is_4s) {
                mir_value_t qb = load_word(ec, ec->p_state_b, slot + w);
@@ -4126,6 +4132,10 @@ static void emit_ff_bank(emit_ctx_t *ec, core_ff_bank_t *bk, bool is_4s)
          }
       }
       else {
+         if (!is_4s) {
+            for (uint32_t w = 0; w < nw; w++)
+               old_qa[w] = load_word(ec, ec->p_state_a, slot + w);
+         }
          cur = dv;
       }
 
@@ -4154,7 +4164,11 @@ static void emit_ff_bank(emit_ctx_t *ec, core_ff_bank_t *bk, bool is_4s)
 
       for (uint32_t w = 0; w < nw; w++) {
          store_word(ec, ec->p_next_a, next_pos + w, cur.a[w]);
-         if (is_4s) {
+         if (!is_4s) {
+            ec->any_chg = u64_or(ec, ec->any_chg,
+                                 u64_xor(ec, cur.a[w], old_qa[w]));
+         }
+         else {
             store_word(ec, ec->p_next_b, next_pos + w, cur.b[w]);
             ec->any_out_b = u64_or(ec, ec->any_out_b, cur.b[w]);
          }
