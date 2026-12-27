@@ -920,9 +920,16 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
             continue;
          for (uint32_t j = 0; j < ip->nwrites; j++) {
             const island_sig_t *s = &(isl->sigs[ip->writes[j]]);
+            const bool sole_inout = s->port != NULL
+               && vlog_kind(s->port) == V_PORT_DECL
+               && vlog_subkind(s->port) == V_PORT_INOUT
+               && svsim_plan_current() != NULL
+               && svsim_plan_inout_mode(svsim_plan_current(), m->body,
+                                        s->port) == SVSIM_INOUT_SOLE_DRIVER;
             const bool in_port = s->port != NULL
                && vlog_kind(s->port) == V_PORT_DECL
-               && vlog_subkind(s->port) != V_PORT_OUTPUT;
+               && vlog_subkind(s->port) != V_PORT_OUTPUT
+               && !sole_inout;
             if (kernel_w[ip->writes[j]] || in_port) {
                eject_proc(m, p, SVSIM_EJ_SHARED_WRITE);
                changed = true;
@@ -3239,10 +3246,18 @@ static void finish_net_flags(svsim_model_t *m)
       const bool written = net->writers.count > 0;
 
       const vlog_node_t port = net->sig->port;
+      const svsim_inout_mode_t iom = (port != NULL
+                                      && vlog_kind(port) == V_PORT_DECL
+                                      && vlog_subkind(port) == V_PORT_INOUT
+                                      && svsim_plan_current() != NULL)
+         ? svsim_plan_inout_mode(svsim_plan_current(), m->body, port)
+         : SVSIM_INOUT_BIDIR;
       const bool in_port = port != NULL && vlog_kind(port) == V_PORT_DECL
-         && vlog_subkind(port) == V_PORT_INPUT;
+         && (vlog_subkind(port) == V_PORT_INPUT
+             || iom == SVSIM_INOUT_READ_ONLY);
       const bool out_port = port != NULL && vlog_kind(port) == V_PORT_DECL
-         && vlog_subkind(port) == V_PORT_OUTPUT;
+         && (vlog_subkind(port) == V_PORT_OUTPUT
+             || iom == SVSIM_INOUT_SOLE_DRIVER);
 
       (void)in_port;
 

@@ -23,6 +23,7 @@
 #include "option.h"
 #include "rt/island.h"
 #include "rt/sva.h"
+#include "svsim/svsim-plan.h"
 #include "thread.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
@@ -680,6 +681,19 @@ static void collect_module_sigs(analyze_ctx_t *ctx)
          break;
       case V_PORT_INOUT:
       case V_PORT_REF:
+         if (ctx->flat && vlog_subkind(p) == V_PORT_INOUT
+             && svsim_plan_current() != NULL) {
+            const svsim_inout_mode_t iom =
+               svsim_plan_inout_mode(svsim_plan_current(), ctx->body, p);
+            if (iom == SVSIM_INOUT_READ_ONLY) {
+               s->is_input_port = true;
+               break;
+            }
+            else if (iom == SVSIM_INOUT_SOLE_DRIVER) {
+               s->is_output_port = true;
+               break;
+            }
+         }
          s->is_inout = true;
          mark_sig_external(s, ISIG_EJ_INOUT_PORT);
          break;

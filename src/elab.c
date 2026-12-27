@@ -7635,7 +7635,8 @@ static uint64_t elab_compute_inst_d0_mask(vlog_node_t mod, vlog_node_t inst,
                pidx = m;
                vlog_node_t pd = vlog_ref(pr);
                is_in = (vlog_kind(pd) == V_PORT_DECL
-                        && vlog_subkind(pd) == V_PORT_INPUT);
+                        && (vlog_subkind(pd) == V_PORT_INPUT
+                            || vlog_subkind(pd) == V_PORT_INOUT));
                break;
             }
          }
@@ -7646,7 +7647,8 @@ static uint64_t elab_compute_inst_d0_mask(vlog_node_t mod, vlog_node_t inst,
          if (vlog_has_ref(pr)) {
             vlog_node_t pd = vlog_ref(pr);
             is_in = (vlog_kind(pd) == V_PORT_DECL
-                     && vlog_subkind(pd) == V_PORT_INPUT);
+                     && (vlog_subkind(pd) == V_PORT_INPUT
+                         || vlog_subkind(pd) == V_PORT_INOUT));
          }
       }
 
