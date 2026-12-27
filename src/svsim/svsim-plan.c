@@ -108,6 +108,7 @@ typedef struct _plan_block {
 typedef struct {
    char *suffix;            // Normalised name of the scope
    int   levels;            // 0 for every level below
+   bool  cond;              // Inside a conditional branch (needs --wave)
 } dumpscope_t;
 
 typedef struct {
@@ -143,9 +144,12 @@ struct _svsim_plan {
    hset_t           *port_nets;
    hash_t           *body_first;   // Body -> first plan_block_t
    A(href_t)         hrefs;
-   bool              dumpvars;     // Every signal
+   bool              dumpvars;      // Unconditional $dumpvars (every signal)
+   bool              dumpvars_cond; // Conditional $dumpvars (needs --wave)
    bool              dumpvars_seen;
    loc_t             dumpvars_loc;
+   loc_t             dumpvars_cond_loc;
+   hset_t           *cond_dv;       // Conditional $dumpvars V_SYS_TCALL nodes
    A(dumpscope_t)    dumpscopes;
    A(hdl_path_t)     hdl_paths;
    hset_t           *hdl_seen;     // Packages / external subrs checked for uvm_hdl_*
@@ -299,7 +303,10 @@ static void mark_dumpvars(mark_ctx_t *mc, vlog_node_t v)
    // matches every instance whose path ends with it
 
    svsim_plan_t *p = mc->plan;
-   if (p->dumpvars)
+   const bool cond = (p->cond_dv != NULL && hset_contains(p->cond_dv, v));
+   if (!cond && p->dumpvars)
+      return;
+   if (cond && (p->dumpvars || p->dumpvars_cond))
       return;
 
    const int nparams = vlog_params(v);
@@ -345,14 +352,21 @@ static void mark_dumpvars(mark_ctx_t *mc, vlog_node_t v)
          dumpscope_t ds = {
             .suffix = tb_claim(tb),
             .levels = levels < 0 ? 0 : levels,
+            .cond   = cond,
          };
          APUSH(p->dumpscopes, ds);
       }
    }
 
    if (all) {
-      p->dumpvars = true;
-      p->dumpvars_loc = *vlog_loc(v);
+      if (cond) {
+         p->dumpvars_cond = true;
+         p->dumpvars_cond_loc = *vlog_loc(v);
+      }
+      else {
+         p->dumpvars = true;
+         p->dumpvars_loc = *vlog_loc(v);
+      }
    }
    else if (!p->dumpvars_seen)
       p->dumpvars_loc = *vlog_loc(v);
@@ -556,9 +570,47 @@ static void mark_cb(vlog_node_t v, void *arg)
    }
 }
 
+static void has_dumpvars_cb(vlog_node_t v, void *arg)
+{
+   bool *found = arg;
+   if (!*found && vlog_kind(v) == V_SYS_TCALL && vlog_has_ident(v)
+       && strcmp(istr(vlog_ident(v)), "$dumpvars") == 0)
+      *found = true;
+}
+
+static void mark_cond_dv_cb(vlog_node_t v, void *arg)
+{
+   hset_t *s = arg;
+   if (vlog_kind(v) == V_SYS_TCALL && vlog_has_ident(v)
+       && strcmp(istr(vlog_ident(v)), "$dumpvars") == 0)
+      hset_insert(s, v);
+}
+
+static void collect_cond_dv_cb(vlog_node_t v, void *arg)
+{
+   hset_t *s = arg;
+   switch (vlog_kind(v)) {
+   case V_IF:
+   case V_CASE:
+      vlog_visit_only(v, mark_cond_dv_cb, s, V_SYS_TCALL);
+      break;
+   default:
+      break;
+   }
+}
+
 static void scan_tree(svsim_plan_t *p, vlog_node_t top, vlog_node_t v,
                       bool procedural)
 {
+   if (procedural) {
+      bool has_dv = false;
+      vlog_visit_only(v, has_dumpvars_cb, &has_dv, V_SYS_TCALL);
+      if (has_dv) {
+         if (p->cond_dv == NULL)
+            p->cond_dv = hset_new(32);
+         vlog_visit(v, collect_cond_dv_cb, p->cond_dv);
+      }
+   }
    mark_ctx_t mc = {
       .plan       = p,
       .top        = top,
@@ -1260,6 +1312,8 @@ void svsim_plan_free(svsim_plan_t *p)
    hset_free(p->port_nets);
    if (p->hdl_seen != NULL)
       hset_free(p->hdl_seen);
+   if (p->cond_dv != NULL)
+      hset_free(p->cond_dv);
    free(p);
 }
 
@@ -1301,13 +1355,16 @@ static void decl_path(const plan_block_t *pb, vlog_node_t decl,
    access_normalise(id, tb);
 }
 
-static bool dumpvars_scope(svsim_plan_t *p, const plan_block_t *pb)
+static bool dumpvars_scope(svsim_plan_t *p, const plan_block_t *pb,
+                           bool include_cond)
 {
    // Whether $dumpvars names this instance or a scope above it within the
    // number of levels it was given
 
    for (int i = 0; i < p->dumpscopes.count; i++) {
       const dumpscope_t *ds = &(p->dumpscopes.items[i]);
+      if (ds->cond && !include_cond)
+         continue;
       LOCAL_TEXT_BUF tb = tb_new();
       tb_cat(tb, pb->path);
       for (int depth = 0; ; depth++) {
@@ -1373,12 +1430,15 @@ static access_level_t block_level_ex(svsim_plan_t *p, const plan_block_t *pb,
 
    if (pb->iface)
       CONSIDER(ACCESS_READ, OBS_INTERFACE, NULL);
-   // $dumpvars is a no-op unless a waveform dump is active, so a dormant
-   // or conditional call must not pin internal nets (as in svcore)
+   // Conditional $dumpvars (e.g. guarded by $test$plusargs) is a no-op
+   // unless a waveform dump is active, so it must not pin internal nets.
+   // Unconditional $dumpvars remains visible and reported even without --wave.
    const bool wave = access_has_wave_specs();
-   if (wave && (p->dumpvars
-                || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb))))
+   if (p->dumpvars
+       || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb, wave)))
       CONSIDER(ACCESS_READ, OBS_DUMPVARS, &(p->dumpvars_loc));
+   else if (wave && p->dumpvars_cond)
+      CONSIDER(ACCESS_READ, OBS_DUMPVARS, &(p->dumpvars_cond_loc));
 
    if (level < ACCESS_RW && access_has_specs()) {
       LOCAL_TEXT_BUF tb = tb_new();
@@ -1641,7 +1701,8 @@ access_level_t svsim_plan_ext_level(svsim_plan_t *p, tree_t block,
    }
 
    if (include_wave
-       && (p->dumpvars || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb)))) {
+       && (p->dumpvars || p->dumpvars_cond
+           || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb, true)))) {
       if (ACCESS_READ > level)
          level = ACCESS_READ;
    }
