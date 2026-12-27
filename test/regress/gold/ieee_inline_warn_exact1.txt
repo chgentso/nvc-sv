@@ -1,0 +1,4 @@
+0ms+0: NUMERIC_STD.TO_INTEGER: metavalue detected, returning 0
+0ms+0: NUMERIC_STD."=": metavalue detected, returning FALSE
+0ms+0: NUMERIC_STD."/=": metavalue detected, returning TRUE
+0ms+0: NUMERIC_STD.TO_INTEGER: null detected, returning 0

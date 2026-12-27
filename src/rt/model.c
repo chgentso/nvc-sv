@@ -137,14 +137,41 @@ typedef struct _memblock {
 
 STATIC_ASSERT(sizeof(memblock_t) <= MEMBLOCK_ALIGN);
 
+#define DQ_STACK_MAX 8
+
+typedef enum {
+   CYCLE_IDLE = 0,
+   CYCLE_PROCS,
+   CYCLE_POST_PROCS,
+   CYCLE_INACTIVE,
+   CYCLE_NBA,
+   CYCLE_POST_NBA,
+   CYCLE_TCHECK,
+   CYCLE_POSTPONED,
+   CYCLE_LATEPOST,
+   CYCLE_END_STEP,
+} cycle_stage_t;
+
+typedef struct _deferq deferq_t;
+
 typedef struct {
-   waveform_t    *free_waveforms;
-   tlab_t        *tlab;
-   rt_wakeable_t *active_obj;
-   rt_scope_t    *active_scope;
-   ident_t        psl_diag_label;
-   loc_t          psl_diag_loc;
-   bool           jit_guarded;
+   rt_model_t *m;
+   deferq_t   *dq;
+   int         idx;
+   int         spawn_idx;
+   unsigned    resched_iters;
+} deferq_guard_ctx_t;
+
+typedef struct {
+   waveform_t        *free_waveforms;
+   tlab_t            *tlab;
+   rt_wakeable_t     *active_obj;
+   rt_scope_t        *active_scope;
+   ident_t            psl_diag_label;
+   loc_t              psl_diag_loc;
+   deferq_guard_ctx_t dq_stack[DQ_STACK_MAX];
+   int                dq_depth;
+   bool               jit_guarded;
 } __attribute__((aligned(64))) model_thread_t;
 
 typedef void (*defer_fn_t)(rt_model_t *, void *);
@@ -154,11 +181,11 @@ typedef struct {
    void       *arg;
 } defer_task_t;
 
-typedef struct {
+struct _deferq {
    defer_task_t *tasks;
    unsigned      count;
    unsigned      max;
-} deferq_t;
+};
 
 typedef struct {
    rt_signal_t *signal;
@@ -341,6 +368,7 @@ typedef struct _rt_model {
    uint64_t           now;
    uint64_t           trigger_epoch;
    bool               can_create_delta;
+   cycle_stage_t      cycle_stage;
    bool               in_reset;
    bool               procs_started;
    rt_quiet_t         quiet;
@@ -840,14 +868,6 @@ static void run_spawned(rt_model_t *m)
    m->spawnq.count = 0;
 }
 
-typedef struct {
-   rt_model_t *m;
-   deferq_t   *dq;
-   int         idx;
-   int         spawn_idx;
-   unsigned    resched_iters;
-} deferq_guard_ctx_t;
-
 static void flush_deferred(rt_model_t *m);
 
 __attribute__((noinline))
@@ -910,16 +930,27 @@ static void deferq_run_procs(rt_model_t *m, deferq_t *dq)
       return;
 
    model_thread_t *thread = model_thread(m);
-   deferq_guard_ctx_t ctx = {
+   deferq_guard_ctx_t local_ctx = {
       .m = m, .dq = dq, .idx = 0, .spawn_idx = 0, .resched_iters = 0
    };
+
+   if (likely(thread->jit_guarded && thread->dq_depth < DQ_STACK_MAX)) {
+      deferq_guard_ctx_t *ctx = &thread->dq_stack[thread->dq_depth++];
+      deferq_t *prev_running = m->running_procq;
+      m->running_procq = dq;
+      *ctx = local_ctx;
+      deferq_run_body(ctx);
+      thread->dq_depth--;
+      m->running_procq = prev_running;
+      return;
+   }
 
    const bool prev_guarded = thread->jit_guarded;
    deferq_t *prev_running = m->running_procq;
    m->running_procq = dq;
    thread->jit_guarded = true;
 
-   while (!jit_run_guarded(m->jit, deferq_run_body, &ctx)) {
+   while (!jit_run_guarded(m->jit, deferq_run_body, &local_ctx)) {
       m->force_stop = true;
       thread->active_obj = NULL;
       thread->active_scope = NULL;
@@ -3308,7 +3339,16 @@ static res_memo_t *memo_resolution_fn(rt_model_t *m, rt_signal_t *signal,
       return memo;
    }
 
-   if (nlits == 0 || nlits > 16)
+   if (nlits == 0 || nlits > 16 || signal->nexus.size != 1)
+      return memo;
+
+   if (signal->where == NULL)
+      return memo;
+   type_t stype = tree_type(signal->where);
+   while (type_is_array(stype))
+      stype = type_elem(stype);
+   type_t base = type_base_recur(stype);
+   if (!type_is_enum(base) || type_enum_literals(base) > 16)
       return memo;
 
    const vhdl_severity_t old_severity = set_exit_severity(SEVERITY_NOTE);
@@ -3347,6 +3387,38 @@ static res_memo_t *memo_resolution_fn(rt_model_t *m, rt_signal_t *signal,
       memo->flags |= R_MEMO;
       if (identity)
          memo->flags |= R_IDENT;
+
+      static ident_t id_ieee_1164 = NULL, id_nvc_vlog = NULL;
+      static ident_t id_num_u = NULL, id_num_s = NULL;
+      INIT_ONCE({
+         id_ieee_1164 = ident_new("IEEE.STD_LOGIC_1164.");
+         id_nvc_vlog  = ident_new("NVC.VERILOG.");
+         id_num_u     = ident_new("IEEE.NUMERIC_STD.UNSIGNED$resolution");
+         id_num_s     = ident_new("IEEE.NUMERIC_STD.SIGNED$resolution");
+      });
+      const ident_t wname = jit_get_name(m->jit, closure->handle);
+      const bool known_assoc =
+         wname != NULL
+         && (ident_starts_with(wname, id_ieee_1164)
+             || ident_starts_with(wname, id_nvc_vlog)
+             || wname == id_num_u || wname == id_num_s);
+
+      if (known_assoc) {
+         bool assoc = true;
+         for (int i = 0; i < nlits && assoc; i++) {
+            for (int j = 0; j < nlits && assoc; j++) {
+               const int ij = memo->tab2[i][j];
+               for (int k = 0; k < nlits; k++) {
+                  if (memo->tab2[ij][k] != memo->tab2[i][(int)memo->tab2[j][k]]) {
+                     assoc = false;
+                     break;
+                  }
+               }
+            }
+         }
+         if (assoc)
+            memo->flags |= R_ASSOC;
+      }
    }
 
    TRACE("memoised resolution function %pi for type %pT",
@@ -4336,44 +4408,77 @@ static void call_resolution(rt_model_t *m, rt_nexus_t *n, res_memo_t *r,
    }
    else if ((r->flags & R_MEMO) && nonnull == 1) {
       // Resolution function has been memoised so do a table lookup
-
-      model_thread_t *thread = model_thread(m);
-      assert(thread->tlab != NULL);
-
-      const uint32_t mark = tlab_mark(thread->tlab);
-
-      void *resolved = tlab_alloc(thread->tlab, n->width * n->size);
       char *p0 = source_value(n, s0);
-
-      for (int j = 0; j < n->width; j++) {
-         const int index = ((uint8_t *)p0)[j];
-         ((int8_t *)resolved)[j] = r->tab1[index];
+      if (likely(n->width <= 64)) {
+         int8_t resolved[64];
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = r->tab1[((uint8_t *)p0)[j]];
+         put_driving(m, n, resolved);
       }
-
-      put_driving(m, n, resolved);
-      tlab_trim(thread->tlab, mark);
+      else {
+         model_thread_t *thread = model_thread(m);
+         assert(thread->tlab != NULL);
+         const uint32_t mark = tlab_mark(thread->tlab);
+         int8_t *resolved = tlab_alloc(thread->tlab, n->width);
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = r->tab1[((uint8_t *)p0)[j]];
+         put_driving(m, n, resolved);
+         tlab_trim(thread->tlab, mark);
+      }
    }
    else if ((r->flags & R_MEMO) && nonnull == 2) {
       // Resolution function has been memoised so do a table lookup
-
-      model_thread_t *thread = model_thread(m);
-      assert(thread->tlab != NULL);
-
-      const uint32_t mark = tlab_mark(thread->tlab);
-
-      void *resolved = tlab_alloc(thread->tlab, n->width * n->size);
-
       char *p0 = source_value(n, s0), *p1 = NULL;
       for (rt_source_t *s1 = s0->chain_input;
            s1 && (p1 = source_value(n, s1)) == NULL;
            s1 = s1->chain_input)
          ;
 
-      for (int j = 0; j < n->width; j++)
-         ((int8_t *)resolved)[j] = r->tab2[(int)p0[j]][(int)p1[j]];
+      if (likely(n->width <= 64)) {
+         int8_t resolved[64];
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = r->tab2[(uint8_t)p0[j]][(uint8_t)p1[j]];
+         put_driving(m, n, resolved);
+      }
+      else {
+         model_thread_t *thread = model_thread(m);
+         assert(thread->tlab != NULL);
+         const uint32_t mark = tlab_mark(thread->tlab);
+         int8_t *resolved = tlab_alloc(thread->tlab, n->width);
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = r->tab2[(uint8_t)p0[j]][(uint8_t)p1[j]];
+         put_driving(m, n, resolved);
+         tlab_trim(thread->tlab, mark);
+      }
+   }
+   else if ((r->flags & (R_MEMO | R_ASSOC)) == (R_MEMO | R_ASSOC) && nonnull > 2) {
+      // Associative memoised resolution function (e.g. IEEE.STD_LOGIC_1164.RESOLVED)
+      uint8_t stack_buf[64];
+      model_thread_t *thread = NULL;
+      uint32_t mark = 0;
+      uint8_t *resolved;
+      if (likely(n->width <= 64))
+         resolved = stack_buf;
+      else {
+         thread = model_thread(m);
+         assert(thread->tlab != NULL);
+         mark = tlab_mark(thread->tlab);
+         resolved = tlab_alloc(thread->tlab, n->width);
+      }
+
+      const uint8_t *p0 = source_value(n, s0);
+      memcpy(resolved, p0, n->width);
+      for (rt_source_t *s = s0->chain_input; s; s = s->chain_input) {
+         const uint8_t *ps = source_value(n, s);
+         if (ps != NULL) {
+            for (int j = 0; j < n->width; j++)
+               resolved[j] = (uint8_t)r->tab2[resolved[j]][ps[j]];
+         }
+      }
 
       put_driving(m, n, resolved);
-      tlab_trim(thread->tlab, mark);
+      if (unlikely(thread != NULL))
+         tlab_trim(thread->tlab, mark);
    }
    else if (r->flags & R_BLOB) {
       // The function is called with the values of all the sources for
@@ -4525,6 +4630,37 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
                         ? nexus_driving(inp) : nexus_effective(inp));
             return;
          }
+      }
+   }
+   else if (n->n_sources == 2 && !(n->flags & NET_F_FORCED)
+            && n->signal->resolution != NULL
+            && (n->signal->resolution->flags & R_MEMO)
+            && n->width <= 64) {
+      rt_source_t *s0 = &(n->sources);
+      rt_source_t *s1 = s0->chain_input;
+      if (s1 != NULL && !s0->disconnected && !s1->disconnected
+          && ((s0->tag == SOURCE_DRIVER)
+              || (s0->tag == SOURCE_PORT
+                  && !(s0->u.port.input->flags & NET_F_INOUT)))
+          && ((s1->tag == SOURCE_DRIVER)
+              || (s1->tag == SOURCE_PORT
+                  && !(s1->u.port.input->flags & NET_F_INOUT)))) {
+         const uint8_t *p0 = (s0->tag == SOURCE_DRIVER)
+            ? value_ptr(n, &(s0->u.driver.waveforms.value))
+            : ((s0->u.port.input->flags & NET_F_EFFECTIVE)
+               ? nexus_driving(s0->u.port.input)
+               : nexus_effective(s0->u.port.input));
+         const uint8_t *p1 = (s1->tag == SOURCE_DRIVER)
+            ? value_ptr(n, &(s1->u.driver.waveforms.value))
+            : ((s1->u.port.input->flags & NET_F_EFFECTIVE)
+               ? nexus_driving(s1->u.port.input)
+               : nexus_effective(s1->u.port.input));
+         const res_memo_t *rm = n->signal->resolution;
+         int8_t resolved[64];
+         for (int j = 0; j < n->width; j++)
+            resolved[j] = rm->tab2[p0[j]][p1[j]];
+         put_driving(m, n, resolved);
+         return;
       }
    }
 
@@ -5818,6 +5954,40 @@ static bool run_trigger(rt_model_t *m, rt_trigger_t *t)
          FOR_ALL_SIZES(s->nexus.size, COMPARE_SCALAR);
 
          TRACE("cmp trigger %p ==> %"PRIi64, t, t->result.integer);
+      }
+      break;
+
+   case STD_RISING_TRIGGER:
+   case STD_FALLING_TRIGGER:
+      {
+         static const uint8_t x01[9] = { 1, 1, 2, 3, 1, 1, 2, 3, 1 };
+         rt_signal_t *s = t->args[0].pointer;
+         const uint32_t offset = t->args[1].integer;
+
+         bool ev;
+         if (likely(s->nexus.chain == NULL))
+            ev = (s->nexus.last_event == m->now
+                  && s->nexus.event_delta == m->iteration);
+         else {
+            rt_nexus_t *n = split_nexus(m, s, offset, 1);
+            ev = (n->last_event == m->now && n->event_delta == m->iteration);
+         }
+
+         if (ev) {
+            const uint8_t cur = ((const uint8_t *)s->shared.data)[offset];
+            const uint8_t last =
+               ((const uint8_t *)(s->shared.data + s->shared.size))[offset];
+            if (likely(cur < 9 && last < 9)) {
+               if (t->kind == STD_RISING_TRIGGER)
+                  t->result.integer = (x01[cur] == 3 && x01[last] == 2);
+               else
+                  t->result.integer = (x01[cur] == 2 && x01[last] == 3);
+            }
+            else
+               t->result.integer = 0;
+         }
+         else
+            t->result.integer = 0;
       }
       break;
 
@@ -7367,9 +7537,23 @@ void model_svsim_process_slot(rt_model_t *m, bool finishing)
       m->quiet.next_is_delta = true;
 }
 
-static void model_cycle_body(rt_model_t *m)
+static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
 {
    // Simulation cycle is described in LRM 93 section 12.6.4
+   if (unlikely(resume_stage != CYCLE_IDLE)) {
+      switch (resume_stage) {
+      case CYCLE_PROCS:      goto resume_after_procs;
+      case CYCLE_POST_PROCS: goto resume_after_post_procs;
+      case CYCLE_INACTIVE:   goto resume_after_inactive;
+      case CYCLE_NBA:        goto resume_after_nba;
+      case CYCLE_POST_NBA:   goto next_delta;
+      case CYCLE_TCHECK:     goto resume_after_tcheck;
+      case CYCLE_POSTPONED:  goto resume_after_postponed;
+      case CYCLE_LATEPOST:   goto resume_after_latepost;
+      case CYCLE_END_STEP:   goto resume_after_end_step;
+      default:               return;
+      }
+   }
 
    const bool is_delta_cycle = m->quiet.next_is_delta;
    m->quiet.next_is_delta = false;
@@ -7486,8 +7670,10 @@ static void model_cycle_body(rt_model_t *m)
    }
 
    (void)mtp_enter(MTP_DRIVERQ);
-   deferq_swap(&m->next_driverq, &m->driverq);
-   deferq_run(m, &m->next_driverq);
+   if (m->driverq.count > 0) {
+      deferq_swap(&m->next_driverq, &m->driverq);
+      deferq_run(m, &m->next_driverq);
+   }
 
    unsigned resched_iters = 0;
    do {
@@ -7521,7 +7707,8 @@ static void model_cycle_body(rt_model_t *m)
    } while (m->reschedq.count > 0);
 
    (void)mtp_enter(MTP_OTHER);
-   sync_event_cache(m);
+   if (unlikely(m->eventsigs.count > 0))
+      sync_event_cache(m);
 
    m->blocking_update = true;
 
@@ -7533,12 +7720,18 @@ static void model_cycle_body(rt_model_t *m)
 #endif
 
    m->trigger_epoch++;
-   deferq_run(m, &m->triggerq);  // Sensitivity list filter
+   if (m->triggerq.count > 0)
+      deferq_run(m, &m->triggerq);  // Sensitivity list filter
 
    run_callbacks_fast(m, START_OF_PROCESSES);
 
-   if (!model_eval_comb(m, false))
-      return;
+   if (unlikely((m->islands != NULL && m->has_verilog) || m->svsim != NULL
+                || (m->svcore != NULL && rt_svcore_has_update_dirty(m->svcore)))) {
+      if (!model_eval_comb(m, false))
+         return;
+   }
+   else if (unlikely(m->islands != NULL))
+      rt_island_promote_deferred(m->islands);
 
    if (m->shuffle)
       deferq_shuffle(&m->procq);
@@ -7546,15 +7739,19 @@ static void model_cycle_body(rt_model_t *m)
    if (unlikely(m->svcore != NULL))
       rt_svcore_vhdl_pre_island(m, m->svcore);
 
+ fast_proc_delta:
    // Run all non-postponed processes and event callbacks
+   m->cycle_stage = CYCLE_PROCS;
    deferq_swap(&m->next_procq, &m->procq);
    m->process_queue_ran = true;
    (void)mtp_enter(MTP_TASKQ);
    deferq_run_procs(m, &m->next_procq);
+ resume_after_procs:
    if (unlikely(m->sva_batch.count > 0))
       model_flush_sva_batch(m);
    (void)mtp_enter(MTP_OTHER);
 
+   m->cycle_stage = CYCLE_POST_PROCS;
    if (unlikely(m->islands != NULL)) {
       if (!rt_island_eval_dirty(m->jit, m, m->islands, model_thread(m)->tlab))
          m->force_stop = true;
@@ -7608,6 +7805,7 @@ static void model_cycle_body(rt_model_t *m)
          m->quiet.next_is_delta = true;
    }
 
+ resume_after_post_procs:
    rorder_window_end();
 
    m->procs_started = true;
@@ -7619,14 +7817,43 @@ static void model_cycle_body(rt_model_t *m)
 
    // Verilog scheduling regions
 
-   if (m->quiet.next_is_delta)
+   if (m->quiet.next_is_delta) {
+      if (likely(!m->force_stop && !m->has_verilog && !m->checker_verify
+                 && !m->shuffle && !m->has_level_trigger
+                 && !__trace_on && !mtp.on
+                 && m->driverq.count == 0 && m->reschedq.count == 0
+                 && m->triggerq.count == 0 && m->eventsigs.count == 0
+                 && heap_size(m->driving_heap) == 0
+                 && heap_size(m->effective_heap) == 0
+                 && m->phase_cbs[NEXT_CYCLE] == NULL
+                 && m->phase_cbs[START_OF_PROCESSES] == NULL
+                 && m->phase_cbs[END_OF_PROCESSES] == NULL
+                 && m->svsim == NULL && m->svcore == NULL
+                 && (m->islands == NULL
+                     || (!rt_island_has_dirty(m->islands)
+                         && !rt_island_has_ff_sample(m->islands)))
+                 && m->procq.count > 0)) {
+         if (unlikely(m->stop_delta > 0 && m->iteration >= m->stop_delta)) {
+            sync_quiet(m);
+            reached_iteration_limit(m);
+            m->cycle_stage = CYCLE_IDLE;
+            return;
+         }
+         m->quiet.next_is_delta = false;
+         m->quiet.iteration = m->iteration = m->iteration + 1;
+         m->trigger_epoch++;
+         goto fast_proc_delta;
+      }
       goto next_delta;
+   }
 
    if (unlikely(m->inactiveq.count > 0)) {
       TRACE("begin inactive region");
+      m->cycle_stage = CYCLE_INACTIVE;
       deferq_swap(&m->next_inactiveq, &m->inactiveq);
       (void)mtp_enter(MTP_TASKQ);
       deferq_run_procs(m, &m->next_inactiveq);
+    resume_after_inactive:
       if (unlikely(m->sva_batch.count > 0))
          model_flush_sva_batch(m);
       if (unlikely(m->svcore != NULL
@@ -7645,6 +7872,7 @@ static void model_cycle_body(rt_model_t *m)
                 || (m->svsim != NULL && rt_svsim_has_commits(m->svsim))
                 || (m->svcore != NULL && rt_svcore_has_commits(m->svcore)))) {
       TRACE("begin non-blocking assignment region");
+      m->cycle_stage = CYCLE_NBA;
       (void)mtp_enter(MTP_NBA);
       if (m->nb_packed_q.count > 0) {
          drain_nb_packed(m);
@@ -7691,6 +7919,7 @@ static void model_cycle_body(rt_model_t *m)
                                         || rt_island_has_ff_sample(m->islands))))
             m->quiet.next_is_delta = true;
       }
+    resume_after_nba:
       (void)mtp_enter(MTP_OTHER);
       sv_procs_run++;   // May have changed state a poller depends on
 
@@ -7705,6 +7934,7 @@ static void model_cycle_body(rt_model_t *m)
       rorder_window_end();
    }
 
+   m->cycle_stage = CYCLE_POST_NBA;
    if (!m->force_stop && !m->quiet.next_is_delta
        && unlikely(m->observedq.count > 0)) {
       TRACE("begin observed region");
@@ -7772,15 +8002,21 @@ static void model_cycle_body(rt_model_t *m)
 
       // Run all postponed processes and event callbacks
       (void)mtp_enter(MTP_TASKQ);
+      m->cycle_stage = CYCLE_TCHECK;
       if (unlikely(m->svsim != NULL))
          rt_svsim_eval_tchecks(m, m->svsim, m->now, m->iteration);
       if (unlikely(m->tcheckq.count > 0))
          deferq_run_procs(m, &m->tcheckq);
+    resume_after_tcheck:
       if (unlikely(m->svsim != NULL && m->reschedq.count > 0
                    && m->postponedq.count == 0))
          deferq_swap(&m->reschedq, &m->postponedq);
+      m->cycle_stage = CYCLE_POSTPONED;
       deferq_run_procs(m, &m->postponedq);
+    resume_after_postponed:
+      m->cycle_stage = CYCLE_LATEPOST;
       deferq_run_procs(m, &m->latepostq);
+    resume_after_latepost:
       (void)mtp_enter(MTP_OTHER);
 
       if (unlikely(m->islands != NULL))
@@ -7788,8 +8024,10 @@ static void model_cycle_body(rt_model_t *m)
 
       rorder_window_end();
 
+      m->cycle_stage = CYCLE_END_STEP;
       run_callbacks_fast(m, END_TIME_STEP);
 
+    resume_after_end_step:
       m->can_create_delta = true;
       sync_quiet(m);
 
@@ -7815,19 +8053,21 @@ static void model_cycle_body(rt_model_t *m)
    }
    else if (!m->force_stop && m->stop_delta > 0 && m->iteration == m->stop_delta)
       reached_iteration_limit(m);
+
+   m->cycle_stage = CYCLE_IDLE;
 }
 
 static void model_cycle(rt_model_t *m)
 {
    if (likely(!mtp.on)) {
-      model_cycle_body(m);
+      model_cycle_body(m, CYCLE_IDLE);
       rorder_window_end();
       return;
    }
 
    const bool is_delta = m->quiet.next_is_delta;
    mtp_cycle_begin();
-   model_cycle_body(m);
+   model_cycle_body(m, CYCLE_IDLE);
    rorder_window_end();
    mtp_cycle_end(is_delta);
 }
@@ -8112,16 +8352,16 @@ static void run_final_procs(rt_model_t *m, rt_scope_t *s)
    }
 }
 
-void model_run(rt_model_t *m, uint64_t stop_time)
+typedef struct {
+   rt_model_t *m;
+   uint64_t    stop_time;
+} model_run_guard_ctx_t;
+
+static void model_run_loop_body(void *arg)
 {
-   MODEL_ENTRY(m);
-
-   if (m->force_stop)
-      return;   // Was error during intialisation
-
-   mtp_start();
-
-   run_callbacks(m, START_OF_SIMULATION);
+   model_run_guard_ctx_t *ctx = arg;
+   rt_model_t *m = ctx->m;
+   const uint64_t stop_time = ctx->stop_time;
 
    while (!should_stop_now(m, stop_time)) {
       if (unlikely(m->svsim_mt_enabled && m->svsim != NULL
@@ -8160,6 +8400,66 @@ void model_run(rt_model_t *m, uint64_t stop_time)
       }
       model_cycle(m);
    }
+}
+
+void model_run(rt_model_t *m, uint64_t stop_time)
+{
+   MODEL_ENTRY(m);
+
+   if (m->force_stop)
+      return;   // Was error during intialisation
+
+   mtp_start();
+
+   run_callbacks(m, START_OF_SIMULATION);
+
+   model_thread_t *thread = model_thread(m);
+   const bool prev_guarded = thread->jit_guarded;
+   const int prev_dq_depth = thread->dq_depth;
+   deferq_t *prev_running = m->running_procq;
+   thread->jit_guarded = true;
+
+   model_run_guard_ctx_t rctx = { .m = m, .stop_time = stop_time };
+   if (!jit_run_guarded(m->jit, model_run_loop_body, &rctx)) {
+      const cycle_stage_t stage = m->cycle_stage;
+      m->force_stop = true;
+      thread->active_obj = NULL;
+      thread->active_scope = NULL;
+      if (thread->tlab != NULL)
+         tlab_reset(thread->tlab);
+      if (unlikely(m->ndeferred > 0))
+         flush_deferred(m);
+      while (thread->dq_depth > prev_dq_depth) {
+         deferq_guard_ctx_t *ctx = &thread->dq_stack[thread->dq_depth - 1];
+         m->running_procq = ctx->dq;
+         if (jit_run_guarded(m->jit, deferq_run_body, ctx))
+            thread->dq_depth--;
+         else {
+            thread->active_obj = NULL;
+            thread->active_scope = NULL;
+            if (thread->tlab != NULL)
+               tlab_reset(thread->tlab);
+            if (unlikely(m->ndeferred > 0))
+               flush_deferred(m);
+         }
+      }
+      m->running_procq = prev_running;
+      thread->jit_guarded = false;
+      if (stage != CYCLE_IDLE)
+         model_cycle_body(m, stage);
+      else {
+         m->can_create_delta = true;
+         sync_quiet(m);
+      }
+      m->cycle_stage = CYCLE_IDLE;
+      m->next_procq.count = 0;
+      m->next_inactiveq.count = 0;
+      m->reschedq.count = 0;
+   }
+
+   m->running_procq = prev_running;
+   thread->dq_depth = prev_dq_depth;
+   thread->jit_guarded = prev_guarded;
 
    if (m->nsva_procs > 0 && (!m->force_stop || m->finished)) {
       // Attempts of strong properties that have not completed fail
@@ -11247,8 +11547,10 @@ static void arm_trigger(rt_model_t *m, rt_trigger_t *t, rt_wakeable_t *obj)
 {
    switch (t->kind) {
    case CMP_TRIGGER:
+   case STD_RISING_TRIGGER:
+   case STD_FALLING_TRIGGER:
       {
-         assert(t->nargs == 3);
+         assert(t->nargs >= 2);
          rt_signal_t *s = t->args[0].pointer;
          int32_t offset = t->args[1].integer;
 
@@ -18064,6 +18366,28 @@ void *x_function_trigger(jit_handle_t handle, unsigned nargs,
                          const jit_scalar_t *args)
 {
    rt_model_t *m = get_model();
+
+   if (nargs == 3) {
+      const ident_t id_rising = well_known(W_IEEE_1164_RISING_EDGE);
+      const ident_t id_falling = well_known(W_IEEE_1164_FALLING_EDGE);
+      ident_t name = jit_get_name(m->jit, handle);
+      if (name == id_rising || name == id_falling) {
+         sig_shared_t *ss = args[1].pointer;
+         rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+         if (!(s->shared.flags & SIG_F_PACKED) && s->nexus.size == 1) {
+            const trigger_kind_t kind = (name == id_rising)
+               ? STD_RISING_TRIGGER : STD_FALLING_TRIGGER;
+            const uint32_t offset = args[2].integer;
+            const uint64_t hash = mix_bits_64(s) ^ mix_bits_32(offset)
+               ^ mix_bits_32(kind);
+            const jit_scalar_t eargs[] = {
+               { .pointer = s },
+               { .integer = offset }
+            };
+            return new_trigger(m, kind, hash, JIT_HANDLE_INVALID, 2, eargs);
+         }
+      }
+   }
 
    uint64_t hash = mix_bits_32(handle);
    for (int i = 0; i < nargs; i++)

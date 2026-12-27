@@ -59,6 +59,13 @@ struct _irgen_label {
    irgen_label_t *next;
 };
 
+#define MAX_TRIM_LOOPS 16
+
+typedef struct {
+   uint32_t prehdr;
+   uint32_t hdr;
+} trim_loop_t;
+
 typedef struct {
    jit_func_t     *func;
    jit_value_t    *vars;
@@ -90,6 +97,9 @@ typedef struct {
    uint8_t        *uses;        // Uses of each node as an argument (max 2)
    uint32_t       *def_block;   // Block of each node
    unsigned        cur_op;      // Index in its block of the node being made
+   trim_loop_t     trim_loops[MAX_TRIM_LOOPS];
+   unsigned        n_trim_loops;
+   size_t          trim_loop_off;
 } jit_irgen_t;
 
 static bool irgen_temp_in_state(jit_irgen_t *g, mir_value_t var);
@@ -724,6 +734,12 @@ static void macro_trim_to(jit_irgen_t *g, jit_value_t wm)
 static void macro_get_watermark(jit_irgen_t *g, jit_value_t result)
 {
    irgen_emit_nullary(g, MACRO_TRIM, JIT_CC_NONE, result.reg);
+}
+
+static void macro_get_tlab_alloc(jit_irgen_t *g, jit_value_t result)
+{
+   irgen_emit_unary(g, MACRO_TRIM, JIT_SZ_UNSPEC, JIT_CC_NONE,
+                    result.reg, jit_value_from_int64(1));
 }
 
 static void macro_reexec(jit_irgen_t *g)
@@ -7332,6 +7348,17 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
    g->curblock = block;
 
    bool block_dirty = false;
+   int hdr_loop_idx = -1, prehdr_loop_idx = -1;
+   if (g->n_trim_loops > 0 && g->statereg.kind != JIT_VALUE_INVALID) {
+      for (unsigned k = 0; k < g->n_trim_loops; k++) {
+         if (g->trim_loops[k].hdr == block.id)
+            hdr_loop_idx = (int)k;
+         if (g->trim_loops[k].prehdr == block.id)
+            prehdr_loop_idx = (int)k;
+      }
+   }
+   bool hdr_trimmed = false;
+
    const int nops = mir_count_nodes(g->mu, block);
    for (int i = 0; i < nops; i++, g->next_temp = 0) {
       mir_value_t n = mir_get_node(g->mu, block, i);
@@ -7340,6 +7367,23 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
       const mir_op_t op = mir_get_op(g->mu, n);
       if (op == MIR_OP_COMMENT || op == MIR_OP_CONSUME)
          continue;
+
+      if (hdr_loop_idx >= 0 && !hdr_trimmed && op != MIR_OP_PHI) {
+         hdr_trimmed = true;
+         jit_value_t wm = irgen_alloc_temp(g);
+         const size_t off = g->trim_loop_off + (size_t)hdr_loop_idx * sizeof(uint32_t);
+         j_load(g, JIT_SZ_32, wm, jit_addr_from_value(g->statereg, off));
+         macro_trim_to(g, wm);
+         g->next_temp = 0;
+      }
+
+      if (prehdr_loop_idx >= 0 && i == nops - 1 && op == MIR_OP_JUMP) {
+         jit_value_t wm = irgen_alloc_temp(g);
+         const size_t off = g->trim_loop_off + (size_t)prehdr_loop_idx * sizeof(uint32_t);
+         macro_get_tlab_alloc(g, wm);
+         j_store(g, JIT_SZ_32, wm, jit_addr_from_value(g->statereg, off));
+         g->next_temp = 0;
+      }
 
       if (!g->signal_only && !g->no_mem_dirty && !block_dirty) {
          bool is_jit_call = false;
@@ -7884,6 +7928,12 @@ static void irgen_context_struct(jit_irgen_t *g)
          g->vars[i] = jit_addr_from_value(g->statereg, sz);
          sz += irgen_size_bytes(g, type);
       }
+   }
+
+   if (g->n_trim_loops > 0) {
+      sz = ALIGN_UP(sz, sizeof(uint32_t));
+      g->trim_loop_off = sz;
+      sz += g->n_trim_loops * sizeof(uint32_t);
    }
 
    if (kind == MIR_UNIT_PROTECTED || kind == MIR_UNIT_PACKAGE) {
@@ -8512,6 +8562,330 @@ static bool mir_unit_is_signal_only(mir_unit_t *mu)
    return true;
 }
 
+static bool irgen_type_may_hold_tlab_ptr_depth(mir_unit_t *mu, mir_type_t type,
+                                               int depth)
+{
+   if (mir_is_null(type))
+      return false;
+   if (depth > 8)
+      return true;
+
+   switch (mir_get_class(mu, type)) {
+   case MIR_TYPE_INT:
+   case MIR_TYPE_OFFSET:
+   case MIR_TYPE_REAL:
+   case MIR_TYPE_SIGNAL:
+   case MIR_TYPE_TRIGGER:
+   case MIR_TYPE_LOCUS:
+   case MIR_TYPE_RESOLUTION:
+      return false;
+   case MIR_TYPE_VEC2:
+   case MIR_TYPE_VEC4:
+      return mir_get_size(mu, type) > 64;
+   case MIR_TYPE_CARRAY:
+      return irgen_type_may_hold_tlab_ptr_depth(mu, mir_get_elem(mu, type),
+                                                depth + 1);
+   case MIR_TYPE_RECORD:
+      {
+         size_t nfields;
+         const mir_type_t *fields = mir_get_fields(mu, type, &nfields);
+         for (size_t i = 0; i < nfields; i++) {
+            if (irgen_type_may_hold_tlab_ptr_depth(mu, fields[i], depth + 1))
+               return true;
+         }
+         return false;
+      }
+   default:
+      return true;
+   }
+}
+
+static bool irgen_type_may_hold_tlab_ptr(mir_unit_t *mu, mir_type_t type)
+{
+   return irgen_type_may_hold_tlab_ptr_depth(mu, type, 0);
+}
+
+static void irgen_find_trim_loops(jit_irgen_t *g)
+{
+   const mir_unit_kind_t kind = mir_get_kind(g->mu);
+   if (kind != MIR_UNIT_PROCESS && kind != MIR_UNIT_PROCEDURE)
+      return;
+   if (kind == MIR_UNIT_PROCESS && g->stateless)
+      return;
+
+   const int nblocks = mir_count_blocks(g->mu);
+   if (nblocks < 3 || nblocks > 4096)
+      return;
+
+   // Skip if irgen_stack_vars allocates any MIR_VAR_TEMP on TLAB at every
+   // process or procedure resume, since trimming to a pre-loop watermark
+   // could overlap it.
+   const int nvars = mir_count_vars(g->mu);
+   for (int i = 0; i < nvars; i++) {
+      mir_value_t var = mir_get_var(g->mu, i);
+      const mir_var_flags_t flags = mir_get_var_flags(g->mu, var);
+      if (!(flags & MIR_VAR_TEMP) || irgen_temp_in_state(g, var))
+         continue;
+      mir_type_t type = mir_get_var_type(g->mu, var);
+      const int sz = irgen_size_bytes(g, type);
+      if ((flags & MIR_VAR_HEAP) || sz > MAX_STACK_ALLOC)
+         return;
+   }
+
+   uint32_t *pred_cnt = xcalloc_array(nblocks, sizeof(uint32_t));
+   uint8_t *is_wait_target = xcalloc_array(nblocks, sizeof(uint8_t));
+
+   for (int b = 0; b < nblocks; b++) {
+      mir_block_t blk = mir_get_block(g->mu, b);
+      const int nops = mir_count_nodes(g->mu, blk);
+      if (nops == 0)
+         continue;
+      mir_value_t last = mir_get_node(g->mu, blk, nops - 1);
+      switch (mir_get_op(g->mu, last)) {
+      case MIR_OP_JUMP:
+         pred_cnt[mir_get_arg(g->mu, last, 0).id]++;
+         break;
+      case MIR_OP_WAIT:
+      case MIR_OP_PCALL:
+         {
+            uint32_t tid = mir_get_arg(g->mu, last, 0).id;
+            pred_cnt[tid]++;
+            is_wait_target[tid] = 1;
+         }
+         break;
+      case MIR_OP_COND:
+         pred_cnt[mir_get_arg(g->mu, last, 1).id]++;
+         pred_cnt[mir_get_arg(g->mu, last, 2).id]++;
+         break;
+      case MIR_OP_CASE:
+         {
+            const int nargs = mir_count_args(g->mu, last);
+            pred_cnt[mir_get_arg(g->mu, last, 1).id]++;
+            for (int k = 2; k + 1 < nargs; k += 2)
+               pred_cnt[mir_get_arg(g->mu, last, k + 1).id]++;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   uint32_t *pred_off = xmalloc_array(nblocks + 1, sizeof(uint32_t));
+   pred_off[0] = 0;
+   for (int b = 0; b < nblocks; b++)
+      pred_off[b + 1] = pred_off[b] + pred_cnt[b];
+
+   uint32_t *pred_ids = xmalloc_array(MAX(pred_off[nblocks], 1u), sizeof(uint32_t));
+   memset(pred_cnt, 0, nblocks * sizeof(uint32_t));
+
+   for (int b = 0; b < nblocks; b++) {
+      mir_block_t blk = mir_get_block(g->mu, b);
+      const int nops = mir_count_nodes(g->mu, blk);
+      if (nops == 0)
+         continue;
+      mir_value_t last = mir_get_node(g->mu, blk, nops - 1);
+      switch (mir_get_op(g->mu, last)) {
+      case MIR_OP_JUMP:
+      case MIR_OP_WAIT:
+      case MIR_OP_PCALL:
+         {
+            uint32_t tid = mir_get_arg(g->mu, last, 0).id;
+            pred_ids[pred_off[tid] + pred_cnt[tid]++] = (uint32_t)b;
+         }
+         break;
+      case MIR_OP_COND:
+         {
+            uint32_t t1 = mir_get_arg(g->mu, last, 1).id;
+            uint32_t t2 = mir_get_arg(g->mu, last, 2).id;
+            pred_ids[pred_off[t1] + pred_cnt[t1]++] = (uint32_t)b;
+            pred_ids[pred_off[t2] + pred_cnt[t2]++] = (uint32_t)b;
+         }
+         break;
+      case MIR_OP_CASE:
+         {
+            const int nargs = mir_count_args(g->mu, last);
+            uint32_t def = mir_get_arg(g->mu, last, 1).id;
+            pred_ids[pred_off[def] + pred_cnt[def]++] = (uint32_t)b;
+            for (int k = 2; k + 1 < nargs; k += 2) {
+               uint32_t tid = mir_get_arg(g->mu, last, k + 1).id;
+               pred_ids[pred_off[tid] + pred_cnt[tid]++] = (uint32_t)b;
+            }
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   uint8_t *in_loop = xmalloc_array(nblocks, sizeof(uint8_t));
+   uint32_t *work = xmalloc_array(nblocks, sizeof(uint32_t));
+
+   for (int hdr = 1; hdr < nblocks && g->n_trim_loops < MAX_TRIM_LOOPS; hdr++) {
+      if (is_wait_target[hdr])
+         continue;
+
+      uint32_t n_entry = 0, n_back = 0, prehdr = 0;
+      for (uint32_t pi = pred_off[hdr]; pi < pred_off[hdr + 1]; pi++) {
+         uint32_t p = pred_ids[pi];
+         if (p < (uint32_t)hdr) {
+            n_entry++;
+            prehdr = p;
+         }
+         else
+            n_back++;
+      }
+
+      if (n_entry != 1 || n_back == 0)
+         continue;
+      if (kind == MIR_UNIT_PROCESS && prehdr == 0)
+         continue;
+
+      // prehdr must end in an unconditional jump to hdr
+      mir_block_t preblk = mir_get_block(g->mu, prehdr);
+      const int pre_nops = mir_count_nodes(g->mu, preblk);
+      if (pre_nops == 0)
+         continue;
+      mir_value_t pre_last = mir_get_node(g->mu, preblk, pre_nops - 1);
+      if (mir_get_op(g->mu, pre_last) != MIR_OP_JUMP
+          || mir_get_arg(g->mu, pre_last, 0).id != (uint32_t)hdr)
+         continue;
+
+      // Avoid duplicate prehdr/hdr
+      bool dup = false;
+      for (unsigned k = 0; k < g->n_trim_loops; k++) {
+         if (g->trim_loops[k].prehdr == prehdr || g->trim_loops[k].hdr == (uint32_t)hdr) {
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
+         continue;
+
+      // Backward BFS from backedge sources to find natural loop body
+      memset(in_loop, 0, nblocks);
+      in_loop[hdr] = 1;
+      int whead = 0, wtail = 0;
+      for (uint32_t pi = pred_off[hdr]; pi < pred_off[hdr + 1]; pi++) {
+         uint32_t p = pred_ids[pi];
+         if (p >= (uint32_t)hdr && !in_loop[p]) {
+            in_loop[p] = 1;
+            work[wtail++] = p;
+         }
+      }
+
+      bool valid_natural = true;
+      while (whead < wtail && valid_natural) {
+         uint32_t b = work[whead++];
+         if (b <= prehdr) {
+            valid_natural = false;
+            break;
+         }
+         for (uint32_t pi = pred_off[b]; pi < pred_off[b + 1]; pi++) {
+            uint32_t p = pred_ids[pi];
+            if (!in_loop[p]) {
+               if (p < (uint32_t)hdr) {
+                  valid_natural = false;
+                  break;
+               }
+               in_loop[p] = 1;
+               work[wtail++] = p;
+            }
+         }
+      }
+      if (!valid_natural)
+         continue;
+
+      // Check PHIs at hdr and stores/tlab ops inside loop
+      bool safe = true, has_tlab_op = false;
+      mir_block_t hdrblk = mir_get_block(g->mu, hdr);
+      const int hdr_nops = mir_count_nodes(g->mu, hdrblk);
+      for (int i = 0; i < hdr_nops; i++) {
+         mir_value_t n = mir_get_node(g->mu, hdrblk, i);
+         if (mir_get_op(g->mu, n) == MIR_OP_PHI
+             && irgen_type_may_hold_tlab_ptr(g->mu, mir_get_type(g->mu, n))) {
+            safe = false;
+            break;
+         }
+      }
+      if (!safe)
+         continue;
+
+      for (int b = hdr; b < nblocks && safe; b++) {
+         if (!in_loop[b])
+            continue;
+         mir_block_t blk = mir_get_block(g->mu, b);
+         const int nops = mir_count_nodes(g->mu, blk);
+         for (int i = 0; i < nops; i++) {
+            mir_value_t n = mir_get_node(g->mu, blk, i);
+            const mir_op_t op = mir_get_op(g->mu, n);
+            switch (op) {
+            case MIR_OP_FCALL:
+            case MIR_OP_PCALL:
+            case MIR_OP_ALLOC:
+            case MIR_OP_UNPACK:
+            case MIR_OP_WRAP:
+            case MIR_OP_REPORT:
+            case MIR_OP_ASSERT:
+            case MIR_OP_DEBUG_OUT:
+               has_tlab_op = true;
+               break;
+            case MIR_OP_STORE:
+               {
+                  mir_value_t val = mir_get_arg(g->mu, n, 1);
+                  if (irgen_type_may_hold_tlab_ptr(g->mu, mir_get_type(g->mu, val)))
+                     safe = false;
+               }
+               break;
+            case MIR_OP_COPY:
+               if (irgen_type_may_hold_tlab_ptr(g->mu, mir_get_type(g->mu, n)))
+                  safe = false;
+               break;
+            default:
+               break;
+            }
+            if (!safe)
+               break;
+         }
+      }
+      if (!safe || !has_tlab_op)
+         continue;
+
+      // Ensure no TLAB-pointer value defined inside the loop escapes outside
+      for (int b = 0; b < nblocks && safe; b++) {
+         if (in_loop[b])
+            continue;
+         mir_block_t blk = mir_get_block(g->mu, b);
+         const int nops = mir_count_nodes(g->mu, blk);
+         for (int i = 0; i < nops && safe; i++) {
+            mir_value_t n = mir_get_node(g->mu, blk, i);
+            const int nargs = mir_count_args(g->mu, n);
+            for (int k = 0; k < nargs; k++) {
+               mir_value_t a = mir_get_arg(g->mu, n, k);
+               if (a.tag == MIR_TAG_NODE && in_loop[g->def_block[a.id]]
+                   && irgen_type_may_hold_tlab_ptr(g->mu, mir_get_type(g->mu, a))) {
+                  safe = false;
+                  break;
+               }
+            }
+         }
+      }
+      if (!safe)
+         continue;
+
+      g->trim_loops[g->n_trim_loops++] = (trim_loop_t){
+         .prehdr = prehdr,
+         .hdr    = (uint32_t)hdr,
+      };
+   }
+
+   free(work);
+   free(in_loop);
+   free(pred_ids);
+   free(pred_off);
+   free(is_wait_target);
+   free(pred_cnt);
+}
+
 void jit_irgen(jit_func_t *f, mir_unit_t *mu)
 {
    assert(load_acquire(&f->state) == JIT_FUNC_COMPILING);
@@ -8572,6 +8946,8 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
          }
       }
    }
+
+   irgen_find_trim_loops(g);
 
    switch (mir_get_kind(g->mu)) {
    case MIR_UNIT_INSTANCE:

@@ -2078,8 +2078,12 @@ static void jit_x86_macro_trim(code_blob_t *blob, jit_ir_t *ir,
                                const phys_slot_t *slots)
 {
    if (ir->result != JIT_REG_INVALID) {
-      const ptrdiff_t off = offsetof(jit_anchor_t, watermark);
-      MOV(__EAX, ADDR(__EBP, ANCHOR_OFFSET + off), __DWORD);
+      if (ir->arg1.kind != JIT_VALUE_INVALID)
+         MOV(__EAX, ADDR(TLAB_REG, offsetof(tlab_t, alloc)), __DWORD);
+      else {
+         const ptrdiff_t off = offsetof(jit_anchor_t, watermark);
+         MOV(__EAX, ADDR(__EBP, ANCHOR_OFFSET + off), __DWORD);
+      }
       jit_x86_put(blob, ir->result, __EAX, slots);
       return;
    }

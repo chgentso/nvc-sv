@@ -17,6 +17,7 @@
 //
 
 #include "util.h"
+#include "hash.h"
 #include "ident.h"
 #include "jit/jit-dpi.h"
 #include "jit/jit-exits.h"
@@ -8711,4 +8712,397 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
    }
 
    return NULL;
+}
+
+jit_direct_kind_t jit_classify_direct_intrinsic(ident_t name)
+{
+   static const struct {
+      const char       *str;
+      jit_direct_kind_t kind;
+   } specs[] = {
+      { SL "\"=\"(VV)B$predef",  JIT_DIRECT_BYTE_VEC_EQ },
+      { SL "\"=\"(YY)B$predef",  JIT_DIRECT_BYTE_VEC_EQ },
+      { ST "\"=\"(QQ)B$predef",  JIT_DIRECT_BYTE_VEC_EQ },
+      { ST "\"=\"(SS)B$predef",  JIT_DIRECT_BYTE_VEC_EQ },
+      { SL "\"/=\"(VV)B$predef", JIT_DIRECT_BYTE_VEC_NEQ },
+      { SL "\"/=\"(YY)B$predef", JIT_DIRECT_BYTE_VEC_NEQ },
+      { ST "\"/=\"(QQ)B$predef", JIT_DIRECT_BYTE_VEC_NEQ },
+      { ST "\"/=\"(SS)B$predef", JIT_DIRECT_BYTE_VEC_NEQ },
+      { SL "TO_X01(U)23IEEE.STD_LOGIC_1164.X01", JIT_DIRECT_STD_TO_X01 },
+      { NS "TO_INTEGER(" U ")N",  JIT_DIRECT_IEEE_TO_INT_U },
+      { NS "TO_INTEGER(" UU ")N", JIT_DIRECT_IEEE_TO_INT_U },
+      { NS "TO_INTEGER(" S ")I",  JIT_DIRECT_IEEE_TO_INT_S },
+      { NS "TO_INTEGER(" US ")I", JIT_DIRECT_IEEE_TO_INT_S },
+      { NS "\"=\"(" U U ")B",    JIT_DIRECT_IEEE_CMP_U_EQ },
+      { NS "\"=\"(" UU UU ")B",  JIT_DIRECT_IEEE_CMP_U_EQ },
+      { NS "\"/=\"(" U U ")B",   JIT_DIRECT_IEEE_CMP_U_NEQ },
+      { NS "\"/=\"(" UU UU ")B", JIT_DIRECT_IEEE_CMP_U_NEQ },
+      { NS "\"<\"(" U U ")B",    JIT_DIRECT_IEEE_CMP_U_LT },
+      { NS "\"<\"(" UU UU ")B",  JIT_DIRECT_IEEE_CMP_U_LT },
+      { NS "\"<=\"(" U U ")B",   JIT_DIRECT_IEEE_CMP_U_LEQ },
+      { NS "\"<=\"(" UU UU ")B", JIT_DIRECT_IEEE_CMP_U_LEQ },
+      { NS "\">\"(" U U ")B",    JIT_DIRECT_IEEE_CMP_U_GT },
+      { NS "\">\"(" UU UU ")B",  JIT_DIRECT_IEEE_CMP_U_GT },
+      { NS "\">=\"(" U U ")B",   JIT_DIRECT_IEEE_CMP_U_GEQ },
+      { NS "\">=\"(" UU UU ")B", JIT_DIRECT_IEEE_CMP_U_GEQ },
+      { NS "\"=\"(" S S ")B",    JIT_DIRECT_IEEE_CMP_S_EQ },
+      { NS "\"=\"(" US US ")B",  JIT_DIRECT_IEEE_CMP_S_EQ },
+      { NS "\"/=\"(" S S ")B",   JIT_DIRECT_IEEE_CMP_S_NEQ },
+      { NS "\"/=\"(" US US ")B", JIT_DIRECT_IEEE_CMP_S_NEQ },
+      { NS "\"<\"(" S S ")B",    JIT_DIRECT_IEEE_CMP_S_LT },
+      { NS "\"<\"(" US US ")B",  JIT_DIRECT_IEEE_CMP_S_LT },
+      { NS "\"<=\"(" S S ")B",   JIT_DIRECT_IEEE_CMP_S_LEQ },
+      { NS "\"<=\"(" US US ")B", JIT_DIRECT_IEEE_CMP_S_LEQ },
+      { NS "\">\"(" S S ")B",    JIT_DIRECT_IEEE_CMP_S_GT },
+      { NS "\">\"(" US US ")B",  JIT_DIRECT_IEEE_CMP_S_GT },
+      { NS "\">=\"(" S S ")B",   JIT_DIRECT_IEEE_CMP_S_GEQ },
+      { NS "\">=\"(" US US ")B", JIT_DIRECT_IEEE_CMP_S_GEQ },
+      { NS "\"+\"(" U U ")" U,   JIT_DIRECT_IEEE_PLUS_U },
+      { NS "\"+\"(" UU UU ")" UU, JIT_DIRECT_IEEE_PLUS_U },
+      { NS "\"+\"(" S S ")" S,   JIT_DIRECT_IEEE_PLUS_S },
+      { NS "\"+\"(" US US ")" US, JIT_DIRECT_IEEE_PLUS_S },
+      { NS "\"-\"(" U U ")" U,   JIT_DIRECT_IEEE_MINUS_U },
+      { NS "\"-\"(" UU UU ")" UU, JIT_DIRECT_IEEE_MINUS_U },
+      { NS "\"-\"(" S S ")" S,   JIT_DIRECT_IEEE_MINUS_S },
+      { NS "\"-\"(" US US ")" US, JIT_DIRECT_IEEE_MINUS_S },
+      { NS "TO_UNSIGNED(NN)" U,  JIT_DIRECT_IEEE_TO_UNSIGNED },
+      { NS "TO_UNSIGNED(NN)" UU, JIT_DIRECT_IEEE_TO_UNSIGNED },
+      { NS "TO_SIGNED(IN)" S,    JIT_DIRECT_IEEE_TO_SIGNED },
+      { NS "TO_SIGNED(IN)" US,   JIT_DIRECT_IEEE_TO_SIGNED },
+      { NS "RESIZE(" U "N)" U,   JIT_DIRECT_IEEE_RESIZE_U },
+      { NS "RESIZE(" UU "N)" UU, JIT_DIRECT_IEEE_RESIZE_U },
+      { NS "RESIZE(" S "N)" S,   JIT_DIRECT_IEEE_RESIZE_S },
+      { NS "RESIZE(" US "N)" US, JIT_DIRECT_IEEE_RESIZE_S },
+   };
+
+   static ident_t ids[ARRAY_LEN(specs)];
+   INIT_ONCE({
+      for (size_t i = 0; i < ARRAY_LEN(specs); i++)
+         ids[i] = ident_new(specs[i].str);
+   });
+
+   for (size_t i = 0; i < ARRAY_LEN(specs); i++) {
+      if (ids[i] == name)
+         return specs[i].kind;
+   }
+
+   return JIT_DIRECT_NONE;
+}
+
+DLLEXPORT int8_t __nvc_byte_vec_eq(const uint8_t *lp, int64_t llen_raw,
+                                   const uint8_t *rp, int64_t rlen_raw)
+{
+   const int64_t llen = ffi_array_length(llen_raw);
+   const int64_t rlen = ffi_array_length(rlen_raw);
+   if (llen != rlen)
+      return 0;
+   if (llen == 0)
+      return 1;
+   int64_t pos = 0;
+   for (; pos + 8 <= llen; pos += 8) {
+      uint64_t lv, rv;
+      memcpy(&lv, lp + pos, 8);
+      memcpy(&rv, rp + pos, 8);
+      if (lv != rv)
+         return 0;
+   }
+   for (; pos < llen; pos++) {
+      if (lp[pos] != rp[pos])
+         return 0;
+   }
+   return 1;
+}
+
+#ifdef HAVE_AVX2
+__attribute__((target("avx2")))
+static int8_t __nvc_byte_vec_eq_avx2(const uint8_t *lp, int64_t llen_raw,
+                                     const uint8_t *rp, int64_t rlen_raw)
+{
+   const int lsize = ffi_array_length(llen_raw);
+   const int rsize = ffi_array_length(rlen_raw);
+   if (lsize != rsize)
+      return 0;
+   if (lsize == 0)
+      return 1;
+
+   int pos = 0;
+   for (; pos + 32 <= lsize; pos += 32) {
+      __m256i l = _mm256_loadu_si256((const __m256i *)(lp + pos));
+      __m256i r = _mm256_loadu_si256((const __m256i *)(rp + pos));
+      if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(l, r)) != -1)
+         return 0;
+   }
+   if (pos < lsize) {
+      const int rem = lsize - pos;
+      __m256i l = _mm256_loadu_si256((const __m256i *)(lp + pos));
+      __m256i r = _mm256_loadu_si256((const __m256i *)(rp + pos));
+      const uint32_t eq = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(l, r));
+      const uint32_t mask = ~0U >> (32 - rem);
+      if ((~eq & mask) != 0)
+         return 0;
+   }
+   return 1;
+}
+#endif
+
+#ifdef HAVE_SSE41
+__attribute__((target("sse4.1")))
+static int8_t __nvc_byte_vec_eq_sse41(const uint8_t *lp, int64_t llen_raw,
+                                      const uint8_t *rp, int64_t rlen_raw)
+{
+   const int lsize = ffi_array_length(llen_raw);
+   const int rsize = ffi_array_length(rlen_raw);
+   if (lsize != rsize)
+      return 0;
+   if (lsize == 0)
+      return 1;
+
+   int pos = 0;
+   for (; pos + 16 <= lsize; pos += 16) {
+      __m128i l = _mm_loadu_si128((const __m128i *)(lp + pos));
+      __m128i r = _mm_loadu_si128((const __m128i *)(rp + pos));
+      if (_mm_movemask_epi8(_mm_cmpeq_epi8(l, r)) != 0xffff)
+         return 0;
+   }
+   if (pos < lsize) {
+      const int rem = lsize - pos;
+      __m128i l = _mm_loadu_si128((const __m128i *)(lp + pos));
+      __m128i r = _mm_loadu_si128((const __m128i *)(rp + pos));
+      const uint32_t eq = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(l, r));
+      const uint32_t mask = (1U << rem) - 1U;
+      if ((~eq & mask) != 0)
+         return 0;
+   }
+   return 1;
+}
+#endif
+
+#define DEFINE_DIRECT_HELPERS(LINK, SFX, ATTR, TRY_PACK, UNPACK, ALIGN) \
+ATTR                                                                    \
+LINK int64_t __nvc_ieee_to_int##SFX(jit_func_t *func,                   \
+                                    jit_anchor_t *anchor,               \
+                                    tlab_t *tlab, void *ctx,            \
+                                    const uint8_t *p, int64_t left,     \
+                                    int64_t len_raw, int32_t is_signed) \
+{                                                                       \
+   const int size = ffi_array_length(len_raw);                          \
+   if (likely(size >= 1 && size <= 64)) {                               \
+      uint64_t val;                                                     \
+      if (likely(TRY_PACK(p, size, &val))) {                            \
+         if (is_signed) {                                               \
+            const int64_t sval = __sign_extend_u64(val, size);          \
+            if (likely(size <= 32 || standard() >= STD_19               \
+                       || (sval >= INT32_MIN && sval <= INT32_MAX)))    \
+               return sval;                                             \
+         }                                                              \
+         else {                                                         \
+            if (likely((val >> 63) == 0                                 \
+                       && (size <= 31 || standard() >= STD_19           \
+                           || val <= (uint64_t)INT32_MAX)))             \
+               return (int64_t)val;                                     \
+         }                                                              \
+      }                                                                 \
+   }                                                                    \
+                                                                        \
+   jit_scalar_t args[4];                                                \
+   args[0].pointer = ctx;                                               \
+   args[1].pointer = (void *)p;                                         \
+   args[2].integer = left;                                              \
+   args[3].integer = len_raw;                                           \
+   if (is_signed)                                                       \
+      ieee_to_integer_signed(func, anchor, args, tlab);                 \
+   else                                                                 \
+      ieee_to_integer_unsigned(func, anchor, args, tlab);               \
+   return args[0].integer;                                              \
+}                                                                       \
+                                                                        \
+ATTR                                                                    \
+LINK int8_t __nvc_ieee_cmp_vec##SFX(jit_func_t *func,                   \
+                                    jit_anchor_t *anchor,               \
+                                    tlab_t *tlab, const uint8_t *lp,    \
+                                    int64_t llen_raw,                   \
+                                    const uint8_t *rp,                  \
+                                    int64_t rlen_raw,                   \
+                                    int32_t op_and_sign)                \
+{                                                                       \
+   const bool is_signed = (op_and_sign & 1) != 0;                       \
+   const ieee_cmp_op_t op = (ieee_cmp_op_t)(op_and_sign >> 1);          \
+   const int lsize = ffi_array_length(llen_raw);                        \
+   const int rsize = ffi_array_length(rlen_raw);                        \
+   if (likely(lsize >= 1 && rsize >= 1 && lsize <= 64 && rsize <= 64)) {\
+      uint64_t lv, rv;                                                  \
+      if (likely(TRY_PACK(lp, lsize, &lv)                               \
+                 && TRY_PACK(rp, rsize, &rv))) {                        \
+         if (is_signed) {                                               \
+            const int64_t ls = __sign_extend_u64(lv, lsize);            \
+            const int64_t rs = __sign_extend_u64(rv, rsize);            \
+            switch (op) {                                               \
+            case CMP_EQ:  return ls == rs;                              \
+            case CMP_NEQ: return ls != rs;                              \
+            case CMP_LT:  return ls < rs;                               \
+            case CMP_LEQ: return ls <= rs;                              \
+            case CMP_GT:  return ls > rs;                               \
+            case CMP_GEQ: return ls >= rs;                              \
+            }                                                           \
+         }                                                              \
+         else {                                                         \
+            switch (op) {                                               \
+            case CMP_EQ:  return lv == rv;                              \
+            case CMP_NEQ: return lv != rv;                              \
+            case CMP_LT:  return lv < rv;                               \
+            case CMP_LEQ: return lv <= rv;                              \
+            case CMP_GT:  return lv > rv;                               \
+            case CMP_GEQ: return lv >= rv;                              \
+            }                                                           \
+         }                                                              \
+      }                                                                 \
+   }                                                                    \
+                                                                        \
+   jit_scalar_t args[7];                                                \
+   args[0].integer = 0;                                                 \
+   args[1].pointer = (void *)lp;                                        \
+   args[2].integer = 0;                                                 \
+   args[3].integer = llen_raw;                                          \
+   args[4].pointer = (void *)rp;                                        \
+   args[5].integer = 0;                                                 \
+   args[6].integer = rlen_raw;                                          \
+   ieee_cmp_vec_slow(func, anchor, args, tlab, is_signed, op);          \
+   return (int8_t)args[0].integer;                                      \
+}                                                                       \
+                                                                        \
+ATTR                                                                    \
+LINK void __nvc_ieee_addsub##SFX(jit_scalar_t *args_out, tlab_t *tlab,  \
+                                 const uint8_t *lp, int64_t llen_raw,   \
+                                 const uint8_t *rp, int64_t rlen_raw,   \
+                                 int32_t mode)                          \
+{                                                                       \
+   const bool is_signed = (mode & 1) != 0;                              \
+   const bool is_sub = (mode & 2) != 0;                                 \
+   const int lsize = ffi_array_length(llen_raw);                        \
+   const int rsize = ffi_array_length(rlen_raw);                        \
+   const int size = MAX(lsize, rsize);                                  \
+   if (likely(lsize >= 1 && rsize >= 1 && size <= 64)) {                \
+      uint64_t lv, rv;                                                  \
+      if (likely(TRY_PACK(lp, lsize, &lv)                               \
+                 && TRY_PACK(rp, rsize, &rv))) {                        \
+         const uint64_t ls = is_signed                                  \
+            ? (uint64_t)__sign_extend_u64(lv, lsize) : lv;              \
+         const uint64_t rs = is_signed                                  \
+            ? (uint64_t)__sign_extend_u64(rv, rsize) : rv;              \
+         uint8_t *res = __tlab_alloc(tlab, ALIGN_UP(size, ALIGN), 16);  \
+         UNPACK(is_sub ? (ls - rs) : (ls + rs), res, size);             \
+         args_out[0].pointer = res;                                     \
+         args_out[1].integer = size - 1;                                \
+         args_out[2].integer = ~size;                                   \
+         return;                                                        \
+      }                                                                 \
+   }                                                                    \
+                                                                        \
+   jit_scalar_t args[7];                                                \
+   args[0].integer = 0;                                                 \
+   args[1].pointer = (void *)lp;                                        \
+   args[2].integer = 0;                                                 \
+   args[3].integer = llen_raw;                                          \
+   args[4].pointer = (void *)rp;                                        \
+   args[5].integer = 0;                                                 \
+   args[6].integer = rlen_raw;                                          \
+   ieee_addsub_slow(args, tlab, is_signed, is_sub);                     \
+   args_out[0] = args[0];                                               \
+   args_out[1] = args[1];                                               \
+   args_out[2] = args[2];                                               \
+}                                                                       \
+                                                                        \
+ATTR                                                                    \
+LINK void __nvc_ieee_to_vec##SFX(jit_func_t *func, jit_anchor_t *anchor,\
+                                 jit_scalar_t *args_out, tlab_t *tlab,  \
+                                 int64_t val, int64_t size,             \
+                                 int32_t is_signed)                     \
+{                                                                       \
+   if (unlikely(size < 1)) {                                            \
+      args_out[0].pointer = NULL;                                       \
+      args_out[1].integer = 0;                                          \
+      args_out[2].integer = -1;                                         \
+      return;                                                           \
+   }                                                                    \
+   if (is_signed)                                                       \
+      __check_to_signed_trunc(func, anchor, val, (int)size);            \
+   else                                                                 \
+      __check_to_unsigned_trunc(func, anchor, (uint64_t)val, (int)size);\
+                                                                        \
+   uint8_t *res = __tlab_alloc(tlab, ALIGN_UP(size, ALIGN), 16);        \
+   if (likely(size <= 64))                                              \
+      UNPACK((uint64_t)val, res, (int)size);                            \
+   else {                                                               \
+      memset(res, (is_signed && val < 0) ? _1 : _0, (size_t)(size - 64));\
+      UNPACK((uint64_t)val, res + (size - 64), 64);                     \
+   }                                                                    \
+   args_out[0].pointer = res;                                           \
+   args_out[1].integer = size - 1;                                      \
+   args_out[2].integer = ~size;                                         \
+}
+
+DEFINE_DIRECT_HELPERS(DLLEXPORT, , , __try_pack_u64_swar, __unpack_from_u64, 8)
+#ifdef HAVE_SSE41
+DEFINE_DIRECT_HELPERS(static, _sse41, __attribute__((target("sse4.1"))),
+                      __try_pack_u64_sse41, __unpack_from_u64_sse41, 16)
+#endif
+#ifdef HAVE_AVX2
+DEFINE_DIRECT_HELPERS(static, _avx2, __attribute__((target("avx2"))),
+                      __try_pack_u64_avx2, __unpack_from_u64_avx2, 32)
+#endif
+
+DLLEXPORT void __nvc_ieee_resize(jit_scalar_t *args_out, tlab_t *tlab,
+                                 const uint8_t *p, int64_t len_raw,
+                                 int64_t newsize, int32_t is_signed)
+{
+   const int size = ffi_array_length(len_raw);
+   if (unlikely(newsize < 1)) {
+      args_out[0].pointer = NULL;
+      args_out[1].integer = 0;
+      args_out[2].integer = -1;
+      return;
+   }
+   args_out[0].pointer = is_signed
+      ? __resize_signed(tlab, p, size, (int)newsize)
+      : __resize_unsigned(tlab, p, size, (int)newsize);
+   args_out[1].integer = newsize - 1;
+   args_out[2].integer = ~newsize;
+}
+
+void jit_intrin_bind_direct(shash_t *s)
+{
+   void *fn_eq     = &__nvc_byte_vec_eq;
+   void *fn_to_int = &__nvc_ieee_to_int;
+   void *fn_cmp    = &__nvc_ieee_cmp_vec;
+   void *fn_addsub = &__nvc_ieee_addsub;
+   void *fn_to_vec = &__nvc_ieee_to_vec;
+
+#if !ASAN_ENABLED
+   const bool want_vector = !!opt_get_int(OPT_VECTOR_INTRINSICS);
+#ifdef HAVE_SSE41
+   if (want_vector && __builtin_cpu_supports("sse4.1")) {
+      fn_eq     = &__nvc_byte_vec_eq_sse41;
+      fn_to_int = &__nvc_ieee_to_int_sse41;
+      fn_cmp    = &__nvc_ieee_cmp_vec_sse41;
+      fn_addsub = &__nvc_ieee_addsub_sse41;
+      fn_to_vec = &__nvc_ieee_to_vec_sse41;
+   }
+#endif
+#ifdef HAVE_AVX2
+   if (want_vector && __builtin_cpu_supports("avx2")) {
+      fn_eq     = &__nvc_byte_vec_eq_avx2;
+      fn_to_int = &__nvc_ieee_to_int_avx2;
+      fn_cmp    = &__nvc_ieee_cmp_vec_avx2;
+      fn_addsub = &__nvc_ieee_addsub_avx2;
+      fn_to_vec = &__nvc_ieee_to_vec_avx2;
+   }
+#endif
+#endif
+
+   shash_put(s, "nvc.byte_vec_eq", fn_eq);
+   shash_put(s, "nvc.ieee_to_int", fn_to_int);
+   shash_put(s, "nvc.ieee_cmp_vec", fn_cmp);
+   shash_put(s, "nvc.ieee_addsub", fn_addsub);
+   shash_put(s, "nvc.ieee_to_vec", fn_to_vec);
+   shash_put(s, "nvc.ieee_resize", &__nvc_ieee_resize);
 }

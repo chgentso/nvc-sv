@@ -44,7 +44,8 @@ typedef enum {
 } wakeable_kind_t;
 
 typedef enum {
-   FUNC_TRIGGER, OR_TRIGGER, CMP_TRIGGER, LEVEL_TRIGGER
+   FUNC_TRIGGER, OR_TRIGGER, CMP_TRIGGER, LEVEL_TRIGGER,
+   STD_RISING_TRIGGER, STD_FALLING_TRIGGER
 } trigger_kind_t;
 
 typedef struct {

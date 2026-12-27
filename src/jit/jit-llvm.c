@@ -167,6 +167,12 @@ typedef enum {
    LLVM_INDEX_FAIL,
    LLVM_SVSIM_MARK,
    LLVM_SVSIM_MARK_FAST,
+   LLVM_BYTE_VEC_EQ,
+   LLVM_IEEE_TO_INT,
+   LLVM_IEEE_CMP_VEC,
+   LLVM_IEEE_ADDSUB,
+   LLVM_IEEE_TO_VEC,
+   LLVM_IEEE_RESIZE,
 
    LLVM_LAST_FN,
 } llvm_fn_t;
@@ -1270,6 +1276,112 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
                                                 ARRAY_LEN(args), false);
 
          fn = llvm_add_fn(obj, "nvc.pack", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+      }
+      break;
+
+   case LLVM_BYTE_VEC_EQ:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+         };
+         obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_INT8], args,
+                                                ARRAY_LEN(args), false);
+         fn = llvm_add_fn(obj, "nvc.byte_vec_eq", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+      }
+      break;
+
+   case LLVM_IEEE_TO_INT:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT32],
+         };
+         obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_INT64], args,
+                                                ARRAY_LEN(args), false);
+         fn = llvm_add_fn(obj, "nvc.ieee_to_int", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+      }
+      break;
+
+   case LLVM_IEEE_CMP_VEC:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT32],
+         };
+         obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_INT8], args,
+                                                ARRAY_LEN(args), false);
+         fn = llvm_add_fn(obj, "nvc.ieee_cmp_vec", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+      }
+      break;
+
+   case LLVM_IEEE_ADDSUB:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT32],
+         };
+         obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_VOID], args,
+                                                ARRAY_LEN(args), false);
+         fn = llvm_add_fn(obj, "nvc.ieee_addsub", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+      }
+      break;
+
+   case LLVM_IEEE_TO_VEC:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT32],
+         };
+         obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_VOID], args,
+                                                ARRAY_LEN(args), false);
+         fn = llvm_add_fn(obj, "nvc.ieee_to_vec", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+      }
+      break;
+
+   case LLVM_IEEE_RESIZE:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT32],
+         };
+         obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_VOID], args,
+                                                ARRAY_LEN(args), false);
+         fn = llvm_add_fn(obj, "nvc.ieee_resize", obj->fntypes[which]);
          llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
       }
       break;
@@ -2759,9 +2871,15 @@ static void cgen_macro_case(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 static void cgen_macro_trim(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    if (ir->result != JIT_REG_INVALID) {
-      LLVMValueRef watermark_ptr = LLVMBuildStructGEP2(obj->builder,
-                                                       obj->types[LLVM_ANCHOR],
-                                                       cgb->func->anchor, 3, "");
+      LLVMValueRef watermark_ptr;
+      if (ir->arg1.kind != JIT_VALUE_INVALID)
+         watermark_ptr = LLVMBuildStructGEP2(obj->builder,
+                                             obj->types[LLVM_TLAB],
+                                             cgb->func->tlab, 1, "");
+      else
+         watermark_ptr = LLVMBuildStructGEP2(obj->builder,
+                                             obj->types[LLVM_ANCHOR],
+                                             cgb->func->anchor, 3, "");
       LLVMValueRef watermark = LLVMBuildLoad2(obj->builder,
                                               obj->types[LLVM_INT32],
                                               watermark_ptr, "");
@@ -3261,10 +3379,15 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
    int nsend = 0;
    jit_ir_t *exit = ir;
-   for (; exit->op == J_SEND; nsend++, exit++) {
+   jit_ir_t *blk_end = &(cgb->func->source->irbuf[cgb->source->last]);
+   for (; exit <= blk_end && exit->op == J_SEND; nsend++, exit++) {
+      if (nsend > 0 && exit->target)
+         return 0;
       if (exit->arg1.int64 != nsend)
          return 0;   // Arguments out of order
    }
+   if (exit > blk_end || exit->target)
+      return 0;
 
 #ifdef LLVM_HAS_OPAQUE_POINTERS
    if (nsend == 2 && cgen_is_svsim_mark(cgb, exit)) {
@@ -3275,10 +3398,208 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
       LLVMValueRef local = cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_INT32);
       cgen_svsim_mark_call(obj, cgb, ctx, local);
 
-      if (exit[1].op == J_RECV)
+      if (exit < blk_end && !exit[1].target && exit[1].op == J_RECV)
          LLVMBuildStore(obj->builder, llvm_int64(obj, 0),
                         cgb->func->argcache[0]);
       return nsend;
+   }
+
+   if (exit->op == J_CALL) {
+      jit_func_t *callee = jit_get_func(cgb->func->source->jit,
+                                        exit->arg1.handle);
+      const jit_direct_kind_t dkind =
+         jit_classify_direct_intrinsic(callee->name);
+      if (dkind != JIT_DIRECT_NONE) {
+         const bool fuse_recv0 = (exit < blk_end && !exit[1].target
+                                  && exit[1].op == J_RECV
+                                  && exit[1].arg1.int64 == 0);
+
+         switch (dkind) {
+         case JIT_DIRECT_BYTE_VEC_EQ:
+         case JIT_DIRECT_BYTE_VEC_NEQ:
+            if (nsend == 6) {
+               if (cgb->func->use_relocs)
+                  cgb->func->reloc_cursor++;
+               LLVMValueRef args[] = {
+                  cgen_coerce_value(obj, cgb, ir[0].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[2].arg2, LLVM_INT64),
+                  cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[5].arg2, LLVM_INT64),
+               };
+               LLVMValueRef eq = llvm_call_fn(obj, LLVM_BYTE_VEC_EQ,
+                                              args, ARRAY_LEN(args));
+               if (dkind == JIT_DIRECT_BYTE_VEC_NEQ)
+                  eq = LLVMBuildXor(obj->builder, eq, llvm_int8(obj, 1), "");
+               LLVMValueRef res = LLVMBuildZExt(obj->builder, eq,
+                                                obj->types[LLVM_INT64], "");
+               // Mirror into argcache[0] so jit_lvn_send slot-0 elision holds
+               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
+               if (fuse_recv0) {
+                  cgb->outregs[exit[1].result] = res;
+                  return nsend + 1;
+               }
+               return nsend;
+            }
+            break;
+
+         case JIT_DIRECT_STD_TO_X01:
+            if (nsend == 2) {
+               if (cgb->func->use_relocs)
+                  cgb->func->reloc_cursor++;
+               LLVMValueRef v = cgen_coerce_value(obj, cgb, ir[1].arg2,
+                                                  LLVM_INT64);
+               // _0 (2) and _L (6) -> _0 (2); _1 (3) and _H (7) -> _1 (3); else _X (1)
+               LLVMValueRef masked = LLVMBuildAnd(obj->builder, v,
+                                                  llvm_int64(obj, ~UINT64_C(4)),
+                                                  "");
+               LLVMValueRef is0 = LLVMBuildICmp(obj->builder, LLVMIntEQ,
+                                                masked, llvm_int64(obj, 2), "");
+               LLVMValueRef is1 = LLVMBuildICmp(obj->builder, LLVMIntEQ,
+                                                masked, llvm_int64(obj, 3), "");
+               LLVMValueRef r1 = LLVMBuildSelect(obj->builder, is1,
+                                                 llvm_int64(obj, 3),
+                                                 llvm_int64(obj, 1), "");
+               LLVMValueRef res = LLVMBuildSelect(obj->builder, is0,
+                                                  llvm_int64(obj, 2), r1, "");
+               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
+               if (fuse_recv0) {
+                  cgb->outregs[exit[1].result] = res;
+                  return nsend + 1;
+               }
+               return nsend;
+            }
+            break;
+
+         case JIT_DIRECT_IEEE_TO_INT_U:
+         case JIT_DIRECT_IEEE_TO_INT_S:
+            if (nsend == 4) {
+               cgen_sync_irpos(obj, cgb, exit);
+               LLVMValueRef fptr = cgb->func->use_relocs
+                  ? cgen_load_reloc(obj, cgb->func, "callee")
+                  : llvm_ptr(obj, callee);
+               LLVMValueRef args[] = {
+                  fptr,
+                  PTR(cgb->func->anchor),
+                  cgb->func->tlab,
+                  cgen_coerce_value(obj, cgb, ir[0].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[2].arg2, LLVM_INT64),
+                  cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64),
+                  llvm_int32(obj, dkind == JIT_DIRECT_IEEE_TO_INT_S ? 1 : 0),
+               };
+               LLVMValueRef res = llvm_call_fn(obj, LLVM_IEEE_TO_INT,
+                                               args, ARRAY_LEN(args));
+               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
+               if (fuse_recv0) {
+                  cgb->outregs[exit[1].result] = res;
+                  return nsend + 1;
+               }
+               return nsend;
+            }
+            break;
+
+         case JIT_DIRECT_IEEE_CMP_U_EQ ... JIT_DIRECT_IEEE_CMP_S_GEQ:
+            if (nsend == 7) {
+               cgen_sync_irpos(obj, cgb, exit);
+               LLVMValueRef fptr = cgb->func->use_relocs
+                  ? cgen_load_reloc(obj, cgb->func, "callee")
+                  : llvm_ptr(obj, callee);
+               const int is_s = (dkind >= JIT_DIRECT_IEEE_CMP_S_EQ) ? 1 : 0;
+               const int cop = is_s
+                  ? (dkind - JIT_DIRECT_IEEE_CMP_S_EQ)
+                  : (dkind - JIT_DIRECT_IEEE_CMP_U_EQ);
+               LLVMValueRef args[] = {
+                  fptr,
+                  PTR(cgb->func->anchor),
+                  cgb->func->tlab,
+                  cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64),
+                  cgen_coerce_value(obj, cgb, ir[4].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[6].arg2, LLVM_INT64),
+                  llvm_int32(obj, (cop << 1) | is_s),
+               };
+               LLVMValueRef b = llvm_call_fn(obj, LLVM_IEEE_CMP_VEC,
+                                             args, ARRAY_LEN(args));
+               LLVMValueRef res = LLVMBuildZExt(obj->builder, b,
+                                                obj->types[LLVM_INT64], "");
+               LLVMBuildStore(obj->builder, res, cgb->func->argcache[0]);
+               if (fuse_recv0) {
+                  cgb->outregs[exit[1].result] = res;
+                  return nsend + 1;
+               }
+               return nsend;
+            }
+            break;
+
+         case JIT_DIRECT_IEEE_PLUS_U:
+         case JIT_DIRECT_IEEE_PLUS_S:
+         case JIT_DIRECT_IEEE_MINUS_U:
+         case JIT_DIRECT_IEEE_MINUS_S:
+            if (nsend == 7) {
+               if (cgb->func->use_relocs)
+                  cgb->func->reloc_cursor++;
+               const int mode =
+                  ((dkind == JIT_DIRECT_IEEE_PLUS_S
+                    || dkind == JIT_DIRECT_IEEE_MINUS_S) ? 1 : 0)
+                  | ((dkind == JIT_DIRECT_IEEE_MINUS_U
+                      || dkind == JIT_DIRECT_IEEE_MINUS_S) ? 2 : 0);
+               LLVMValueRef args[] = {
+                  cgb->func->args,
+                  cgb->func->tlab,
+                  cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64),
+                  cgen_coerce_value(obj, cgb, ir[4].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[6].arg2, LLVM_INT64),
+                  llvm_int32(obj, mode),
+               };
+               llvm_call_fn(obj, LLVM_IEEE_ADDSUB, args, ARRAY_LEN(args));
+               return nsend;
+            }
+            break;
+
+         case JIT_DIRECT_IEEE_TO_UNSIGNED:
+         case JIT_DIRECT_IEEE_TO_SIGNED:
+            if (nsend == 3) {
+               cgen_sync_irpos(obj, cgb, exit);
+               LLVMValueRef fptr = cgb->func->use_relocs
+                  ? cgen_load_reloc(obj, cgb->func, "callee")
+                  : llvm_ptr(obj, callee);
+               LLVMValueRef args[] = {
+                  fptr,
+                  PTR(cgb->func->anchor),
+                  cgb->func->args,
+                  cgb->func->tlab,
+                  cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_INT64),
+                  cgen_coerce_value(obj, cgb, ir[2].arg2, LLVM_INT64),
+                  llvm_int32(obj, dkind == JIT_DIRECT_IEEE_TO_SIGNED ? 1 : 0),
+               };
+               llvm_call_fn(obj, LLVM_IEEE_TO_VEC, args, ARRAY_LEN(args));
+               return nsend;
+            }
+            break;
+
+         case JIT_DIRECT_IEEE_RESIZE_U:
+         case JIT_DIRECT_IEEE_RESIZE_S:
+            if (nsend == 5) {
+               if (cgb->func->use_relocs)
+                  cgb->func->reloc_cursor++;
+               LLVMValueRef args[] = {
+                  cgb->func->args,
+                  cgb->func->tlab,
+                  cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_PTR),
+                  cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64),
+                  cgen_coerce_value(obj, cgb, ir[4].arg2, LLVM_INT64),
+                  llvm_int32(obj, dkind == JIT_DIRECT_IEEE_RESIZE_S ? 1 : 0),
+               };
+               llvm_call_fn(obj, LLVM_IEEE_RESIZE, args, ARRAY_LEN(args));
+               return nsend;
+            }
+            break;
+
+         default:
+            break;
+         }
+      }
    }
 #endif
 
