@@ -48,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zstd.h>
 #ifdef __MINGW32__
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -101,7 +102,7 @@ static inline void svll_cond_timedwait_ms(svll_cond_t *c, svll_mutex_t *m, uint3
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  28u
+#define CORE_DESC_VERSION  29u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -208,6 +209,8 @@ typedef struct {
    uint32_t n_bc_u32;
    uint32_t n_bc_u64;
    uint32_t n_bc_scc_outs;
+   uint32_t bc_raw_bytes;
+   uint32_t bc_comp_bytes;
    uint32_t bc_pad;
 } core_desc_hdr_t;
 
@@ -521,6 +524,7 @@ typedef struct {
    const uint32_t               *u32_pool;
    const uint64_t               *u64_pool;
    const char                   *strtab;
+   const uint8_t                *bc_comp_ptr;
    core_bc_view_t                bc;
 } core_desc_view_t;
 
@@ -760,6 +764,15 @@ static int32_t port_copy_source(const core_region_t *r, const core_sched_t *s,
    }
 
    return nid;
+}
+
+static inline size_t core_bc_payload_bytes(uint32_t n_ins, uint32_t n_u32,
+                                           uint32_t n_u64, uint32_t n_scc_outs)
+{
+   return align8((size_t)n_ins      * sizeof(core_bc_ins_t))
+        + align8((size_t)n_u32      * sizeof(uint32_t))
+        + align8((size_t)n_u64      * sizeof(uint64_t))
+        + align8((size_t)n_scc_outs * sizeof(core_bc_scc_out_t));
 }
 
 void *svcore_build_desc(const core_region_t *r, size_t *out_size)
@@ -1737,14 +1750,48 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    const uint32_t n_bc_u64      = bc ? bc->n_u64      : 0u;
    const uint32_t n_bc_scc_outs = bc ? bc->n_scc_outs : 0u;
 
+   const size_t bc_raw_bytes = core_bc_payload_bytes(n_bc_ins, n_bc_u32,
+                                                     n_bc_u64, n_bc_scc_outs);
+   uint8_t *bc_raw_buf = NULL;
+   uint8_t *bc_comp_buf = NULL;
+   size_t bc_comp_bytes = 0;
+   if (bc != NULL && bc_raw_bytes > 0) {
+      bc_raw_buf = xcalloc(bc_raw_bytes);
+      size_t boff = 0;
+      if (n_bc_ins > 0 && bc->ins != NULL)
+         memcpy(bc_raw_buf + boff, bc->ins, (size_t)n_bc_ins * sizeof(core_bc_ins_t));
+      boff += align8((size_t)n_bc_ins * sizeof(core_bc_ins_t));
+      if (n_bc_u32 > 0 && bc->u32_pool != NULL)
+         memcpy(bc_raw_buf + boff, bc->u32_pool, (size_t)n_bc_u32 * sizeof(uint32_t));
+      boff += align8((size_t)n_bc_u32 * sizeof(uint32_t));
+      if (n_bc_u64 > 0 && bc->u64_pool != NULL)
+         memcpy(bc_raw_buf + boff, bc->u64_pool, (size_t)n_bc_u64 * sizeof(uint64_t));
+      boff += align8((size_t)n_bc_u64 * sizeof(uint64_t));
+      if (n_bc_scc_outs > 0 && bc->scc_outs != NULL)
+         memcpy(bc_raw_buf + boff, bc->scc_outs, (size_t)n_bc_scc_outs * sizeof(core_bc_scc_out_t));
+      boff += align8((size_t)n_bc_scc_outs * sizeof(core_bc_scc_out_t));
+      assert(boff == bc_raw_bytes);
+
+      const size_t bound = ZSTD_compressBound(bc_raw_bytes);
+      if (bc_raw_bytes >= 256u && bc_raw_bytes <= UINT32_MAX && bound <= UINT32_MAX) {
+         bc_comp_buf = xmalloc(bound);
+         const size_t clen = ZSTD_compress(bc_comp_buf, bound,
+                                           bc_raw_buf, bc_raw_bytes, 3);
+         if (!ZSTD_isError(clen) && clen < bc_raw_bytes) {
+            bc_comp_bytes = clen;
+         }
+         else {
+            free(bc_comp_buf);
+            bc_comp_buf = NULL;
+         }
+      }
+   }
+
    total += align8(u32_pool.count     * sizeof(uint32_t));
    total += align8(u64_pool.count     * sizeof(uint64_t));
    total += align8(sb.strtab.count);
-   total += align8((size_t)n_bc_shapes   * sizeof(core_bc_shape_t));
-   total += align8((size_t)n_bc_ins      * sizeof(core_bc_ins_t));
-   total += align8((size_t)n_bc_u32      * sizeof(uint32_t));
-   total += align8((size_t)n_bc_u64      * sizeof(uint64_t));
-   total += align8((size_t)n_bc_scc_outs * sizeof(core_bc_scc_out_t));
+   total += align8((size_t)n_bc_shapes * sizeof(core_bc_shape_t));
+   total += align8(bc_comp_bytes > 0 ? bc_comp_bytes : bc_raw_bytes);
 
    uint8_t *blob = xcalloc(total);
    core_desc_hdr_t hdr = {
@@ -1798,6 +1845,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .n_bc_u32       = n_bc_u32,
       .n_bc_u64       = n_bc_u64,
       .n_bc_scc_outs  = n_bc_scc_outs,
+      .bc_raw_bytes   = (uint32_t)bc_raw_bytes,
+      .bc_comp_bytes  = (uint32_t)bc_comp_bytes,
    };
 
    size_t off = 0;
@@ -1838,12 +1887,14 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    APPEND_SEC(u64_pool.items,     u64_pool.count     * sizeof(uint64_t));
    APPEND_SEC(sb.strtab.items,    sb.strtab.count);
    if (bc != NULL) {
-      APPEND_SEC(bc->shapes,   (size_t)n_bc_shapes   * sizeof(core_bc_shape_t));
-      APPEND_SEC(bc->ins,      (size_t)n_bc_ins      * sizeof(core_bc_ins_t));
-      APPEND_SEC(bc->u32_pool, (size_t)n_bc_u32      * sizeof(uint32_t));
-      APPEND_SEC(bc->u64_pool, (size_t)n_bc_u64      * sizeof(uint64_t));
-      APPEND_SEC(bc->scc_outs, (size_t)n_bc_scc_outs * sizeof(core_bc_scc_out_t));
+      APPEND_SEC(bc->shapes, (size_t)n_bc_shapes * sizeof(core_bc_shape_t));
+      if (bc_comp_bytes > 0)
+         APPEND_SEC(bc_comp_buf, bc_comp_bytes);
+      else if (bc_raw_bytes > 0)
+         APPEND_SEC(bc_raw_buf, bc_raw_bytes);
    }
+   free(bc_comp_buf);
+   free(bc_raw_buf);
 #undef APPEND_SEC
    assert(off == total);
 
@@ -1936,11 +1987,28 @@ static bool core_desc_parse(const void *blob, size_t size, core_desc_view_t *v)
    v->bc.n_u32      = h->n_bc_u32;
    v->bc.n_u64      = h->n_bc_u64;
    v->bc.n_scc_outs = h->n_bc_scc_outs;
-   TAKE_SEC(bc.shapes,    h->n_bc_shapes,    core_bc_shape_t);
-   TAKE_SEC(bc.ins,       h->n_bc_ins,       core_bc_ins_t);
-   TAKE_SEC(bc.u32_pool,  h->n_bc_u32,       uint32_t);
-   TAKE_SEC(bc.u64_pool,  h->n_bc_u64,       uint64_t);
-   TAKE_SEC(bc.scc_outs,  h->n_bc_scc_outs,  core_bc_scc_out_t);
+   TAKE_SEC(bc.shapes, h->n_bc_shapes, core_bc_shape_t);
+   const size_t exp_raw = core_bc_payload_bytes(h->n_bc_ins, h->n_bc_u32,
+                                                h->n_bc_u64, h->n_bc_scc_outs);
+   if (h->bc_raw_bytes != exp_raw)
+      return false;
+   if (h->bc_comp_bytes > 0) {
+      if (off + align8(h->bc_comp_bytes) > size)
+         return false;
+      v->bc_comp_ptr = p + off;
+      off += align8(h->bc_comp_bytes);
+      v->bc.ins      = NULL;
+      v->bc.u32_pool = NULL;
+      v->bc.u64_pool = NULL;
+      v->bc.scc_outs = NULL;
+   }
+   else {
+      v->bc_comp_ptr = NULL;
+      TAKE_SEC(bc.ins,      h->n_bc_ins,      core_bc_ins_t);
+      TAKE_SEC(bc.u32_pool, h->n_bc_u32,      uint32_t);
+      TAKE_SEC(bc.u64_pool, h->n_bc_u64,      uint64_t);
+      TAKE_SEC(bc.scc_outs, h->n_bc_scc_outs, core_bc_scc_out_t);
+   }
 #undef TAKE_SEC
    return true;
 }
@@ -1964,6 +2032,7 @@ typedef struct {
    uint8_t               is_4s;
    uint8_t               wdirty;
    uint8_t               digest[32];
+   core_rt_region_t     *bc_reg;
    const core_bc_view_t *view;
    uint32_t              shape_idx;
 } core_unit_code_t;
@@ -1974,6 +2043,7 @@ typedef struct {
 } core_code_ent_t;
 
 typedef struct {
+   core_rt_region_t     *bc_reg;
    const core_bc_view_t *view;
    uint32_t              shape_idx;
    bool                  is_4s;
@@ -2078,6 +2148,9 @@ struct _core_rt_region {
    rt_scope_t       *root_scope;
    void             *desc_buf;
    core_desc_view_t  d;
+   uint8_t          *bc_unpacked;
+   core_bc_view_t    bc_unpacked_view;
+   uint8_t           bc_ready;
 
    uint64_t         *state_a;
    uint64_t         *state_b;
@@ -2423,6 +2496,7 @@ struct _rt_svcore_mgr {
    uint32_t              llvm_q_cap;
    uint32_t              llvm_in_flight;
    svll_mutex_t          llvm_q_mtx;
+   svll_mutex_t          bc_mtx;
    svll_cond_t           llvm_q_cv;
    svll_cond_t           llvm_idle_cv;
    nvc_thread_t        **llvm_threads;
@@ -2620,7 +2694,55 @@ static uint32_t code_tbl_hash(const uint8_t d[32], uint8_t is_4s, uint8_t wdirty
    return (uint32_t)(h ^ (h >> 32));
 }
 
+static const core_bc_view_t *svcore_ensure_bc_slow(core_rt_region_t *reg)
+{
+   if (reg->d.hdr->bc_comp_bytes == 0u) {
+      reg->bc_unpacked_view = reg->d.bc;
+      store_release(&reg->bc_ready, 1u);
+      return &reg->bc_unpacked_view;
+   }
+   svll_mutex_lock(&reg->mgr->bc_mtx);
+   if (!load_acquire(&reg->bc_ready)) {
+      const core_desc_hdr_t *h = reg->d.hdr;
+      const uint32_t raw_sz = h->bc_raw_bytes;
+      const uint32_t comp_sz = h->bc_comp_bytes;
+      uint8_t *buf = xmalloc(raw_sz);
+      const size_t got = ZSTD_decompress(buf, raw_sz, reg->d.bc_comp_ptr, comp_sz);
+      if (ZSTD_isError(got) || got != raw_sz)
+         fatal_trace("svcore: failed to decompress bc_pool (%s, got=%zu, exp=%u)",
+                     ZSTD_isError(got) ? ZSTD_getErrorName(got) : "size mismatch",
+                     got, raw_sz);
+      if (unlikely(reg->mgr->trace))
+         printf("SVCORE-TRACE: unpack bc_pool %s: %u -> %u bytes\n",
+                desc_str(&reg->d, h->root_name_str), comp_sz, raw_sz);
+      core_bc_view_t uv = reg->d.bc;
+      size_t off = 0;
+      uv.ins = uv.n_ins ? (const core_bc_ins_t *)(buf + off) : NULL;
+      off += align8((size_t)uv.n_ins * sizeof(core_bc_ins_t));
+      uv.u32_pool = uv.n_u32 ? (const uint32_t *)(buf + off) : NULL;
+      off += align8((size_t)uv.n_u32 * sizeof(uint32_t));
+      uv.u64_pool = uv.n_u64 ? (const uint64_t *)(buf + off) : NULL;
+      off += align8((size_t)uv.n_u64 * sizeof(uint64_t));
+      uv.scc_outs = uv.n_scc_outs ? (const core_bc_scc_out_t *)(buf + off) : NULL;
+      off += align8((size_t)uv.n_scc_outs * sizeof(core_bc_scc_out_t));
+      assert(off == raw_sz);
+      reg->bc_unpacked = buf;
+      reg->bc_unpacked_view = uv;
+      store_release(&reg->bc_ready, 1u);
+   }
+   svll_mutex_unlock(&reg->mgr->bc_mtx);
+   return &reg->bc_unpacked_view;
+}
+
+static inline const core_bc_view_t *svcore_ensure_bc(core_rt_region_t *reg)
+{
+   if (likely(load_acquire(&reg->bc_ready)))
+      return &reg->bc_unpacked_view;
+   return svcore_ensure_bc_slow(reg);
+}
+
 static core_unit_code_t *mgr_get_unit_code(rt_svcore_mgr_t *mgr,
+                                           core_rt_region_t *bc_reg,
                                            const core_bc_view_t *view,
                                            uint32_t shape_idx,
                                            bool is_4s, bool wdirty)
@@ -2654,6 +2776,7 @@ static core_unit_code_t *mgr_get_unit_code(rt_svcore_mgr_t *mgr,
    core_unit_code_t *uc = xcalloc(sizeof(core_unit_code_t));
    uc->is_4s = f4;
    uc->wdirty = wd;
+   uc->bc_reg = bc_reg;
    uc->view = view;
    uc->shape_idx = shape_idx;
    memcpy(uc->digest, sh->digest, 32u);
@@ -2674,8 +2797,9 @@ static void mgr_llvm_run_job(rt_svcore_mgr_t *mgr, const core_llvm_job_t *job)
    }
    if (job->is_t2) {
       bool hit = false;
+      const core_bc_view_t *view = job->bc_reg ? svcore_ensure_bc(job->bc_reg) : job->view;
       void *fn = svcore_llvm_compile_tier2_sb(
-         mgr->code_cache, mgr->jit_cache, job->view, job->t2_desc, &hit);
+         mgr->code_cache, mgr->jit_cache, view, job->t2_desc, &hit);
       if (fn != NULL && job->t2_fn_out != NULL && !load_acquire(&mgr->llvm_stop))
          store_release(job->t2_fn_out, fn);
       if (job->t2_desc != NULL) {
@@ -2689,8 +2813,9 @@ static void mgr_llvm_run_job(rt_svcore_mgr_t *mgr, const core_llvm_job_t *job)
    if ((job->cold_o0 && hot_fn == NULL && cold_fn == NULL)
        || (!job->cold_o0 && hot_fn == NULL)) {
       bool hit = false;
+      const core_bc_view_t *view = job->bc_reg ? svcore_ensure_bc(job->bc_reg) : job->view;
       void *fn = svcore_llvm_compile_unit_tier(
-         mgr->code_cache, mgr->jit_cache, job->view, job->shape_idx,
+         mgr->code_cache, mgr->jit_cache, view, job->shape_idx,
          job->is_4s, job->wdirty, job->cold_o0, job->upgrade_hot, &hit);
       if (fn != NULL && !load_acquire(&mgr->llvm_stop)) {
          if (job->cold_o0)
@@ -2802,13 +2927,14 @@ static void mgr_llvm_enqueue_job(rt_svcore_mgr_t *mgr, core_llvm_job_t job)
    svll_mutex_unlock(&mgr->llvm_q_mtx);
 }
 
-static void mgr_llvm_enqueue(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
+static void mgr_llvm_enqueue(rt_svcore_mgr_t *mgr, core_rt_region_t *bc_reg,
+                             const core_bc_view_t *view,
                              uint32_t shape_idx, bool is_4s, bool wdirty,
                              bool cold_o0, bool upgrade_hot,
                              core_unit_code_t *uc)
 {
    mgr_llvm_enqueue_job(mgr, (core_llvm_job_t){
-      .view = view, .shape_idx = shape_idx,
+      .bc_reg = bc_reg, .view = view, .shape_idx = shape_idx,
       .is_4s = is_4s, .wdirty = wdirty,
       .cold_o0 = cold_o0, .upgrade_hot = upgrade_hot,
       .is_t2 = false, .uc = uc,
@@ -2875,17 +3001,18 @@ static void mgr_maybe_tierup(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
    }
 
    const uint32_t c = atomic_fetch_add(&uc->calls, 1u) + 1u;
+   core_rt_region_t *bc_reg = uc->bc_reg;
    if (cold_fn == NULL) {
       if (c == 1u && svcore_llvm_was_hot(mgr->jit_cache, sh, is_4s, wdirty)
           && atomic_cas(&uc->hot_queued, 0, 1)) {
-         mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
+         mgr_llvm_enqueue(mgr, bc_reg, view, shape_idx, is_4s, wdirty, false, true, uc);
       }
       else if (c >= hot_thresh && atomic_cas(&uc->hot_queued, 0, 1)) {
          svcore_llvm_mark_hot(mgr->jit_cache, sh, is_4s, wdirty);
-         mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
+         mgr_llvm_enqueue(mgr, bc_reg, view, shape_idx, is_4s, wdirty, false, true, uc);
       }
       else if (c >= cold_thresh && atomic_cas(&uc->cold_queued, 0, 1)) {
-         mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, true, false, uc);
+         mgr_llvm_enqueue(mgr, bc_reg, view, shape_idx, is_4s, wdirty, true, false, uc);
       }
    }
    else if (c >= hot_thresh && atomic_cas(&uc->hot_queued, 0, 1)) {
@@ -2893,7 +3020,7 @@ static void mgr_maybe_tierup(rt_svcore_mgr_t *mgr, const core_bc_view_t *view,
          debugf("svcore_llvm kind=%u %s%s is hot: recompiling with optimisation",
                 sh->kind, is_4s ? "4s" : "2s", wdirty ? "_wd" : "");
       svcore_llvm_mark_hot(mgr->jit_cache, sh, is_4s, wdirty);
-      mgr_llvm_enqueue(mgr, view, shape_idx, is_4s, wdirty, false, true, uc);
+      mgr_llvm_enqueue(mgr, bc_reg, view, shape_idx, is_4s, wdirty, false, true, uc);
    }
 
    hot_fn = load_acquire(&uc->hot_fn);
@@ -2966,7 +3093,7 @@ static void core_verify_call(core_rt_region_t *reg, core_jit_fn_t *jf,
       r_llvm = ((svcore_bank_4s_fn_t)fn)(sa0, sb0, na0, nb0, reg->mem_a, reg->mem_b, jf->smap);
 
    const int64_t r_int = core_bc_interp(
-      &reg->d.bc, jf->shape_idx, is_4s, wdirty,
+      svcore_ensure_bc(reg), jf->shape_idx, is_4s, wdirty,
       sa1, sb1, na1, nb1,
       (uint64_t *const *)reg->mem_a, (uint64_t *const *)reg->mem_b,
       (uint64_t *const *)reg->mem_clean, wbm1, wls1, jf->smap);
@@ -3021,7 +3148,7 @@ static __attribute__((noinline)) int64_t core_dispatch_slow(
       return ((svcore_bank_4s_fn_t)fn)(reg->state_a, reg->state_b, reg->next_a, reg->next_b,
                                        reg->mem_a, reg->mem_b, jf->smap);
    }
-   return core_bc_interp(&reg->d.bc, jf->shape_idx, is_4s, wdirty,
+   return core_bc_interp(svcore_ensure_bc(reg), jf->shape_idx, is_4s, wdirty,
                          reg->state_a, reg->state_b, reg->next_a, reg->next_b,
                          (uint64_t *const *)reg->mem_a,
                          (uint64_t *const *)reg->mem_b,
@@ -4752,6 +4879,7 @@ static void tier2_try_build(core_rt_region_t *reg)
    for (uint32_t k = 0; k < nsbs; k++) {
       reg->tier2_sb_at[reg->tier2_sbs[k].start_si] = (int16_t)k;
       mgr_llvm_enqueue_job(mgr, (core_llvm_job_t){
+         .bc_reg = reg,
          .view = &d->bc,
          .is_t2 = true,
          .t2_desc = tmp_desc[k],
@@ -8316,6 +8444,7 @@ static rt_svcore_mgr_t *get_or_create_mgr(rt_model_t *m)
       mgr->region_map         = shash_new(32);
       mgr->mat_map            = shash_new(32);
       svll_mutex_init(&mgr->llvm_q_mtx);
+      svll_mutex_init(&mgr->bc_mtx);
       svll_cond_init(&mgr->llvm_q_cv);
       svll_cond_init(&mgr->llvm_idle_cv);
 
@@ -8352,6 +8481,10 @@ void *x_svcore_register(const void *desc_blob, size_t size)
 
    if (!core_desc_parse(reg->desc_buf, size, &(reg->d)))
       fatal_trace("svcore: corrupt region descriptor (%zu bytes)", size);
+   if (reg->d.hdr->bc_comp_bytes == 0u) {
+      reg->bc_unpacked_view = reg->d.bc;
+      store_release(&reg->bc_ready, 1u);
+   }
 
    const core_desc_hdr_t *h = reg->d.hdr;
 
@@ -9426,7 +9559,8 @@ static void svcore_input_watch_cb(uint64_t now, rt_signal_t *signal,
 ////////////////////////////////////////////////////////////////////////////////
 // Time-Zero Reset
 
-static void bind_unit_fn(rt_svcore_mgr_t *mgr, const core_bc_view_t *bc,
+static void bind_unit_fn(rt_svcore_mgr_t *mgr, core_rt_region_t *bc_reg,
+                         const core_bc_view_t *bc,
                          const uint32_t *u32_pool, uint32_t shape_idx,
                          uint32_t smap_off, bool is_4s, bool has_wd,
                          core_jit_fn_t *jf)
@@ -9439,9 +9573,9 @@ static void bind_unit_fn(rt_svcore_mgr_t *mgr, const core_bc_view_t *bc,
    jf->is_4s     = is_4s ? 1u : 0u;
    jf->smap      = (smap_off != CORE_NO_SLOT) ? (u32_pool + smap_off) : NULL;
    if (shape_idx < bc->n_shapes) {
-      jf->code = mgr_get_unit_code(mgr, bc, shape_idx, is_4s, false);
+      jf->code = mgr_get_unit_code(mgr, bc_reg, bc, shape_idx, is_4s, false);
       if (has_wd)
-         jf->code_wd = mgr_get_unit_code(mgr, bc, shape_idx, is_4s, true);
+         jf->code_wd = mgr_get_unit_code(mgr, bc_reg, bc, shape_idx, is_4s, true);
    }
 }
 
@@ -9465,31 +9599,31 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
    }
 
    for (uint32_t i = 0; i < h->n_comb_parts; i++) {
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->comb_parts[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->comb_parts[i].bc_shape_idx,
                    d->comb_parts[i].smap_off, false, wd, &reg->comb_2s[i]);
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->comb_parts[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->comb_parts[i].bc_shape_idx,
                    d->comb_parts[i].smap_off, true, wd, &reg->comb_4s[i]);
    }
    for (uint32_t i = 0; i < h->n_latch_steps; i++) {
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->latch_steps[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->latch_steps[i].bc_shape_idx,
                    d->latch_steps[i].smap_off, false, wd, &reg->latch_2s[i]);
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->latch_steps[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->latch_steps[i].bc_shape_idx,
                    d->latch_steps[i].smap_off, true, wd, &reg->latch_4s[i]);
    }
    for (uint32_t i = 0; i < h->n_ff_banks; i++) {
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->ff_banks[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->ff_banks[i].bc_shape_idx,
                    d->ff_banks[i].smap_off, false, false, &reg->ff_2s[i]);
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->ff_banks[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->ff_banks[i].bc_shape_idx,
                    d->ff_banks[i].smap_off, true, false, &reg->ff_4s[i]);
    }
    for (uint32_t i = 0; i < h->n_mw_banks; i++) {
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->mw_banks[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->mw_banks[i].bc_shape_idx,
                    d->mw_banks[i].smap_off, false, false, &reg->mw_2s[i]);
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->mw_banks[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->mw_banks[i].bc_shape_idx,
                    d->mw_banks[i].smap_off, true, false, &reg->mw_4s[i]);
    }
    for (uint32_t i = 0; i < h->n_arst_banks; i++) {
-      bind_unit_fn(mgr, &d->bc, d->u32_pool, d->arst_banks[i].bc_shape_idx,
+      bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->arst_banks[i].bc_shape_idx,
                    d->arst_banks[i].smap_off, true, wd, &reg->arst_4s[i]);
    }
 }
@@ -11975,7 +12109,7 @@ static inline int64_t call_unit_2s_wd_mt(core_rt_region_t *reg,
                                              w->wdirty_list, jf->smap);
       }
    }
-   return core_bc_interp(&reg->d.bc, jf->shape_idx, false, true,
+   return core_bc_interp(svcore_ensure_bc(reg), jf->shape_idx, false, true,
                          reg->state_a, NULL, NULL, NULL,
                          (uint64_t *const *)reg->mem_a,
                          (uint64_t *const *)reg->mem_b,
@@ -12015,7 +12149,7 @@ static inline int64_t call_unit_4s_wd_mt(core_rt_region_t *reg,
                                              w->wdirty_list, jf->smap);
       }
    }
-   return core_bc_interp(&reg->d.bc, jf->shape_idx, true, true,
+   return core_bc_interp(svcore_ensure_bc(reg), jf->shape_idx, true, true,
                          reg->state_a, reg->state_b, NULL, NULL,
                          (uint64_t *const *)reg->mem_a,
                          (uint64_t *const *)reg->mem_b,
@@ -13142,7 +13276,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
              && load_acquire(&uc->hot_fn) == NULL
              && load_acquire(&uc->cold_fn) == NULL
              && atomic_cas(&uc->cold_queued, 0, 1)) {
-            mgr_llvm_enqueue(mgr, uc->view, uc->shape_idx,
+            mgr_llvm_enqueue(mgr, uc->bc_reg, uc->view, uc->shape_idx,
                              uc->is_4s != 0, uc->wdirty != 0,
                              true, false, uc);
          }
@@ -13223,6 +13357,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       svll_cond_destroy(&mgr->llvm_idle_cv);
       svll_cond_destroy(&mgr->llvm_q_cv);
       svll_mutex_destroy(&mgr->llvm_q_mtx);
+      svll_mutex_destroy(&mgr->bc_mtx);
       if (mgr->code_tbl != NULL) {
          for (uint32_t i = 0; i < mgr->code_tbl_cap; i++)
             if (mgr->code_tbl[i].used) free(mgr->code_tbl[i].uc);
@@ -13262,8 +13397,10 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          free(reg->tier2_sbs);
       }
       free(reg->tier2_sb_at);
-      if (!abandoned)
+      if (!abandoned) {
          free(reg->desc_buf);
+         free(reg->bc_unpacked);
+      }
       free(reg->state_a);
       free(reg->state_b);
       free(reg->next_a);
