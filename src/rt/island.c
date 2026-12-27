@@ -380,6 +380,12 @@ typedef struct _rt_ccone_clk_group {
    uint32_t             n_ccones;
 } rt_ccone_clk_group_t;
 
+typedef struct {
+   rt_signal_t *sig;
+   uint8_t     *saved;
+   uint32_t     size;
+} island_rep_save_t;
+
 struct _rt_island_mgr {
    rt_model_t             *model;
    hash_t                 *sig_map;
@@ -401,6 +407,8 @@ struct _rt_island_mgr {
    A(rt_island_domain_t *) ff_commit_q;
    A(rt_island_domain_t *) report_hit_q;
    A(rt_island_t *)        comb_report_q;
+   A(rt_proc_t *)          rep_wakes;
+   A(island_rep_save_t)    rep_saves;
    A(rt_ccone_clk_group_t *) ccone_clk_groups;
    A(rt_ccone_clk_group_t *) ccone_pending_q;
    A(rt_island_t *)          dirty_shadow_in_q;
@@ -2836,6 +2844,10 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
    ACLEAR(mgr->ff_commit_q);
    ACLEAR(mgr->report_hit_q);
    ACLEAR(mgr->comb_report_q);
+   for (unsigned i = 0; i < mgr->rep_saves.count; i++)
+      free(mgr->rep_saves.items[i].saved);
+   ACLEAR(mgr->rep_saves);
+   ACLEAR(mgr->rep_wakes);
    ACLEAR(mgr->clusters);
    ACLEAR(mgr->dirty_clusters);
    ACLEAR(mgr->super_domains);
@@ -16928,12 +16940,6 @@ static int island_wake_cmp(const void *a, const void *b)
    return 0;
 }
 
-typedef struct {
-   rt_signal_t *sig;
-   uint8_t     *saved;
-   uint32_t     size;
-} island_rep_save_t;
-
 void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
 {
    if (mgr == NULL
@@ -16941,8 +16947,12 @@ void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
       return;
 
    const bool can_claim = rt_engine_can_claim(m);
-   A(rt_proc_t *) wakes = AINIT;
-   A(island_rep_save_t) saves = AINIT;
+   // Scratch arrays live on mgr so $finish/$fatal unwinding out of
+   // rt_engine_run_report_proc never leaks them under LSan.
+   for (unsigned k = 0; k < mgr->rep_saves.count; k++)
+      free(mgr->rep_saves.items[k].saved);
+   mgr->rep_saves.count = 0;
+   mgr->rep_wakes.count = 0;
 
    for (unsigned i = 0; i < mgr->report_hit_q.count; i++) {
       rt_island_domain_t *dom = mgr->report_hit_q.items[i];
@@ -16985,8 +16995,8 @@ void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
                   // Temporarily present the pre-edge value to the report
                   // process, then restore s->sig immediately afterwards.
                   bool already = false;
-                  for (unsigned k = 0; k < saves.count && !already; k++)
-                     already = (saves.items[k].sig == s->sig);
+                  for (unsigned k = 0; k < mgr->rep_saves.count && !already; k++)
+                     already = (mgr->rep_saves.items[k].sig == s->sig);
                   if (!already) {
                      const uint32_t sz = s->sig->shared.size;
                      uint8_t *buf = xmalloc(sz);
@@ -16996,7 +17006,7 @@ void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
                         .saved = buf,
                         .size  = sz,
                      };
-                     APUSH(saves, sv);
+                     APUSH(mgr->rep_saves, sv);
                   }
                   island_sync_sig_raw(isl, s, false);
                }
@@ -17010,14 +17020,14 @@ void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
                                                    ARRAY_LEN(buf));
             if (likely(n <= ARRAY_LEN(buf))) {
                for (uint32_t k = 0; k < n; k++)
-                  APUSH(wakes, buf[k]);
+                  APUSH(mgr->rep_wakes, buf[k]);
             }
             else {
                rt_proc_t **dyn LOCAL = xmalloc_array(n, sizeof(rt_proc_t *));
                const uint32_t n2 = rt_engine_get_procs(m, isl->inst_ctx,
                                                        rep->proc_id, dyn, n);
                for (uint32_t k = 0; k < n2; k++)
-                  APUSH(wakes, dyn[k]);
+                  APUSH(mgr->rep_wakes, dyn[k]);
             }
          }
       }
@@ -17063,27 +17073,28 @@ void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
                                                    ARRAY_LEN(buf));
             if (likely(n <= ARRAY_LEN(buf))) {
                for (uint32_t k = 0; k < n; k++)
-                  APUSH(wakes, buf[k]);
+                  APUSH(mgr->rep_wakes, buf[k]);
             }
             else {
                rt_proc_t **dyn LOCAL = xmalloc_array(n, sizeof(rt_proc_t *));
                const uint32_t n2 = rt_engine_get_procs(m, isl->inst_ctx,
                                                        rep->proc_id, dyn, n);
                for (uint32_t k = 0; k < n2; k++)
-                  APUSH(wakes, dyn[k]);
+                  APUSH(mgr->rep_wakes, dyn[k]);
             }
          }
       }
    }
    mgr->comb_report_q.count = 0;
 
-   if (wakes.count > 0) {
-      if (wakes.count > 1)
-         qsort(wakes.items, wakes.count, sizeof(rt_proc_t *), island_wake_cmp);
+   if (mgr->rep_wakes.count > 0) {
+      if (mgr->rep_wakes.count > 1)
+         qsort(mgr->rep_wakes.items, mgr->rep_wakes.count, sizeof(rt_proc_t *),
+               island_wake_cmp);
 
       rt_proc_t *prev = NULL;
-      for (unsigned i = 0; i < wakes.count; i++) {
-         rt_proc_t *p = wakes.items[i];
+      for (unsigned i = 0; i < mgr->rep_wakes.count; i++) {
+         rt_proc_t *p = mgr->rep_wakes.items[i];
          if (p == NULL || p == prev)
             continue;
          prev = p;
@@ -17091,13 +17102,13 @@ void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
       }
    }
 
-   for (unsigned k = saves.count; k > 0; k--) {
-      island_rep_save_t *sv = &(saves.items[k - 1]);
+   for (unsigned k = mgr->rep_saves.count; k > 0; k--) {
+      island_rep_save_t *sv = &(mgr->rep_saves.items[k - 1]);
       memcpy(sv->sig->shared.data, sv->saved, sv->size);
       free(sv->saved);
    }
-   ACLEAR(saves);
-   ACLEAR(wakes);
+   mgr->rep_saves.count = 0;
+   mgr->rep_wakes.count = 0;
 }
 
 bool rt_island_has_ff_commits(const rt_island_mgr_t *mgr)
