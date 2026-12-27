@@ -4356,7 +4356,7 @@ static void tier2_try_build(core_rt_region_t *reg)
 
    const core_desc_view_t *d = &(reg->d);
    const core_desc_hdr_t *h = d->hdr;
-   if (!h->step_gating_ok || h->n_steps < 2u || h->n_steps > 256u
+   if (!h->step_gating_ok || h->n_steps < 2u || h->n_steps > 64u
        || reg->smw > 4u)
       return;
 
