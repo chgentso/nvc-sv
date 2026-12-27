@@ -532,7 +532,7 @@ static void llvm_verify_module(LLVMModuleRef module)
 }
 
 static void llvm_optimise(LLVMModuleRef module, LLVMTargetMachineRef target,
-                          llvm_opt_level_t olevel)
+                          llvm_opt_level_t olevel, bool tier2_vec)
 {
    assert(olevel >= LLVM_O0 && olevel <= LLVM_O3);
 
@@ -541,8 +541,8 @@ static void llvm_optimise(LLVMModuleRef module, LLVMTargetMachineRef target,
    LLVMPassBuilderOptionsSetDebugLogging(options, false);
    LLVMPassBuilderOptionsSetLoopVectorization(options, false);
    LLVMPassBuilderOptionsSetLoopInterleaving(options, false);
-   LLVMPassBuilderOptionsSetSLPVectorization(options, false);
-   LLVMPassBuilderOptionsSetLoopUnrolling(options, false);
+   LLVMPassBuilderOptionsSetSLPVectorization(options, tier2_vec);
+   LLVMPassBuilderOptionsSetLoopUnrolling(options, tier2_vec);
    LLVMPassBuilderOptionsSetCallGraphProfile(options, false);
 
    const char *passes[] = {
@@ -4904,6 +4904,16 @@ static bool jit_is_island_func(const jit_func_t *f)
 // without optimisation
 #define JIT_HUGE_IRS 32768
 
+static bool jit_is_tier2_mega_func(const jit_func_t *f)
+{
+   if (f == NULL || f->name == NULL)
+      return false;
+
+   const char *name = istr(f->name);
+   return strstr(name, ".$svsim_core_mega_") != NULL
+      || strstr(name, ".$svsim_core_sb_") != NULL;
+}
+
 static llvm_opt_level_t jit_llvm_base_olevel(const jit_func_t *f, bool *huge)
 {
    // Huge generated processes (e.g. large register decoders) trigger
@@ -4912,6 +4922,8 @@ static llvm_opt_level_t jit_llvm_base_olevel(const jit_func_t *f, bool *huge)
    // island function compiled like that is compiled again with optimisation
    // once it turns out hot: see jit_llvm_reopt_stub
    *huge = f->nirs > JIT_HUGE_IRS;
+   if (opt_get_int(OPT_FAST_COMPILE))
+      return LLVM_O0;
    return (!*huge && jit_is_island_func(f)) ? LLVM_O2 : LLVM_O0;
 }
 
@@ -5348,6 +5360,7 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
 
    // The optimised code is looked up first also for a cold function: an
    // earlier run may have found it hot
+   const bool fast_compile = opt_get_int(OPT_FAST_COMPILE) != 0;
    const bool cold = f->cold_tier;
    f->cold_tier = 0;
 
@@ -5386,8 +5399,9 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
          return true;
    }
 
-   if (cold) {
-      f->cold_tier = 1;
+   if (cold || fast_compile) {
+      if (cold)
+         f->cold_tier = 1;
 
       jit_cache_key_t ckey;
       jit_llvm_cold_key(&mkey, &ckey);
@@ -5396,7 +5410,9 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
       size_t csz = 0;
       if (jit_cache_lookup(state->cache, &ckey, &cobj, &csz)
           && unpack_and_install_mir(state, f, cobj, csz, start_us,
-                                    "[cache hit] [cold] [mir]", false))
+                                    cold ? "[cache hit] [cold] [mir]"
+                                         : "[cache hit] [fast] [mir]",
+                                    false))
          return true;
 
       // Not a miss of the optimised code as far as a later hot lookup
@@ -5534,6 +5550,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    const llvm_opt_level_t base_olevel = jit_llvm_base_olevel(f, &huge);
    const bool is_island = jit_is_island_func(f);
 
+   const bool fast_compile = opt_get_int(OPT_FAST_COMPILE) != 0;
    const bool cache_on = jit_cache_enabled(state->cache);
    if (cache_on && !ENABLE_DWARF && f->mir_hash_state == 0)
       (void)jit_func_mir_hash(f);
@@ -5572,14 +5589,14 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       if (use_mir)
          jit_cache_mir_key(state->cache, is_island, f->mir_digest, &key);
 
-      // Cold code is found by the digest stored with the persisted MIR
+      // Cold and --fast-compile code must never share the -O2 MIR key
       cold = f->cold_tier && !huge && use_mir;
-      if (cold) {
+      if (cold || (fast_compile && use_mir)) {
          jit_cache_key_t ckey;
          jit_llvm_cold_key(&key, &ckey);
          key = ckey;
       }
-      else
+      if (!cold)
          f->cold_tier = 0;
 
       if (jit_is_shutdown(f->jit)) {
@@ -5668,7 +5685,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    if (!cache_on)
       f->cold_tier = 0;
 
-   const bool unopt = (huge && !reopt) || cold;
+   const bool unopt = (huge && !reopt) || cold || fast_compile;
    LLVMTargetMachineRef tm = llvm_target_machine(
       LLVMRelocStatic, JIT_CODE_MODEL,
       unopt ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault);
@@ -5739,9 +5756,10 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    llvm_dump_module(obj.module, f->name, "initial");
    llvm_verify_module(obj.module);
-   const llvm_opt_level_t olevel = unopt ? LLVM_O0
+   const bool tier2_vec = !unopt && !fast_compile && jit_is_tier2_mega_func(f);
+   const llvm_opt_level_t olevel = (unopt || fast_compile) ? LLVM_O0
       : (is_island ? LLVM_O2 : (obj.opt_hint > 0 ? LLVM_O1 : LLVM_O0));
-   llvm_optimise(obj.module, obj.target, olevel);
+   llvm_optimise(obj.module, obj.target, olevel, tier2_vec);
    llvm_dump_module(obj.module, f->name, "final");
 
    if (jit_is_shutdown(f->jit)) {
@@ -5768,7 +5786,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    if (cache_on && !jit_is_shutdown(f->jit)) {
       if (use_mir) {
          size_t packed_sz = 0;
-         void *packed = jit_cache_pack_mir(f, can_reopt && !reopt,
+         void *packed = jit_cache_pack_mir(f, can_reopt && !reopt && !fast_compile,
                                            sym_relocs, sym_bytes, nrelocs,
                                            objdata, objsz, &packed_sz);
          if (!jit_is_shutdown(f->jit))

@@ -335,8 +335,10 @@ typedef struct {
 } core_mat_t;
 
 typedef enum {
-   CORE_VERT_NO_Z = (1u << 0),
-   CORE_VERT_OOB_ZERO = (1u << 1),
+   CORE_VERT_NO_Z           = (1u << 0),
+   CORE_VERT_OOB_ZERO       = (1u << 1),
+   CORE_VERT_GUARDED_MEM_RD = (1u << 2),
+   CORE_VERT_GUARD_INV      = (1u << 3),
 } core_vert_flags_t;
 
 typedef enum {
@@ -551,6 +553,7 @@ typedef struct {
    uint32_t    x_bit;
    uint32_t    dep_mask_off;
    core_rd_slot_list_t rd_slots;
+   core_u32_list_t guarded_slots; // Sorted state slots guarded by mux/and/or in _2s
    ident_t     sym_2s;
    ident_t     sym_4s;
    core_u32_list_t smap_2s;
@@ -566,6 +569,7 @@ typedef struct {
    uint32_t    x_bit;
    uint32_t    dep_mask_off;
    core_rd_slot_list_t rd_slots;
+   core_u32_list_t guarded_slots; // Sorted state slots guarded by mux/and/or in _2s
    ident_t     sym_2s;
    ident_t     sym_4s;
    core_u32_list_t smap_2s;
@@ -597,6 +601,7 @@ typedef struct {
    uint32_t    dirty_steps_off;
    uint32_t    dep_mask_off;
    core_rd_slot_list_t rd_slots;
+   core_u32_list_t guarded_slots; // Sorted state slots guarded by mux/and/or in _2s
    ident_t     sym_2s;
    ident_t     sym_4s;
    core_u32_list_t smap_2s;
@@ -613,6 +618,7 @@ typedef struct {
    uint32_t    dirty_steps_off;
    uint32_t    dep_mask_off;
    core_rd_slot_list_t rd_slots;
+   core_u32_list_t guarded_slots; // Sorted state slots guarded by mux/and/or in _2s
    ident_t     sym_2s;
    ident_t     sym_4s;
    core_u32_list_t smap_2s;

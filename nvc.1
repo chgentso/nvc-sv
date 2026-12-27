@@ -1310,6 +1310,32 @@ Giving
 explicitly without
 .Fl \-2state
 is an error.
+.\" --fast-compile
+.It Fl \-fast-compile
+Minimises cold compile latency for short-test regression runs by using
+LLVM
+.Fl O0
+code generation, disabling elaboration precompilation and Tier-2 superblock
+compilation, and keeping
+.Fl O0
+MIR cache entries separate from normal
+.Fl O2
+entries.  Also controlled by
+.Ev NVC_FAST_COMPILE=1 .
+.\" --jit-tier2
+.It Fl \-jit-tier2= Ns Bo Cm auto Ns | Ns Cm on Ns | Ns Cm off Bc
+Controls lazy runtime Tier-2 two-state
+.Ql svcore
+superblock compilation.
+.Cm auto
+(the default) triggers after 2,000 active clock edges,
+.Cm on
+triggers after 4 active clock edges, and
+.Cm off
+disables Tier-2 superblocks.  Ignored when
+.Fl \-fast-compile
+is set.  Also controlled by
+.Ev NVC_JIT_TIER2 .
 .\" --sv-engine
 .It Fl \-sv-engine= Ns Bo Cm islands Ns | Ns Cm fast Ns | Ns Cm auto Bc
 The engine that runs the synthesisable part of the SystemVerilog code.

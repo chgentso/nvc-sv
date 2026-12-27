@@ -980,6 +980,7 @@ static void opt_collect_deps(const core_region_t *r,
 
    case CORE_OP_MEM_RD:
       if (v->b >= 0) APUSH(*out, v->b);
+      if (v->c >= 0) APUSH(*out, v->c);
       break;
 
    case CORE_OP_NOT:
@@ -2370,6 +2371,7 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
 
    case CORE_OP_MEM_RD:
       if (v->b >= 0) v->b = opt_resolve(oc, v->b);
+      if (v->c >= 0) v->c = opt_resolve(oc, v->c);
       update_vert_flags(r, vid);
       return;
 
@@ -3508,6 +3510,7 @@ static void opt_apply_replacements(opt_ctx_t *oc)
          break;
       case CORE_OP_MEM_RD:
          if (v->b >= 0) v->b = opt_resolve(oc, v->b);
+         if (v->c >= 0) v->c = opt_resolve(oc, v->c);
          break;
       case CORE_OP_CONCAT:
       case CORE_OP_CASE_SEL:
@@ -3940,6 +3943,7 @@ static void opt_dce_and_compact(core_region_t *r)
 
       case CORE_OP_MEM_RD:
          if (v.b >= 0) v.b = remap[v.b];
+         if (v.c >= 0) v.c = remap[v.c];
          r->n_mem_rd_verts++;
          break;
 
@@ -4234,7 +4238,9 @@ static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
 
    case CORE_OP_MEM_RD:
       h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
-      return hash_mix64(h, (uint64_t)(uint32_t)v->b);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->b);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->c);
+      return hash_mix64(h, (uint64_t)(v->flags & (CORE_VERT_GUARDED_MEM_RD | CORE_VERT_GUARD_INV)));
 
    case CORE_OP_DIV:
    case CORE_OP_MOD:
@@ -4324,7 +4330,9 @@ static bool cse_verts_equal(const core_region_t *r, const core_vert_t *x,
       return x->a == y->a;
 
    case CORE_OP_MEM_RD:
-      return x->a == y->a && x->b == y->b;
+      return x->a == y->a && x->b == y->b && x->c == y->c
+         && (x->flags & (CORE_VERT_GUARDED_MEM_RD | CORE_VERT_GUARD_INV))
+            == (y->flags & (CORE_VERT_GUARDED_MEM_RD | CORE_VERT_GUARD_INV));
 
    case CORE_OP_DIV:
    case CORE_OP_MOD:
@@ -4807,6 +4815,392 @@ static void opt_run_fixpoint(opt_ctx_t *oc, i32_list_t *topo, unsigned max_iters
    }
 }
 
+static inline void mem_guard_record(int32_t *g_vert, uint8_t *g_inv,
+                                    uint32_t nverts, int32_t vid,
+                                    int32_t gv, uint8_t inv)
+{
+   if (vid < 0 || (uint32_t)vid >= nverts)
+      return;
+   if (g_vert[vid] == -2)
+      return;
+   if (gv < 0) {
+      g_vert[vid] = -2;
+      return;
+   }
+   if (g_vert[vid] == -1) {
+      g_vert[vid] = gv;
+      g_inv[vid] = inv;
+   }
+   else if (g_vert[vid] != gv || g_inv[vid] != inv) {
+      g_vert[vid] = -2;
+   }
+}
+
+static void opt_guard_mem_reads(core_region_t *r, const i32_list_t *topo)
+{
+   if (r->two_state_mode || r->n_mem_rd_verts == 0 || topo->count == 0)
+      return;
+
+   const uint32_t nverts = r->verts.count;
+   int32_t *topo_pos LOCAL = xmalloc_array(nverts, sizeof(int32_t));
+   int32_t *g_vert LOCAL = xmalloc_array(nverts, sizeof(int32_t));
+   uint8_t *g_inv LOCAL = xcalloc_array(nverts, sizeof(uint8_t));
+   for (uint32_t i = 0; i < nverts; i++) {
+      topo_pos[i] = -1;
+      g_vert[i] = -1;
+   }
+   for (uint32_t k = 0; k < topo->count; k++)
+      topo_pos[topo->items[k]] = (int32_t)k;
+
+   // Mark unguarded roots
+   for (unsigned i = 0; i < r->nets.count; i++) {
+      const core_net_t *net = &(r->nets.items[i]);
+      if (net->alias_to >= 0 || net->is_mem || net->driver_v < 0)
+         continue;
+      const bool ext_obs = (net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
+                                          | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
+                                          | CORE_NET_ASTAR_UNFIRED
+                                          | CORE_NET_SVA_HIST)) != 0;
+      if (ext_obs || !net_is_pure_comb(net))
+         mem_guard_record(g_vert, g_inv, nverts, net->driver_v, -1, 0);
+   }
+   for (unsigned i = 0; i < r->ffs.count; i++) {
+      const core_ff_t *ff = &(r->ffs.items[i]);
+      if (ff->en_v >= 0 && r->verts.items[ff->en_v].width == 1) {
+         mem_guard_record(g_vert, g_inv, nverts, ff->d_v, ff->en_v, 0);
+         mem_guard_record(g_vert, g_inv, nverts, ff->en_v, -1, 0);
+      }
+      else {
+         mem_guard_record(g_vert, g_inv, nverts, ff->d_v, -1, 0);
+      }
+      mem_guard_record(g_vert, g_inv, nverts, ff->rst_val_v, -1, 0);
+   }
+   for (unsigned i = 0; i < r->latches.count; i++) {
+      const core_latch_t *lt = &(r->latches.items[i]);
+      if (lt->en_v >= 0 && r->verts.items[lt->en_v].width == 1) {
+         mem_guard_record(g_vert, g_inv, nverts, lt->d_v, lt->en_v, 0);
+         mem_guard_record(g_vert, g_inv, nverts, lt->en_v, -1, 0);
+      }
+      else {
+         mem_guard_record(g_vert, g_inv, nverts, lt->d_v, -1, 0);
+      }
+   }
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      const core_memwr_t *mw = &(r->memwrs.items[i]);
+      if (mw->en_v >= 0 && r->verts.items[mw->en_v].width == 1) {
+         mem_guard_record(g_vert, g_inv, nverts, mw->addr_v, mw->en_v, 0);
+         mem_guard_record(g_vert, g_inv, nverts, mw->data_v, mw->en_v, 0);
+         mem_guard_record(g_vert, g_inv, nverts, mw->en_v, -1, 0);
+      }
+      else {
+         mem_guard_record(g_vert, g_inv, nverts, mw->addr_v, -1, 0);
+         mem_guard_record(g_vert, g_inv, nverts, mw->data_v, -1, 0);
+      }
+   }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      mem_guard_record(g_vert, g_inv, nverts, r->viols.items[i].cond_v, -1, 0);
+      mem_guard_record(g_vert, g_inv, nverts, r->viols.items[i].rst_cond_v, -1, 0);
+      mem_guard_record(g_vert, g_inv, nverts, r->viols.items[i].sel_v, -1, 0);
+   }
+   for (unsigned i = 0; i < r->svas.count; i++) {
+      mem_guard_record(g_vert, g_inv, nverts, r->svas.items[i].leaf_mask_v, -1, 0);
+      mem_guard_record(g_vert, g_inv, nverts, r->svas.items[i].dis_v, -1, 0);
+   }
+   for (unsigned i = 0; i < r->sva_hists.count; i++) {
+      mem_guard_record(g_vert, g_inv, nverts, r->sva_hists.items[i].arg_v, -1, 0);
+      mem_guard_record(g_vert, g_inv, nverts, r->sva_hists.items[i].gate_v, -1, 0);
+   }
+
+   // Reverse topological propagation
+   for (int k = (int)topo->count - 1; k >= 0; k--) {
+      const int32_t vid = topo->items[k];
+      const core_vert_t *v = &(r->verts.items[vid]);
+      switch (v->op) {
+      case CORE_OP_CONST:
+      case CORE_OP_OPAQUE:
+      case CORE_OP_FF:
+      case CORE_OP_LATCH:
+      case CORE_OP_MEM_WR:
+         break;
+      case CORE_OP_NET_RD:
+         if (v->a >= 0) {
+            const core_net_t *net = &(r->nets.items[v->a]);
+            if (net_is_pure_comb(net) && net->driver_v >= 0)
+               mem_guard_record(g_vert, g_inv, nverts, net->driver_v,
+                                g_vert[vid] >= 0 ? g_vert[vid] : -1,
+                                g_inv[vid]);
+         }
+         break;
+      case CORE_OP_EXTRACT:
+      case CORE_OP_ZEXT:
+      case CORE_OP_SEXT:
+         mem_guard_record(g_vert, g_inv, nverts, v->a,
+                          g_vert[vid] >= 0 ? g_vert[vid] : -1, g_inv[vid]);
+         break;
+      case CORE_OP_MUX_IF:
+      case CORE_OP_TERNARY:
+         mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         if (v->a >= 0 && r->verts.items[v->a].width == 1) {
+            mem_guard_record(g_vert, g_inv, nverts, v->b, v->a, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->c, v->a, 1);
+         }
+         else {
+            mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->c, -1, 0);
+         }
+         break;
+      case CORE_OP_AND:
+         if (v->a >= 0 && v->b >= 0
+             && r->verts.items[v->a].op == CORE_OP_SEXT
+             && r->verts.items[v->a].a >= 0
+             && r->verts.items[r->verts.items[v->a].a].width == 1) {
+            mem_guard_record(g_vert, g_inv, nverts, v->b,
+                             r->verts.items[v->a].a, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         }
+         else if (v->a >= 0 && v->b >= 0
+                  && r->verts.items[v->b].op == CORE_OP_SEXT
+                  && r->verts.items[v->b].a >= 0
+                  && r->verts.items[r->verts.items[v->b].a].width == 1) {
+            mem_guard_record(g_vert, g_inv, nverts, v->a,
+                             r->verts.items[v->b].a, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+         }
+         else {
+            mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+            mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+         }
+         break;
+      case CORE_OP_MEM_RD:
+         mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+         break;
+      case CORE_OP_CONCAT:
+      case CORE_OP_CASE_SEL:
+      case CORE_OP_DYN_INSERT:
+         for (uint32_t j = 0; j < v->nargs; j++)
+            mem_guard_record(g_vert, g_inv, nverts,
+                             r->arg_pool.items[v->arg_off + j], -1, 0);
+         break;
+      case CORE_OP_CASE_ARM:
+         if (v->subkind == CORE_ARM_PREDS) {
+            for (uint32_t j = 0; j < v->nargs; j++)
+               mem_guard_record(g_vert, g_inv, nverts,
+                                r->arg_pool.items[v->arg_off + j], -1, 0);
+         }
+         else {
+            mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         }
+         break;
+      case CORE_OP_CONST_LUT:
+         mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         break;
+      default:
+         mem_guard_record(g_vert, g_inv, nverts, v->a, -1, 0);
+         mem_guard_record(g_vert, g_inv, nverts, v->b, -1, 0);
+         mem_guard_record(g_vert, g_inv, nverts, v->c, -1, 0);
+         break;
+      }
+   }
+
+   for (uint32_t i = 0; i < nverts; i++) {
+      core_vert_t *mv = &(r->verts.items[i]);
+      if (mv->op != CORE_OP_MEM_RD || mv->a < 0 || mv->c >= 0)
+         continue;
+      if (r->nets.items[mv->a].is_two_state
+          || (mv->flags & CORE_VERT_OOB_ZERO) != 0)
+         continue;
+      const int32_t gv = g_vert[i];
+      if (gv >= 0 && topo_pos[gv] >= 0 && topo_pos[i] >= 0
+          && topo_pos[gv] < topo_pos[i]
+          && r->verts.items[gv].width == 1) {
+         mv->c = gv;
+         mv->flags |= CORE_VERT_GUARDED_MEM_RD;
+         if (g_inv[i])
+            mv->flags |= CORE_VERT_GUARD_INV;
+      }
+   }
+}
+
+static int32_t icg_resolve_net(const core_region_t *r, int32_t vid,
+                               bool *saw_2s)
+{
+   for (int depth = 0; depth < 8 && vid >= 0; depth++) {
+      const core_vert_t *v = &(r->verts.items[vid]);
+      if (v->op != CORE_OP_NET_RD || v->a < 0)
+         return -1;
+      const core_net_t *net = &(r->nets.items[v->a]);
+      if (net->width != 1)
+         return -1;
+      if (!net_is_pure_comb(net) || net->driver_v < 0)
+         return v->a;
+      const core_vert_t *dv = &(r->verts.items[net->driver_v]);
+      if (dv->op == CORE_OP_NET_RD && dv->a >= 0) {
+         if (saw_2s != NULL && net->is_two_state)
+            *saw_2s = true;
+         vid = net->driver_v;
+         continue;
+      }
+      return v->a;
+   }
+   return -1;
+}
+
+static bool icg_is_active_low_clk(const core_region_t *r, int32_t en_v,
+                                  int32_t root_clk)
+{
+   if (en_v < 0)
+      return false;
+   const core_vert_t *v = &(r->verts.items[en_v]);
+   if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+      const core_net_t *net = &(r->nets.items[v->a]);
+      if (net_is_pure_comb(net) && net->driver_v >= 0)
+         v = &(r->verts.items[net->driver_v]);
+   }
+   if (v->op == CORE_OP_NOT || v->op == CORE_OP_LNOT)
+      return icg_resolve_net(r, v->a, NULL) == root_clk;
+   if (v->op == CORE_OP_EQ && v->a >= 0 && v->b >= 0) {
+      const core_vert_t *va = &(r->verts.items[v->a]);
+      const core_vert_t *vb = &(r->verts.items[v->b]);
+      if (va->op == CORE_OP_CONST && va->is_two_state
+          && r->const_a.items[va->const_off] == 0
+          && icg_resolve_net(r, v->b, NULL) == root_clk)
+         return true;
+      if (vb->op == CORE_OP_CONST && vb->is_two_state
+          && r->const_a.items[vb->const_off] == 0
+          && icg_resolve_net(r, v->a, NULL) == root_clk)
+         return true;
+   }
+   return false;
+}
+
+static void opt_fold_icg_clocks(opt_ctx_t *oc)
+{
+   core_region_t *r = oc->r;
+   const uint32_t nnets = r->nets.count;
+   if (nnets == 0 || (r->ffs.count == 0 && r->memwrs.count == 0))
+      return;
+
+   int32_t *latch_of_net LOCAL = xmalloc_array(nnets, sizeof(int32_t));
+   int32_t *fold_root LOCAL = xmalloc_array(nnets, sizeof(int32_t));
+   int32_t *fold_en LOCAL = xmalloc_array(nnets, sizeof(int32_t));
+   for (uint32_t i = 0; i < nnets; i++) {
+      latch_of_net[i] = -1;
+      fold_root[i] = -1;
+      fold_en[i] = -1;
+   }
+   for (unsigned i = 0; i < r->latches.count; i++) {
+      const int32_t nid = r->latches.items[i].net_id;
+      if (nid >= 0 && (uint32_t)nid < nnets)
+         latch_of_net[nid] = (int32_t)i;
+   }
+
+   bool any_fold = false;
+   for (uint32_t nid = 0; nid < nnets; nid++) {
+      const core_net_t *net = &(r->nets.items[nid]);
+      if (net->width != 1 || net->alias_to >= 0 || net->is_mem
+          || !net_is_pure_comb(net) || net->driver_v < 0)
+         continue;
+      const core_vert_t *dv = &(r->verts.items[net->driver_v]);
+      // Case A: direct pass-through clock buffer (gclk = root_clk).
+      // In 4-state mode, do not fold across a 2-state net driven by a 4-state
+      // root clock since X/Z -> 0 coercion suppresses 0 -> X/Z edges.
+      if (dv->op == CORE_OP_NET_RD && dv->a >= 0) {
+         bool saw_2s = net->is_two_state;
+         const int32_t rc = icg_resolve_net(r, net->driver_v, &saw_2s);
+         if (rc >= 0 && (uint32_t)rc != nid && r->nets.items[rc].width == 1
+             && (r->two_state_mode || !saw_2s
+                 || r->nets.items[rc].is_two_state)) {
+            fold_root[nid] = rc;
+            fold_en[nid] = -1;
+            any_fold = true;
+         }
+         continue;
+      }
+      // Case B: standard ICG (gclk = root_clk & latch_q), sound in 2-state
+      // or when latch_q is statically known 2-state.
+      if (dv->op == CORE_OP_AND && dv->a >= 0 && dv->b >= 0) {
+         const int32_t na = icg_resolve_net(r, dv->a, NULL);
+         const int32_t nb = icg_resolve_net(r, dv->b, NULL);
+         int32_t rc = -1, en = -1;
+         if (na >= 0 && nb >= 0 && na != nb) {
+            if (latch_of_net[nb] >= 0
+                && icg_is_active_low_clk(r, r->latches.items[latch_of_net[nb]].en_v, na)) {
+               rc = na; en = nb;
+            }
+            else if (latch_of_net[na] >= 0
+                     && icg_is_active_low_clk(r, r->latches.items[latch_of_net[na]].en_v, nb)) {
+               rc = nb; en = na;
+            }
+         }
+         if (rc >= 0 && (uint32_t)rc != nid && en >= 0
+             && (r->two_state_mode || r->nets.items[en].is_two_state)) {
+            fold_root[nid] = rc;
+            fold_en[nid] = en;
+            any_fold = true;
+         }
+      }
+   }
+
+   if (!any_fold)
+      return;
+
+   for (unsigned i = 0; i < r->ffs.count; i++) {
+      core_ff_t *ff = &(r->ffs.items[i]);
+      if (ff->clk_net < 0 || ff->clk_bit != 0 || ff->clk_edge != CORE_EDGE_POS
+          || ff->clk_t0 != 0)
+         continue;
+      const int32_t rc = fold_root[ff->clk_net];
+      if (rc < 0)
+         continue;
+      const int32_t en = fold_en[ff->clk_net];
+      ff->clk_net = rc;
+      r->nets.items[rc].flags |= CORE_NET_CLOCK;
+      if (en >= 0) {
+         const bool en_2s = r->nets.items[en].is_two_state != 0;
+         const int32_t en_rd = opt_alloc_vert(oc, CORE_OP_NET_RD, 1, false, en_2s, true);
+         r->verts.items[en_rd].a = en;
+         if (ff->en_v < 0) {
+            ff->en_v = en_rd;
+         }
+         else {
+            const bool both_2s = en_2s && (r->verts.items[ff->en_v].is_two_state != 0);
+            const int32_t av = opt_alloc_vert(oc, CORE_OP_AND, 1, false, both_2s, true);
+            r->verts.items[av].a = en_rd;
+            r->verts.items[av].b = ff->en_v;
+            ff->en_v = av;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      core_memwr_t *mw = &(r->memwrs.items[i]);
+      if (mw->clk_net < 0 || mw->clk_bit != 0 || mw->clk_edge != CORE_EDGE_POS
+          || mw->clk_t0 != 0)
+         continue;
+      const int32_t rc = fold_root[mw->clk_net];
+      if (rc < 0)
+         continue;
+      const int32_t en = fold_en[mw->clk_net];
+      mw->clk_net = rc;
+      r->nets.items[rc].flags |= CORE_NET_CLOCK;
+      if (en >= 0) {
+         const bool en_2s = r->nets.items[en].is_two_state != 0;
+         const int32_t en_rd = opt_alloc_vert(oc, CORE_OP_NET_RD, 1, false, en_2s, true);
+         r->verts.items[en_rd].a = en;
+         if (mw->en_v < 0) {
+            mw->en_v = en_rd;
+         }
+         else {
+            const bool both_2s = en_2s && (r->verts.items[mw->en_v].is_two_state != 0);
+            const int32_t av = opt_alloc_vert(oc, CORE_OP_AND, 1, false, both_2s, true);
+            r->verts.items[av].a = en_rd;
+            r->verts.items[av].b = mw->en_v;
+            mw->en_v = av;
+         }
+      }
+   }
+}
+
 void svcore_opt_region(core_region_t *r)
 {
    assert(r != NULL);
@@ -4853,6 +5247,9 @@ void svcore_opt_region(core_region_t *r)
       opt_run_fixpoint(&oc, &topo, 2);
    }
 
+   // Stage 2b: Fold pass-through clock buffers and standard ICG gated clocks
+   opt_fold_icg_clocks(&oc);
+
    // Stage 3: Final static known_2s & no_z dataflow inference in topological order
    opt_ensure_cap(&oc, r->verts.count);
    opt_compute_topo_and_sccs(&oc, &topo);
@@ -4863,6 +5260,9 @@ void svcore_opt_region(core_region_t *r)
       if (r->verts.items[vid].is_two_state)
          n_k2s++;
    }
+
+   // Stage 4: Attach enable guards to 4-state MEM_RD vertices
+   opt_guard_mem_reads(r, &topo);
 
    ACLEAR(topo);
    free(oc.repl);

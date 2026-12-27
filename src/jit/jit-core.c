@@ -2614,6 +2614,24 @@ unsigned jit_precompile(jit_t *j, const ident_t *names, unsigned count,
    return queued;
 }
 
+void jit_enqueue_async(jit_t *j, jit_handle_t handle)
+{
+   jit_tier_t *tier = j->tiers;
+   if (tier == NULL || jit_is_shutdown(j))
+      return;
+
+   jit_func_t *f = jit_get_func(j, handle);
+   if (atomic_xchg(&f->next_tier, NULL) == NULL)
+      return;
+
+   jit_pool_t *pool = opt_get_int(OPT_JIT_ASYNC) ? jit_pool_ensure(j) : NULL;
+   if (pool != NULL)
+      jit_pool_enqueue_job(pool, (jit_job_t){
+            .func = f, .tier = tier, .prep = 1 });
+   else
+      store_release(&f->next_tier, tier);
+}
+
 void jit_tier_recompile(jit_func_t *f,
                         void (*cgen)(jit_t *, jit_handle_t, void *))
 {

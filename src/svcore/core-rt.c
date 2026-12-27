@@ -21,6 +21,8 @@
 #include "ident.h"
 #include "jit/jit.h"
 #include "jit/jit-priv.h"
+#include "mir/mir-node.h"
+#include "mir/mir-unit.h"
 #include "option.h"
 #include "rt/island.h"
 #include "rt/assert.h"
@@ -1909,6 +1911,8 @@ typedef struct {
    uint16_t skip;
    uint32_t x_hint;
    uint64_t clean_epoch;
+   uint64_t clean_gen;
+   uint64_t dep_bloom64;
    uint8_t  clean_val;
 } core_bail_state_t;
 
@@ -1947,6 +1951,21 @@ typedef struct {
 // Regions with fewer materialised entries (no waveform) keep the plain loop
 #define CORE_PUB_FAST_MIN_MATS 256
 
+typedef struct {
+   uint32_t       start_si;
+   uint32_t       end_si;
+   core_jit_fn_t  fn;
+   const void   **smaps;
+   uint64_t      *dep_xmask;
+   uint64_t       dep_bloom64;
+   uint64_t       clean_epoch;
+   uint64_t       clean_gen;
+   uint32_t       poll_cnt;
+   bool           ready;
+} core_tier2_sb_t;
+
+#define CORE_TIER2_MAX_SBS 16u
+
 struct _core_rt_region {
    rt_svcore_mgr_t  *mgr;
    rt_scope_t       *root_scope;
@@ -1959,6 +1978,8 @@ struct _core_rt_region {
    uint64_t         *next_b;
    uint64_t        **mem_a;
    uint64_t        **mem_b;
+   uint64_t        **mem_clean;     // Per-mem bitmap: 1 bit per 64-entry clean block
+   uint64_t        **mem_blk_wr;    // Per-mem 64-bit mask per 64-entry block of 2s writes
    bool              mem_touched;
    uint32_t          xmw;
    uint32_t          n_x_slots;
@@ -2111,6 +2132,8 @@ struct _core_rt_region {
    uint64_t         *cd_mw_mask;
    uint64_t          b_epoch;
    uint64_t          has_x_set_epoch;
+   uint64_t          b_bloom_mask;
+   uint64_t          b_bloom_gen;
    uint64_t         *xbit_b_epoch;
    uint16_t          b_chg_ring[64];
    A(uint32_t)       prim_clk_doms;
@@ -2215,6 +2238,14 @@ struct _core_rt_region {
    uint64_t          st_ff_unchanged;
    uint64_t          st_ff_skipped;
    uint64_t          st_mw_skipped;
+
+   // Lazy Tier-2 _2s superblock megakernels (built at runtime after threshold)
+   bool              tier2_tried;
+   uint32_t          tier2_n_sbs;
+   core_tier2_sb_t  *tier2_sbs;
+   int16_t          *tier2_sb_at;
+   uint64_t          st_tier2_calls;
+   uint64_t          st_tier2_bails;
 };
 
 struct _rt_svcore_mgr {
@@ -2463,9 +2494,11 @@ static inline int64_t call_unit_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
                                       jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->mem_a;
-   args[2].pointer = reg->mem_b;
-   args[3].pointer = (void *)jf->smap;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   args[4].pointer = reg->mem_clean;
+   args[5].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2484,11 +2517,13 @@ static inline int64_t call_unit_2s_wd_at(core_rt_region_t *reg, core_jit_fn_t *j
                                          jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->mem_a;
-   args[2].pointer = reg->mem_b;
-   args[3].pointer = reg->wdirty_bmap;
-   args[4].pointer = reg->wdirty_list;
-   args[5].pointer = (void *)jf->smap;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   args[4].pointer = reg->mem_clean;
+   args[5].pointer = reg->wdirty_bmap;
+   args[6].pointer = reg->wdirty_list;
+   args[7].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2524,10 +2559,12 @@ static inline int64_t call_ff_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
                                     jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->next_a;
-   args[2].pointer = reg->mem_a;
-   args[3].pointer = reg->mem_b;
-   args[4].pointer = (void *)jf->smap;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->next_a;
+   args[3].pointer = reg->mem_a;
+   args[4].pointer = reg->mem_b;
+   args[5].pointer = reg->mem_clean;
+   args[6].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -3060,6 +3097,8 @@ static inline void bump_b_epoch_any(core_rt_region_t *reg)
 {
    const uint64_t e = ++reg->b_epoch;
    reg->b_chg_ring[e & 63u] = UINT16_MAX;
+   reg->b_bloom_mask = 0;
+   reg->b_bloom_gen++;
 }
 
 static inline void bump_xbit_b_epoch(core_rt_region_t *reg, uint32_t xb)
@@ -3070,6 +3109,12 @@ static inline void bump_xbit_b_epoch(core_rt_region_t *reg, uint32_t xb)
    const uint64_t e = ++reg->b_epoch;
    reg->xbit_b_epoch[bkt] = e;
    reg->b_chg_ring[e & 63u] = (uint16_t)bkt;
+   reg->b_bloom_mask |= (UINT64_C(1) << (bkt & 63u));
+   if (unlikely((e & 4095u) == 0
+                && __builtin_popcountll(reg->b_bloom_mask) >= 48)) {
+      reg->b_bloom_mask = 0;
+      reg->b_bloom_gen++;
+   }
 }
 
 static inline void mgr_enqueue_dirty(core_rt_region_t *reg)
@@ -3537,6 +3582,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
             }
             if (likely(!multi_hit && only_xb == UINT32_MAX)) {
                bs->clean_epoch = cur;
+               bs->clean_gen = reg->b_bloom_gen;
                return bail_allow_2s(bs);
             }
             if (!multi_hit && only_xb != UINT32_MAX) {
@@ -3567,6 +3613,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
                   return bail_allow_2s(bs);
                }
                bs->clean_epoch = cur;
+               bs->clean_gen = reg->b_bloom_gen;
                return bail_allow_2s(bs);
             }
          }
@@ -3590,6 +3637,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
             }
          }
          bs->clean_epoch = cur;
+         bs->clean_gen = reg->b_bloom_gen;
          return bail_allow_2s(bs);
       }
    }
@@ -3608,6 +3656,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
    }
    bs->clean_val = 1;
    bs->clean_epoch = reg->b_epoch;
+   bs->clean_gen = reg->b_bloom_gen;
    return bail_allow_2s(bs);
 }
 
@@ -3627,6 +3676,9 @@ static inline bool unit_can_run_2s(const core_rt_region_t *reg,
       }
       else {
          if (likely(bs->clean_epoch == reg->b_epoch))
+            return bail_allow_2s(bs);
+         if (likely(bs->clean_gen == reg->b_bloom_gen
+                    && (reg->b_bloom_mask & bs->dep_bloom64) == 0))
             return bail_allow_2s(bs);
          return unit_can_run_2s_slow(reg, dep_mask, grp_off, grp_count, bs);
       }
@@ -3839,6 +3891,373 @@ static inline uint32_t eval_one_step_ex(core_rt_region_t *reg, uint32_t si, bool
                  : eval_one_step(reg, si, f4, args, tlab);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Lazy Tier-2 _2s Superblock Megakernels (zero compile/elab tax)
+
+static inline bool tier2_sb_can_run_2s(const core_rt_region_t *reg,
+                                       core_tier2_sb_t *sb)
+{
+   if (reg->two_state_mode)
+      return true;
+   if (likely(sb->clean_epoch == reg->b_epoch))
+      return true;
+   if (likely(sb->clean_gen == reg->b_bloom_gen
+              && (reg->b_bloom_mask & sb->dep_bloom64) == 0))
+      return true;
+   const uint32_t xmw = reg->xmw;
+   for (uint32_t k = 0; k < xmw; k++) {
+      if ((reg->has_x[k] & sb->dep_xmask[k]) != 0)
+         return false;
+   }
+   sb->clean_epoch = reg->b_epoch;
+   sb->clean_gen = reg->b_bloom_gen;
+   return true;
+}
+
+static inline bool tier2_sb_ready(core_tier2_sb_t *sb)
+{
+   if (likely(sb->ready))
+      return true;
+   if ((++sb->poll_cnt & 63u) != 1u)
+      return false;
+   jit_fast_entry_fn_t jfn = NULL;
+   void *func = jit_try_resolve_native(core_jit, sb->fn.handle, &jfn);
+   if (func != NULL) {
+      sb->fn.native_func = func;
+      store_release(&sb->fn.native_fn, jfn);
+      sb->ready = true;
+      return true;
+   }
+   return false;
+}
+
+static inline int64_t call_tier2_sb(core_rt_region_t *reg, core_tier2_sb_t *sb,
+                                    uint64_t *todo, uint64_t *fd,
+                                    uint64_t *mwd_ptr, jit_scalar_t *args,
+                                    tlab_t *tlab)
+{
+   args[0].pointer = reg->state_a;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   args[4].pointer = reg->mem_clean;
+   args[5].pointer = todo;
+   args[6].pointer = fd;
+   args[7].pointer = reg->ran_steps;
+   args[8].pointer = mwd_ptr;
+   args[9].pointer = (void *)sb->smaps;
+   jit_fast_entry_fn_t jfn = load_acquire(&sb->fn.native_fn);
+   (*jfn)(sb->fn.native_func, NULL, args, tlab);
+   return args[0].integer;
+}
+
+static mir_value_t t2_or_const_word(mir_unit_t *mu, mir_type_t t_u64,
+                                    mir_type_t t_off, mir_value_t ptr,
+                                    uint32_t widx, uint64_t mask)
+{
+   mir_value_t ep = widx == 0 ? ptr
+      : mir_build_array_ref(mu, ptr, mir_const(mu, t_off, widx));
+   mir_value_t cur = mir_build_load(mu, ep);
+   mir_value_t nxt = mir_build_or(mu, cur, mir_const_vec(mu, t_u64, mask, 0));
+   mir_build_store(mu, ep, nxt);
+   return nxt;
+}
+
+static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
+                              ident_t sym)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+   const uint64_t *u64_pool = d->u64_pool;
+   mir_context_t *mc = jit_get_mir(core_jit);
+   if (mir_contains_unit(mc, sym)) {
+      sb->fn.handle = jit_lazy_compile(core_jit, sym);
+      jit_enqueue_async(core_jit, sb->fn.handle);
+      return;
+   }
+   mir_unit_t *mu = mir_unit_new(mc, sym, NULL, MIR_UNIT_FUNCTION, NULL);
+
+   mir_type_t t_off   = mir_offset_type(mu);
+   mir_type_t t_u32   = mir_int_type(mu, 0, UINT32_MAX);
+   mir_type_t t_u64   = mir_vec2_type(mu, 64, false);
+   mir_type_t t_u64p  = mir_pointer_type(mu, t_u64);
+   mir_type_t t_u64pp = mir_pointer_type(mu, t_u64p);
+   mir_type_t t_u32p  = mir_pointer_type(mu, t_u32);
+   mir_type_t t_u32pp = mir_pointer_type(mu, t_u32p);
+
+   mir_set_result(mu, t_off);
+
+   mir_value_t p_sa     = mir_add_param(mu, t_u64p,  MIR_NULL_STAMP, ident_new("state_a"));
+   mir_value_t p_sb     = mir_add_param(mu, t_u64p,  MIR_NULL_STAMP, ident_new("state_b"));
+   mir_value_t p_ma     = mir_add_param(mu, t_u64pp, MIR_NULL_STAMP, ident_new("mem_a"));
+   mir_value_t p_mb     = mir_add_param(mu, t_u64pp, MIR_NULL_STAMP, ident_new("mem_b"));
+   mir_value_t p_mc     = mir_add_param(mu, t_u64pp, MIR_NULL_STAMP, ident_new("mem_clean"));
+   mir_value_t p_todo   = mir_add_param(mu, t_u64p,  MIR_NULL_STAMP, ident_new("todo"));
+   mir_value_t p_fd     = mir_add_param(mu, t_u64p,  MIR_NULL_STAMP, ident_new("fd"));
+   mir_value_t p_ran    = mir_add_param(mu, t_u64p,  MIR_NULL_STAMP, ident_new("ran_steps"));
+   mir_value_t p_mwd    = mir_add_param(mu, t_u64p,  MIR_NULL_STAMP, ident_new("mwd"));
+   mir_value_t p_smaps  = mir_add_param(mu, t_u32pp, MIR_NULL_STAMP, ident_new("smaps"));
+
+   mir_value_t c_zero = mir_const_vec(mu, t_u64, 0, 0);
+   mir_value_t v_flags = mir_add_var(mu, t_u64, MIR_NULL_STAMP,
+                                     ident_new("flags"), MIR_VAR_TEMP);
+   mir_build_store(mu, v_flags, c_zero);
+
+   mir_block_t b_done = mir_add_block(mu);
+
+   for (uint32_t si = sb->start_si; si < sb->end_si; si++) {
+      const core_desc_step_t *st = &(d->steps[si]);
+      const core_desc_comb_t *cp = &(d->comb_parts[st->idx]);
+      const uint32_t w = si >> 6;
+      const uint64_t bmask = UINT64_C(1) << (si & 63u);
+
+      mir_block_t b_run  = mir_add_block(mu);
+      mir_block_t b_next = mir_add_block(mu);
+
+      mir_value_t tw_ptr = w == 0 ? p_todo
+         : mir_build_array_ref(mu, p_todo, mir_const(mu, t_off, w));
+      mir_value_t tw = mir_build_load(mu, tw_ptr);
+      mir_value_t is_set = mir_build_cmp(
+         mu, MIR_CMP_NEQ,
+         mir_build_and(mu, tw, mir_const_vec(mu, t_u64, bmask, 0)), c_zero);
+      mir_build_cond(mu, is_set, b_run, b_next);
+
+      mir_set_cursor(mu, b_run, MIR_APPEND);
+      mir_build_store(mu, tw_ptr,
+                      mir_build_and(mu, tw, mir_const_vec(mu, t_u64, ~bmask, 0)));
+
+      mir_value_t call_args[6] = { p_sa, p_sb, p_ma, p_mb, p_mc, MIR_NULL_VALUE };
+      unsigned nargs = 5;
+      if (reg->comb_2s[st->idx].smap != NULL) {
+         const uint32_t rel = si - sb->start_si;
+         mir_value_t sp_ptr = rel == 0 ? p_smaps
+            : mir_build_array_ref(mu, p_smaps, mir_const(mu, t_off, rel));
+         call_args[5] = mir_build_load(mu, sp_ptr);
+         nargs = 6;
+      }
+      ident_t step_sym = ident_new(desc_str(d, cp->sym_2s_str));
+      mir_value_t ret_off = mir_build_fcall(mu, step_sym, t_off, MIR_NULL_STAMP,
+                                            call_args, nargs);
+      mir_value_t ret_u64 = mir_build_cast(mu, t_u64, ret_off);
+
+      mir_block_t b_bail = mir_add_block(mu);
+      mir_block_t b_ok   = mir_add_block(mu);
+      mir_value_t bailed = mir_build_cmp(
+         mu, MIR_CMP_NEQ,
+         mir_build_and(mu, ret_u64, mir_const_vec(mu, t_u64, 1, 0)), c_zero);
+      mir_build_cond(mu, bailed, b_bail, b_ok);
+
+      mir_set_cursor(mu, b_bail, MIR_APPEND);
+      t2_or_const_word(mu, t_u64, t_off, p_todo, w, bmask);
+      mir_value_t cur_fl = mir_build_load(mu, v_flags);
+      mir_value_t bail_v = mir_build_or(
+         mu, cur_fl,
+         mir_const_vec(mu, t_u64, UINT64_C(1) | ((uint64_t)si << 8), 0));
+      mir_build_return(mu, mir_build_cast(mu, t_off, bail_v));
+
+      mir_set_cursor(mu, b_ok, MIR_APPEND);
+      mir_value_t fl_ok = mir_build_load(mu, v_flags);
+      mir_build_store(mu, v_flags,
+                      mir_build_binary(mu, MIR_VEC_ADD, t_u64, fl_ok,
+                                       mir_const_vec(mu, t_u64, UINT64_C(1) << 16, 0)));
+      const bool multi_grp = (!cp->is_scc && h->step_gating_ok && st->chg_count > 0);
+      if (st->chg_count > 0) {
+         mir_value_t cmask;
+         if (multi_grp) {
+            cmask = mir_build_binary(mu, MIR_VEC_SRL, t_u64, ret_u64,
+                                     mir_const_vec(mu, t_u64, 3, 0));
+         }
+         else {
+            mir_value_t chg = mir_build_cmp(
+               mu, MIR_CMP_NEQ,
+               mir_build_and(mu, ret_u64, mir_const_vec(mu, t_u64, 2, 0)), c_zero);
+            cmask = mir_build_select(mu, t_u64, chg,
+                                     mir_const_vec(mu, t_u64, all_grps_mask(st->chg_count), 0),
+                                     c_zero);
+         }
+
+         mir_block_t b_chg = mir_add_block(mu);
+         mir_value_t any_c = mir_build_cmp(mu, MIR_CMP_NEQ, cmask, c_zero);
+         mir_build_cond(mu, any_c, b_chg, b_next);
+
+         mir_set_cursor(mu, b_chg, MIR_APPEND);
+         bool step_any_back = false;
+         for (uint32_t g = 0; g < st->chg_count; g++) {
+            const uint32_t gi = st->chg_off + g;
+            const core_desc_chg_grp_t *cg = &(d->chg_grps[gi]);
+            mir_block_t b_gdo  = mir_add_block(mu);
+            mir_block_t b_gnxt = mir_add_block(mu);
+            mir_value_t ghit = mir_build_cmp(
+               mu, MIR_CMP_NEQ,
+               mir_build_and(mu, cmask, mir_const_vec(mu, t_u64, UINT64_C(1) << g, 0)),
+               c_zero);
+            mir_build_cond(mu, ghit, b_gdo, b_gnxt);
+
+            mir_set_cursor(mu, b_gdo, MIR_APPEND);
+            uint64_t add_fl = 2u;
+            if (cg->flags & CORE_CHG_FEEDS_OUT) {
+               add_fl |= 4u;
+               t2_or_const_word(mu, t_u64, t_off, p_ran, w, bmask);
+            }
+            if (cg->flags & CORE_CHG_FEEDS_DCLK)  add_fl |= 8u;
+            if (cg->flags & CORE_CHG_FEEDS_DARST) add_fl |= 16u;
+            if (reg->chg_has_back[gi]) {
+               add_fl |= 32u;
+               step_any_back = true;
+            }
+
+            mir_value_t fl = mir_build_load(mu, v_flags);
+            mir_build_store(mu, v_flags,
+                            mir_build_or(mu, fl, mir_const_vec(mu, t_u64, add_fl, 0)));
+
+            if (reg->bank_mask_ok) {
+               const uint64_t *fm = reg->chg_ff_mask[gi];
+               for (uint32_t fk = 0; fk < 4u; fk++) {
+                  if (fm[fk] != 0)
+                     t2_or_const_word(mu, t_u64, t_off, p_fd, fk, fm[fk]);
+               }
+            }
+            else if (reg->bank_dyn_mask_ok) {
+               const core_desc_smask_t fsm = reg->chg_ff_smask[gi];
+               for (uint32_t fk = 0; fk < fsm.n_w; fk++) {
+                  const uint64_t m = reg->bank_mask_pool[fsm.off + fk];
+                  if (m != 0)
+                     t2_or_const_word(mu, t_u64, t_off, p_fd,
+                                      (uint32_t)fsm.lo_w + fk, m);
+               }
+            }
+            const uint64_t mw_m = reg->chg_mw_mask[gi];
+            if (mw_m != 0)
+               t2_or_const_word(mu, t_u64, t_off, p_mwd, 0, mw_m);
+
+            const core_desc_smask_t ssm = cg->succ;
+            for (uint32_t sk = 0; sk < ssm.n_w; sk++) {
+               const uint64_t m = u64_pool[ssm.off + sk];
+               if (m != 0)
+                  t2_or_const_word(mu, t_u64, t_off, p_todo,
+                                   (uint32_t)ssm.lo_w + sk, m);
+            }
+            mir_build_jump(mu, b_gnxt);
+
+            mir_set_cursor(mu, b_gnxt, MIR_APPEND);
+         }
+         if (step_any_back) {
+            mir_value_t back_hit = mir_build_cmp(
+               mu, MIR_CMP_NEQ,
+               mir_build_and(mu, mir_build_load(mu, v_flags),
+                             mir_const_vec(mu, t_u64, 32u, 0)),
+               c_zero);
+            mir_build_cond(mu, back_hit, b_done, b_next);
+         }
+         else {
+            mir_build_jump(mu, b_next);
+         }
+      }
+      else {
+         mir_build_jump(mu, b_next);
+      }
+      mir_set_cursor(mu, b_next, MIR_APPEND);
+   }
+
+   mir_build_jump(mu, b_done);
+   mir_set_cursor(mu, b_done, MIR_APPEND);
+   mir_build_return(mu, mir_build_cast(mu, t_off, mir_build_load(mu, v_flags)));
+
+   mir_optimise(mu, MIR_PASS_O0);
+   mir_put_unit(mc, mu);
+   sb->fn.handle = jit_lazy_compile(core_jit, sym);
+   jit_enqueue_async(core_jit, sb->fn.handle);
+}
+
+static void tier2_try_build(core_rt_region_t *reg)
+{
+   reg->tier2_tried = true;
+   if (core_jit == NULL || reg->mt != NULL || reg->wdirty_bmap != NULL)
+      return;
+   if (!reg->bank_mask_ok && !reg->bank_dyn_mask_ok)
+      return;
+
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+   if (!h->step_gating_ok || h->n_steps < 2u || h->n_steps > 256u
+       || reg->smw > 4u)
+      return;
+
+   core_tier2_sb_t tmp[CORE_TIER2_MAX_SBS];
+   uint32_t nsbs = 0;
+
+   const uint64_t max_4s = (reg->st_nba_steps / 20u) + 8u;
+   uint32_t si = 0;
+   while (si < h->n_steps && nsbs < CORE_TIER2_MAX_SBS) {
+      const uint32_t run_start = si;
+      while (si < h->n_steps) {
+         const core_desc_step_t *st = &(d->steps[si]);
+         if (st->kind != CORE_STEP_COMB)
+            break;
+         const core_desc_comb_t *cp = &(d->comb_parts[st->idx]);
+         if (cp->sym_2s_str == 0)
+            break;
+         if (!reg->two_state_mode && reg->comb_4s_cnt[st->idx] > max_4s)
+            break;
+         si++;
+      }
+      const uint32_t run_len = si - run_start;
+      if (run_len >= 2u) {
+         core_tier2_sb_t sb = {
+            .start_si = run_start,
+            .end_si   = si,
+            .smaps    = xcalloc_array(run_len, sizeof(void *)),
+         };
+         if (!reg->two_state_mode && reg->xmw > 0)
+            sb.dep_xmask = xcalloc_array(reg->xmw, sizeof(uint64_t));
+         for (uint32_t k = run_start; k < si; k++) {
+            const core_desc_step_t *st = &(d->steps[k]);
+            const core_desc_comb_t *cp = &(d->comb_parts[st->idx]);
+            sb.smaps[k - run_start] = reg->comb_2s[st->idx].smap;
+            if (sb.dep_xmask != NULL) {
+               const core_desc_smask_t dm = cp->dep_mask;
+               for (uint32_t m = 0; m < dm.n_w; m++) {
+                  const uint64_t wv = d->u64_pool[dm.off + m];
+                  sb.dep_xmask[(uint32_t)dm.lo_w + m] |= wv;
+                  sb.dep_bloom64 |= wv;
+               }
+               if (cp->x_bit != CORE_NO_SLOT && reg->n_x_slots > 0) {
+                  const uint32_t eff_xb = cp->x_bit < reg->n_x_slots
+                     ? cp->x_bit : (reg->n_x_slots - 1u);
+                  const uint32_t xw = eff_xb >> 6;
+                  const uint64_t xb = UINT64_C(1) << (eff_xb & 63u);
+                  sb.dep_xmask[xw] |= xb;
+                  sb.dep_bloom64 |= xb;
+               }
+            }
+         }
+         tmp[nsbs++] = sb;
+      }
+      else {
+         si++;
+      }
+   }
+
+   if (nsbs == 0)
+      return;
+
+   reg->tier2_sbs = xmalloc_array(nsbs, sizeof(core_tier2_sb_t));
+   memcpy(reg->tier2_sbs, tmp, nsbs * sizeof(core_tier2_sb_t));
+   reg->tier2_n_sbs = nsbs;
+   reg->tier2_sb_at = xmalloc_array(h->n_steps, sizeof(int16_t));
+   for (uint32_t i = 0; i < h->n_steps; i++)
+      reg->tier2_sb_at[i] = -1;
+
+   for (uint32_t k = 0; k < nsbs; k++) {
+      reg->tier2_sb_at[reg->tier2_sbs[k].start_si] = (int16_t)k;
+      ident_t sym = ident_sprintf("%s.$svsim_core_sb_%u_%u",
+                                  desc_str(d, h->root_name_str),
+                                  reg->tier2_sbs[k].start_si,
+                                  reg->tier2_sbs[k].end_si);
+      tier2_emit_sb_mir(reg, &(reg->tier2_sbs[k]), sym);
+   }
+}
+
 static inline __attribute__((always_inline)) bool eval_region_steps_ex(
    core_rt_region_t *reg, bool force_4s_override, bool force_all, bool wdirty)
 {
@@ -3916,6 +4335,43 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                todo[w] &= todo[w] - 1u;
                const uint32_t si = w * 64u + bit;
                if (likely(si < nsteps)) {
+                  if (!wdirty && !f4 && reg->tier2_n_sbs > 0
+                      && likely(reg->n_unfired_astars == 0)
+                      && reg->tier2_sb_at[si] >= 0) {
+                     core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
+                     if (tier2_sb_ready(sb) && tier2_sb_can_run_2s(reg, sb)) {
+                        todo[w] |= (UINT64_C(1) << bit);
+                        reg->ff_dirty_mask[0] = fd0;
+                        reg->ff_dirty_mask[1] = fd1;
+                        reg->ff_dirty_mask[2] = fd2;
+                        reg->ff_dirty_mask[3] = fd3;
+                        const int64_t t2r = call_tier2_sb(
+                           reg, sb, todo, reg->ff_dirty_mask, &mwd, args, tlab);
+                        fd0 = reg->ff_dirty_mask[0];
+                        fd1 = reg->ff_dirty_mask[1];
+                        fd2 = reg->ff_dirty_mask[2];
+                        fd3 = reg->ff_dirty_mask[3];
+                        const uint32_t sb_ran = (uint32_t)((uint64_t)t2r >> 16);
+                        ran_cnt += sb_ran;
+                        reg->st_comb_2s += sb_ran;
+                        reg->st_tier2_calls++;
+                        if (t2r & 2)  any_changed = true;
+                        if (t2r & 4)  reg->out_pub_dirty = true;
+                        if (t2r & 8)  reg->deriv_clk_step_chg = true;
+                        if (t2r & 16) reg->deriv_arst_step_chg = true;
+                        if (unlikely(t2r & 32)) {
+                           any_back = true;
+                           break;
+                        }
+                        if (likely((t2r & 1) == 0))
+                           continue;
+                        reg->st_tier2_bails++;
+                        const uint32_t bsi = (uint32_t)(((uint64_t)t2r >> 8) & 0xffu);
+                        if (bsi != si)
+                           continue;
+                        todo[w] &= ~(UINT64_C(1) << bit);
+                     }
+                  }
                   ran_cnt++;
                   uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty);
                   if (cmask != 0) {
@@ -4004,6 +4460,41 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                   todo[w] &= todo[w] - 1u;
                   const uint32_t si = w * 64u + bit;
                   if (likely(si < nsteps)) {
+                     if (!wdirty && !f4 && reg->tier2_n_sbs > 0
+                         && likely(reg->n_unfired_astars == 0)
+                         && reg->tier2_sb_at[si] >= 0) {
+                        core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
+                        if (tier2_sb_ready(sb) && tier2_sb_can_run_2s(reg, sb)) {
+                           todo[w] |= (UINT64_C(1) << bit);
+                           const int64_t t2r = call_tier2_sb(
+                              reg, sb, todo, fd, &mwd, args, tlab);
+                           const uint32_t sb_ran = (uint32_t)((uint64_t)t2r >> 16);
+                           ran_cnt += sb_ran;
+                           reg->st_comb_2s += sb_ran;
+                           reg->st_tier2_calls++;
+                           for (uint32_t tw = 0; tw < smw; tw++) {
+                              if (todo[tw] != 0)
+                                 todo_sum |= (UINT64_C(1) << tw);
+                           }
+                           if (t2r & 2)  any_changed = true;
+                           if (t2r & 4)  reg->out_pub_dirty = true;
+                           if (t2r & 8)  reg->deriv_clk_step_chg = true;
+                           if (t2r & 16) reg->deriv_arst_step_chg = true;
+                           if (unlikely(t2r & 32)) {
+                              if (todo[w] == 0)
+                                 todo_sum &= ~(UINT64_C(1) << w);
+                              any_back = true;
+                              break;
+                           }
+                           if (likely((t2r & 1) == 0))
+                              continue;
+                           reg->st_tier2_bails++;
+                           const uint32_t bsi = (uint32_t)(((uint64_t)t2r >> 8) & 0xffu);
+                           if (bsi != si)
+                              continue;
+                           todo[w] &= ~(UINT64_C(1) << bit);
+                        }
+                     }
                      ran_cnt++;
                      uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty);
                      if (cmask != 0) {
@@ -4421,10 +4912,11 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
          has_dirty_x = true;
          break;
       }
+   int64_t ret_2s = 0;
    if (!f4 && !has_dirty_x
        && unit_can_run_2s(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
-      const int64_t bailed = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
-      if (likely(bailed == 0)) {
+      ret_2s = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+      if (likely((ret_2s & 1) == 0)) {
          bail_on_ok(bs);
          reg->st_ff_2s++;
          reg->ff_bank_4s[bkid] = 0;
@@ -4435,6 +4927,11 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
          bail_on_bail(bs);
          reg->st_ff_bails++;
       }
+   }
+   if (ran_2s && (ret_2s & 2) == 0 && !reg->ff_bank_pending[bkid]
+       && !xbit_test(reg, bk->x_bit) && reg->n_unfired_astars == 0) {
+      reg->st_ff_unchanged++;
+      return;
    }
    if (!ran_2s) {
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
@@ -7171,11 +7668,17 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    if (h->n_mems > 0) {
       reg->mem_a = xcalloc_array(h->n_mems, sizeof(uint64_t *));
       reg->mem_b = xcalloc_array(h->n_mems, sizeof(uint64_t *));
+      reg->mem_clean = xcalloc_array(h->n_mems, sizeof(uint64_t *));
+      reg->mem_blk_wr = xcalloc_array(h->n_mems, sizeof(uint64_t *));
       for (uint32_t i = 0; i < h->n_mems; i++) {
          const size_t words = (size_t)reg->d.mems[i].depth
             * reg->d.mems[i].nwords;
          reg->mem_a[i] = xcalloc_array(MAX((size_t)1, words), sizeof(uint64_t));
          reg->mem_b[i] = xcalloc_array(MAX((size_t)1, words), sizeof(uint64_t));
+         const size_t nblks = ((size_t)reg->d.mems[i].depth + 63u) / 64u;
+         const size_t nbwords = (nblks + 63u) / 64u;
+         reg->mem_clean[i] = xcalloc_array(MAX((size_t)1, nbwords), sizeof(uint64_t));
+         reg->mem_blk_wr[i] = xcalloc_array(MAX((size_t)1, nblks), sizeof(uint64_t));
       }
    }
 
@@ -8372,11 +8875,33 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
                }
             }
             any_mem_written = true;
+            const size_t nblks = ((size_t)dm->depth + 63u) / 64u;
+            const size_t nbwords = (nblks + 63u) / 64u;
+            memset(reg->mem_clean[i], 0xff, MAX((size_t)1, nbwords) * sizeof(uint64_t));
+            memset(reg->mem_blk_wr[i], 0xff, MAX((size_t)1, nblks) * sizeof(uint64_t));
+            if (nblks > 0 && (dm->depth & 63u) != 0)
+               reg->mem_blk_wr[i][nblks - 1u] = (UINT64_C(1) << (dm->depth & 63u)) - 1u;
+            if (nbwords > 0 && (nblks & 63u) != 0)
+               reg->mem_clean[i][nbwords - 1u] = (UINT64_C(1) << (nblks & 63u)) - 1u;
          }
          else if (reg->mem_touched) {
             const size_t words = (size_t)dm->depth * dm->nwords;
             memset(reg->mem_a[i], 0, words * sizeof(uint64_t));
             memset(reg->mem_b[i], 0, words * sizeof(uint64_t));
+            const size_t nblks = ((size_t)dm->depth + 63u) / 64u;
+            const size_t nbwords = (nblks + 63u) / 64u;
+            memset(reg->mem_clean[i], 0, MAX((size_t)1, nbwords) * sizeof(uint64_t));
+            memset(reg->mem_blk_wr[i], 0, MAX((size_t)1, nblks) * sizeof(uint64_t));
+         }
+         else if (!inv) {
+            const size_t nblks = ((size_t)dm->depth + 63u) / 64u;
+            const size_t nbwords = (nblks + 63u) / 64u;
+            memset(reg->mem_clean[i], 0xff, MAX((size_t)1, nbwords) * sizeof(uint64_t));
+            memset(reg->mem_blk_wr[i], 0xff, MAX((size_t)1, nblks) * sizeof(uint64_t));
+            if (nblks > 0 && (dm->depth & 63u) != 0)
+               reg->mem_blk_wr[i][nblks - 1u] = (UINT64_C(1) << (dm->depth & 63u)) - 1u;
+            if (nbwords > 0 && (nblks & 63u) != 0)
+               reg->mem_clean[i][nbwords - 1u] = (UINT64_C(1) << (nblks & 63u)) - 1u;
          }
       }
       reg->mem_touched = any_mem_written;
@@ -8479,7 +9004,33 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       reg->n_triggered_clks = 0;
       reg->n_pending_commits = 0;
       reg->b_epoch = 1;
+      reg->b_bloom_mask = 0;
+      reg->b_bloom_gen = 1;
       memset(reg->xbit_b_epoch, 0, MAX(1u, reg->n_x_slots) * sizeof(uint64_t));
+      for (uint32_t i = 0; i < h->n_comb_parts; i++) {
+         uint64_t bm = 0;
+         const core_desc_smask_t sm = d->comb_parts[i].dep_mask;
+         for (uint32_t k = 0; k < sm.n_w; k++) bm |= d->u64_pool[sm.off + k];
+         reg->comb_bail[i].dep_bloom64 = bm;
+      }
+      for (uint32_t i = 0; i < h->n_latch_steps; i++) {
+         uint64_t bm = 0;
+         const core_desc_smask_t sm = d->latch_steps[i].dep_mask;
+         for (uint32_t k = 0; k < sm.n_w; k++) bm |= d->u64_pool[sm.off + k];
+         reg->latch_bail[i].dep_bloom64 = bm;
+      }
+      for (uint32_t i = 0; i < h->n_ff_banks; i++) {
+         uint64_t bm = 0;
+         const core_desc_smask_t sm = d->ff_banks[i].dep_mask;
+         for (uint32_t k = 0; k < sm.n_w; k++) bm |= d->u64_pool[sm.off + k];
+         reg->ff_bail[i].dep_bloom64 = bm;
+      }
+      for (uint32_t i = 0; i < h->n_mw_banks; i++) {
+         uint64_t bm = 0;
+         const core_desc_smask_t sm = d->mw_banks[i].dep_mask;
+         for (uint32_t k = 0; k < sm.n_w; k++) bm |= d->u64_pool[sm.off + k];
+         reg->mw_bail[i].dep_bloom64 = bm;
+      }
       for (unsigned k = 0; k < 64; k++)
          reg->b_chg_ring[k] = UINT16_MAX;
       reg->clk_in_changed = false;
@@ -9546,6 +10097,32 @@ static bool commit_mw_bank(core_rt_region_t *reg, uint32_t mb_i, bool was_4s,
             }
          }
          reg->st_memwr_commits++;
+         if (inv && !ts) {
+            bool entry_clean = true;
+            for (uint32_t w = 0; w < dm->nwords; w++) {
+               const uint64_t wm = word_mask(dm->width, w);
+               if (mb_p[w] != wm) {
+                  entry_clean = false;
+                  break;
+               }
+            }
+            const uint64_t blk = addr >> 6;
+            const uint64_t bbit = UINT64_C(1) << (addr & 63u);
+            const uint64_t cbit = UINT64_C(1) << (blk & 63u);
+            if (entry_clean) {
+               const uint64_t new_wr = reg->mem_blk_wr[mw->mem_idx][blk] | bbit;
+               reg->mem_blk_wr[mw->mem_idx][blk] = new_wr;
+               const uint64_t blk_rem = dm->depth - (blk << 6);
+               const uint64_t full = blk_rem >= 64u ? UINT64_MAX
+                  : ((UINT64_C(1) << blk_rem) - 1u);
+               if (new_wr == full)
+                  reg->mem_clean[mw->mem_idx][blk >> 6] |= cbit;
+            }
+            else {
+               reg->mem_blk_wr[mw->mem_idx][blk] &= ~bbit;
+               reg->mem_clean[mw->mem_idx][blk >> 6] &= ~cbit;
+            }
+         }
          if (wrote_chg) {
             bank_changed = true;
             if (unlikely(reg->n_unfired_astars > 0
@@ -9996,6 +10573,19 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          core_sva_snapshot_preponed(m, reg);
       reg->st_nba_steps++;
       reg->n_pending_commits = 0;
+      if (unlikely(!reg->tier2_tried)) {
+         const int t2_mode = opt_get_int(OPT_JIT_TIER2);
+         if (t2_mode != JIT_TIER2_OFF && !opt_get_int(OPT_FAST_COMPILE)) {
+            const uint64_t thresh =
+               (t2_mode == JIT_TIER2_ON
+                || getenv("NVC_SV_CORE_TIER2_FORCE") != NULL) ? 4u : 2000u;
+            if (reg->st_nba_steps >= thresh)
+               tier2_try_build(reg);
+         }
+         else {
+            reg->tier2_tried = true;
+         }
+      }
 
       bool any_state_changed = false;
       bool ran_steps = false;
@@ -10507,11 +11097,13 @@ static inline int64_t call_unit_2s_wd_mt(core_rt_region_t *reg,
                                          jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].pointer = reg->state_a;
-   args[1].pointer = reg->mem_a;
-   args[2].pointer = reg->mem_b;
-   args[3].pointer = w->wdirty_bmap;
-   args[4].pointer = w->wdirty_list;
-   args[5].pointer = (void *)jf->smap;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   args[4].pointer = reg->mem_clean;
+   args[5].pointer = w->wdirty_bmap;
+   args[6].pointer = w->wdirty_list;
+   args[7].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -11055,8 +11647,8 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    tlab_t *tlab = core_tlab;
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
-      const int64_t bailed = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
-         if (likely(bailed == 0)) {
+      const int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+         if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             w->st_ff_2s++;
             if (unlikely(mt->presample_4s[bkid] != 0))
@@ -11091,8 +11683,8 @@ void svcore_rt_mt_sample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    tlab_t *tlab = core_tlab;
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
-      const int64_t bailed = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
-      if (likely(bailed == 0)) {
+      const int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+      if (likely((ret & 1) == 0)) {
          bail_on_ok(bs);
          w->st_ff_2s++;
          if (unlikely(reg->ff_bank_4s[bkid] != 0))
@@ -11216,6 +11808,8 @@ void svcore_rt_mt_reduce_epoch(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    // (exact xbit_b_epoch[] is already up-to-date).
    for (unsigned k = 0; k < 64; k++)
       reg->b_chg_ring[k] = UINT16_MAX;
+   reg->b_bloom_mask = 0;
+   reg->b_bloom_gen++;
 
    if (any_pre)
       mt->has_presampled = true;
@@ -11464,6 +12058,8 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
    uint64_t m2 = 0, m4 = 0, mb = 0;
    uint64_t arst = 0, mwc = 0, act = 0, nba = 0, pub = 0;
    uint64_t cskip = 0, funchg = 0, fskip = 0, mskip = 0;
+   uint32_t t2_sbs = 0;
+   uint64_t t2_calls = 0, t2_bails = 0;
 
    for (unsigned i = 0; i < mgr->regions.count; i++) {
       const core_rt_region_t *r = mgr->regions.items[i];
@@ -11480,6 +12076,9 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
       funchg += r->st_ff_unchanged;
       fskip  += r->st_ff_skipped;
       mskip  += r->st_mw_skipped;
+      t2_sbs   += r->tier2_n_sbs;
+      t2_calls += r->st_tier2_calls;
+      t2_bails += r->st_tier2_bails;
    }
 
    const uint64_t tot_2s = c2 + l2 + f2 + m2;
@@ -11492,10 +12091,14 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
           "latch=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64") "
           "ff=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64" unchg=%"PRIu64" skip=%"PRIu64") "
           "mw=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64" commits=%"PRIu64" skip=%"PRIu64") "
-          "arst=%"PRIu64" active=%"PRIu64" nba=%"PRIu64" pub=%"PRIu64"\n",
+          "arst=%"PRIu64" active=%"PRIu64" nba=%"PRIu64" pub=%"PRIu64,
           mgr->regions.count, pct_2s,
           c2, c4, cb, cskip, l2, l4, lb, f2, f4, fb, funchg, fskip,
           m2, m4, mb, mwc, mskip, arst, act, nba, pub);
+   if (t2_sbs > 0)
+      printf(" tier2=(sb=%u calls=%"PRIu64" bails=%"PRIu64")",
+             t2_sbs, t2_calls, t2_bails);
+   printf("\n");
 
    uint64_t vprom = 0, vdem = 0;
    unsigned vmode_b = 0, vcore = 0;
@@ -11624,10 +12227,22 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          for (uint32_t k = 0; k < h->n_mems; k++) {
             free(reg->mem_a[k]);
             free(reg->mem_b[k]);
+            free(reg->mem_clean[k]);
+            free(reg->mem_blk_wr[k]);
          }
          free(reg->mem_a);
          free(reg->mem_b);
+         free(reg->mem_clean);
+         free(reg->mem_blk_wr);
       }
+      if (reg->tier2_sbs != NULL) {
+         for (uint32_t k = 0; k < reg->tier2_n_sbs; k++) {
+            free(reg->tier2_sbs[k].smaps);
+            free(reg->tier2_sbs[k].dep_xmask);
+         }
+         free(reg->tier2_sbs);
+      }
+      free(reg->tier2_sb_at);
       free(reg->desc_buf);
       free(reg->state_a);
       free(reg->state_b);

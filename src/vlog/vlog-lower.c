@@ -63428,87 +63428,106 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
    for (unsigned i = 0; i < r->nets.count; i++)
       canon_mat_sig[i] = MIR_NULL_VALUE;
 
-   for (unsigned i = 0; i < r->mat_nets.count; i++) {
-      const core_mat_t *cm = &(r->mat_nets.items[i]);
-      mir_value_t sig = MIR_NULL_VALUE;
+   bool *mat_done LOCAL = xcalloc_array(MAX(1u, r->mat_nets.count), sizeof(bool));
+   const unsigned n_passes = r->writables.count > 0 ? 2u : 1u;
+   for (unsigned pass = 0; pass < n_passes; pass++) {
+      const bool wr_pass = (pass == 0 && r->writables.count > 0);
+      const unsigned limit = wr_pass ? r->writables.count : r->mat_nets.count;
+      for (unsigned k = 0; k < limit; k++) {
+         const unsigned i = wr_pass ? r->writables.items[k].mat_idx : k;
+         if (mat_done[i])
+            continue;
+         mat_done[i] = true;
 
-      if (cm->block == root_block) {
-         for (int p = 0; p < nports; p++) {
-            vlog_node_t port = vlog_ref(vlog_port(body, p));
-            if (port == cm->decl || (vlog_has_ref(port) && vlog_ref(port) == cm->decl)) {
-               int hops = 0;
-               sig = mir_search_object(mu, port, &hops);
-               break;
-            }
-         }
-      }
+         const core_mat_t *cm = &(r->mat_nets.items[i]);
+         mir_value_t sig = MIR_NULL_VALUE;
 
-      int32_t cur_nid = cm->raw_nid;
-      while (r->nets.items[cur_nid].alias_to >= 0)
-         cur_nid = r->nets.items[cur_nid].alias_to;
-
-      if (mir_is_null(sig) && !cm->is_mem && !cm->is_scalarised) {
-         const bool has_obs = (svcore_find_obs_block(cm->block, NULL) != NULL);
-         const type_info_t *ti = vlog_type_info(g, vlog_type(cm->decl));
-         mir_type_t want = vlog_decl_is_block_port(cm->block, cm->decl)
-            ? mir_signal_type(mu, mir_int_type(mu, 0, 255))
-            : vlog_signal_type(g, cm->decl, ti);
-         const core_net_t *cnet = &(r->nets.items[cur_nid]);
-
-         if (!mir_is_null(canon_mat_sig[cur_nid])
-             && (!has_obs
-                 || mir_equals(mir_get_type(mu, canon_mat_sig[cur_nid]), want))) {
-            sig = canon_mat_sig[cur_nid];
-         }
-         else if (cnet->flags & CORE_NET_INPUT) {
-            for (unsigned k = 0; k < r->inputs.count; k++) {
-               if (r->inputs.items[k] == cur_nid
-                   && r->input_ports.items[k] != NULL) {
+         if (cm->block == root_block) {
+            for (int p = 0; p < nports; p++) {
+               vlog_node_t port = vlog_ref(vlog_port(body, p));
+               if (port == cm->decl || (vlog_has_ref(port) && vlog_ref(port) == cm->decl)) {
                   int hops = 0;
-                  mir_value_t psig = mir_search_object(mu, r->input_ports.items[k],
-                                                       &hops);
-                  if (!mir_is_null(psig) && hops == 0
-                      && (!has_obs
-                          || mir_equals(mir_get_type(mu, psig), want)))
-                     sig = psig;
+                  sig = mir_search_object(mu, port, &hops);
                   break;
                }
             }
          }
-         else if (cnet->flags & CORE_NET_OUTPUT) {
-            for (unsigned k = 0; k < r->outputs.count; k++) {
-               if (r->outputs.items[k] == cur_nid
-                   && r->output_ports.items[k] != NULL) {
-                  int hops = 0;
-                  mir_value_t psig = mir_search_object(mu, r->output_ports.items[k],
-                                                       &hops);
-                  if (!mir_is_null(psig) && hops == 0
-                      && (!has_obs
-                          || mir_equals(mir_get_type(mu, psig), want)))
-                     sig = psig;
-                  break;
+
+         int32_t cur_nid = cm->raw_nid;
+         while (r->nets.items[cur_nid].alias_to >= 0)
+            cur_nid = r->nets.items[cur_nid].alias_to;
+
+         if (mir_is_null(sig) && !cm->is_mem && !cm->is_scalarised) {
+            const bool has_obs = (svcore_find_obs_block(cm->block, NULL) != NULL);
+            const type_info_t *ti = vlog_type_info(g, vlog_type(cm->decl));
+            mir_type_t want = vlog_decl_is_block_port(cm->block, cm->decl)
+               ? mir_signal_type(mu, mir_int_type(mu, 0, 255))
+               : vlog_signal_type(g, cm->decl, ti);
+            const core_net_t *cnet = &(r->nets.items[cur_nid]);
+
+            if (!mir_is_null(canon_mat_sig[cur_nid])
+                && (!has_obs
+                    || mir_equals(mir_get_type(mu, canon_mat_sig[cur_nid]), want))) {
+               sig = canon_mat_sig[cur_nid];
+            }
+            else if (cnet->flags & CORE_NET_INPUT) {
+               for (unsigned j = 0; j < r->inputs.count; j++) {
+                  if (r->inputs.items[j] == cur_nid
+                      && r->input_ports.items[j] != NULL) {
+                     int hops = 0;
+                     mir_value_t psig = mir_search_object(mu, r->input_ports.items[j],
+                                                          &hops);
+                     if (!mir_is_null(psig) && hops == 0
+                         && (!has_obs
+                             || mir_equals(mir_get_type(mu, psig), want)))
+                        sig = psig;
+                     break;
+                  }
+               }
+            }
+            else if (cnet->flags & CORE_NET_OUTPUT) {
+               for (unsigned j = 0; j < r->outputs.count; j++) {
+                  if (r->outputs.items[j] == cur_nid
+                      && r->output_ports.items[j] != NULL) {
+                     int hops = 0;
+                     mir_value_t psig = mir_search_object(mu, r->output_ports.items[j],
+                                                          &hops);
+                     if (!mir_is_null(psig) && hops == 0
+                         && (!has_obs
+                             || mir_equals(mir_get_type(mu, psig), want)))
+                        sig = psig;
+                     break;
+                  }
                }
             }
          }
+
+         if (mir_is_null(sig))
+            sig = vlog_lower_core_mat_signal(g, cm->block, cm->decl, resfn);
+
+         mat_sigs[i] = sig;
+         if (!cm->is_mem && !cm->is_scalarised) {
+            if (mir_is_null(canon_mat_sig[cur_nid]))
+               canon_mat_sig[cur_nid] = sig;
+            if (wr_pass) {
+               const int32_t in_nid = r->inputs.items[r->writables.items[k].in_idx];
+               if (in_nid >= 0 && (unsigned)in_nid < r->nets.count
+                   && mir_is_null(canon_mat_sig[in_nid]))
+                  canon_mat_sig[in_nid] = sig;
+            }
+         }
+
+         mir_value_t b_args[] = {
+            reg,
+            mir_const(mu, t_offset, SVCORE_BIND_MAT),
+            mir_const(mu, t_offset, i),
+            sig,
+         };
+         mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_bind"),
+                                           t_offset, MIR_NULL_STAMP,
+                                           b_args, ARRAY_LEN(b_args));
+         mir_build_consume(mu, res);
       }
-
-      if (mir_is_null(sig))
-         sig = vlog_lower_core_mat_signal(g, cm->block, cm->decl, resfn);
-
-      mat_sigs[i] = sig;
-      if (!cm->is_mem && !cm->is_scalarised && mir_is_null(canon_mat_sig[cur_nid]))
-         canon_mat_sig[cur_nid] = sig;
-
-      mir_value_t b_args[] = {
-         reg,
-         mir_const(mu, t_offset, SVCORE_BIND_MAT),
-         mir_const(mu, t_offset, i),
-         sig,
-      };
-      mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_bind"),
-                                        t_offset, MIR_NULL_STAMP,
-                                        b_args, ARRAY_LEN(b_args));
-      mir_build_consume(mu, res);
    }
 
    // Bind writable cut-point synthetic inputs (and non-root-port outputs) to

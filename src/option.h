@@ -112,9 +112,17 @@ typedef enum {
    OPT_DUMP_ARRAYS_BITS,
    OPT_SPARSE_THRESHOLD,
    OPT_FORMAL_LV_SLOTS,
+   OPT_FAST_COMPILE,
+   OPT_JIT_TIER2,
 
    OPT_LAST_NAME
 } opt_name_t;
+
+typedef enum {
+   JIT_TIER2_OFF  = 0,
+   JIT_TIER2_AUTO = 1,
+   JIT_TIER2_ON   = 2,
+} jit_tier2_mode_t;
 
 typedef enum {
    RTL_ISLANDS_OFF = 0,

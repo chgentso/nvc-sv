@@ -4576,3 +4576,14 @@ fastpath_vhdl_headless_wave1 shell
 fastpath_mixed_boundary1 shell
 sdf_svsim_stress1 shell
 cover_lcov_edge1 shell
+fastpath_vis_force1 shell
+svcore_guarded_mem_x1 shell
+svcore_guarded_mux_x1 shell
+svcore_icg_fold1 shell
+cli_fast_compile1 shell
+svcore_tier2_mega1 shell
+svcore_tier2_backedge_chg1 shell
+fastpath_wr_alias_force1 shell
+svcore_tier2_astar1 shell
+cli_fast_compile_cache1 shell
+svcore_tier2_chain_run1 shell
