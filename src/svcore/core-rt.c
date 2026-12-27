@@ -6419,10 +6419,10 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                                  ds->width, ds->nwords, ds->flags);
       }
    }
-   // When demoting due to X-taint, skip unpacking combinational outputs/mats
-   // (which hold 4-state collapsed 'X') so Mode B recomputes exact 9-state
-   // values without firing spurious 'X' events before 'U' (P1-3).
-   if (!pending_taint) {
+   // When demoting due to X-taint or with pending dirty inputs, skip
+   // unpacking combinational outputs/mats so Mode B recomputes exact 9-state
+   // values without overwriting live cutout-driven or newly updated signals.
+   if (!pending_taint && reg->dirty_ins.count == 0) {
       for (uint32_t i = 0; i < h->n_outputs; i++) {
          const core_desc_io_t *io = &(d->outputs[i]);
          const core_sig_bind_t *sb = &(reg->out_sigs[i]);
