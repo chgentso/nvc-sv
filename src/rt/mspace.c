@@ -123,7 +123,8 @@ mspace_t *mspace_new(size_t size, const mspace_handler_t *h)
 {
    mspace_t *m = xcalloc_aligned(_Alignof(mspace_t), sizeof(mspace_t));
    assert_type_aligned(m);
-   m->maxsize  = ALIGN_UP(size, LINE_SIZE);
+   const size_t min_size = OVERRUN_MARGIN + MSPACE_SLAB_ALIGN;
+   m->maxsize  = ALIGN_UP(MAX(size, min_size), LINE_SIZE);
    m->maxlines = (m->maxsize - OVERRUN_MARGIN) / LINE_SIZE;
    m->gc_limit = MIN(m->maxsize, 16 * 1024 * 1024);
 
@@ -133,7 +134,9 @@ mspace_t *mspace_new(size_t size, const mspace_handler_t *h)
 
    DEBUG_ONLY(m->stress = opt_get_int(OPT_GC_STRESS));
 
-   m->space = map_huge_pages(LINE_SIZE, m->maxsize);
+   // Align the heap base to MSPACE_SLAB_ALIGN so thread-local slabs stay
+   // 64-line aligned relative to m->space and never share headmask words.
+   m->space = map_huge_pages(MSPACE_SLAB_ALIGN, m->maxsize);
    m->faulted_hwm = m->space;
 
    ASAN_POISON(m->space, m->maxsize);
@@ -192,7 +195,6 @@ void mspace_destroy(mspace_t *m)
 
 void mspace_stack_limit(void *limit)
 {
-   assert(limit != NULL);
    atomic_store(&(stack_limit[thread_id()]), limit);
 }
 
@@ -502,6 +504,9 @@ static void *mspace_try_refill_slab(mspace_t *m, mspace_slab_t *slab,
 
 static void *mspace_try_alloc_locked(mspace_t *m, size_t size, bool soft)
 {
+   if (unlikely(size > m->maxsize - OVERRUN_MARGIN))
+      return NULL;
+
    // Add one to size before rounding up to LINE_SIZE to allow a valid
    // pointer to point at one element past the end of an array
    const size_t nlines = (size + LINE_SIZE) / LINE_SIZE;
@@ -631,7 +636,11 @@ void *mspace_alloc(mspace_t *m, size_t size)
       // Publish in_alloc before reading slab->ptr/end so stop_world() in
       // mspace_gc() never clears an in-flight slab out from under us.
       relaxed_store(&(slab->in_alloc), 1);
+#if defined __x86_64__ || defined __i386__
       __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#else
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 
       char *base = relaxed_load(&(slab->ptr));
       char *end  = relaxed_load(&(slab->end));
@@ -648,12 +657,20 @@ void *mspace_alloc(mspace_t *m, size_t size)
 #if ASAN_ENABLED
          *(volatile char *)base = 0;
 #endif
+#if defined __x86_64__ || defined __i386__
          __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#else
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
          store_release(&(slab->in_alloc), 0);
          return base;
       }
 
+#if defined __x86_64__ || defined __i386__
       __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#else
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
       store_release(&(slab->in_alloc), 0);
    }
 
@@ -684,12 +701,28 @@ void *mspace_alloc(mspace_t *m, size_t size)
 
 void *mspace_alloc_array(mspace_t *m, int nelems, size_t size)
 {
-   return mspace_alloc(m, nelems * size);
+   if (unlikely(nelems < 0))
+      fatal_trace("negative array length %d", nelems);
+
+   size_t total;
+   if (unlikely(__builtin_mul_overflow((size_t)nelems, size, &total)))
+      fatal_trace("array allocation overflow (%d * %zu)", nelems, size);
+
+   return mspace_alloc(m, total);
 }
 
 void *mspace_alloc_flex(mspace_t *m, size_t fixed, int nelems, size_t size)
 {
-   return mspace_alloc(m, fixed + nelems * size);
+   if (unlikely(nelems < 0))
+      fatal_trace("negative flex array length %d", nelems);
+
+   size_t tail, total;
+   if (unlikely(__builtin_mul_overflow((size_t)nelems, size, &tail)
+                || __builtin_add_overflow(fixed, tail, &total)))
+      fatal_trace("flex allocation overflow (%zu + %d * %zu)",
+                  fixed, nelems, size);
+
+   return mspace_alloc(m, total);
 }
 
 mptr_t mptr_new(mspace_t *m, const char *name)
@@ -840,6 +873,11 @@ static void mspace_gc_locked(mspace_t *m)
 
       intptr_t *stack_top = (intptr_t *)state.cpu[i].sp;
       assert(stack_top <= limit);   // Stack must grow down
+#if defined __x86_64__ && !defined __MINGW32__
+      // SysV x86-64 ABI defines a 128-byte red zone below RSP that leaf
+      // functions may use for temporaries without adjusting RSP.
+      stack_top -= 128 / sizeof(intptr_t);
+#endif
 
       for (intptr_t *p = stack_top; p < limit; p++) {
          mspace_mark_root(m, *p, &state);
@@ -963,9 +1001,12 @@ static void mspace_gc_locked(mspace_t *m)
 
    if (opt_get_verbose(OPT_GC_VERBOSE, NULL)) {
       const int ticks = get_timestamp_us() - start_ticks;
+      const double frag = freelines > 0
+         ? ((double)(freefrags - 1) / (double)freelines) * 100.0
+         : 0.0;
       debugf("GC: allocated %zd/%zu; fragmentation %.2g%% [%d us]",
              mask_popcount(&(state.markmask)) * LINE_SIZE, m->maxsize,
-             ((double)(freefrags - 1) / (double)freelines) * 100.0, ticks);
+             frag, ticks);
 
       m->total_gc += ticks;
       m->num_cycles++;

@@ -524,7 +524,10 @@ void thread_init(void)
    my_thread = thread_new(NULL, NULL, MAIN_THREAD, name);
 
 #ifdef __MINGW32__
-   my_thread->handle = GetCurrentThread();
+   if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                        GetCurrentProcess(), &(my_thread->handle),
+                        0, FALSE, DUPLICATE_SAME_ACCESS))
+      fatal_win32("DuplicateHandle");
 #else
    my_thread->handle = pthread_self();
 #endif
@@ -581,7 +584,7 @@ void thread_init(void)
 
    struct sigaction sa = {
       .sa_sigaction = suspend_handler,
-      .sa_flags = SA_RESTART | SA_SIGINFO
+      .sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK
    };
    sigfillset(&sa.sa_mask);
    unmask_fatal_signals(&sa.sa_mask);
@@ -634,6 +637,7 @@ static void *thread_wrapper(void *arg)
    // Avoid races with stop_world
    SCOPED_LOCK(stop_lock);
 
+   mspace_stack_limit(NULL);
    assert(threads[my_thread->id] == my_thread);
    atomic_store(&(threads[my_thread->id]),  NULL);
 
@@ -1378,7 +1382,7 @@ void stop_world(stop_world_fn_t callback, void *arg)
       if (thread == NULL || thread == my_thread)
          continue;
 
-      if (SuspendThread(thread->handle) != 0)
+      if (SuspendThread(thread->handle) == (DWORD)-1)
          fatal_win32("SuspendThread");
 
       CONTEXT context;
@@ -1457,8 +1461,10 @@ void stop_world(stop_world_fn_t callback, void *arg)
    ts.tv_sec += SUSPEND_TIMEOUT;
 
    for (; signalled > 0; signalled--) {
-      if (sem_timedwait(&stop_sem, &ts) != 0)
-         fatal_trace("timeout waiting for %d threads to suspend", signalled);
+      while (sem_timedwait(&stop_sem, &ts) != 0) {
+         if (errno != EINTR)
+            fatal_trace("timeout waiting for %d threads to suspend", signalled);
+      }
    }
 
    assert(sem_trywait(&stop_sem) == -1 && errno == EAGAIN);
@@ -1482,7 +1488,7 @@ void start_world(void)
       if (thread == NULL || thread == my_thread)
          continue;
 
-      if (ResumeThread(thread->handle) != 1)
+      if (ResumeThread(thread->handle) == (DWORD)-1)
          fatal_win32("ResumeThread");
    }
 #elif defined __APPLE__
@@ -1519,8 +1525,10 @@ void start_world(void)
    ts.tv_sec += SUSPEND_TIMEOUT;
 
    for (; signalled > 0; signalled--) {
-      if (sem_timedwait(&stop_sem, &ts) != 0)
-         fatal_trace("timeout waiting for %d threads to resume", signalled);
+      while (sem_timedwait(&stop_sem, &ts) != 0) {
+         if (errno != EINTR)
+            fatal_trace("timeout waiting for %d threads to resume", signalled);
+      }
    }
 
    assert(sem_trywait(&stop_sem) == -1 && errno == EAGAIN);
