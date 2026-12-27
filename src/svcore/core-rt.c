@@ -2109,6 +2109,20 @@ typedef struct {
 } core_watch_ctx_t;
 
 typedef struct {
+   uint32_t          rel_off;
+   uint32_t          nwords;
+   uint32_t          flags;
+   uint32_t          cons_ff_off;
+   uint32_t          cons_ff_count;
+   uint32_t          cons_mw_off;
+   uint32_t          cons_mw_count;
+   core_desc_smask_t dirty_steps;
+   uint64_t          ff_mask[4];
+   core_desc_smask_t ff_smask;
+   uint64_t          mw_mask;
+} core_rt_ff_run_t;
+
+typedef struct {
    uint64_t a;
    uint64_t b;
 } core_pub_shadow_t;
@@ -2307,6 +2321,10 @@ struct _core_rt_region {
    uint64_t        (*ff_sub_ff_mask)[4];
    core_desc_smask_t *ff_sub_ff_smask;
    uint64_t         *ff_sub_mw_mask;
+   core_rt_ff_run_t *ff_runs;
+   uint32_t         *ff_run_off;
+   uint32_t         *ff_run_cnt;
+   uint32_t          n_ff_runs;
    uint64_t        (*cd_ff_mask)[4];
    core_desc_smask_t *cd_ff_smask;
    uint64_t         *cd_mw_mask;
@@ -9113,6 +9131,89 @@ void *x_svcore_register(const void *desc_blob, size_t size)
       ACLEAR(bpool);
    }
 
+   // Coalesce adjacent FF sub-ranges within each bank that share contiguous
+   // offsets and identical effective wake masks into multi-word runs.
+   if (h->step_gating_ok && h->n_ff_banks > 0 && h->n_ff_subs > 0) {
+      reg->ff_runs = xmalloc_array(h->n_ff_subs, sizeof(core_rt_ff_run_t));
+      reg->ff_run_off = xcalloc_array(h->n_ff_banks, sizeof(uint32_t));
+      reg->ff_run_cnt = xcalloc_array(h->n_ff_banks, sizeof(uint32_t));
+      uint32_t n_runs = 0;
+      for (uint32_t b = 0; b < h->n_ff_banks; b++) {
+         const core_desc_ff_bank_t *bk = &(reg->d.ff_banks[b]);
+         reg->ff_run_off[b] = n_runs;
+         if (bk->sub_count == 0)
+            continue;
+         for (uint32_t si = 0; si < bk->sub_count; si++) {
+            const uint32_t gi = bk->sub_off + si;
+            const core_desc_ff_sub_t *sub = &(reg->d.ff_subs[gi]);
+            core_rt_ff_run_t cur = {
+               .rel_off       = sub->rel_off,
+               .nwords        = sub->nwords,
+               .flags         = sub->flags,
+               .cons_ff_off   = sub->cons_ff_off,
+               .cons_ff_count = sub->cons_ff_count,
+               .cons_mw_off   = sub->cons_mw_off,
+               .cons_mw_count = sub->cons_mw_count,
+               .dirty_steps   = sub->dirty_steps,
+            };
+            if (reg->bank_mask_ok) {
+               memcpy(cur.ff_mask, reg->ff_sub_ff_mask[gi], sizeof(cur.ff_mask));
+               cur.mw_mask = reg->ff_sub_mw_mask[gi];
+            }
+            else if (reg->bank_dyn_mask_ok) {
+               cur.ff_smask = reg->ff_sub_ff_smask[gi];
+               cur.mw_mask = reg->ff_sub_mw_mask[gi];
+            }
+
+            bool merge = false;
+            if (si > 0) {
+               core_rt_ff_run_t *prev = &(reg->ff_runs[n_runs - 1u]);
+               if (prev->rel_off + prev->nwords == cur.rel_off
+                   && prev->flags == cur.flags
+                   && prev->dirty_steps.lo_w == cur.dirty_steps.lo_w
+                   && prev->dirty_steps.n_w == cur.dirty_steps.n_w
+                   && (cur.dirty_steps.n_w == 0
+                       || memcmp(reg->d.u64_pool + prev->dirty_steps.off,
+                                 reg->d.u64_pool + cur.dirty_steps.off,
+                                 (size_t)cur.dirty_steps.n_w * sizeof(uint64_t)) == 0)) {
+                  if (reg->bank_mask_ok) {
+                     merge = (prev->mw_mask == cur.mw_mask
+                              && memcmp(prev->ff_mask, cur.ff_mask,
+                                        sizeof(cur.ff_mask)) == 0);
+                  }
+                  else if (reg->bank_dyn_mask_ok) {
+                     merge = (prev->mw_mask == cur.mw_mask
+                              && prev->ff_smask.lo_w == cur.ff_smask.lo_w
+                              && prev->ff_smask.n_w == cur.ff_smask.n_w
+                              && (cur.ff_smask.n_w == 0
+                                  || memcmp(reg->bank_mask_pool + prev->ff_smask.off,
+                                            reg->bank_mask_pool + cur.ff_smask.off,
+                                            (size_t)cur.ff_smask.n_w * sizeof(uint64_t)) == 0));
+                  }
+                  else {
+                     merge = (prev->cons_ff_count == cur.cons_ff_count
+                              && prev->cons_mw_count == cur.cons_mw_count
+                              && (cur.cons_ff_count == 0
+                                  || memcmp(reg->d.u32_pool + prev->cons_ff_off,
+                                            reg->d.u32_pool + cur.cons_ff_off,
+                                            (size_t)cur.cons_ff_count * sizeof(uint32_t)) == 0)
+                              && (cur.cons_mw_count == 0
+                                  || memcmp(reg->d.u32_pool + prev->cons_mw_off,
+                                            reg->d.u32_pool + cur.cons_mw_off,
+                                            (size_t)cur.cons_mw_count * sizeof(uint32_t)) == 0));
+                  }
+               }
+               if (merge)
+                  prev->nwords += cur.nwords;
+            }
+            if (!merge)
+               reg->ff_runs[n_runs++] = cur;
+         }
+         reg->ff_run_cnt[b] = n_runs - reg->ff_run_off[b];
+      }
+      reg->n_ff_runs = n_runs;
+   }
+
    if (h->n_astars > 0) {
       reg->astar_unfired = xcalloc_array(h->n_astars, 1);
       reg->astar_queued = xcalloc_array(h->n_astars, 1);
@@ -11166,42 +11267,72 @@ static inline __attribute__((always_inline)) bool commit_pending_ff_banks_ex(
          }
       }
 
-      if (bk->sub_count > 1u && h->step_gating_ok) {
-         const core_desc_ff_sub_t *subs = d->ff_subs + bk->sub_off;
+      const uint32_t rcnt = (reg->ff_run_cnt != NULL) ? reg->ff_run_cnt[b] : bk->sub_count;
+      if (rcnt > 1u && h->step_gating_ok) {
+         const core_rt_ff_run_t *runs = reg->ff_runs + reg->ff_run_off[b];
          const uint64_t *nb = is_4s ? (reg->next_b + bk->next_off) : NULL;
          bool changed = false;
          bool b_changed = false;
          uint32_t cflags = 0;
 
-         for (uint32_t si = 0; si < bk->sub_count; si++) {
-            const core_desc_ff_sub_t *sub = &(subs[si]);
-            const uint32_t rel = sub->rel_off;
-            const uint32_t snw = sub->nwords;
+         for (uint32_t ri = 0; ri < rcnt; ri++) {
+            const core_rt_ff_run_t *run = &(runs[ri]);
+            const uint32_t rel = run->rel_off;
+            const uint32_t snw = run->nwords;
             bool sub_chg = false;
 
-            if (snw == 1) {
-               if (sa[rel] != na[rel]) {
-                  sa[rel] = na[rel];
-                  sub_chg = true;
+            if (likely(!is_4s && !clear_x && !wdirty)) {
+               uint64_t diff_a = 0;
+               if (snw == 1u) {
+                  const uint64_t nv = na[rel];
+                  diff_a = sa[rel] ^ nv;
+                  if (diff_a != 0)
+                     sa[rel] = nv;
                }
-               if (is_4s) {
-                  if (sb[rel] != nb[rel]) {
-                     if ((~sb[rel] & nb[rel]) != 0)
-                        b_changed = true;
-                     sb[rel] = nb[rel];
-                     sub_chg = true;
+               else {
+                  for (uint32_t w = 0; w < snw; w++)
+                     diff_a |= (sa[rel + w] ^ na[rel + w]);
+                  if (diff_a != 0) {
+                     for (uint32_t w = 0; w < snw; w++)
+                        sa[rel + w] = na[rel + w];
                   }
                }
-               else if (clear_x) {
-                  if (sb[rel] != 0) {
-                     sb[rel] = 0;
-                     sub_chg = true;
-                  }
-               }
-               if (wdirty && sub_chg)
-                  wdirty_mark_slot(reg, bk->state_off + rel);
+               sub_chg = (diff_a != 0);
             }
-            else if (snw <= 4u) {
+            else if (is_4s && !wdirty) {
+               uint64_t diff_a = 0, diff_b = 0, b01 = 0;
+               for (uint32_t w = 0; w < snw; w++) {
+                  diff_a |= (sa[rel + w] ^ na[rel + w]);
+                  diff_b |= (sb[rel + w] ^ nb[rel + w]);
+                  b01 |= (~sb[rel + w] & nb[rel + w]);
+               }
+               if (diff_a != 0) {
+                  for (uint32_t w = 0; w < snw; w++)
+                     sa[rel + w] = na[rel + w];
+               }
+               if (diff_b != 0) {
+                  for (uint32_t w = 0; w < snw; w++)
+                     sb[rel + w] = nb[rel + w];
+                  if (b01 != 0)
+                     b_changed = true;
+               }
+               sub_chg = ((diff_a | diff_b) != 0);
+            }
+            else if (clear_x && !wdirty) {
+               uint64_t diff_a = 0, diff_b = 0;
+               for (uint32_t w = 0; w < snw; w++) {
+                  diff_a |= (sa[rel + w] ^ na[rel + w]);
+                  diff_b |= sb[rel + w];
+               }
+               if (diff_a != 0) {
+                  for (uint32_t w = 0; w < snw; w++)
+                     sa[rel + w] = na[rel + w];
+               }
+               if (diff_b != 0)
+                  memset(sb + rel, 0, (size_t)snw * sizeof(uint64_t));
+               sub_chg = ((diff_a | diff_b) != 0);
+            }
+            else {
                for (uint32_t w = 0; w < snw; w++) {
                   bool wc = false;
                   if (sa[rel + w] != na[rel + w]) {
@@ -11229,83 +11360,25 @@ static inline __attribute__((always_inline)) bool commit_pending_ff_banks_ex(
                      wdirty_mark_slot(reg, bk->state_off + rel + w);
                }
             }
-            else if (wdirty) {
-               for (uint32_t w = 0; w < snw; w++) {
-                  bool wc = false;
-                  if (sa[rel + w] != na[rel + w]) {
-                     sa[rel + w] = na[rel + w];
-                     sub_chg = true;
-                     wc = true;
-                  }
-                  if (is_4s) {
-                     if (sb[rel + w] != nb[rel + w]) {
-                        if ((~sb[rel + w] & nb[rel + w]) != 0)
-                           b_changed = true;
-                        sb[rel + w] = nb[rel + w];
-                        sub_chg = true;
-                        wc = true;
-                     }
-                  }
-                  else if (clear_x) {
-                     if (sb[rel + w] != 0) {
-                        sb[rel + w] = 0;
-                        sub_chg = true;
-                        wc = true;
-                     }
-                  }
-                  if (wc)
-                     wdirty_mark_slot(reg, bk->state_off + rel + w);
-               }
-            }
-            else {
-               const size_t sbytes = (size_t)snw * sizeof(uint64_t);
-               if (memcmp(sa + rel, na + rel, sbytes) != 0) {
-                  memcpy(sa + rel, na + rel, sbytes);
-                  sub_chg = true;
-               }
-               if (is_4s) {
-                  if (memcmp(sb + rel, nb + rel, sbytes) != 0) {
-                     uint64_t b01 = 0;
-                     for (uint32_t w = 0; w < snw; w++) {
-                        b01 |= (~sb[rel + w] & nb[rel + w]);
-                        sb[rel + w] = nb[rel + w];
-                     }
-                     if (b01 != 0)
-                        b_changed = true;
-                     sub_chg = true;
-                  }
-               }
-               else if (clear_x) {
-                  uint64_t acc = 0;
-                  for (uint32_t w = 0; w < snw; w++)
-                     acc |= sb[rel + w];
-                  if (acc != 0) {
-                     memset(sb + rel, 0, sbytes);
-                     sub_chg = true;
-                  }
-               }
-            }
 
             if (sub_chg) {
                changed = true;
-               desc_smask_or(reg->dirty_steps, d->u64_pool, sub->dirty_steps);
+               desc_smask_or(reg->dirty_steps, d->u64_pool, run->dirty_steps);
                if (likely(use_bmask)) {
-                  const uint32_t gi = bk->sub_off + si;
-                  const uint64_t *fm = reg->ff_sub_ff_mask[gi];
+                  const uint64_t *fm = run->ff_mask;
                   fd0 |= fm[0]; fd1 |= fm[1]; fd2 |= fm[2]; fd3 |= fm[3];
-                  mwd |= reg->ff_sub_mw_mask[gi];
+                  mwd |= run->mw_mask;
                }
                else if (likely(use_dyn_bmask)) {
-                  const uint32_t gi = bk->sub_off + si;
                   desc_smask_or(reg->ff_dirty_words, reg->bank_mask_pool,
-                                reg->ff_sub_ff_smask[gi]);
-                  mwd |= reg->ff_sub_mw_mask[gi];
+                                run->ff_smask);
+                  mwd |= run->mw_mask;
                }
                else {
-                  mark_dirty_banks(reg, sub->cons_ff_off, sub->cons_ff_count,
-                                   sub->cons_mw_off, sub->cons_mw_count);
+                  mark_dirty_banks(reg, run->cons_ff_off, run->cons_ff_count,
+                                   run->cons_mw_off, run->cons_mw_count);
                }
-               cflags |= sub->flags;
+               cflags |= run->flags;
             }
          }
 
@@ -12311,54 +12384,85 @@ void svcore_rt_mt_commit_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
       }
    }
 
-   if (bk->sub_count > 1u && h->step_gating_ok) {
-      const core_desc_ff_sub_t *subs = d->ff_subs + bk->sub_off;
+   const uint32_t rcnt = (reg->ff_run_cnt != NULL) ? reg->ff_run_cnt[b] : bk->sub_count;
+   if (rcnt > 1u && h->step_gating_ok) {
+      const core_rt_ff_run_t *runs = reg->ff_runs + reg->ff_run_off[b];
       const uint64_t *nb = is_4s ? (reg->next_b + bk->next_off) : NULL;
       bool changed = false;
       bool b_changed = false;
       uint32_t cflags = 0;
 
-      for (uint32_t si = 0; si < bk->sub_count; si++) {
-         const core_desc_ff_sub_t *sub = &(subs[si]);
-         const uint32_t rel = sub->rel_off;
-         const uint32_t snw = sub->nwords;
+      for (uint32_t ri = 0; ri < rcnt; ri++) {
+         const core_rt_ff_run_t *run = &(runs[ri]);
+         const uint32_t rel = run->rel_off;
+         const uint32_t snw = run->nwords;
          bool sub_chg = false;
 
-         for (uint32_t k = 0; k < snw; k++) {
-            bool wc = false;
-            if (sa[rel + k] != na[rel + k]) {
-               sa[rel + k] = na[rel + k];
+         if (likely(!is_4s && !clear_x && !wdirty)) {
+            uint64_t diff_a = 0;
+            for (uint32_t k = 0; k < snw; k++)
+               diff_a |= (sa[rel + k] ^ na[rel + k]);
+            if (diff_a != 0) {
+               for (uint32_t k = 0; k < snw; k++)
+                  sa[rel + k] = na[rel + k];
                sub_chg = true;
-               wc = true;
             }
-            if (is_4s) {
-               if (sb[rel + k] != nb[rel + k]) {
-                  if ((~sb[rel + k] & nb[rel + k]) != 0)
-                     b_changed = true;
+         }
+         else if (is_4s && !wdirty) {
+            uint64_t diff_a = 0, diff_b = 0, b01 = 0;
+            for (uint32_t k = 0; k < snw; k++) {
+               diff_a |= (sa[rel + k] ^ na[rel + k]);
+               diff_b |= (sb[rel + k] ^ nb[rel + k]);
+               b01 |= (~sb[rel + k] & nb[rel + k]);
+            }
+            if (diff_a != 0) {
+               for (uint32_t k = 0; k < snw; k++)
+                  sa[rel + k] = na[rel + k];
+            }
+            if (diff_b != 0) {
+               for (uint32_t k = 0; k < snw; k++)
                   sb[rel + k] = nb[rel + k];
+               if (b01 != 0)
+                  b_changed = true;
+            }
+            sub_chg = ((diff_a | diff_b) != 0);
+         }
+         else {
+            for (uint32_t k = 0; k < snw; k++) {
+               bool wc = false;
+               if (sa[rel + k] != na[rel + k]) {
+                  sa[rel + k] = na[rel + k];
                   sub_chg = true;
                   wc = true;
                }
+               if (is_4s) {
+                  if (sb[rel + k] != nb[rel + k]) {
+                     if ((~sb[rel + k] & nb[rel + k]) != 0)
+                        b_changed = true;
+                     sb[rel + k] = nb[rel + k];
+                     sub_chg = true;
+                     wc = true;
+                  }
+               }
+               else if (clear_x && sb[rel + k] != 0u) {
+                  sb[rel + k] = 0u;
+                  sub_chg = true;
+                  wc = true;
+               }
+               if (wdirty && wc)
+                  wdirty_mark_slot_mt(w, bk->state_off + rel + k);
             }
-            else if (clear_x && sb[rel + k] != 0u) {
-               sb[rel + k] = 0u;
-               sub_chg = true;
-               wc = true;
-            }
-            if (wdirty && wc)
-               wdirty_mark_slot_mt(w, bk->state_off + rel + k);
          }
 
          if (sub_chg) {
             changed = true;
-            mt_scatter_smask_to_tasks(mt, d->u64_pool, sub->dirty_steps);
-            const uint32_t gi = bk->sub_off + si;
+            mt_scatter_smask_to_tasks(mt, d->u64_pool, run->dirty_steps);
             if (reg->bank_mask_ok)
-               mt_or_ff_dirty_bmask(w, reg->ff_sub_ff_mask[gi]);
+               mt_or_ff_dirty_bmask(w, run->ff_mask);
             else
-               mt_or_ff_dirty_smask(reg, w, reg->ff_sub_ff_smask[gi]);
-            w->mw_dirty_acc |= reg->ff_sub_mw_mask[gi];
-            cflags |= sub->flags;
+               mt_or_ff_dirty_smask(reg, w, run->ff_smask);
+            w->mw_dirty_acc |= run->mw_mask;
+            cflags |= run->flags;
          }
       }
 
@@ -13538,6 +13642,9 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->ff_sub_ff_mask);
       free(reg->ff_sub_ff_smask);
       free(reg->ff_sub_mw_mask);
+      free(reg->ff_runs);
+      free(reg->ff_run_off);
+      free(reg->ff_run_cnt);
       free(reg->cd_ff_mask);
       free(reg->cd_ff_smask);
       free(reg->cd_mw_mask);
