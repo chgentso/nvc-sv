@@ -176,6 +176,7 @@ vlog_node_t vlog_unwrap_port_link_xform_ex(vlog_node_t expr,
 
 // Conservative constant-expression truth evaluation (handles numbers, strings,
 // parameters, ==/!=/===/!== across widths, &&, ||, and !).
+bool vlog_eval_const_num(vlog_node_t expr, number_t *out);
 bool vlog_eval_const_truth(vlog_node_t expr, bool *is_true);
 int vlog_sva_find_clock(vlog_node_t ev, vlog_node_t *clks, int nclks);
 

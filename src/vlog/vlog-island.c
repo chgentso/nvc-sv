@@ -2417,6 +2417,86 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
    return true;
 }
 
+static bool init_for_expr_strict_ok(vlog_node_t v, int depth)
+{
+   if (v == NULL || depth > 16)
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      return !(vlog_flags(v) & VLOG_F_FILL);
+   case V_CAST:
+      return false;
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_ENUM_NAME:
+            return true;
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            if ((vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
+                || vlog_ranges(d) > 0 || vlog_is_real(d)
+                || !vlog_has_value(d))
+               return false;
+            {
+               vlog_node_t val = vlog_value(d);
+               if (vlog_kind(val) == V_NUMBER
+                   || vlog_kind(val) == V_STRING
+                   || vlog_kind(val) == V_REF) {
+                  number_t n;
+                  return vlog_eval_const_num(v, &n);
+               }
+               vlog_node_t vt = vlog_has_type(d) ? vlog_type(d) : NULL;
+               if (vt != NULL
+                   && (!is_implicit_data_type(vt) || vlog_ranges(vt) > 0
+                       || (vlog_flags(vt) & (VLOG_F_SIGNED | VLOG_F_UNSIGNED))))
+                  return false;
+               return init_for_expr_strict_ok(val, depth + 1);
+            }
+         default:
+            return false;
+         }
+      }
+   case V_UNARY:
+      return init_for_expr_strict_ok(vlog_value(v), depth + 1);
+   case V_BINARY:
+      return init_for_expr_strict_ok(vlog_left(v), depth + 1)
+         && init_for_expr_strict_ok(vlog_right(v), depth + 1);
+   case V_COND_EXPR:
+      return init_for_expr_strict_ok(vlog_value(v), depth + 1)
+         && init_for_expr_strict_ok(vlog_left(v), depth + 1)
+         && init_for_expr_strict_ok(vlog_right(v), depth + 1);
+   case V_CONCAT:
+      if (vlog_has_value(v)
+          && !init_for_expr_strict_ok(vlog_value(v), depth + 1))
+         return false;
+      for (int i = 0; i < vlog_params(v); i++) {
+         if (!init_for_expr_strict_ok(vlog_param(v, i), depth + 1))
+            return false;
+      }
+      return vlog_params(v) > 0;
+   case V_BIT_SELECT:
+      if (!init_for_expr_strict_ok(vlog_value(v), depth + 1))
+         return false;
+      for (int i = 0; i < vlog_params(v); i++) {
+         if (!init_for_expr_strict_ok(vlog_param(v, i), depth + 1))
+            return false;
+      }
+      return true;
+   case V_SYS_FCALL:
+      for (int i = 0; i < vlog_params(v); i++) {
+         if (!init_for_expr_strict_ok(vlog_param(v, i), depth + 1))
+            return false;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
                                  int64_t *iters_out)
 {
@@ -2445,7 +2525,8 @@ static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
       return false;
 
    int64_t start = 0;
-   if (!gen_eval_const(vlog_value(is0), NULL, &start)
+   if (!init_for_expr_strict_ok(vlog_value(is0), 0)
+       || !gen_eval_const(vlog_value(is0), NULL, &start)
        || start < -65536 || start > 65536)
       return false;
 
@@ -2463,7 +2544,8 @@ static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
    if (!vlog_is_signed(vlog_left(cond)) || !vlog_is_signed(vlog_right(cond)))
       return false;
    int64_t limit = 0;
-   if (!gen_eval_const(vlog_right(cond), NULL, &limit)
+   if (!init_for_expr_strict_ok(vlog_right(cond), 0)
+       || !gen_eval_const(vlog_right(cond), NULL, &limit)
        || limit < -65536 || limit > 65536)
       return false;
 
@@ -2491,7 +2573,8 @@ static bool init_for_loop_bounds(vlog_node_t v, vlog_node_t *var_out,
           || !vlog_has_ref(vlog_left(srhs))
           || vlog_ref(vlog_left(srhs)) != lvar)
          return false;
-      if (!gen_eval_const(vlog_right(srhs), NULL, &delta))
+      if (!init_for_expr_strict_ok(vlog_right(srhs), 0)
+          || !gen_eval_const(vlog_right(srhs), NULL, &delta))
          return false;
       if (sop == V_BINARY_MINUS)
          delta = -delta;

@@ -4215,8 +4215,37 @@ static bool util_eval_const_num(vlog_node_t v, number_t *out, int depth)
          vlog_node_t d = vlog_ref(v);
          if ((vlog_kind(d) == V_PARAM_DECL || vlog_kind(d) == V_LOCALPARAM)
              && !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
-             && vlog_has_value(d))
-            return util_eval_const_num(vlog_value(d), out, depth + 1);
+             && vlog_ranges(d) == 0
+             && !vlog_is_real(d)
+             && vlog_has_value(d)) {
+            if (!util_eval_const_num(vlog_value(d), out, depth + 1))
+               return false;
+            vlog_node_t vt = vlog_has_type(d) ? vlog_type(d) : NULL;
+            vlog_node_t dt = vlog_get_type(d);
+            if (dt != NULL && !type_is_four_state(dt)
+                && !number_is_defined(*out))
+               return false;
+            if (vt != NULL
+                && (!is_implicit_data_type(vt) || vlog_ranges(vt) > 0)) {
+               const bool is_str = dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+                  && vlog_subkind(dt) == DT_STRING;
+               if (!is_str) {
+                  const unsigned dw = vlog_width(d);
+                  const unsigned nw = number_width(*out);
+                  const bool ns = number_signed(*out);
+                  if (nw > dw || ns != vlog_is_signed(d) || (ns && nw != dw))
+                     return false;
+               }
+            }
+            else if (vt != NULL) {
+               const vlog_flags_t sign =
+                  vlog_flags(vt) & (VLOG_F_SIGNED | VLOG_F_UNSIGNED);
+               if (sign != 0
+                   && number_signed(*out) != !!(sign & VLOG_F_SIGNED))
+                  return false;
+            }
+            return true;
+         }
       }
       return false;
    default:
@@ -4377,6 +4406,11 @@ static bool util_eval_const_truth(vlog_node_t expr, bool *is_true, int depth)
    }
 }
 
+bool vlog_eval_const_num(vlog_node_t expr, number_t *out)
+{
+   return util_eval_const_num(expr, out, 0);
+}
+
 bool vlog_eval_const_truth(vlog_node_t expr, bool *is_true)
 {
    return util_eval_const_truth(expr, is_true, 0);
@@ -4446,8 +4480,8 @@ static unsigned match_pull_func(vlog_node_t fn)
       return VLOG_LINK_XF_NONE;
 
    if (!vlog_has_type(fn) || !vlog_has_type(port)
-       || vlog_is_two_state(vlog_type(fn))
-       || vlog_is_two_state(vlog_type(port)))
+       || !type_is_four_state(vlog_get_type(fn))
+       || !type_is_four_state(vlog_get_type(port)))
       return VLOG_LINK_XF_NONE;
 
    const int ndecls = vlog_decls(fn);

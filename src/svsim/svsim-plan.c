@@ -1377,13 +1377,19 @@ static vlog_node_t inout_norm_net(vlog_node_t d)
 static bool inout_canonical_bit(vlog_node_t net, int64_t idx,
                                 int64_t *lsb_bit_out)
 {
-   if (net == NULL || !vlog_has_type(net))
+   if (net == NULL || !vlog_has_type(net) || vlog_ranges(net) != 0)
       return false;
    vlog_node_t type = vlog_get_type(net);
    if (type == NULL || vlog_ranges(type) != 1)
       return false;
    int64_t left = 0, right = 0;
    if (!vlog_bounds(vlog_range(type, 0), &left, &right))
+      return false;
+   const uint64_t width = vlog_width(net);
+   const uint64_t span = left >= right
+      ? (uint64_t)left - (uint64_t)right
+      : (uint64_t)right - (uint64_t)left;
+   if (width == 0 || span != width - 1u)
       return false;
    if (left >= right) {
       if (idx < right || idx > left)
@@ -1420,6 +1426,7 @@ static void drv_record_expr(hash_t *drv_map, vlog_node_t expr, bool plain_ok)
    }
    if (plain_ok && vlog_kind(expr) == V_BIT_SELECT
        && vlog_params(expr) == 1
+       && vlog_width(expr) == 1
        && vlog_kind(vlog_value(expr)) == V_REF
        && vlog_has_ref(vlog_value(expr))) {
       int64_t idx = 0, bit = 0;
@@ -1504,15 +1511,27 @@ static void drv_proc_write_cb(vlog_node_t v, void *arg)
    }
 }
 
-static void drv_mark_shared_gen_bad(plan_block_t *gb, hash_t *drv_map,
+static void drv_has_wildcard_cb(vlog_node_t v, void *arg)
+{
+   bool *found = arg;
+   if (!*found && vlog_kind(v) == V_PORT_CONN
+       && (vlog_flags(v) & VLOG_F_WILDCARD))
+      *found = true;
+}
+
+static bool drv_mark_shared_gen_bad(plan_block_t *gb, hash_t *drv_map,
                                     hash_t *child_lists)
 {
+   bool found_wc = false;
    vlog_visit_only(gb->body, drv_mark_bad_cb, drv_map, V_REF);
+   vlog_visit_only(gb->body, drv_has_wildcard_cb, &found_wc, V_PORT_CONN);
    for (pb_child_node_t *cn = hash_get(child_lists, gb);
         cn != NULL; cn = cn->next) {
       plan_block_t *cpb = cn->child;
-      if (vlog_flags(cpb->body) & VLOG_F_GEN_BODY)
-         drv_mark_shared_gen_bad(cpb, drv_map, child_lists);
+      if (vlog_flags(cpb->body) & VLOG_F_GEN_BODY) {
+         if (drv_mark_shared_gen_bad(cpb, drv_map, child_lists))
+            found_wc = true;
+      }
       else {
          const int ndecls = tree_decls(cpb->block);
          for (int i = 0; i < ndecls; i++) {
@@ -1525,9 +1544,20 @@ static void drv_mark_shared_gen_bad(plan_block_t *gb, hash_t *drv_map,
          }
       }
    }
+   return found_wc;
 }
 
-static void collect_driven_nets_pb(plan_block_t *pb, hash_t *child_lists,
+static void mark_all_scope_nets_driven(vlog_node_t scope, hset_t *out)
+{
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      if (vlog_kind(d) == V_NET_DECL)
+         hset_insert(out, d);
+   }
+}
+
+static bool collect_driven_nets_pb(plan_block_t *pb, hash_t *child_lists,
                                    hash_t *driven_cache, hset_t *out,
                                    hash_t *active);
 
@@ -1589,15 +1619,45 @@ static void driven_proc_write_cb(vlog_node_t v, void *arg)
    }
 }
 
-static void collect_driven_nets_pb(plan_block_t *pb, hash_t *child_lists,
+static bool collect_shared_gen_driven(plan_block_t *gb, hash_t *child_lists,
+                                      hset_t *out)
+{
+   bool found_wc = false;
+   vlog_visit_only(gb->body, driven_mark_cb, out, V_REF);
+   vlog_visit_only(gb->body, drv_has_wildcard_cb, &found_wc, V_PORT_CONN);
+   for (pb_child_node_t *cn = hash_get(child_lists, gb);
+        cn != NULL; cn = cn->next) {
+      plan_block_t *cpb = cn->child;
+      if (vlog_flags(cpb->body) & VLOG_F_GEN_BODY) {
+         if (collect_shared_gen_driven(cpb, child_lists, out))
+            found_wc = true;
+      }
+      else {
+         const int ndecls = tree_decls(cpb->block);
+         for (int i = 0; i < ndecls; i++) {
+            tree_t td = tree_decl(cpb->block, i);
+            if (tree_kind(td) != T_VERILOG)
+               continue;
+            vlog_node_t pm = tree_vlog(td);
+            if (vlog_kind(pm) == V_PORT_MAP && vlog_has_value(pm))
+               vlog_visit_only(vlog_value(pm), driven_mark_cb, out, V_REF);
+         }
+      }
+   }
+   return found_wc;
+}
+
+static bool collect_driven_nets_pb(plan_block_t *pb, hash_t *child_lists,
                                    hash_t *driven_cache, hset_t *out,
                                    hash_t *active)
 {
+   bool found_wc = false;
    vlog_node_t scope = pb->body;
    const int ndecls = vlog_decls(scope);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(scope, i);
-      if (vlog_kind(d) == V_TASK_DECL || vlog_kind(d) == V_FUNC_DECL)
+      if (vlog_kind(d) == V_TASK_DECL || vlog_kind(d) == V_FUNC_DECL
+          || vlog_kind(d) == V_CLASS_DECL)
          vlog_visit(d, driven_proc_write_cb, out);
    }
 
@@ -1646,8 +1706,14 @@ static void collect_driven_nets_pb(plan_block_t *pb, hash_t *child_lists,
                   const int nconns = vlog_params(inst);
                   for (int j = 0; j < nconns; j++) {
                      vlog_node_t conn = vlog_param(inst, j);
-                     if (vlog_kind(conn) == V_PORT_CONN
-                         && vlog_has_value(conn))
+                     if (vlog_kind(conn) != V_PORT_CONN)
+                        continue;
+                     if (vlog_flags(conn) & VLOG_F_WILDCARD) {
+                        found_wc = true;
+                        mark_all_scope_nets_driven(scope, out);
+                        continue;
+                     }
+                     if (vlog_has_value(conn))
                         vlog_visit_only(vlog_value(conn), driven_mark_cb, out,
                                         V_REF);
                   }
@@ -1669,10 +1735,17 @@ static void collect_driven_nets_pb(plan_block_t *pb, hash_t *child_lists,
         cn != NULL; cn = cn->next) {
       plan_block_t *cpb = cn->child;
       if (vlog_flags(cpb->body) & VLOG_F_GEN_BODY) {
-         if (vlog_flags(cpb->body) & VLOG_F_GEN_SHARED)
-            vlog_visit_only(cpb->body, driven_mark_cb, out, V_REF);
-         else
-            collect_driven_nets_pb(cpb, child_lists, driven_cache, out, active);
+         if (vlog_flags(cpb->body) & VLOG_F_GEN_SHARED) {
+            if (collect_shared_gen_driven(cpb, child_lists, out)) {
+               found_wc = true;
+               mark_all_scope_nets_driven(scope, out);
+            }
+         }
+         else if (collect_driven_nets_pb(cpb, child_lists, driven_cache, out,
+                                         active)) {
+            found_wc = true;
+            mark_all_scope_nets_driven(scope, out);
+         }
          continue;
       }
       hset_t *gdriven = NULL;
@@ -1704,6 +1777,7 @@ static void collect_driven_nets_pb(plan_block_t *pb, hash_t *child_lists,
          }
       }
    }
+   return found_wc;
 }
 
 static void drv_scan_pb(plan_block_t *pb, parent_drv_cache_t *pc,
@@ -1801,8 +1875,10 @@ static void drv_scan_pb(plan_block_t *pb, parent_drv_cache_t *pc,
         cn != NULL; cn = cn->next) {
       plan_block_t *cpb = cn->child;
       if (vlog_flags(cpb->body) & VLOG_F_GEN_BODY) {
-         if (vlog_flags(cpb->body) & VLOG_F_GEN_SHARED)
-            drv_mark_shared_gen_bad(cpb, pc->drv_map, child_lists);
+         if (vlog_flags(cpb->body) & VLOG_F_GEN_SHARED) {
+            if (drv_mark_shared_gen_bad(cpb, pc->drv_map, child_lists))
+               pc->has_wildcard = true;
+         }
          else
             drv_scan_pb(cpb, pc, child_lists, driven_cache);
          continue;
@@ -1932,6 +2008,7 @@ static bool inout_verify_sole_up(svsim_plan_t *p, plan_block_t *child,
    }
    else if (vlog_kind(actual) == V_BIT_SELECT && carried_bit < 0
             && vlog_params(actual) == 1
+            && vlog_width(actual) == 1
             && vlog_kind(vlog_value(actual)) == V_REF
             && vlog_has_ref(vlog_value(actual))) {
       int64_t idx = 0, cbit = 0;
@@ -2026,6 +2103,10 @@ static bool inout_shared_gen_mentions(plan_block_t *gb, vlog_node_t net,
                                       hash_t *child_lists)
 {
    if (inout_expr_mentions_net(gb->body, net))
+      return true;
+   bool found_wc = false;
+   vlog_visit_only(gb->body, drv_has_wildcard_cb, &found_wc, V_PORT_CONN);
+   if (found_wc)
       return true;
    for (pb_child_node_t *cn = hash_get(child_lists, gb);
         cn != NULL; cn = cn->next) {
