@@ -917,7 +917,8 @@ static int tgba_find_or_add(tgba_t *t, fset_t ob, const loc_t *loc)
    return id;
 }
 
-static void tgba_add_tr(tgba_cell_t *cell, int dst, uint32_t acc)
+static void tgba_add_tr(tgba_cell_t *cell, int dst, uint32_t acc,
+                        const loc_t *loc)
 {
    for (int i = 0; i < cell->n; i++) {
       if (cell->tr[i].dst == dst) {
@@ -929,11 +930,11 @@ static void tgba_add_tr(tgba_cell_t *cell, int dst, uint32_t acc)
          }
       }
    }
-   if (cell->n < MAX_TGBA_DEG) {
-      cell->tr[cell->n].dst = dst;
-      cell->tr[cell->n].acc = acc;
-      cell->n++;
-   }
+   if (cell->n >= MAX_TGBA_DEG)
+      fatal_ltl(loc, "Buchi transition degree exceeded");
+   cell->tr[cell->n].dst = dst;
+   cell->tr[cell->n].acc = acc;
+   cell->n++;
 }
 
 typedef struct {
@@ -1177,7 +1178,7 @@ static tgba_t *build_tgba(ltl_mgr_t *g, int root_formula)
             for (int i = 0; i < list.n; i++) {
                int dst = tgba_find_or_add(t, list.items[i].next_ob, g->loc);
                // Temporarily store ~deferred; we finalize with all_acc below.
-               tgba_add_tr(cell, dst, ~list.items[i].deferred);
+               tgba_add_tr(cell, dst, ~list.items[i].deferred, g->loc);
             }
          }
          free(list.items);

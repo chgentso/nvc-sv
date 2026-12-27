@@ -814,11 +814,11 @@ static nfa_frag_t build_nfa_frag(sva_auto_ctx_t *b, snfa_t *nfa, vlog_node_t v)
 
          if (hi < 0) {
             int states[64];
-            int nst = (int)lo + 1;
-            if (nst > 64) {
+            if (lo > 63) {
                auto_fail_at(b, v, "repetition bound too large");
                return empty;
             }
+            int nst = (int)lo + 1;
             for (int i = 0; i < nst; i++)
                states[i] = snfa_add_state(b, nfa, v, gclk);
             if (b->failed)
@@ -860,11 +860,11 @@ static nfa_frag_t build_nfa_frag(sva_auto_ctx_t *b, snfa_t *nfa, vlog_node_t v)
             return out;
          }
 
-         int nstates = (int)hi + 1;
-         if (nstates > 64) {
+         if (hi > 63) {
             auto_fail_at(b, v, "repetition bound too large");
             return empty;
          }
+         int nstates = (int)hi + 1;
          int states[64];
          for (int i = 0; i < nstates; i++)
             states[i] = snfa_add_state(b, nfa, v, gclk);
