@@ -1197,9 +1197,11 @@ static void arm64_patch_page_base_rel21(uint32_t *patch, void *ptr)
 static void *code_emit_trampoline(code_blob_t *blob, void *dest)
 {
 #if defined ARCH_X86_64
+   // Indirect jump through inline 64-bit pointer: clobbers no registers
+   // (required for Win64 ___chkstk_ms which passes size in RAX, and SysV varargs)
    const uint8_t veneer[] = {
-      0x48, 0xb8, __IMM64((uintptr_t)dest),  // MOVABS RAX, dest
-      0xff, 0xe0                             // CALL RAX
+      0xff, 0x25, 0x00, 0x00, 0x00, 0x00,    // JMP QWORD PTR [RIP+0]
+      __IMM64((uintptr_t)dest)
    };
 #elif defined ARCH_ARM64
    const uint8_t veneer[] = {
@@ -1254,6 +1256,22 @@ static void *code_emit_got(code_blob_t *blob, void *dest)
       code_blob_emit(blob, data, ARRAY_LEN(data));
       return addr;
    }
+}
+#endif
+
+#if defined ARCH_X86_64 && !defined __APPLE__
+static bool code_is_x86_branch(const void *sec_base, const void *patch)
+{
+   const uint8_t *base = sec_base;
+   const uint8_t *p = patch;
+   if (p > base) {
+      const uint8_t op = p[-1];
+      if (op == 0xe8 || op == 0xe9)   // call rel32 / jmp rel32
+         return true;
+      if (p - base >= 2 && p[-2] == 0x0f && (op & 0xf0) == 0x80)   // jcc rel32
+         return true;
+   }
+   return false;
 }
 #endif
 
@@ -1353,9 +1371,25 @@ static void code_load_pe(code_blob_t *blob, const void *data, size_t size)
          case IMAGE_REL_AMD64_REL32_5:
             {
                const ptrdiff_t adj = (ptrdiff_t)(relocs[j].Type - IMAGE_REL_AMD64_REL32);
-               const ptrdiff_t pcrel = (uint8_t *)ptr - ((uint8_t *)patch + 4 + adj);
-               assert(pcrel >= INT32_MIN && pcrel <= INT32_MAX);
-               *(uint32_t *)patch += (uint32_t)pcrel;
+               const int32_t addend = *(const int32_t *)patch;
+               int64_t pcrel = (int64_t)((uintptr_t)ptr
+                                         - (uintptr_t)((uint8_t *)patch + 4 + adj))
+                  + (int64_t)addend;
+               if (pcrel < INT32_MIN || pcrel > INT32_MAX) {
+                  if (adj == 0 && addend == 0 && sym->SectionNumber == 0
+                      && (sections[i].Characteristics & IMAGE_SCN_CNT_CODE)
+                      && code_is_x86_branch(load_addr[i], patch)) {
+                     void *veneer = code_emit_trampoline(blob, ptr);
+                     if (blob->overflow)
+                        return;
+                     pcrel = (int64_t)((uintptr_t)veneer
+                                       - (uintptr_t)((uint8_t *)patch + 4));
+                  }
+                  if (pcrel < INT32_MIN || pcrel > INT32_MAX)
+                     fatal_trace("PE REL32 relocation out of range for %s "
+                                 "(%"PRId64")", name, pcrel);
+               }
+               *(int32_t *)patch = (int32_t)pcrel;
             }
             break;
 #elif defined ARCH_ARM64
@@ -1777,31 +1811,58 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
             break;
          case R_X86_64_PC32:
             {
-               const ptrdiff_t pcrel = ptr + r->r_addend - patch;
-               debug_reloc(blob, patch, "R_X86_64_PC32 %s PC%+"PRIiPTR,
+               int64_t pcrel = (int64_t)((uintptr_t)ptr - (uintptr_t)patch)
+                  + r->r_addend;
+               debug_reloc(blob, patch, "R_X86_64_PC32 %s PC%+"PRId64,
                            strtab + sym->st_name, pcrel);
-               assert(pcrel >= INT32_MIN && pcrel <= INT32_MAX);
-               *(uint32_t *)patch = pcrel;
+               if (pcrel < INT32_MIN || pcrel > INT32_MAX) {
+                  if (sym->st_shndx == 0 && r->r_addend == -4
+                      && (mod->sh_flags & SHF_EXECINSTR)
+                      && code_is_x86_branch(load_addr[shdr->sh_info], patch)) {
+                     void *veneer = code_emit_trampoline(blob, ptr);
+                     if (blob->overflow)
+                        return;
+                     pcrel = (int64_t)((uintptr_t)veneer - (uintptr_t)patch)
+                        + r->r_addend;
+                  }
+                  if (pcrel < INT32_MIN || pcrel > INT32_MAX)
+                     fatal_trace("ELF R_X86_64_PC32 relocation out of range "
+                                 "for %s (%"PRId64")",
+                                 strtab + sym->st_name, pcrel);
+               }
+               *(int32_t *)patch = (int32_t)pcrel;
             }
             break;
          case R_X86_64_GOTPCREL:
             {
                void *got = code_emit_got(blob, ptr);
-               const ptrdiff_t pcrel = got + r->r_addend - patch;
-               debug_reloc(blob, patch, "R_X86_64_GOTPCREL %s PC%+"PRIiPTR,
+               if (blob->overflow)
+                  return;
+               const int64_t pcrel = (int64_t)((uintptr_t)got
+                                               - (uintptr_t)patch) + r->r_addend;
+               debug_reloc(blob, patch, "R_X86_64_GOTPCREL %s PC%+"PRId64,
                            strtab + sym->st_name, pcrel);
-               assert(pcrel >= INT32_MIN && pcrel <= INT32_MAX);
-               *(uint32_t *)patch = pcrel;
+               if (pcrel < INT32_MIN || pcrel > INT32_MAX)
+                  fatal_trace("ELF R_X86_64_GOTPCREL relocation out of range "
+                              "for %s (%"PRId64")",
+                              strtab + sym->st_name, pcrel);
+               *(int32_t *)patch = (int32_t)pcrel;
             }
             break;
          case R_X86_64_PLT32:
             {
                void *veneer = code_emit_trampoline(blob, ptr);
-               const ptrdiff_t pcrel = veneer + r->r_addend - patch;
-               debug_reloc(blob, patch, "R_X86_64_PLT32 %s PC%+"PRIiPTR,
+               if (blob->overflow)
+                  return;
+               const int64_t pcrel = (int64_t)((uintptr_t)veneer
+                                               - (uintptr_t)patch) + r->r_addend;
+               debug_reloc(blob, patch, "R_X86_64_PLT32 %s PC%+"PRId64,
                            strtab + sym->st_name, pcrel);
-               assert(pcrel >= INT32_MIN && pcrel <= INT32_MAX);
-               *(uint32_t *)patch = pcrel;
+               if (pcrel < INT32_MIN || pcrel > INT32_MAX)
+                  fatal_trace("ELF R_X86_64_PLT32 relocation out of range "
+                              "for %s (%"PRId64")",
+                              strtab + sym->st_name, pcrel);
+               *(int32_t *)patch = (int32_t)pcrel;
             }
             break;
          case R_AARCH64_CALL26:
