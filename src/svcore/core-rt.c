@@ -3662,6 +3662,8 @@ static inline bool unit_can_run_2s(const core_rt_region_t *reg,
                                    uint32_t grp_off, uint32_t grp_count,
                                    core_bail_state_t *bs)
 {
+   if (unlikely(reg->two_state_mode))
+      return bail_allow_2s(bs);
    if (likely(bs->clean_val == 2)) {
       if (likely(bs->clean_epoch == reg->has_x_set_epoch))
          return bail_allow_2s(bs);
@@ -4928,7 +4930,8 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
       }
    }
    if (ran_2s && (ret_2s & 2) == 0 && !reg->ff_bank_pending[bkid]
-       && !xbit_test(reg, bk->x_bit) && reg->n_unfired_astars == 0) {
+       && (reg->two_state_mode || !xbit_test(reg, bk->x_bit))
+       && reg->n_unfired_astars == 0) {
       reg->st_ff_unchanged++;
       return;
    }
