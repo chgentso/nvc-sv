@@ -1497,7 +1497,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                dst->a[w] = u_sel(c, in_b, la, ov);
                dst->b[w] = u_sel(c, in_b, lb, ov);
             }
-            dst->is_2s = !inv;
+            dst->is_2s = !inv && oob_zero;
          }
       }
       break;

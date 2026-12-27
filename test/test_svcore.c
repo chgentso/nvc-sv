@@ -9453,6 +9453,92 @@ START_TEST(test_svcore_astar_multi_nba_no_comb_prop)
 }
 END_TEST
 
+START_TEST(test_svcore_mem_rd_2s_oob_x)
+{
+   // Directly verify 4-state MEM_RD with 2-state elements (inv=0) and
+   // oob_zero=0 feeding MUX_IF with a 2-state false arm: OOB and X addresses
+   // must preserve the b-plane (8'bxxxxxxxx), never zeroing b to 8'b11111111.
+   const uint32_t u32_pool[2] = { 3u /* mem_depth */, CORE_BC_NO_REG };
+   const uint64_t u64_pool[1] = { 0u };
+   const core_bc_ins_t ins[6] = {
+      { .op = CBC_LOAD_STATE,  .flags = CBC_F_IS_2S,    .dst = 0, .width = 1, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .flags = 0,              .dst = 1, .width = 2, .a = 1 },
+      { .op = CBC_MEM_RD,      .flags = 0,              .dst = 2, .width = 8, .a = 0, .b = 1, .c = 0 },
+      { .op = CBC_CONST,       .flags = CBC_F_CONST_2S, .dst = 3, .width = 8, .a = 0, .b = 0 },
+      { .op = CBC_MUX_IF,      .flags = 0,              .dst = 4, .width = 8, .a = 0, .b = 2, .c = 3 },
+      { .op = CBC_STORE_STATE, .flags = 0, .subkind = CORE_BC_CHG_SCALAR,
+                               .dst = CORE_BC_NO_REG,   .width = 8, .a = 2, .b = 4 },
+   };
+   const core_bc_shape_t sh = {
+      .kind      = CBC_UNIT_COMB,
+      .flags     = 0,
+      .n_regs    = 5,
+      .ins_off   = 0,
+      .n_ins     = 6,
+      .u32_off   = 0,
+      .n_u32     = 2,
+      .u64_off   = 0,
+      .n_u64     = 1,
+      .n_smap    = 0,
+      .mw_stride = 0,
+   };
+   const core_bc_view_t view = {
+      .n_shapes   = 1,
+      .n_ins      = 6,
+      .n_u32      = 2,
+      .n_u64      = 1,
+      .n_scc_outs = 0,
+      .shapes     = &sh,
+      .ins        = ins,
+      .u32_pool   = u32_pool,
+      .u64_pool   = u64_pool,
+      .scc_outs   = NULL,
+   };
+
+   uint64_t mem0_a[3] = { 0x11, 0x5a, 0x99 };
+   uint64_t mem0_b[3] = { 0x00, 0x00, 0x00 };
+   uint64_t *mem_a[1] = { mem0_a };
+   uint64_t *mem_b[1] = { mem0_b };
+
+   const struct {
+      uint64_t sel, addr_a, addr_b, exp_a, exp_b;
+   } cases[] = {
+      { 1, 1, 0, 0x5a, 0x00 },   // in-bounds
+      { 1, 3, 0, 0xff, 0xff },   // OOB address -> X
+      { 1, 0, 1, 0xff, 0xff },   // X address -> X
+      { 0, 3, 0, 0x00, 0x00 },   // false arm -> 0
+   };
+
+#ifdef ENABLE_LLVM
+   code_cache_t *cc = code_cache_new();
+   void *fn = svcore_llvm_compile_unit(cc, NULL, &view, 0, true, false, true, NULL);
+   ck_assert_ptr_nonnull(fn);
+#endif
+
+   for (size_t i = 0; i < ARRAY_LEN(cases); i++) {
+      uint64_t sa_i[3] = { cases[i].sel, cases[i].addr_a, 0 };
+      uint64_t sb_i[3] = { 0,            cases[i].addr_b, 0 };
+      (void)core_bc_interp(&view, 0, true, false, sa_i, sb_i,
+                           NULL, NULL, mem_a, mem_b, test_zero_mclean,
+                           NULL, NULL, NULL);
+      ck_assert_uint_eq(sa_i[2], cases[i].exp_a);
+      ck_assert_uint_eq(sb_i[2], cases[i].exp_b);
+
+#ifdef ENABLE_LLVM
+      uint64_t sa_l[3] = { cases[i].sel, cases[i].addr_a, 0 };
+      uint64_t sb_l[3] = { 0,            cases[i].addr_b, 0 };
+      (void)((svcore_step_4s_fn_t)fn)(sa_l, sb_l, mem_a, mem_b, NULL);
+      ck_assert_uint_eq(sa_l[2], cases[i].exp_a);
+      ck_assert_uint_eq(sb_l[2], cases[i].exp_b);
+#endif
+   }
+
+#ifdef ENABLE_LLVM
+   code_cache_free(cc);
+#endif
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -9521,6 +9607,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_auto_admits_sync_region_and_rejects_tiny);
    tcase_add_test(tc, test_svcore_static_block_local_wave);
    tcase_add_test(tc, test_svcore_astar_multi_nba_no_comb_prop);
+   tcase_add_test(tc, test_svcore_mem_rd_2s_oob_x);
    suite_add_tcase(s, tc);
 
    return s;

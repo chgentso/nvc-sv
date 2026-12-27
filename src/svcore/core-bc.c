@@ -867,7 +867,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      dst->a[w] = in_b ? la : oob_v;
                      dst->b[w] = in_b ? lb : oob_v;
                   }
-                  dst->is_2s = !inv;
+                  dst->is_2s = !inv && oob_zero;
                }
             }
             break;
@@ -2542,7 +2542,7 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
          };
          bc_push_ins(&be->tmp, &in);
          be->est_irs += 14u * core_bc_nwords(in.width);
-         if (is_2s_out) *is_2s_out = !inv;
+         if (is_2s_out) *is_2s_out = !inv && oob_zero;
          return dst;
       }
 
@@ -2566,8 +2566,8 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
          core_bc_op_t bop = CBC_NOT;
          switch (v->op) {
          case CORE_OP_COERCE_2S: bop = CBC_COERCE_2S; out_2s = true; break;
-         case CORE_OP_TRI0:      bop = CBC_TRI0;      break;
-         case CORE_OP_TRI1:      bop = CBC_TRI1;      break;
+         case CORE_OP_TRI0:      bop = CBC_TRI0;      out_2s = a2s; break;
+         case CORE_OP_TRI1:      bop = CBC_TRI1;      out_2s = a2s; break;
          case CORE_OP_NOT:       bop = CBC_NOT;       out_2s = a2s; break;
          case CORE_OP_LNOT:      bop = CBC_LNOT;      out_2s = a2s; break;
          case CORE_OP_NEG:       bop = CBC_NEG;       out_2s = a2s; break;
@@ -2704,8 +2704,8 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
             // Division/modulo by zero produces X in 4-state mode even when
             // both operands are 2-state. Only mark 2-state when proven safe
             // (matching core-opt.c:update_vert_flags).
-            out_2s = (v->is_two_state != 0);
-            if (!out_2s && l2s) {
+            out_2s = false;
+            if (l2s) {
                if (be->r->two_state_mode && r2s) {
                   out_2s = true;
                }
