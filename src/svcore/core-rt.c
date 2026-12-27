@@ -2498,6 +2498,7 @@ static __thread jit_scalar_t *core_batch_args = NULL;
 static __thread tlab_t       *core_tlab = NULL;
 static __thread jit_t        *core_jit = NULL;
 static __thread bool          core_unguarded = false;
+static __thread bool          core_trap_hit = false;
 static nvc_lock_t             core_lazy_4s_lock = 0;
 
 static __attribute__((noinline)) void core_ensure_4s_handle(
@@ -2548,9 +2549,14 @@ static inline int64_t core_call_jit_at(core_jit_fn_t *jf, jit_scalar_t *args,
       core_one_guard_t g = {
          .jit = core_jit, .handle = jf->handle, .args = args, .tlab = tlab
       };
-      (void)jit_run_guarded(core_jit, core_one_guard_tramp, &g);
+      if (unlikely(!jit_run_guarded(core_jit, core_one_guard_tramp, &g))) {
+         core_trap_hit = true;
+         return 0;
+      }
    }
    else {
+      if (thread_id() != 0)
+         jit_enqueue_async(core_jit, jf->handle);
       jit_call_args_guarded(core_jit, jf->handle, args, tlab);
    }
    const int64_t ret = args[0].integer;
@@ -2691,8 +2697,13 @@ static bool core_run_guarded(rt_model_t *m, rt_svcore_mgr_t *mgr,
                              bool (*fn)(rt_model_t *, rt_svcore_mgr_t *, void *),
                              void *arg)
 {
-   if (core_batch_args != NULL)
+   if (core_batch_args != NULL && !core_unguarded)
       return (*fn)(m, mgr, arg);
+
+   jit_scalar_t *saved_args = core_batch_args;
+   tlab_t       *saved_tlab = core_tlab;
+   jit_t        *saved_jit  = core_jit;
+   const bool    saved_unguarded = core_unguarded;
 
    tlab_t *tlab = rt_svsim_model_tlab(m), null_tlab;
    if (tlab == NULL) {
@@ -2702,10 +2713,12 @@ static bool core_run_guarded(rt_model_t *m, rt_svcore_mgr_t *mgr,
 
    core_guard_t g = { .fn = fn, .m = m, .mgr = mgr, .arg = arg, .ok = false };
    core_tlab = tlab;
+   core_unguarded = false;
    const bool ran = jit_run_guarded(rt_island_model_jit(m), core_guard_tramp, &g);
-   core_batch_args = NULL;
-   core_tlab = NULL;
-   core_jit = NULL;
+   core_batch_args = saved_args;
+   core_tlab = saved_tlab;
+   core_jit = saved_jit;
+   core_unguarded = saved_unguarded;
    if (tlab != &null_tlab && (tlab->alloc != 0 || tlab->mem_dirty != 0))
       tlab_reset(tlab);
    return ran && g.ok;
@@ -2716,7 +2729,7 @@ static bool core_run_fast(rt_model_t *m, rt_svcore_mgr_t *mgr,
                           void *arg)
 {
    if (core_batch_args != NULL)
-      return (*fn)(m, mgr, arg);
+      return (*fn)(m, mgr, arg) && !core_trap_hit;
 
    if (likely(mgr != NULL && mgr->all_native_no_trap)) {
       jit_scalar_t args[16];
@@ -2730,14 +2743,17 @@ static bool core_run_fast(rt_model_t *m, rt_svcore_mgr_t *mgr,
       core_tlab = tlab;
       core_jit = jit;
       core_unguarded = true;
+      core_trap_hit = false;
       const bool ok = (*fn)(m, mgr, arg);
+      const bool trapped = core_trap_hit;
+      core_trap_hit = false;
       core_unguarded = false;
       core_batch_args = NULL;
       core_tlab = NULL;
       core_jit = NULL;
       if (tlab != &null_tlab && (tlab->alloc != 0 || tlab->mem_dirty != 0))
          tlab_reset(tlab);
-      return ok;
+      return ok && !trapped;
    }
 
    return core_run_guarded(m, mgr, fn, arg);
@@ -4084,7 +4100,7 @@ static inline bool tier2_sb_can_run_2s(const core_rt_region_t *reg,
    return true;
 }
 
-static inline bool tier2_sb_ready(core_tier2_sb_t *sb)
+static inline bool tier2_sb_ready(core_rt_region_t *reg, core_tier2_sb_t *sb)
 {
    if (likely(sb->ready))
       return true;
@@ -4092,13 +4108,27 @@ static inline bool tier2_sb_ready(core_tier2_sb_t *sb)
       return false;
    jit_fast_entry_fn_t jfn = NULL;
    void *func = jit_try_resolve_native(core_jit, sb->fn.handle, &jfn);
-   if (func != NULL) {
-      sb->fn.native_func = func;
-      store_release(&sb->fn.native_fn, jfn);
-      sb->ready = true;
-      return true;
+   if (func == NULL)
+      return false;
+   const core_desc_view_t *d = &(reg->d);
+   for (uint32_t si = sb->start_si; si < sb->end_si; si++) {
+      const core_desc_step_t *st = &(d->steps[si]);
+      core_jit_fn_t *jf = &(reg->comb_2s[st->idx]);
+      if (load_acquire(&jf->native_fn) == NULL) {
+         if (jf->handle == JIT_HANDLE_INVALID)
+            return false;
+         jit_fast_entry_fn_t sjfn = NULL;
+         void *sfunc = jit_try_resolve_native(core_jit, jf->handle, &sjfn);
+         if (sfunc == NULL)
+            return false;
+         jf->native_func = sfunc;
+         store_release(&jf->native_fn, sjfn);
+      }
    }
-   return false;
+   sb->fn.native_func = func;
+   store_release(&sb->fn.native_fn, jfn);
+   sb->ready = true;
+   return true;
 }
 
 static inline int64_t call_tier2_sb(core_rt_region_t *reg, core_tier2_sb_t *sb,
@@ -4139,6 +4169,13 @@ static void tier2_emit_sb_mir(core_rt_region_t *reg, core_tier2_sb_t *sb,
    const core_desc_view_t *d = &(reg->d);
    const core_desc_hdr_t *h = d->hdr;
    const uint64_t *u64_pool = d->u64_pool;
+   for (uint32_t si = sb->start_si; si < sb->end_si; si++) {
+      const core_desc_step_t *st = &(d->steps[si]);
+      core_jit_fn_t *jf = &(reg->comb_2s[st->idx]);
+      if (load_acquire(&jf->native_fn) == NULL
+          && jf->handle != JIT_HANDLE_INVALID)
+         jit_enqueue_async(core_jit, jf->handle);
+   }
    mir_context_t *mc = jit_get_mir(core_jit);
    if (mir_contains_unit(mc, sym)) {
       sb->fn.handle = jit_lazy_compile(core_jit, sym);
@@ -4516,7 +4553,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                       && likely(reg->n_unfired_astars == 0)
                       && reg->tier2_sb_at[si] >= 0) {
                      core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
-                     if (tier2_sb_ready(sb) && tier2_sb_can_run_2s(reg, sb)) {
+                     if (tier2_sb_ready(reg, sb) && tier2_sb_can_run_2s(reg, sb)) {
                         todo[w] |= (UINT64_C(1) << bit);
                         reg->ff_dirty_mask[0] = fd0;
                         reg->ff_dirty_mask[1] = fd1;
@@ -4641,7 +4678,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                          && likely(reg->n_unfired_astars == 0)
                          && reg->tier2_sb_at[si] >= 0) {
                         core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
-                        if (tier2_sb_ready(sb) && tier2_sb_can_run_2s(reg, sb)) {
+                        if (tier2_sb_ready(reg, sb) && tier2_sb_can_run_2s(reg, sb)) {
                            todo[w] |= (UINT64_C(1) << bit);
                            const int64_t t2r = call_tier2_sb(
                               reg, sb, todo, fd, &mwd, args, tlab);
@@ -5947,6 +5984,7 @@ static void vhdl_read_words(rt_model_t *m, const rt_signal_t *sig, int32_t off,
 
 static void vhdl_core_clear_queues(core_rt_region_t *reg)
 {
+   clear_prim_dom_queues(reg);
    reg->dirty_ins.count = 0;
    if (reg->in_dirty != NULL)
       memset(reg->in_dirty, 0, MAX(1u, reg->d.hdr->n_inputs));
@@ -8200,6 +8238,9 @@ void *x_svcore_register(const void *desc_blob, size_t size)
                                     + reg->in_dom_clk_cnt[in_idx]++] = di;
       }
    }
+   else if (reg->has_unmapped_prim_clk) {
+      memset(reg->in_dom_clk_cnt, 0, MAX(1u, h->n_inputs) * sizeof(uint32_t));
+   }
    // Group derived clock domains by 64-bit state word slot (e.g. PLIC kid_clk[1..32])
    if (reg->deriv_clk_doms.count > 0) {
       uint8_t *used LOCAL = xcalloc_array(reg->deriv_clk_doms.count, 1);
@@ -8288,6 +8329,9 @@ void *x_svcore_register(const void *desc_blob, size_t size)
          reg->in_dom_arst_pool.items[reg->in_dom_arst_off[in_idx]
                                      + reg->in_dom_arst_cnt[in_idx]++] = di;
       }
+   }
+   else if (reg->has_unmapped_prim_arst) {
+      memset(reg->in_dom_arst_cnt, 0, MAX(1u, h->n_inputs) * sizeof(uint32_t));
    }
    if (reg->deriv_arst_doms.count > 0) {
       const uint32_t nsw = MAX(1u, h->n_state_words);
@@ -9069,33 +9113,49 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
    // or deferred _4s units remain clearly marked for lazy resolution.
    for (uint32_t i = 0; i < h->n_comb_parts; i++) {
       reg->comb_2s[i].handle = JIT_HANDLE_INVALID;
+      reg->comb_2s[i].native_fn = NULL;
+      reg->comb_2s[i].native_func = NULL;
       reg->comb_2s[i].smap = (d->comb_parts[i].smap_2s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->comb_parts[i].smap_2s_off) : NULL;
       reg->comb_4s[i].handle = JIT_HANDLE_INVALID;
+      reg->comb_4s[i].native_fn = NULL;
+      reg->comb_4s[i].native_func = NULL;
       reg->comb_4s[i].smap = (d->comb_parts[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->comb_parts[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_latch_steps; i++) {
       reg->latch_2s[i].handle = JIT_HANDLE_INVALID;
+      reg->latch_2s[i].native_fn = NULL;
+      reg->latch_2s[i].native_func = NULL;
       reg->latch_2s[i].smap = (d->latch_steps[i].smap_2s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->latch_steps[i].smap_2s_off) : NULL;
       reg->latch_4s[i].handle = JIT_HANDLE_INVALID;
+      reg->latch_4s[i].native_fn = NULL;
+      reg->latch_4s[i].native_func = NULL;
       reg->latch_4s[i].smap = (d->latch_steps[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->latch_steps[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_ff_banks; i++) {
       reg->ff_2s[i].handle = JIT_HANDLE_INVALID;
+      reg->ff_2s[i].native_fn = NULL;
+      reg->ff_2s[i].native_func = NULL;
       reg->ff_2s[i].smap = (d->ff_banks[i].smap_2s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->ff_banks[i].smap_2s_off) : NULL;
       reg->ff_4s[i].handle = JIT_HANDLE_INVALID;
+      reg->ff_4s[i].native_fn = NULL;
+      reg->ff_4s[i].native_func = NULL;
       reg->ff_4s[i].smap = (d->ff_banks[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->ff_banks[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_mw_banks; i++) {
       reg->mw_2s[i].handle = JIT_HANDLE_INVALID;
+      reg->mw_2s[i].native_fn = NULL;
+      reg->mw_2s[i].native_func = NULL;
       reg->mw_2s[i].smap = (d->mw_banks[i].smap_2s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->mw_banks[i].smap_2s_off) : NULL;
       reg->mw_4s[i].handle = JIT_HANDLE_INVALID;
+      reg->mw_4s[i].native_fn = NULL;
+      reg->mw_4s[i].native_func = NULL;
       reg->mw_4s[i].smap = (d->mw_banks[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->mw_banks[i].smap_4s_off) : NULL;
    }
@@ -9135,7 +9195,7 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
 
    // Pass 2: _4s units. In both --2state=all and normal 4-state mode, defer
    // comb/latch/ff/mw _4s handle resolution until an actual _4s bailout
-   // (unless NVC_SV_CORE_FORCE_4S=1), while always resolving arst_4s and any
+   // (unless NVC_SV_CORE_4S=1), while always resolving arst_4s and any
    // mw_4s invoked directly during async reset commits.
    if (eager_4s) {
       for (uint32_t si = 0; si < h->n_steps; si++) {
@@ -9184,6 +9244,8 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
    for (uint32_t i = 0; i < h->n_arst_banks; i++) {
       reg->arst_4s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->arst_banks[i].sym_4s_str)));
+      reg->arst_4s[i].native_fn = NULL;
+      reg->arst_4s[i].native_func = NULL;
       reg->arst_4s[i].smap = (d->arst_banks[i].smap_4s_off != CORE_NO_SLOT)
          ? (d->u32_pool + d->arst_banks[i].smap_4s_off) : NULL;
    }
@@ -10354,6 +10416,13 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       mgr->dirty_regs.count = 0;
 
       for (unsigned bi = 0; bi < n; bi++) {
+         if (unlikely(core_trap_hit)) {
+            if (batch != sbuf)
+               free(batch);
+            mgr->any_dirty = (mgr->dirty_regs.count > 0);
+            mgr->any_trigs = (mgr->trig_regs.count > 0);
+            return false;
+         }
          core_rt_region_t *reg = batch[bi];
          reg->in_dirty_q = false;
          if (!reg->dirty)
@@ -11045,6 +11114,12 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
    mgr->commit_regs.count = 0;
 
    for (unsigned bi = 0; bi < n; bi++) {
+      if (unlikely(core_trap_hit)) {
+         if (batch != sbuf)
+            free(batch);
+         mgr->any_commits = (mgr->commit_regs.count > 0);
+         return false;
+      }
       core_rt_region_t *reg = batch[bi];
       reg->in_commit_q = false;
       if (reg->n_pending_commits == 0)

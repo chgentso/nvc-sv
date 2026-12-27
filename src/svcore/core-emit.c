@@ -4742,7 +4742,7 @@ static void svcore_collect_precompile_units(core_design_t *d,
       const core_sched_t *s = r->sched;
       if (r->opaques.count > 0 || s == NULL || s->failed)
          continue;
-      const bool pre_4s = (mode == 2 && !r->two_state_mode);
+      const bool pre_4s = !r->two_state_mode;
 #define ADD(list, field) \
       for (unsigned k = 0; k < s->list.count; k++) { \
          const typeof(s->list.items[0]) *u = &(s->list.items[k]); \
