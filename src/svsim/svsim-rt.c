@@ -38,6 +38,7 @@
 #include "svsim/svsim-plan.h"
 #include "svsim/svsim-rt.h"
 
+
 #include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -198,6 +199,7 @@ typedef struct {
 #define SVSIM_HAUX_REPLAY_IN    (1u << 7)  // Tracked for M3 replay / staged FF
 #define SVSIM_HAUX_TCHECK       (1u << 8)  // Watched by >= 1 hosted timing check
 #define SVSIM_HAUX_TCHECK_Q     (1u << 9)  // Queued in mgr->tc_dirty this step
+#define SVSIM_HAUX_STAGE_STAMP  (1u << 10) // Source net has edge stamps
 
 // Hot 64-byte net record (1 cache line per global net): holds everything
 // touched on scalar mark, edge test, slink push, forward, and publish-enqueue
@@ -619,12 +621,30 @@ typedef struct _svsim_dslot {
    uint64_t        when;
    A(uint32_t)     nets;   // Delay queue ids (0..nnets-1 for 1-bit, >=nnets for vec)
    A(svsim_dnba_t) nbas;   // Delayed non-blocking assignments, in order
+   struct _svsim_dslot *next;  // Next exact time in the same wheel bucket
+   uint8_t         touch_kernel; // A queued update can publish/wake the kernel
 } svsim_dslot_t;
 
 typedef struct {
    uint64_t       key;
    svsim_dslot_t *val;     // NULL marks an empty slot
 } svsim_dslot_ent_t;
+
+// 4096-slot hierarchical bitmap timing wheel for near-horizon delayed
+// updates.  Simulation time is in femtoseconds; a slot spans 8192 fs
+// (8.192 ps) and the wheel covers 33.5 ns.  Several exact timestamps may
+// share a bucket (sorted list, usually one entry).
+#define SVSIM_WHEEL_BITS    12u
+#define SVSIM_WHEEL_SHIFT   13u
+#define SVSIM_WHEEL_SIZE    (1u << SVSIM_WHEEL_BITS)
+#define SVSIM_WHEEL_HORIZON ((uint64_t)SVSIM_WHEEL_SIZE << SVSIM_WHEEL_SHIFT)
+
+typedef struct {
+   uint64_t       base_time;
+   uint64_t       l0_map;
+   uint64_t       l1_map[64];
+   svsim_dslot_t *slots[SVSIM_WHEEL_SIZE];
+} svsim_twheel_t;
 
 // Deduplicated immutable shape view for hosted stages (D3)
 typedef struct {
@@ -645,6 +665,16 @@ typedef struct {
 } svsim_stage_t;
 
 _Static_assert(sizeof(svsim_stage_t) == 16, "svsim_stage_t must be 16 bytes");
+
+// Inline 2-state delay cache for the common unconditional 1-bit stages
+typedef struct {
+   uint32_t d01, d10;    // delay for 0->1 and 1->0 (ps)
+   uint32_t r01, r10;    // reject limit for 0->1 and 1->0 (ps)
+   uint32_t src_slot;    // stage_src_last[] slot for a single-source PATH stage
+   uint8_t  simple_2s;
+   uint8_t  is_net;
+   uint8_t  pad[2];
+} svsim_stage_fast_t;
 
 typedef struct {
    uint64_t tab_a;       // Probed 2-state truth table A
@@ -1033,8 +1063,11 @@ struct _rt_svsim_mgr {
    svsim_dslot_ent_t *dly_slot_map;  // Open-addressed map when heap_cnt > 16
    uint32_t           dly_slot_cap;  // Power of two (or 0)
    uint32_t           dly_slot_cnt;  // Live entries in dly_slot_map
+   svsim_twheel_t    *twheel;        // Near-horizon timing wheel, or NULL
    uint64_t         dly_armed_when;// Earliest time armed with kernel timeout
    bool             dly_armed;     // True if a kernel timeout is armed
+   bool             dly_suspended; // Fast-forward loop owns timeout arming
+   bool             tc_violated;   // A hosted timing check violated this step
    uint64_t         n_dly_sched;   // Updates scheduled
    uint64_t         n_dly_cancel;  // Pending entries cancelled/rejected
    uint64_t         n_dly_commit;  // Updates matured
@@ -1076,6 +1109,12 @@ struct _rt_svsim_mgr {
    uint32_t        nluts;
    uint8_t         luts_fast_flags; // SVSIM_LUT_V1_ONLY | SVSIM_LUT_INLINE_MARK
    uint64_t        n_lut_evals;
+   // LUT candidates and support masks probed before dead-code pruning
+   uint32_t       *pre_lut_cids;
+   uint32_t       *pre_lut_raws;
+   svsim_lut_t    *pre_luts;
+   uint32_t        n_pre_luts;
+   uint64_t       *cone_supp_mask; // [ncones] bits over descriptor reads
 
    // Native 1-bit FF evaluators (svsim_build_ffluts / svsim_eval_fflut)
    svsim_fflut_t  *ffluts;       // [nffluts] 64-byte aligned descriptors
@@ -1113,6 +1152,7 @@ struct _rt_svsim_mgr {
    uint32_t                 nstages_path;
    uint32_t                 nstages_net;
    svsim_stage_t           *stages;          // [nstages] 16-byte compact records
+   svsim_stage_fast_t      *stage_fast;      // [nstages] inline 1-bit delay cache
    uint32_t                *stage_dly_base;  // [nstages] base queue id in mgr->dly[]
    uint32_t                *stage_prev_off;  // [nstages] byte offset in stage_prev[]
    uint8_t                 *stage_prev;      // flat prev bits for svsim-sourced stages
@@ -1222,7 +1262,7 @@ static void svsim_watch_input(rt_model_t *m, rt_svsim_mgr_t *mgr, uint32_t g);
 static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now);
 static __attribute__((noinline, cold))
 bool svsim_flush_stages_loop(rt_svsim_mgr_t *mgr, bool finishing);
-static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g);
+static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g, svsim_hotrec_t *h, uint32_t aux);
 // Iterates over the global nets on a kernel signal
 #define FOR_SIG_NETS(mgr, sig, g)                                        \
    for (uint32_t g = (uint32_t)(uintptr_t)hash_get((mgr)->sig_map, (sig)); \
@@ -2253,7 +2293,7 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
    svsim_slink_unprime(mgr, g);
 
    const svsim_net_t *n = &(mgr->nets[g]);
-   const svsim_hotrec_t *h = &(mgr->hot[g]);
+   svsim_hotrec_t *h = &(mgr->hot[g]);
    const uint32_t words = h->nwords * n->nelems;
    uint64_t buf[8], *a = buf, *b = buf + 4, *heap = NULL;
    if (words > 4) {
@@ -2355,7 +2395,7 @@ static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
             svsim_mark_ccone_in(mgr, g);
          if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
                                 | SVSIM_HAUX_REPLAY_IN | SVSIM_HAUX_TCHECK)))
-            svsim_mark_stage_net(mgr, g);
+            svsim_mark_stage_net(mgr, g, h, h->aux);
       }
       return;
    }
@@ -2393,7 +2433,7 @@ static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
          svsim_mark_ccone_in(mgr, g);
       if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
                              | SVSIM_HAUX_REPLAY_IN | SVSIM_HAUX_TCHECK)))
-         svsim_mark_stage_net(mgr, g);
+         svsim_mark_stage_net(mgr, g, h, h->aux);
    }
 }
 
@@ -2997,6 +3037,13 @@ static void svsim_mtab_update(rt_svsim_mgr_t *mgr, uint32_t g)
 
 static void svsim_build_mtab(rt_svsim_mgr_t *mgr)
 {
+   free(mgr->mtab);
+   free(mgr->mtab_lo);
+   free(mgr->mtab_ent);
+   mgr->mtab = NULL;
+   mgr->mtab_lo = NULL;
+   mgr->mtab_ent = NULL;
+
    uint32_t total = 0;
    for (unsigned i = 0; i < mgr->insts.count; i++)
       total += mgr->insts.items[i].mod->desc.hdr->nnets;
@@ -3787,6 +3834,127 @@ static inline void svsim_dmap_del(rt_svsim_mgr_t *mgr, uint64_t key)
       svsim_dmap_resize(mgr, mgr->dly_slot_cap >> 2);
 }
 
+static inline void svsim_dly_arm_earliest(rt_svsim_mgr_t *mgr);
+
+static inline uint64_t svsim_twheel_block(uint64_t t)
+{
+   return t & ~(SVSIM_WHEEL_HORIZON - 1);
+}
+
+static inline bool svsim_twheel_empty(const rt_svsim_mgr_t *mgr)
+{
+   return mgr->twheel == NULL || mgr->twheel->l0_map == 0;
+}
+
+static svsim_twheel_t *svsim_twheel_ensure(rt_svsim_mgr_t *mgr, uint64_t now)
+{
+   svsim_twheel_t *w = mgr->twheel;
+   if (w == NULL) {
+      w = xcalloc(sizeof(svsim_twheel_t));
+      w->base_time = svsim_twheel_block(now);
+      mgr->twheel = w;
+   }
+   else if (w->l0_map == 0)
+      w->base_time = svsim_twheel_block(now);
+   return w;
+}
+
+static svsim_dslot_t *svsim_twheel_get_slot_slow(rt_svsim_mgr_t *mgr,
+                                                 uint64_t when, uint64_t now)
+{
+   if (when < now || when - now >= SVSIM_WHEEL_HORIZON)
+      return NULL;
+   uint64_t base = svsim_twheel_block(now);
+   if (mgr->twheel != NULL && mgr->twheel->l0_map != 0)
+      base = mgr->twheel->base_time;
+   if (when < base || when - base >= SVSIM_WHEEL_HORIZON)
+      return NULL;
+
+   svsim_twheel_t *w = svsim_twheel_ensure(mgr, now);
+   const uint32_t idx =
+      (uint32_t)((when - base) >> SVSIM_WHEEL_SHIFT);
+   svsim_dslot_t **pp = &(w->slots[idx]);
+   while (*pp != NULL && (*pp)->when < when)
+      pp = &((*pp)->next);
+   if (*pp != NULL && (*pp)->when == when)
+      return *pp;
+
+   svsim_dslot_t *ds;
+   if (mgr->dly_pool_cnt > 0)
+      ds = mgr->dly_pool[--mgr->dly_pool_cnt];
+   else
+      ds = xcalloc(sizeof(svsim_dslot_t));
+   ds->when = when;
+   ds->nets.count = 0;
+   ds->nbas.count = 0;
+   ds->next = *pp;
+   ds->touch_kernel = 0;
+   *pp = ds;
+
+   const uint32_t g = idx >> 6;
+   w->l1_map[g] |= UINT64_C(1) << (idx & 63);
+   w->l0_map |= UINT64_C(1) << g;
+   if (unlikely(!mgr->dly_armed || when < mgr->dly_armed_when))
+      svsim_dly_arm_earliest(mgr);
+   return ds;
+}
+
+static inline bool svsim_twheel_next(const rt_svsim_mgr_t *mgr, uint64_t *when)
+{
+   const svsim_twheel_t *w = mgr->twheel;
+   if (w == NULL || w->l0_map == 0)
+      return false;
+   const uint32_t g = (uint32_t)__builtin_ctzll(w->l0_map);
+   const uint32_t b = (uint32_t)__builtin_ctzll(w->l1_map[g]);
+   const uint32_t idx = g * 64u + b;
+   const svsim_dslot_t *ds = w->slots[idx];
+   assert(ds != NULL);
+   *when = ds->when;
+   return true;
+}
+
+static inline svsim_dslot_t *svsim_twheel_take(rt_svsim_mgr_t *mgr,
+                                               uint64_t now)
+{
+   svsim_twheel_t *w = mgr->twheel;
+   if (w == NULL || w->l0_map == 0)
+      return NULL;
+   const uint32_t g = (uint32_t)__builtin_ctzll(w->l0_map);
+   const uint32_t b = (uint32_t)__builtin_ctzll(w->l1_map[g]);
+   const uint32_t idx = g * 64u + b;
+   svsim_dslot_t *ds = w->slots[idx];
+   assert(ds != NULL);
+   w->slots[idx] = ds->next;
+   ds->next = NULL;
+   if (w->slots[idx] == NULL) {
+      w->l1_map[g] &= ~(UINT64_C(1) << b);
+      if (w->l1_map[g] == 0)
+         w->l0_map &= ~(UINT64_C(1) << g);
+   }
+   if (w->l0_map == 0)
+      w->base_time = svsim_twheel_block(now);
+   return ds;
+}
+
+static void svsim_twheel_free(rt_svsim_mgr_t *mgr)
+{
+   svsim_twheel_t *w = mgr->twheel;
+   if (w == NULL)
+      return;
+   for (uint32_t i = 0; i < SVSIM_WHEEL_SIZE; i++) {
+      svsim_dslot_t *ds = w->slots[i];
+      while (ds != NULL) {
+         svsim_dslot_t *next = ds->next;
+         ACLEAR(ds->nets);
+         ACLEAR(ds->nbas);
+         free(ds);
+         ds = next;
+      }
+   }
+   free(w);
+   mgr->twheel = NULL;
+}
+
 static void svsim_dheap_push(rt_svsim_mgr_t *mgr, svsim_dslot_t *ds)
 {
    if (mgr->dly_heap_cnt == mgr->dly_heap_cap) {
@@ -3845,6 +4013,9 @@ static void svsim_dslot_recycle(rt_svsim_mgr_t *mgr, svsim_dslot_t *ds)
 {
    ds->nets.count = 0;
    ds->nbas.count = 0;
+   ds->next = NULL;
+   ds->when = 0;
+   ds->touch_kernel = 0;
    if (mgr->dly_pool_cnt < 64) {
       if (mgr->dly_pool_cnt == mgr->dly_pool_cap) {
          mgr->dly_pool_cap = MAX(mgr->dly_pool_cap * 2, 16u);
@@ -3864,7 +4035,7 @@ static void svsim_delay_timeout_cb(rt_model_t *m, void *arg);
 
 static inline void svsim_dly_arm_earliest(rt_svsim_mgr_t *mgr)
 {
-   if (mgr->model == NULL)
+   if (mgr->model == NULL || mgr->dly_suspended)
       return;
    uint64_t next_when;
    if (unlikely(mgr->mt != NULL)) {
@@ -3872,9 +4043,14 @@ static inline void svsim_dly_arm_earliest(rt_svsim_mgr_t *mgr)
          return;
    }
    else {
-      if (mgr->dly_heap_cnt == 0)
+      bool have = svsim_twheel_next(mgr, &next_when);
+      if (mgr->dly_heap_cnt > 0
+          && (!have || mgr->dly_heap[0]->when < next_when)) {
+         next_when = mgr->dly_heap[0]->when;
+         have = true;
+      }
+      if (!have)
          return;
-      next_when = mgr->dly_heap[0]->when;
    }
    if (!mgr->dly_armed || next_when < mgr->dly_armed_when) {
       mgr->dly_armed = true;
@@ -3882,6 +4058,49 @@ static inline void svsim_dly_arm_earliest(rt_svsim_mgr_t *mgr)
       model_set_timeout_cb(mgr->model, next_when, svsim_delay_timeout_cb, mgr);
    }
 }
+static inline __attribute__((always_inline)) svsim_dslot_t *
+svsim_twheel_get_slot(rt_svsim_mgr_t *mgr, uint64_t when, uint64_t now)
+{
+   static int no_wheel = -1;
+   if (unlikely(no_wheel < 0)) {
+      const char *e = getenv("NVC_SVSIM_NO_WHEEL");
+      no_wheel = e != NULL && *e != '\0' && strcmp(e, "0") != 0;
+   }
+   if (unlikely(no_wheel))
+      return NULL;
+
+   svsim_twheel_t *w = mgr->twheel;
+   if (likely(w != NULL && w->l0_map != 0)) {
+      const uint64_t base = w->base_time;
+      if (likely(when >= base && when - base < SVSIM_WHEEL_HORIZON)) {
+         const uint32_t idx = (uint32_t)((when - base) >> SVSIM_WHEEL_SHIFT);
+         svsim_dslot_t **pp = &(w->slots[idx]);
+         svsim_dslot_t *ds = *pp;
+         if (likely(ds == NULL)) {
+            if (likely(mgr->dly_pool_cnt > 0))
+               ds = mgr->dly_pool[--mgr->dly_pool_cnt];
+            else
+               ds = xcalloc(sizeof(svsim_dslot_t));
+            ds->when = when;
+            ds->nets.count = 0;
+            ds->nbas.count = 0;
+            ds->next = NULL;
+            ds->touch_kernel = 0;
+            *pp = ds;
+            const uint32_t g = idx >> 6;
+            w->l1_map[g] |= UINT64_C(1) << (idx & 63);
+            w->l0_map |= UINT64_C(1) << g;
+            if (unlikely(!mgr->dly_armed || when < mgr->dly_armed_when))
+               svsim_dly_arm_earliest(mgr);
+            return ds;
+         }
+         if (likely(ds->when == when))
+            return ds;
+      }
+   }
+   return svsim_twheel_get_slot_slow(mgr, when, now);
+}
+
 
 void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now)
 {
@@ -3891,8 +4110,9 @@ void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now)
          svsim_snapshot_shadows(mgr);
       for (uint32_t t = 0; t < mt->n_tiles; t++) {
          svsim_mt_tile_t *tile = &(mt->tiles[t]);
-         while (tile->dly_heap_cnt > 0 && tile->dly_heap[0]->when <= now) {
-            svsim_mt_dslot_t *ds = svsim_mt_dheap_pop(tile);
+         uint64_t wnext;
+         while (svsim_mt_tile_next_when(tile, &wnext) && wnext <= now) {
+            svsim_mt_dslot_t *ds = svsim_mt_dslot_pop(tile);
             if (mgr->finished) {
                const uint64_t slot_when = ds->when;
                const unsigned n = ds->nets.count;
@@ -3926,16 +4146,37 @@ void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now)
       return;
    }
 
-   if (mgr->dly_heap_cnt == 0 || mgr->dly_heap[0]->when > now)
+   uint64_t next_w = UINT64_MAX, next_h = UINT64_MAX;
+   if (!svsim_twheel_next(mgr, &next_w))
+      next_w = UINT64_MAX;
+   if (mgr->dly_heap_cnt > 0)
+      next_h = mgr->dly_heap[0]->when;
+   if (next_w > now && next_h > now)
       return;
 
    if (mgr->finished)
       svsim_snapshot_shadows(mgr);
 
-   while (mgr->dly_heap_cnt > 0 && mgr->dly_heap[0]->when <= now) {
-      svsim_dslot_t *ds = svsim_dheap_pop(mgr);
-      if (mgr->dly_last_slot == ds)
-         mgr->dly_last_slot = NULL;
+   for (;;) {
+      if (!svsim_twheel_next(mgr, &next_w))
+         next_w = UINT64_MAX;
+      next_h = mgr->dly_heap_cnt > 0 ? mgr->dly_heap[0]->when : UINT64_MAX;
+      const uint64_t next = MIN(next_w, next_h);
+      if (next > now)
+         break;
+
+      svsim_dslot_t *ds;
+      const bool from_wheel = next_w <= next_h;
+      if (from_wheel) {
+         ds = svsim_twheel_take(mgr, now);
+         if (ds == NULL)
+            break;
+      }
+      else {
+         ds = svsim_dheap_pop(mgr);
+         if (mgr->dly_last_slot == ds)
+            mgr->dly_last_slot = NULL;
+      }
 
       if (mgr->finished) {
          const uint64_t slot_when = ds->when;
@@ -3949,6 +4190,12 @@ void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now)
                if (q2 < mgr->nnets) {
                   __builtin_prefetch(&(mgr->hot[q2]));
                   __builtin_prefetch(net_a(mgr, q2));
+               }
+               else {
+                  const svsim_dly_vec_t *dv2 = &(mgr->dly_vec[q2 - mgr->nnets]);
+                  __builtin_prefetch(dv2);
+                  if (dv2->net != SVSIM_NONE && dv2->net < mgr->nnets)
+                     __builtin_prefetch(&(mgr->hot[dv2->net]));
                }
             }
             const uint32_t q = items[i];
@@ -3978,6 +4225,10 @@ void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now)
 
       svsim_dslot_recycle(mgr, ds);
    }
+
+   if (mgr->twheel != NULL && mgr->twheel->l0_map == 0
+       && now >= mgr->twheel->base_time + SVSIM_WHEEL_HORIZON)
+      mgr->twheel->base_time = svsim_twheel_block(now);
 }
 
 static void svsim_delay_timeout_cb(rt_model_t *m, void *arg)
@@ -3995,8 +4246,10 @@ static void svsim_delay_timeout_cb(rt_model_t *m, void *arg)
    svsim_dly_arm_earliest(mgr);
 }
 
-// The slot of the updates due at time WHEN inside svsim's pooled min-heap
-static svsim_dslot_t *svsim_dslot_get(rt_svsim_mgr_t *mgr, uint64_t when)
+// The slot of the updates due at time WHEN: a direct ring slot for the
+// near-horizon block, else svsim's overflow min-heap
+static svsim_dslot_t *svsim_dslot_get_heap(rt_svsim_mgr_t *mgr, uint64_t when,
+                                           uint64_t now)
 {
    svsim_dslot_t *ds = mgr->dly_last_slot;
    if (likely(ds != NULL && ds->when == when))
@@ -4029,12 +4282,43 @@ static svsim_dslot_t *svsim_dslot_get(rt_svsim_mgr_t *mgr, uint64_t when)
    return ds;
 }
 
+static inline svsim_dslot_t *svsim_dslot_get(rt_svsim_mgr_t *mgr,
+                                             uint64_t when, uint64_t now)
+{
+   svsim_dslot_t *ds = svsim_twheel_get_slot(mgr, when, now);
+   if (likely(ds != NULL))
+      return ds;
+   return svsim_dslot_get_heap(mgr, when, now);
+}
+
 // Unified delayed-update schedule mirroring insert_transaction / sched_driver:
 //   - after <= 0: drop all pending entries and store immediately.
 //   - after > 0: clamp reject to [0, after]; let when = now + after,
 //     cut = when - reject. Drop pending entries at >= when and entries in
 //     [cut, when) with value != bits; append (when, bits) if distinct from
 //     the surviving tail (or from current value when queue is empty and driven).
+static inline void svsim_dslot_push_net(rt_svsim_mgr_t *mgr,
+                                        svsim_dslot_t *ds, uint32_t q)
+{
+   if (!ds->touch_kernel) {
+      if (q < mgr->nnets) {
+         if (mgr->hot[q].flags & (SVSIM_NET_PUB | SVSIM_NET_KOBS
+                                  | SVSIM_NET_EDGES))
+            ds->touch_kernel = 1;
+      }
+      else {
+         const svsim_dly_vec_t *dv = &(mgr->dly_vec[q - mgr->nnets]);
+         if (dv->net != SVSIM_NONE && dv->net < mgr->nnets
+             && (mgr->hot[dv->net].flags & (SVSIM_NET_PUB | SVSIM_NET_KOBS
+                                            | SVSIM_NET_EDGES)))
+            ds->touch_kernel = 1;
+         else if (dv->sig != NULL && dv->deposit)
+            ds->touch_kernel = 1;
+      }
+   }
+   APUSH(ds->nets, q);
+}
+
 static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
                                  uint64_t now, int64_t after, int64_t reject)
 {
@@ -4063,7 +4347,8 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
          const uint8_t dst_t = mt->dly_tile[q];
          svsim_mt_rt_sched_local(mgr, &(mt->tiles[dst_t]), q, bits,
                                  now, after, reject);
-         if (after > 0)
+         if (after > 0 && (!mgr->dly_armed
+                           || now + (uint64_t)after < mgr->dly_armed_when))
             svsim_dly_arm_earliest(mgr);
          return;
       }
@@ -4101,7 +4386,8 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
       mgr->n_dly_sched++;
       if (mgr->dly_max_depth < 1)
          mgr->dly_max_depth = 1;
-      APUSH(svsim_dslot_get(mgr, when)->nets, q);
+      svsim_dslot_t *ds_ = svsim_dslot_get(mgr, when, now);
+      svsim_dslot_push_net(mgr, ds_, q);
       return;
    }
 
@@ -4117,7 +4403,8 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
          d->due  = when;
          d->bits = bits;
          mgr->n_dly_sched++;
-         APUSH(svsim_dslot_get(mgr, when)->nets, q);
+         svsim_dslot_t *ds_ = svsim_dslot_get(mgr, when, now);
+         svsim_dslot_push_net(mgr, ds_, q);
          return;
       }
       // Existing entry (d->due < when) survives
@@ -4136,7 +4423,8 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
       mgr->n_dly_deep++;
       if (mgr->dly_max_depth < 2)
          mgr->dly_max_depth = 2;
-      APUSH(svsim_dslot_get(mgr, when)->nets, q);
+      svsim_dslot_t *ds_ = svsim_dslot_get(mgr, when, now);
+      svsim_dslot_push_net(mgr, ds_, q);
       return;
    }
 
@@ -4211,7 +4499,8 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
       mgr->n_dly_sched++;
       if (mgr->dly_max_depth < 1)
          mgr->dly_max_depth = 1;
-      APUSH(svsim_dslot_get(mgr, when)->nets, q);
+      svsim_dslot_t *ds_ = svsim_dslot_get(mgr, when, now);
+      svsim_dslot_push_net(mgr, ds_, q);
       return;
    }
 
@@ -4236,7 +4525,8 @@ static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
    mgr->n_dly_deep++;
    if (depth > mgr->dly_max_depth)
       mgr->dly_max_depth = depth;
-   APUSH(svsim_dslot_get(mgr, when)->nets, q);
+   svsim_dslot_t *ds_ = svsim_dslot_get(mgr, when, now);
+   svsim_dslot_push_net(mgr, ds_, q);
 }
 
 static inline void svsim_delay_direct(rt_svsim_mgr_t *mgr, uint32_t g,
@@ -4256,14 +4546,93 @@ void rt_svsim_delay_sched_test(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t bits,
    svsim_delay_sched_at(mgr, g, bits, now, after, reject);
 }
 
+rt_event_fn_t rt_svsim_timeout_fn(void)
+{
+   return svsim_delay_timeout_cb;
+}
+
+uint64_t rt_svsim_next_due(const rt_svsim_mgr_t *mgr)
+{
+   uint64_t when;
+   if (mgr == NULL || !rt_svsim_delay_next_due(mgr, &when))
+      return TIME_HIGH;
+   return when;
+}
+
+bool rt_svsim_next_due_touches_kernel(const rt_svsim_mgr_t *mgr)
+{
+   if (mgr == NULL)
+      return true;
+
+   uint64_t next_w = 0;
+   const bool have_w = svsim_twheel_next(mgr, &next_w);
+   const bool have_h = mgr->dly_heap_cnt > 0;
+   if (!have_w && !have_h)
+      return false;
+
+   const svsim_dslot_t *ds;
+   if (have_w && (!have_h || next_w <= mgr->dly_heap[0]->when)) {
+      const svsim_twheel_t *w = mgr->twheel;
+      const uint32_t g = (uint32_t)__builtin_ctzll(w->l0_map);
+      const uint32_t b = (uint32_t)__builtin_ctzll(w->l1_map[g]);
+      ds = w->slots[g * 64u + b];
+   }
+   else
+      ds = mgr->dly_heap[0];
+   return ds->touch_kernel != 0;
+}
+
+void rt_svsim_disarm_timeout(rt_svsim_mgr_t *mgr)
+{
+   if (mgr != NULL) {
+      mgr->dly_armed = false;
+      mgr->dly_suspended = true;
+   }
+}
+
+void rt_svsim_rearm_timeout(rt_svsim_mgr_t *mgr)
+{
+   if (mgr != NULL) {
+      mgr->dly_suspended = false;
+      svsim_dly_arm_earliest(mgr);
+   }
+}
+
+bool rt_svsim_take_tc_violated(rt_svsim_mgr_t *mgr)
+{
+   if (mgr == NULL || !mgr->tc_violated)
+      return false;
+   mgr->tc_violated = false;
+   return true;
+}
+
+bool rt_svsim_ok(const rt_svsim_mgr_t *mgr)
+{
+   return mgr != NULL && !mgr->error;
+}
+
+bool rt_svsim_can_fast_forward(const rt_svsim_mgr_t *mgr)
+{
+   return mgr != NULL && mgr->finished && !mgr->error && mgr->mt == NULL
+      && !mgr->in_reset && !mgr->t0_pending && mgr->nforced == 0
+      && mgr->vhold_pend == 0 && mgr->nccones == 0 && mgr->n_reports == 0;
+}
+
 bool rt_svsim_delay_next_due(const rt_svsim_mgr_t *mgr, uint64_t *when_out)
 {
    if (unlikely(mgr->mt != NULL))
       return svsim_mt_global_next_due(mgr->mt, when_out);
-   if (mgr->dly_heap_cnt == 0)
+   uint64_t next;
+   bool have = svsim_twheel_next(mgr, &next);
+   if (mgr->dly_heap_cnt > 0
+       && (!have || mgr->dly_heap[0]->when < next)) {
+      next = mgr->dly_heap[0]->when;
+      have = true;
+   }
+   if (!have)
       return false;
    if (when_out != NULL)
-      *when_out = mgr->dly_heap[0]->when;
+      *when_out = next;
    return true;
 }
 
@@ -4330,8 +4699,14 @@ void x_svsim_nba_delay(svsim_inst_ctx_t *ctx, uint32_t local, int64_t pos,
    if (after <= 0 || mgr->model == NULL)
       APUSH(mgr->dnba_due, u);   // The non-blocking region of this step
    else {
-      const uint64_t when = model_now(mgr->model, NULL) + after;
-      APUSH(svsim_dslot_get(mgr, when)->nbas, u);
+      const uint64_t now = model_now(mgr->model, NULL);
+      const uint64_t when = now + after;
+      svsim_dslot_t *ds_ = svsim_dslot_get(mgr, when, now);
+      if (!ds_->touch_kernel && u.net < mgr->nnets
+          && (mgr->hot[u.net].flags & (SVSIM_NET_PUB | SVSIM_NET_KOBS
+                                       | SVSIM_NET_EDGES)))
+         ds_->touch_kernel = 1;
+      APUSH(ds_->nbas, u);
    }
 }
 
@@ -4429,6 +4804,8 @@ static void svsim_delay_free(rt_svsim_mgr_t *mgr)
    mgr->dly_heap = NULL;
    mgr->dly_heap_cnt = mgr->dly_heap_cap = 0;
 
+   svsim_twheel_free(mgr);
+
    for (uint32_t i = 0; i < mgr->dly_pool_cnt; i++) {
       svsim_dslot_t *ds = mgr->dly_pool[i];
       ACLEAR(ds->nets);
@@ -4489,30 +4866,30 @@ static inline uint8_t svsim_stage_read_bit0(rt_svsim_mgr_t *mgr,
 static inline void svsim_tc_note_pin(rt_svsim_mgr_t *mgr, uint32_t g,
                                      uint32_t pin_idx, uint8_t cur);
 
-static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g)
+static __attribute__((noinline)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g, svsim_hotrec_t *h, uint32_t aux)
 {
    if (unlikely(!mgr->stages_inited))
       return;
-   svsim_hotrec_t *h = &(mgr->hot[g]);
-   const uint32_t aux = h->aux;
    uint64_t now = 0;
    bool have_now = false;
    if (aux & SVSIM_HAUX_STAGE_SRC) {
       now = svsim_cur_now(mgr);
       have_now = true;
-      const uint32_t slot = mgr->stage_src_slot[g];
+      const uint32_t slot = h->reserved;
       mgr->stage_src_last[slot] = now;
-      const uint32_t lo = mgr->stage_stamp_net_lo[slot];
-      const uint32_t hi = mgr->stage_stamp_net_lo[slot + 1];
-      if (lo < hi) {
-         const uint8_t cur = svsim_stage_read_bit0(mgr, g);
-         const uint8_t old = mgr->stage_src_prev[slot];
-         mgr->stage_src_prev[slot] = cur;
-         for (uint32_t k = lo; k < hi; k++) {
-            const svsim_stage_stamp_ref_t *sr = &(mgr->stage_stamp_net_list[k]);
-            if (pd_match_edge(sr->posedge != 0, old, cur))
-               mgr->stage_stamps[mgr->stage_stamp_lo[sr->stage_idx] + sr->stamp_idx]
-                  = (int64_t)now;
+      if (unlikely(aux & SVSIM_HAUX_STAGE_STAMP)) {
+         const uint32_t lo = mgr->stage_stamp_net_lo[slot];
+         const uint32_t hi = mgr->stage_stamp_net_lo[slot + 1];
+         if (lo < hi) {
+            const uint8_t cur = svsim_stage_read_bit0(mgr, g);
+            const uint8_t old = mgr->stage_src_prev[slot];
+            mgr->stage_src_prev[slot] = cur;
+            for (uint32_t k = lo; k < hi; k++) {
+               const svsim_stage_stamp_ref_t *sr = &(mgr->stage_stamp_net_list[k]);
+               if (pd_match_edge(sr->posedge != 0, old, cur))
+                  mgr->stage_stamps[mgr->stage_stamp_lo[sr->stage_idx] + sr->stamp_idx]
+                     = (int64_t)now;
+            }
          }
       }
    }
@@ -4763,6 +5140,33 @@ static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
    if (nv == ov)
       return;
    prev[0] = nv;
+
+   if (likely(mgr->stage_fast != NULL && ((ov | nv) <= 1))) {
+      const svsim_stage_fast_t *f = &(mgr->stage_fast[s]);
+      if (likely(f->simple_2s)) {
+         const int64_t d = nv ? f->d01 : f->d10;
+         const int64_t r = nv ? f->r01 : f->r10;
+         if (likely(f->is_net)) {
+            if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
+               svsim_tls_tile->st_stage_net++;
+            else
+               mgr->n_stage_cb_net++;
+            svsim_delay_sched_at(mgr, dly_base, nv, now, d, r);
+            return;
+         }
+         if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
+            svsim_tls_tile->st_stage_path++;
+         else
+            mgr->n_stage_cb_path++;
+         const uint64_t le = mgr->stage_src_last[f->src_slot];
+         const int64_t age = (le <= now) ? (int64_t)(now - le) : INT64_MAX;
+         const int64_t spent = (age == INT64_MAX) ? (int64_t)now : age;
+         int64_t after = d > spent ? d - spent : 0;
+         int64_t reject = r < after ? r : after;
+         svsim_delay_sched_at(mgr, dly_base, nv, now, after, reject);
+         return;
+      }
+   }
 
    const int tr = pd_trans_lut[ov][nv];
    if (shdr->kind == RT_PD_KIND_NET) {
@@ -5074,8 +5478,46 @@ static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now)
          continue;
       const uint32_t lo = mgr->stage_p_lo[g];
       const uint32_t hi = mgr->stage_p_lo[g + 1];
-      for (uint32_t k = lo; k < hi; k++)
-         svsim_eval_stage(mgr, mgr->stage_p_list[k], now);
+      for (uint32_t k = lo; k < hi; k++) {
+         const uint32_t s = mgr->stage_p_list[k];
+         const svsim_stage_fast_t *f =
+            mgr->stage_fast != NULL ? &(mgr->stage_fast[s]) : NULL;
+         if (likely(mgr->mt == NULL && f != NULL && f->simple_2s
+                    && f->is_net)) {
+            const svsim_stage_t *st = &(mgr->stages[s]);
+            const uint32_t prev_off = mgr->stage_prev_off[s];
+            const uint8_t nv = svsim_stage_read_bit0(mgr, st->p_net);
+            const uint8_t ov = mgr->stage_prev[prev_off];
+            if (nv == ov)
+               continue;
+            mgr->stage_prev[prev_off] = nv;
+            mgr->n_stage_cb_net++;
+            const int64_t d = nv ? (int64_t)f->d01 : (int64_t)f->d10;
+            if (likely(d > 0)) {
+               const uint32_t dq = mgr->stage_dly_base[s];
+               svsim_delay_t *dly = &(mgr->dly[dq]);
+               if (likely(!(dly->flags & SVSIM_DLY_VALID))) {
+                  if ((dly->flags & SVSIM_DLY_DRIVEN)
+                      && nv == dly->drv_bits)
+                     continue;
+                  const uint64_t when = now + (uint64_t)d;
+                  dly->due   = when;
+                  dly->bits  = nv;
+                  dly->flags |= SVSIM_DLY_VALID;
+                  mgr->n_dly_sched++;
+                  if (mgr->dly_max_depth < 1)
+                     mgr->dly_max_depth = 1;
+                  svsim_dslot_t *ds = svsim_dslot_get(mgr, when, now);
+                  svsim_dslot_push_net(mgr, ds, dq);
+                  continue;
+               }
+            }
+            const int64_t r = nv ? (int64_t)f->r01 : (int64_t)f->r10;
+            svsim_delay_sched_at(mgr, mgr->stage_dly_base[s], nv, now, d, r);
+            continue;
+         }
+         svsim_eval_stage(mgr, s, now);
+      }
    }
 
    if (q != q_stack)
@@ -5288,6 +5730,112 @@ static uint32_t svsim_dly_alloc_sig(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
 
 static void svsim_build_replays(rt_model_t *m, rt_svsim_mgr_t *mgr);
 
+static void svsim_build_stage_fast(rt_svsim_mgr_t *mgr)
+{
+   if (mgr->nstages == 0)
+      return;
+   mgr->stage_fast = xcalloc_array(mgr->nstages, sizeof(svsim_stage_fast_t));
+
+   const int tr01 = pd_trans_lut[0][1];
+   const int tr10 = pd_trans_lut[1][0];
+
+   for (uint32_t s = 0; s < mgr->nstages; s++) {
+      const svsim_stage_t *st = &(mgr->stages[s]);
+      const svsim_stage_shape_t *sh = &(mgr->stage_shapes[st->shape_idx]);
+      const rt_path_shape_hdr_t *shdr = sh->shdr;
+      if (shdr->width != 1
+          || (shdr->flags & (RT_PD_SHAPE_HAS_COND | RT_PD_SHAPE_HAS_IFNONE
+                             | RT_PD_SHAPE_HAS_STAMPS)))
+         continue;
+
+      const bool is_net = shdr->kind == RT_PD_KIND_NET;
+      const bool is_port = shdr->kind == RT_PD_KIND_PORT;
+      if (!is_net && !is_port)
+         continue;
+      const rt_path_bit_desc_t *bd =
+         (shdr->flags & RT_PD_SHAPE_ALL_FULL) ? &(sh->bits[0]) : &(sh->bits[0]);
+      if (bd->count > 1)
+         continue;
+
+      const uint32_t p_g = st->p_net & ~SVSIM_STAGE_P_KSRC;
+      if (!(st->p_net & SVSIM_STAGE_P_KSRC) && mgr->replay_p_idx != NULL
+          && p_g < mgr->nnets && mgr->replay_p_idx[p_g] != 0)
+         continue;
+
+      uint32_t src_slot = 0;
+      if (is_port) {
+         if (shdr->npaths != 1 || shdr->nsrcs != 1 || shdr->nstamps != 0
+             || shdr->ninsts != 1 || mgr->stage_src_slot == NULL)
+            continue;
+         const uint32_t sg = mgr->stage_srcs[mgr->stage_src_lo[s]];
+         src_slot = mgr->stage_src_slot[sg];
+         if (src_slot == SVSIM_NONE)
+            continue;
+      }
+
+      int64_t src_ages[1] = { 0 };
+      int64_t d01, r01, d10, r10;
+      if (is_net) {
+         pd_select_delay_impl(shdr, sh->insts, bd, true,
+                              NULL, NULL, NULL, &(mgr->stage_vals),
+                              st->val_off, NULL, NULL, NULL, tr01, 0,
+                              &d01, &r01);
+         pd_select_delay_impl(shdr, sh->insts, bd, true,
+                              NULL, NULL, NULL, &(mgr->stage_vals),
+                              st->val_off, NULL, NULL, NULL, tr10, 0,
+                              &d10, &r10);
+      }
+      else {
+         pd_select_delay_impl(shdr, sh->insts, bd, true,
+                              NULL, NULL, NULL, &(mgr->stage_vals),
+                              st->val_off, NULL, src_ages, NULL, tr01, 0,
+                              &d01, &r01);
+         pd_select_delay_impl(shdr, sh->insts, bd, true,
+                              NULL, NULL, NULL, &(mgr->stage_vals),
+                              st->val_off, NULL, src_ages, NULL, tr10, 0,
+                              &d10, &r10);
+      }
+      if (d01 < 0 || d10 < 0 || r01 < 0 || r10 < 0
+          || d01 > UINT32_MAX || d10 > UINT32_MAX
+          || r01 > UINT32_MAX || r10 > UINT32_MAX)
+         continue;
+
+      svsim_stage_fast_t *f = &(mgr->stage_fast[s]);
+      f->d01 = (uint32_t)d01;
+      f->d10 = (uint32_t)d10;
+      f->r01 = (uint32_t)r01;
+      f->r10 = (uint32_t)r10;
+      f->src_slot = src_slot;
+      f->simple_2s = 1;
+      f->is_net = is_net ? 1 : 0;
+   }
+}
+
+static void svsim_mark_kernel_stage_nets(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                                         uint32_t i)
+{
+   rt_path_stage_info_t info;
+   model_path_stage_info(m, i, &info);
+   const uint32_t pg = svsim_find_exact_net(mgr, info.port_sig,
+                                            info.port_offset, info.shdr->width);
+   if (pg != SVSIM_NONE)
+      mgr->hot[pg].flags |= SVSIM_NET_PUB | SVSIM_NET_KOBS;
+   const uint32_t dg = svsim_find_exact_net(mgr, info.dst_sig,
+                                            info.dst_offset, info.dst_count);
+   if (dg != SVSIM_NONE)
+      mgr->hot[dg].flags |= SVSIM_NET_PUB | SVSIM_NET_KOBS;
+   if (info.shdr->kind == RT_PD_KIND_PORT) {
+      for (uint32_t s = 0; s < info.shdr->nsrcs; s++) {
+         rt_signal_t *ssig = NULL;
+         uint32_t soff = 0, scnt = 0;
+         model_path_stage_src_info(m, i, s, &ssig, &soff, &scnt, NULL);
+         const uint32_t sg = svsim_find_exact_net(mgr, ssig, soff, scnt);
+         if (sg != SVSIM_NONE)
+            mgr->hot[sg].flags |= SVSIM_NET_PUB | SVSIM_NET_KOBS;
+      }
+   }
+}
+
 void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
 {
    if (mgr == NULL || m == NULL)
@@ -5305,8 +5853,10 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
    }
 
    if (!mgr->stage_on) {
-      for (uint32_t i = 0; i < total; i++)
+      for (uint32_t i = 0; i < total; i++) {
          model_path_stage_attach_kernel(m, i);
+         svsim_mark_kernel_stage_nets(m, mgr, i);
+      }
       svsim_build_replays(m, mgr);
       return;
    }
@@ -5476,8 +6026,10 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
       free(qual);
       free(cand_dst);
       free(cand_p);
-      for (uint32_t i = 0; i < total; i++)
+      for (uint32_t i = 0; i < total; i++) {
          model_path_stage_attach_kernel(m, i);
+         svsim_mark_kernel_stage_nets(m, mgr, i);
+      }
       svsim_build_replays(m, mgr);
       return;
    }
@@ -5515,6 +6067,16 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
          // kernel signal's last_event stays current for pd_src_last_event.
          rt_path_stage_info_t kinfo;
          model_path_stage_info(m, i, &kinfo);
+         const uint32_t kpg = svsim_find_exact_net(mgr, kinfo.port_sig,
+                                                   kinfo.port_offset,
+                                                   kinfo.shdr->width);
+         if (kpg != SVSIM_NONE)
+            mgr->hot[kpg].flags |= SVSIM_NET_PUB | SVSIM_NET_KOBS;
+         const uint32_t kdg = svsim_find_exact_net(mgr, kinfo.dst_sig,
+                                                   kinfo.dst_offset,
+                                                   kinfo.dst_count);
+         if (kdg != SVSIM_NONE)
+            mgr->hot[kdg].flags |= SVSIM_NET_PUB | SVSIM_NET_KOBS;
          if (kinfo.shdr->kind == RT_PD_KIND_PORT) {
             for (uint32_t s = 0; s < kinfo.shdr->nsrcs; s++) {
                rt_signal_t *ssig = NULL;
@@ -5722,8 +6284,11 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
       mgr->stage_src_slot = xmalloc_array(MAX(mgr->nnets, 1u), sizeof(uint32_t));
       uint32_t nsrc_nets = 0;
       for (uint32_t g = 0; g < mgr->nnets; g++) {
-         if (mgr->hot[g].aux & SVSIM_HAUX_STAGE_SRC)
-            mgr->stage_src_slot[g] = nsrc_nets++;
+         if (mgr->hot[g].aux & SVSIM_HAUX_STAGE_SRC) {
+            mgr->stage_src_slot[g] = nsrc_nets;
+            mgr->hot[g].reserved = nsrc_nets;
+            nsrc_nets++;
+         }
          else
             mgr->stage_src_slot[g] = SVSIM_NONE;
       }
@@ -5758,6 +6323,7 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
          for (uint32_t j = 0; j < sh->shdr->nstamps; j++) {
             const uint32_t sg = srcs[sh->stamps_desc[j].src_idx];
             const uint32_t slot = mgr->stage_src_slot[sg];
+            mgr->hot[sg].aux |= SVSIM_HAUX_STAGE_STAMP;
             mgr->stage_stamp_net_list[mgr->stage_stamp_net_lo[slot] + st_cnt[slot]++] =
                (svsim_stage_stamp_ref_t){
                   .stage_idx = s,
@@ -5770,6 +6336,7 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
    }
 
    svsim_build_replays(m, mgr);
+   svsim_build_stage_fast(mgr);
 }
 
 static void svsim_collect_inst_slice(const rt_svsim_mgr_t *mgr,
@@ -6450,6 +7017,7 @@ static bool svsim_reset_propagate_stages(rt_svsim_mgr_t *mgr)
 static void svsim_stages_free(rt_svsim_mgr_t *mgr)
 {
    free(mgr->stages);
+   free(mgr->stage_fast);
    free(mgr->stage_dly_base);
    free(mgr->stage_prev_off);
    free(mgr->stage_prev);
@@ -6522,37 +7090,37 @@ typedef struct _svsim_tc_pin {
    uint32_t   pos_lo, pos_hi;
    uint32_t   neg_lo, neg_hi;
    uint32_t   lvl_lo, lvl_hi;
+   u32_list_t armed;         // Check indices with active data stamp1
+   uint64_t   last_event;
    uint8_t    cur_val;
    uint8_t    old_val;
    uint8_t    inline_ref_ok;
    uint8_t    edge_filter;   // 1=pos only, 2=neg only, 0=mixed
    uint8_t    ref_have;
-   uint8_t    pad[3];
+   uint8_t    queued;
+   uint8_t    pad[2];
    int64_t    ref_stamp;
-   uint64_t   last_event;
-   u32_list_t armed;         // Check indices with active data stamp1
 } svsim_tc_pin_t;
 
 typedef struct _svsim_tc_check {
+   uint32_t pin0;
+   uint32_t pin1;
+   int64_t  lim0;
+   int64_t  lim1;
+   int64_t  stamp0;
+   int64_t  stamp1;
    const rt_tcheck_entry_desc_t *ed;
    uint32_t stage_idx;
    uint32_t check_idx;
-   uint32_t pin0;
-   uint32_t pin1;
-   uint32_t sig_map_off;
-   uint32_t last_eval_iter;
-   int64_t  lim0;
-   int64_t  lim1;
-   int64_t  dly0;
-   int64_t  dly1;
-   int64_t  stamp0;
-   int64_t  stamp1;
-   int64_t  last_eval_now;
    uint8_t  have0;
    uint8_t  have1;
    uint8_t  armed;
    uint8_t  use_ref_pin;
-   uint8_t  pad[4];
+   uint32_t sig_map_off;
+   uint32_t last_eval_iter;
+   int64_t  dly0;
+   int64_t  dly1;
+   int64_t  last_eval_now;
 } svsim_tc_check_t;
 
 static inline void svsim_tc_note_pin(rt_svsim_mgr_t *mgr, uint32_t g,
@@ -6569,9 +7137,8 @@ static inline void svsim_tc_note_pin(rt_svsim_mgr_t *mgr, uint32_t g,
    if (cur != pin->cur_val) {
       pin->old_val = pin->cur_val;
       pin->cur_val = cur;
-      svsim_hotrec_t *h = &(mgr->hot[g]);
-      if (!(h->aux & SVSIM_HAUX_TCHECK_Q)) {
-         h->aux |= SVSIM_HAUX_TCHECK_Q;
+      if (!pin->queued) {
+         pin->queued = 1;
          if (unlikely(mgr->mt != NULL && svsim_tls_tile != NULL))
             APUSH(svsim_tls_tile->tc_dirty, pin_idx);
          else
@@ -6683,6 +7250,9 @@ static inline void svsim_tc_report_viol(rt_model_t *m, uint32_t stage_idx,
                                         uint32_t check_idx, uint64_t now,
                                         int64_t stamp, int64_t limit)
 {
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr != NULL)
+      mgr->tc_violated = true;
    if (unlikely(svsim_tls_tile != NULL)) {
       const svsim_mt_viol_t v = {
          .now       = now,
@@ -6812,9 +7382,10 @@ static void svsim_tc_eval_one(rt_model_t *m, rt_svsim_mgr_t *mgr,
    }
 }
 
-static inline void svsim_tc_eval_target(rt_model_t *m, rt_svsim_mgr_t *mgr,
-                                        uint32_t check_id, uint8_t mode,
-                                        uint64_t now, uint32_t iter)
+static inline __attribute__((always_inline))
+void svsim_tc_eval_target(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                          uint32_t check_id, uint8_t mode,
+                          uint64_t now, uint32_t iter)
 {
    if (likely(mode != 0)) {
       svsim_tc_check_t *ck = &(mgr->tc_checks[check_id]);
@@ -6898,7 +7469,7 @@ void rt_svsim_eval_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr,
    const uint32_t *dirty = mgr->tc_dirty.items;
    for (uint32_t i = 0; i < ndirty; i++) {
       svsim_tc_pin_t *pin = &(mgr->tc_pins[dirty[i]]);
-      mgr->hot[pin->net].aux &= (uint16_t)~SVSIM_HAUX_TCHECK_Q;
+      pin->queued = 0;
       pin->last_event = now;
    }
 
@@ -6929,22 +7500,38 @@ void rt_svsim_eval_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr,
          continue;
       }
 
-      if (pin->lvl_lo < pin->lvl_hi && (now > 0 || old < 2)) {
-         for (uint32_t t = pin->lvl_lo; t < pin->lvl_hi; t++)
-            svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
-                                 mgr->tc_targets[t].mode, now, iter);
+      if (pin->edge_filter == 1) {
+         if (svsim_tc_match_edge(true, old, cur, now)) {
+            for (uint32_t t = pin->pos_lo; t < pin->pos_hi; t++)
+               svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, iter);
+         }
       }
-      if (pin->pos_lo < pin->pos_hi
-          && svsim_tc_match_edge(true, old, cur, now)) {
-         for (uint32_t t = pin->pos_lo; t < pin->pos_hi; t++)
-            svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
-                                 mgr->tc_targets[t].mode, now, iter);
+      else if (pin->edge_filter == 2) {
+         if (svsim_tc_match_edge(false, old, cur, now)) {
+            for (uint32_t t = pin->neg_lo; t < pin->neg_hi; t++)
+               svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, iter);
+         }
       }
-      if (pin->neg_lo < pin->neg_hi
-          && svsim_tc_match_edge(false, old, cur, now)) {
-         for (uint32_t t = pin->neg_lo; t < pin->neg_hi; t++)
-            svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
-                                 mgr->tc_targets[t].mode, now, iter);
+      else {
+         if (pin->lvl_lo < pin->lvl_hi && (now > 0 || old < 2)) {
+            for (uint32_t t = pin->lvl_lo; t < pin->lvl_hi; t++)
+               svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, iter);
+         }
+         if (pin->pos_lo < pin->pos_hi
+             && svsim_tc_match_edge(true, old, cur, now)) {
+            for (uint32_t t = pin->pos_lo; t < pin->pos_hi; t++)
+               svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, iter);
+         }
+         if (pin->neg_lo < pin->neg_hi
+             && svsim_tc_match_edge(false, old, cur, now)) {
+            for (uint32_t t = pin->neg_lo; t < pin->neg_hi; t++)
+               svsim_tc_eval_target(m, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, iter);
+         }
       }
    }
 
@@ -6961,8 +7548,8 @@ static void svsim_tchecks_reset(rt_svsim_mgr_t *mgr)
       pin->ref_have   = 0;
       pin->ref_stamp  = 0;
       pin->last_event = TIME_HIGH;
+      pin->queued = 0;
       pin->armed.count = 0;
-      mgr->hot[pin->net].aux &= (uint16_t)~SVSIM_HAUX_TCHECK_Q;
    }
    for (uint32_t c = 0; c < mgr->n_tc_checks; c++) {
       svsim_tc_check_t *ck = &(mgr->tc_checks[c]);
@@ -7055,6 +7642,27 @@ static bool svsim_kernel_observed_other(const rt_signal_t *sig,
       }
    }
    return false;
+}
+
+void rt_svsim_prune_unused_pub(rt_svsim_mgr_t *mgr)
+{
+   if (mgr == NULL || !mgr->stage_on || mgr->nstages == 0)
+      return;
+
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      svsim_hotrec_t *h = &(mgr->hot[g]);
+      if (!(h->flags & SVSIM_NET_PUB))
+         continue;
+      if (h->flags & (SVSIM_NET_WATCHED | SVSIM_NET_KOBS
+                      | SVSIM_NET_FORCED | SVSIM_NET_GLITCH))
+         continue;
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (n->sig != NULL
+          && (svsim_kernel_observed_other(n->sig, n->watch)
+              || (n->sig->shared.flags & SIG_F_OBSERVED)))
+         continue;
+      h->flags &= ~SVSIM_NET_PUB;
+   }
 }
 
 void rt_svsim_adopt_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr)
@@ -7341,25 +7949,7 @@ void rt_svsim_adopt_tchecks(rt_model_t *m, rt_svsim_mgr_t *mgr)
       fprintf(stderr, "SVSIM-RT: tchecks total=%u hosted=%u pins=%u checks=%u\n",
               total, nhosted, mgr->n_tc_pins, mgr->n_tc_checks);
 
-   // Prune SVSIM_NET_PUB on private stage-hosted nets (STAGE_DST / STAGE_P)
-   // that have no remaining kernel observers, watches, forces, or non-hosted
-   // stage readers after both path-stage and timing-check adoption.
-   for (uint32_t g = 0; g < mgr->nnets; g++) {
-      svsim_hotrec_t *h = &(mgr->hot[g]);
-      if (!(h->flags & SVSIM_NET_PUB))
-         continue;
-      if (!(h->aux & (SVSIM_HAUX_STAGE_DST | SVSIM_HAUX_STAGE_P)))
-         continue;
-      if (h->flags & (SVSIM_NET_WATCHED | SVSIM_NET_KOBS
-                      | SVSIM_NET_FORCED | SVSIM_NET_GLITCH))
-         continue;
-      const svsim_net_t *n = &(mgr->nets[g]);
-      if (n->sig != NULL
-          && (svsim_kernel_observed_other(n->sig, n->watch)
-              || (n->sig->shared.flags & SIG_F_OBSERVED)))
-         continue;
-      h->flags &= ~SVSIM_NET_PUB;
-   }
+
 }
 
 static bool svsim_commit_mem_elem(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t elem)
@@ -8341,11 +8931,54 @@ static void svsim_invalidate_const_luts(rt_svsim_mgr_t *mgr, uint32_t g)
    }
 }
 
+static void svsim_lut_apply_inline_mark(rt_svsim_mgr_t *mgr, uint32_t id,
+                                        uint32_t li, svsim_lut_t *lut)
+{
+   if (lut->flags & SVSIM_LUT_HAS_B)
+      return;
+   const uint32_t raw_g = mgr->lut_raw_g[li];
+   const uint32_t og = lut->out_g;
+   const svsim_hotrec_t *oh = &(mgr->hot[og]);
+   const bool fwd_ok = lut->fwd_off == SVSIM_NONE
+      || (mgr->hot[raw_g].flags & SVSIM_NET_SLOW) == SVSIM_NET_FWD;
+   if (fwd_ok && (oh->flags & SVSIM_NET_SLOW) == 0
+       && (oh->fw_hi - oh->fw_lo) <= 1
+       && (oh->ff_hi - oh->fan_hi) <= 1
+       && (oh->fw_hi == oh->fw_lo
+           || mgr->fanw[oh->fw_lo].w <= UINT16_MAX)) {
+      lut->flags |= SVSIM_LUT_INLINE_MARK;
+      mgr->luts_fast_flags |= SVSIM_LUT_INLINE_MARK;
+      if (oh->fw_hi > oh->fw_lo) {
+         lut->fw_w = (uint16_t)mgr->fanw[oh->fw_lo].w;
+         lut->u.fw_mask = mgr->fanw[oh->fw_lo].mask;
+      }
+      else {
+         lut->fw_w = 0;
+         lut->u.fw_mask = 0;
+      }
+      lut->ff_k = oh->ff_hi > oh->fan_hi ? mgr->fan[oh->fan_hi] : SVSIM_NONE;
+   }
+}
+
+typedef enum {
+   SVSIM_PROBE_DEFER,
+   SVSIM_PROBE_OK,
+   SVSIM_PROBE_REJECT,
+} svsim_probe_lut_rc_t;
+
+// Probe the exact compiled cone on all input combinations.  The 2-state
+// truth table uses the 0/1 combinations; for dead-code pruning the support
+// over all four-state values is returned in *supp_out (bit i set iff
+// dynamic input i can change the output).  All written nets and inputs are
+// saved and restored.
 __attribute__((noinline))
-static bool svsim_probe_lut(rt_svsim_mgr_t *mgr, uint32_t id, svsim_lut_t *lut)
+static svsim_probe_lut_rc_t svsim_probe_lut_full(rt_svsim_mgr_t *mgr,
+                                                 uint32_t id,
+                                                 svsim_lut_t *lut,
+                                                 uint8_t *supp_out)
 {
    if (mgr->in_reset || mgr->t0_pending || mgr->nforced > 0 || mgr->cen != NULL)
-      return false;
+      return SVSIM_PROBE_DEFER;
 
    if (unlikely(mgr->val1_dirty))
       svsim_flush_val1_to_arena(mgr);
@@ -8361,31 +8994,75 @@ static bool svsim_probe_lut(rt_svsim_mgr_t *mgr, uint32_t id, svsim_lut_t *lut)
    const uint32_t ooff = lut->out_off;
    const bool is_comb = e->kind == SVSIM_CONE_COMB;
 
+   const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+   const svsim_desc_t *d = &(inst->mod->desc);
+   const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+   if (cd->nwrites > 16)
+      return SVSIM_PROBE_REJECT;
+
+   uint32_t nw = 0;
+   uint32_t woff[16];
+   uint8_t w2s[16];
+   uint64_t save_wa[16], save_wb[16];
+   for (uint32_t w = 0; w < cd->nwrites; w++) {
+      const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
+      if (g == SVSIM_NONE)
+         continue;
+      const svsim_hotrec_t *wh = &(mgr->hot[g]);
+      if (wh->nwords != 1 || mgr->nets[g].nelems != 1)
+         return SVSIM_PROBE_REJECT;
+      bool dup = false;
+      for (uint32_t j = 0; j < nw && !dup; j++)
+         dup = woff[j] == wh->a_off;
+      if (dup)
+         continue;
+      woff[nw] = wh->a_off;
+      w2s[nw] = net_two_state(mgr, g) ? 1 : 0;
+      save_wa[nw] = arena_a[woff[nw]];
+      save_wb[nw] = w2s[nw] ? 0 : arena_b[woff[nw]];
+      nw++;
+   }
+
    uint64_t save_in_a[6], save_in_b[6];
    for (uint32_t i = 0; i < nin; i++) {
       save_in_a[i] = arena_a[lut->in_off[i]];
       save_in_b[i] = (m4 & (1u << i)) ? arena_b[lut->in_off[i]] : 0;
    }
-   const uint64_t save_out_a = arena_a[ooff];
-   const uint64_t save_out_b = out_2s ? 0 : arena_b[ooff];
 
    mgr->in_probe = true;
    mgr->probe_bad = false;
    svsim_update_mark_slow(mgr);
 
+   uint32_t rad[6], stride[6];
+   uint32_t total = 1;
+   for (uint32_t i = 0; i < nin; i++) {
+      stride[i] = total;
+      rad[i] = (supp_out != NULL && (m4 & (1u << i))) ? 4u : 2u;
+      total *= rad[i];
+   }
+   uint8_t *outs = supp_out != NULL ? xmalloc(MAX(total, 1u)) : NULL;
+
    uint64_t tab_a = 0, tab_b = 0;
    bool ok = true;
-   const uint32_t ncomb_in = UINT32_C(1) << nin;
-   for (uint32_t idx = 0; idx < ncomb_in && ok; idx++) {
+   for (uint32_t idx = 0; idx < total && ok; idx++) {
+      bool all2 = true;
+      uint32_t idx01 = 0;
       for (uint32_t i = 0; i < nin; i++) {
-         arena_a[lut->in_off[i]] = (idx >> i) & 1u;
+         const uint32_t dg = (idx / stride[i]) % rad[i];
+         arena_a[lut->in_off[i]] = dg & 1u;
          if (m4 & (1u << i))
-            arena_b[lut->in_off[i]] = 0;
+            arena_b[lut->in_off[i]] = (dg >> 1) & 1u;
+         if (dg >= 2)
+            all2 = false;
+         else if (dg)
+            idx01 |= 1u << i;
       }
       if (is_comb) {
-         arena_a[ooff] = 0;
-         if (!out_2s)
-            arena_b[ooff] = 0;
+         for (uint32_t w = 0; w < nw; w++) {
+            arena_a[woff[w]] = 0;
+            if (!w2s[w])
+               arena_b[woff[w]] = 0;
+         }
       }
       mgr->probe_marks = 0;
       int32_t rc = svsim_invoke_disp(e, ctx, SVSIM_MODE_EXACT);
@@ -8395,22 +9072,26 @@ static bool svsim_probe_lut(rt_svsim_mgr_t *mgr, uint32_t id, svsim_lut_t *lut)
       }
       const uint64_t oa = arena_a[ooff] & 1u;
       const uint64_t ob = out_2s ? 0 : (arena_b[ooff] & 1u);
-      if (is_comb && oa == 0 && ob == 0) {
-         // Verify output is driven rather than latched on this input vector
-         arena_a[ooff] = 1;
-         if (!out_2s)
-            arena_b[ooff] = 0;
-         mgr->probe_marks = 0;
-         rc = svsim_invoke_disp(e, ctx, SVSIM_MODE_EXACT);
-         if (rc != SVSIM_OK || mgr->probe_bad
-             || (arena_a[ooff] & 1u) != 0
-             || (!out_2s && (arena_b[ooff] & 1u) != 0)) {
-            ok = false;
-            break;
+      if (outs != NULL)
+         outs[idx] = (uint8_t)((ob << 1) | oa);
+      if (all2) {
+         tab_a |= oa << idx01;
+         tab_b |= ob << idx01;
+         if (is_comb && oa == 0 && ob == 0) {
+            // Verify output is driven rather than latched on this vector
+            arena_a[ooff] = 1;
+            if (!out_2s)
+               arena_b[ooff] = 0;
+            mgr->probe_marks = 0;
+            rc = svsim_invoke_disp(e, ctx, SVSIM_MODE_EXACT);
+            if (rc != SVSIM_OK || mgr->probe_bad
+                || (arena_a[ooff] & 1u) != 0
+                || (!out_2s && (arena_b[ooff] & 1u) != 0)) {
+               ok = false;
+               break;
+            }
          }
       }
-      tab_a |= oa << idx;
-      tab_b |= ob << idx;
    }
 
    for (uint32_t i = 0; i < nin; i++) {
@@ -8418,20 +9099,79 @@ static bool svsim_probe_lut(rt_svsim_mgr_t *mgr, uint32_t id, svsim_lut_t *lut)
       if (m4 & (1u << i))
          arena_b[lut->in_off[i]] = save_in_b[i];
    }
-   arena_a[ooff] = save_out_a;
-   if (!out_2s)
-      arena_b[ooff] = save_out_b;
+   for (uint32_t w = 0; w < nw; w++) {
+      arena_a[woff[w]] = save_wa[w];
+      if (!w2s[w])
+         arena_b[woff[w]] = save_wb[w];
+   }
 
    mgr->in_probe = false;
    svsim_update_mark_slow(mgr);
 
    if (!ok) {
-      lut->probed = 2;
-      e->lut = 0;
-      if (mgr->lut_mask != NULL)
-         mgr->lut_mask[id >> 6] &= ~(UINT64_C(1) << (id & 63));
-      svsim_drop_v1_only_for_cone(mgr, id);
-      return false;
+      free(outs);
+      return SVSIM_PROBE_REJECT;
+   }
+
+   uint8_t supp = 0;
+   if (supp_out != NULL) {
+      for (uint32_t k = 0; k < nin; k++) {
+         bool dep = false;
+         for (uint32_t idx = 0; idx < total && !dep; idx++) {
+            if ((idx / stride[k]) % rad[k] != 0)
+               continue;
+            const uint8_t base = outs[idx];
+            for (uint32_t v = 1; v < rad[k]; v++) {
+               if (outs[idx + v * stride[k]] != base) {
+                  dep = true;
+                  break;
+               }
+            }
+         }
+         if (dep)
+            supp |= (uint8_t)(1u << k);
+      }
+      *supp_out = supp;
+      free(outs);
+
+      if (supp != 0) {
+      // Compact the dynamic inputs to those in the support and re-index the
+      // 2-state truth table over the kept inputs
+      const uint64_t old_tab_a = tab_a;
+      const uint64_t old_tab_b = tab_b;
+      uint32_t kept_pos[6];
+      uint32_t new_in_off[6] = {0};
+      uint8_t new_m4 = 0;
+      uint8_t new_nin = 0;
+      for (uint32_t i = 0; i < nin; i++) {
+         if (!(supp & (1u << i)))
+            continue;
+         kept_pos[new_nin] = i;
+         new_in_off[new_nin] = lut->in_off[i];
+         if (m4 & (1u << i))
+            new_m4 |= (uint8_t)(1u << new_nin);
+         new_nin++;
+      }
+      uint64_t new_tab_a = 0, new_tab_b = 0;
+      const uint32_t nnew = UINT32_C(1) << new_nin;
+      for (uint32_t ni = 0; ni < nnew; ni++) {
+         uint32_t oi = 0;
+         for (uint32_t j = 0; j < new_nin; j++) {
+            if ((ni >> j) & 1u)
+               oi |= 1u << kept_pos[j];
+         }
+         if ((old_tab_a >> oi) & 1u)
+            new_tab_a |= UINT64_C(1) << ni;
+         if ((old_tab_b >> oi) & 1u)
+            new_tab_b |= UINT64_C(1) << ni;
+      }
+      lut->nin = new_nin;
+      for (uint32_t j = 0; j < 6; j++)
+         lut->in_off[j] = j < new_nin ? new_in_off[j] : 0;
+      lut->in_4s_mask = new_m4;
+      tab_a = new_tab_a;
+      tab_b = new_tab_b;
+      }
    }
 
    lut->tab_a = tab_a;
@@ -8441,31 +9181,29 @@ static bool svsim_probe_lut(rt_svsim_mgr_t *mgr, uint32_t id, svsim_lut_t *lut)
    }
    else {
       lut->u.tab_b = 0;
-      const uint32_t li = mgr->disp_lut[id];
-      const uint32_t raw_g = mgr->lut_raw_g[li];
-      const uint32_t og = lut->out_g;
-      const svsim_hotrec_t *oh = &(mgr->hot[og]);
-      const bool fwd_ok = lut->fwd_off == SVSIM_NONE
-         || (mgr->hot[raw_g].flags & SVSIM_NET_SLOW) == SVSIM_NET_FWD;
-      if (fwd_ok && (oh->flags & SVSIM_NET_SLOW) == 0
-          && (oh->fw_hi - oh->fw_lo) <= 1
-          && (oh->ff_hi - oh->fan_hi) <= 1
-          && (oh->fw_hi == oh->fw_lo
-              || mgr->fanw[oh->fw_lo].w <= UINT16_MAX)) {
-         lut->flags |= SVSIM_LUT_INLINE_MARK;
-         mgr->luts_fast_flags |= SVSIM_LUT_INLINE_MARK;
-         if (oh->fw_hi > oh->fw_lo) {
-            lut->fw_w = (uint16_t)mgr->fanw[oh->fw_lo].w;
-            lut->u.fw_mask = mgr->fanw[oh->fw_lo].mask;
-         }
-         else {
-            lut->fw_w = 0;
-            lut->u.fw_mask = 0;
-         }
-         lut->ff_k = oh->ff_hi > oh->fan_hi ? mgr->fan[oh->fan_hi] : SVSIM_NONE;
-      }
+      lut->flags &= ~SVSIM_LUT_HAS_B;
    }
    lut->probed = 1;
+   return SVSIM_PROBE_OK;
+}
+
+__attribute__((noinline))
+static bool svsim_probe_lut(rt_svsim_mgr_t *mgr, uint32_t id, svsim_lut_t *lut)
+{
+   const svsim_probe_lut_rc_t rc = svsim_probe_lut_full(mgr, id, lut, NULL);
+   if (rc == SVSIM_PROBE_DEFER)
+      return false;
+   if (rc == SVSIM_PROBE_REJECT) {
+      svsim_disp_t *e = &(mgr->disp[id]);
+      lut->probed = 2;
+      e->lut = 0;
+      if (mgr->lut_mask != NULL)
+         mgr->lut_mask[id >> 6] &= ~(UINT64_C(1) << (id & 63));
+      svsim_drop_v1_only_for_cone(mgr, id);
+      return false;
+   }
+   const uint32_t li = mgr->disp_lut[id];
+   svsim_lut_apply_inline_mark(mgr, id, li, lut);
    return true;
 }
 
@@ -8478,10 +9216,15 @@ static inline bool svsim_eval_lut_body(rt_svsim_mgr_t *mgr, uint32_t id,
    const uint32_t *io = lut->in_off;
    // Unused inputs read the 0 byte past the arena (svsim_build_val1)
    const uint32_t v0 = v1[io[0]], va = v1[io[1]], vb = v1[io[2]];
-   const uint32_t vc = v1[io[3]], vd = v1[io[4]], ve = v1[io[5]];
-   const uint32_t unk = v0 | va | vb | vc | vd | ve;
-   const uint32_t idx = (v0 & 1u) | ((va & 1u) << 1) | ((vb & 1u) << 2)
-      | ((vc & 1u) << 3) | ((vd & 1u) << 4) | ((ve & 1u) << 5);
+   const uint32_t vc = v1[io[3]];
+   uint32_t unk = v0 | va | vb | vc;
+   uint32_t idx = (v0 & 1u) | ((va & 1u) << 1) | ((vb & 1u) << 2)
+      | ((vc & 1u) << 3);
+   if (lut->nin > 4) {
+      const uint32_t vd = v1[io[4]], ve = v1[io[5]];
+      unk |= vd | ve;
+      idx |= ((vd & 1u) << 4) | ((ve & 1u) << 5);
+   }
 
    if (unlikely(unk & 2u)) {
       if (unlikely(mgr->val1_dirty))
@@ -8604,13 +9347,6 @@ static inline bool svsim_eval_lut(rt_svsim_mgr_t *mgr, uint32_t id)
 {
    const uint32_t li = mgr->disp_lut[id];
    svsim_lut_t *lut = &(mgr->luts[li]);
-   if (unlikely(lut->probed != 1)) {
-      if (lut->probed == 2 || !svsim_probe_lut(mgr, id, lut)) {
-         if (unlikely(mgr->val1_dirty))
-            svsim_flush_val1_to_arena(mgr);
-         return svsim_call_l0(mgr, id, SVSIM_MODE_EXACT);
-      }
-   }
    if (unlikely(mgr->slow_eval))
       return svsim_eval_lut_slow(mgr, id, li, lut);
    return svsim_eval_lut_body(mgr, id, li, lut, false);
@@ -8646,15 +9382,8 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
          if (rest != 0) {
             const unsigned nbit = __builtin_ctzll(rest);
             const uint32_t nid = w * 64 + nbit;
-            if (lmask != NULL) {
-               // Selected with no branch: tables and other cones mix in
-               // a word in no predictable order
-               const uintptr_t pl =
-                  (uintptr_t)&(mgr->luts[mgr->disp_lut[nid]]);
-               const uintptr_t pc = (uintptr_t)mgr->disp[nid].ctx;
-               const uintptr_t sel = -(uintptr_t)((lm >> nbit) & 1u);
-               __builtin_prefetch((const void *)((pl & sel) | (pc & ~sel)));
-            }
+            if (lmask != NULL && ((lm >> nbit) & 1u))
+               __builtin_prefetch(&(mgr->luts[mgr->disp_lut[nid]]));
             else
                __builtin_prefetch(mgr->disp[nid].ctx);
          }
@@ -11758,6 +12487,10 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->lut_raw_g);
    free(mgr->disp_lut);
    free(mgr->lut_mask);
+   free(mgr->pre_lut_cids);
+   free(mgr->pre_lut_raws);
+   svsim_aligned_free(mgr->pre_luts);
+   free(mgr->cone_supp_mask);
    free(mgr->val1);
    free(mgr->v1_only_nets);
    free(mgr->v1_dirty_luts);
@@ -15752,7 +16485,11 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
          if (cd->kind == SVSIM_CONE_FF && cd->async_edge != SVSIM_NONE)
             enets[1] = inst->net_ids[d->edges[cd->async_edge].net];
 
+         const uint64_t sm = mgr->cone_supp_mask != NULL
+            ? mgr->cone_supp_mask[id] : ~UINT64_C(0);
          for (uint32_t r = 0; r < cd->nreads + 2; r++) {
+            if (r < cd->nreads && r < 64 && !((sm >> r) & 1u))
+               continue;
             const uint32_t g = r < cd->nreads
                ? inst->net_ids[d->list[cd->reads + r]] : enets[r - cd->nreads];
             if (g != SVSIM_NONE)
@@ -17197,27 +17934,70 @@ static void *svsim_aligned_grow(void *old, size_t old_n, size_t new_n,
    return p;
 }
 
-static void svsim_build_luts(rt_svsim_mgr_t *mgr)
+static bool svsim_net_plan_visible(svsim_plan_t *plan,
+                                   const svsim_inst_t *inst, uint32_t local)
 {
+   if (plan == NULL)
+      return true;
+
+   tree_t block = inst->scope != NULL ? inst->scope->where : NULL;
+   vlog_node_t body = NULL;
+   if (block != NULL && tree_kind(block) == T_BLOCK
+       && tree_decls(block) > 0) {
+      tree_t hier = tree_decl(block, 0);
+      if (tree_kind(hier) == T_HIER
+          && tree_kind(tree_ref(hier)) == T_VERILOG)
+         body = tree_vlog(tree_ref(hier));
+   }
+   if (body == NULL)
+      return true;
+
+   const svsim_desc_t *d = &inst->mod->desc;
+   if (local >= d->hdr->nnets)
+      return true;
+   const svsim_net_desc_t *nd = &d->nets[local];
+   if (nd->decl == SVSIM_NONE || nd->decl >= (uint32_t)vlog_decls(body))
+      return true;
+   vlog_node_t decl = vlog_decl(body, nd->decl);
+   return svsim_plan_level(plan, block, decl, NULL) != ACCESS_NONE;
+}
+
+static void svsim_prebuild_luts(rt_svsim_mgr_t *mgr)
+{
+   if (mgr->cone_supp_mask != NULL)
+      return;
+
    const char *env = getenv("NVC_NO_SVSIM_LUT");
    if (env != NULL && *env != '\0' && *env != '0')
       return;
    if (mgr->ncomb == 0 || mgr->arena == NULL)
       return;
 
+   const char *dce_env = getenv("NVC_SVSIM_NO_LUT_DCE");
+   const bool dce_on = !(dce_env != NULL && *dce_env != '\0'
+                         && *dce_env != '0');
+
+   mgr->cone_supp_mask = xmalloc_array(MAX(mgr->ncones, 1u),
+                                       sizeof(uint64_t));
+   for (uint32_t i = 0; i < mgr->ncones; i++)
+      mgr->cone_supp_mask[i] = ~UINT64_C(0);
+
    uint32_t *cids = NULL;
    uint32_t *raws = NULL;
    svsim_lut_t *tmp = NULL;
    uint32_t cap = 0, n = 0;
+   svsim_plan_t *plan = svsim_plan_current();
 
    for (uint32_t id = 0; id < mgr->ncomb; id++) {
       svsim_disp_t *e = &(mgr->disp[id]);
-      if (e->run_n > 1 || e->snap || e->hold)
+      if (e->snap || e->hold)
          continue;
       if (e->flags & (SVSIM_CF_REPORT | SVSIM_CF_SELF_READ | SVSIM_CF_COPY))
          continue;
-      if (mgr->sens_mode != NULL && mgr->sens_mode[id] != 0)
-         continue;
+      // A cone with an event table keeps its exact evaluator, but its
+      // support mask still prunes the reads that cannot change its output
+      const bool lut_allowed =
+         mgr->sens_mode == NULL || mgr->sens_mode[id] == 0;
 
       const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
       if (inst->link)
@@ -17226,25 +18006,84 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
       const svsim_cone_desc_t *cd = &(desc->cones[mgr->cone_local[id]]);
       if (inst->mod->chunk_fn[cd->chunk] != svsim_jit_chunk)
          continue;
-      if (cd->nwrites != 1 || cd->nreads == 0 || cd->nreads > 16)
+      if (cd->nwrites == 0 || cd->nreads == 0 || cd->nreads > 16)
          continue;
 
-      const uint32_t raw_g = inst->net_ids[desc->list[cd->writes]];
-      const svsim_hotrec_t *oh = &(mgr->hot[raw_g]);
-      if (oh->width != 1 || (oh->flags & SVSIM_NET_MEM) || oh->nwords != 1)
+      uint32_t wg[16];
+      uint32_t nwg = 0;
+      bool bad = false;
+      for (uint32_t w = 0; w < cd->nwrites; w++) {
+         const uint32_t g = inst->net_ids[desc->list[cd->writes + w]];
+         if (g == SVSIM_NONE)
+            continue;
+         bool dup = false;
+         for (uint32_t k = 0; k < nwg && !dup; k++)
+            dup = wg[k] == g;
+         if (dup)
+            continue;
+         if (nwg >= 16) {
+            bad = true;
+            break;
+         }
+         wg[nwg++] = g;
+      }
+      if (bad || nwg == 0)
          continue;
-      if (oh->flags & (SVSIM_NET_GLITCH | SVSIM_NET_FORCED))
+
+      uint32_t primary = SVSIM_NONE;
+      if (nwg == 1)
+         primary = wg[0];
+      else {
+         unsigned needed = 0;
+         for (uint32_t w = 0; w < nwg; w++) {
+            const uint32_t g = wg[w];
+            const svsim_hotrec_t *gh = &(mgr->hot[g]);
+            const svsim_net_t *gn = &(mgr->nets[g]);
+            const uint32_t seen = SVSIM_NET_PUB | SVSIM_NET_KOBS
+               | SVSIM_NET_WATCHED | SVSIM_NET_FORCED | SVSIM_NET_GLITCH;
+            bool need = (gh->flags & seen) != 0
+               || (gh->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
+                              | SVSIM_HAUX_STAGE_DST | SVSIM_HAUX_TCHECK)) != 0
+               || gh->fan_hi > gn->fan_lo
+               || gh->ff_hi > gh->fan_hi
+               || svsim_net_plan_visible(plan, &mgr->insts.items[gn->inst],
+                                         gn->local);
+            if (need) {
+               needed++;
+               if (primary == SVSIM_NONE)
+                  primary = g;
+               else if (primary != g)
+                  primary = SVSIM_NONE;
+            }
+         }
+         if (needed != 1 || primary == SVSIM_NONE)
+            continue;
+      }
+
+      const svsim_hotrec_t *oh = &(mgr->hot[primary]);
+      if (oh->width != 1 || (oh->flags & SVSIM_NET_MEM) || oh->nwords != 1
+          || (oh->flags & (SVSIM_NET_GLITCH | SVSIM_NET_FORCED)))
+         continue;
+      bool wshape_ok = true;
+      for (uint32_t w = 0; w < nwg && wshape_ok; w++) {
+         const svsim_hotrec_t *wh = &(mgr->hot[wg[w]]);
+         if (wh->nwords != 1 || mgr->nets[wg[w]].nelems != 1)
+            wshape_ok = false;
+      }
+      if (!wshape_ok)
          continue;
 
       uint32_t all_in[16];
       uint32_t nall = 0;
-      bool bad = false;
-      for (uint32_t r = 0; r < cd->nreads; r++) {
+      for (uint32_t r = 0; r < cd->nreads && !bad; r++) {
          const uint32_t rg = inst->net_ids[desc->list[cd->reads + r]];
-         if (rg == raw_g) {
+         if (rg == SVSIM_NONE) {
             bad = true;
             break;
          }
+         for (uint32_t w = 0; w < nwg && !bad; w++)
+            if (wg[w] == rg)
+               bad = true;
          const svsim_hotrec_t *rh = &(mgr->hot[rg]);
          if (rh->width != 1 || (rh->flags & SVSIM_NET_MEM) || rh->nwords != 1) {
             bad = true;
@@ -17286,22 +18125,14 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
             continue;
       }
 
-      if (n == cap) {
-         const uint32_t ncap = cap == 0 ? 64 : cap * 2;
-         cids = xrealloc_array(cids, ncap, sizeof(uint32_t));
-         raws = xrealloc_array(raws, ncap, sizeof(uint32_t));
-         tmp = svsim_aligned_grow(tmp, cap, ncap, sizeof(svsim_lut_t));
-         cap = ncap;
-      }
-
       svsim_lut_t lut = {
          .out_off = oh->a_off,
          .fwd_off = SVSIM_NONE,
-         .out_g   = raw_g,
+         .out_g   = primary,
          .ff_k    = SVSIM_NONE,
          .nin     = (uint8_t)ndyn,
          .probed  = 0,
-         .flags   = (net_two_state(mgr, raw_g) ? SVSIM_LUT_OUT_2S : 0)
+         .flags   = (net_two_state(mgr, primary) ? SVSIM_LUT_OUT_2S : 0)
                     | (nconst > 0 ? SVSIM_LUT_CONST : 0),
          .in_4s_mask = 0,
       };
@@ -17310,8 +18141,127 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
          if (!net_two_state(mgr, dyn_in[i]))
             lut.in_4s_mask |= (uint8_t)(1u << i);
       }
+
+      uint8_t supp = 0;
+      const svsim_probe_lut_rc_t prc =
+         svsim_probe_lut_full(mgr, id, &lut, dce_on ? &supp : NULL);
+      if (prc == SVSIM_PROBE_REJECT)
+         continue;
+      if (prc == SVSIM_PROBE_OK && dce_on && lut_allowed && supp != 0) {
+         uint64_t rmask = 0;
+         for (uint32_t r = 0; r < cd->nreads; r++) {
+            const uint32_t rg = inst->net_ids[desc->list[cd->reads + r]];
+            bool include = true;
+            for (uint32_t i = 0; i < ndyn; i++) {
+               if (dyn_in[i] == rg) {
+                  include = (supp & (1u << i)) != 0;
+                  break;
+               }
+            }
+            if (include)
+               rmask |= UINT64_C(1) << r;
+         }
+         mgr->cone_supp_mask[id] = rmask;
+      }
+      if (!lut_allowed)
+         continue;
       for (uint32_t i = 0; i < nconst; i++)
          mgr->hot[const_in[i]].aux |= SVSIM_HAUX_LUT_CONST;
+
+      if (n == cap) {
+         const uint32_t ncap = cap == 0 ? 64 : cap * 2;
+         cids = xrealloc_array(cids, ncap, sizeof(uint32_t));
+         raws = xrealloc_array(raws, ncap, sizeof(uint32_t));
+         tmp = svsim_aligned_grow(tmp, cap, ncap, sizeof(svsim_lut_t));
+         cap = ncap;
+      }
+      cids[n] = id;
+      raws[n] = primary;
+      tmp[n] = lut;
+      n++;
+   }
+
+   mgr->pre_lut_cids = cids;
+   mgr->pre_lut_raws = raws;
+   mgr->pre_luts = tmp;
+   mgr->n_pre_luts = n;
+}
+
+static bool svsim_prebuild_cb(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
+{
+   (void)m;
+   (void)arg;
+   svsim_prebuild_luts(mgr);
+   return !mgr->error;
+}
+
+static void svsim_build_luts(rt_svsim_mgr_t *mgr)
+{
+   const char *env = getenv("NVC_NO_SVSIM_LUT");
+   if (env != NULL && *env != '\0' && *env != '0')
+      return;
+   if (mgr->ncomb == 0 || mgr->arena == NULL)
+      return;
+
+   if (mgr->cone_supp_mask == NULL && mgr->n_pre_luts == 0
+       && mgr->pre_luts == NULL)
+      svsim_prebuild_luts(mgr);
+   if (mgr->n_pre_luts == 0)
+      return;
+
+   if (mgr->luts != NULL) {
+      svsim_aligned_free(mgr->luts);
+      mgr->luts = NULL;
+   }
+   free(mgr->lut_raw_g);
+   mgr->lut_raw_g = NULL;
+   free(mgr->disp_lut);
+   mgr->disp_lut = NULL;
+   free(mgr->lut_mask);
+   mgr->lut_mask = NULL;
+   mgr->nluts = 0;
+   mgr->luts_fast_flags = 0;
+   for (uint32_t id = 0; id < mgr->ncomb; id++)
+      mgr->disp[id].lut = 0;
+
+   uint32_t alive = 0;
+   for (uint32_t i = 0; i < mgr->n_pre_luts; i++) {
+      const uint32_t cid = mgr->pre_lut_cids[i];
+      if (mgr->cone_dead != NULL && mgr->cone_dead[cid])
+         continue;
+      if (mgr->pre_luts[i].probed == 2)
+         continue;
+      alive++;
+   }
+   if (alive == 0)
+      return;
+
+   svsim_lut_t *luts = svsim_aligned_alloc(64, (size_t)alive * sizeof(svsim_lut_t));
+   if (luts == NULL)
+      fatal("out of memory");
+   uint32_t *raws = xmalloc_array(alive, sizeof(uint32_t));
+   uint32_t *cids = xmalloc_array(alive, sizeof(uint32_t));
+   uint32_t *disp_lut = xcalloc_array(mgr->ncomb, sizeof(uint32_t));
+   uint64_t *lut_mask = xcalloc_array(MAX(mgr->l0.nw, 1u), sizeof(uint64_t));
+
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < mgr->n_pre_luts; i++) {
+      const uint32_t cid = mgr->pre_lut_cids[i];
+      if (mgr->cone_dead != NULL && mgr->cone_dead[cid])
+         continue;
+      if (mgr->pre_luts[i].probed == 2)
+         continue;
+
+      svsim_lut_t lut = mgr->pre_luts[i];
+      const uint32_t raw_g = mgr->pre_lut_raws[i];
+      if (unlikely(lut.probed == 0)) {
+         if (svsim_probe_lut_full(mgr, cid, &lut, NULL) != SVSIM_PROBE_OK)
+            continue;
+      }
+      lut.out_g = raw_g;
+      lut.fwd_off = SVSIM_NONE;
+      lut.ff_k = SVSIM_NONE;
+      lut.pad[0] = 0;
 
       // Fuse a sole non-quiet SVSIM_CF_COPY (e.g. assign O = o_r)
       if (mgr->fwd_lo != NULL
@@ -17331,44 +18281,35 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
          }
       }
 
-      cids[n] = id;
-      raws[n] = raw_g;
-      tmp[n] = lut;
+      const uint32_t li = n;
+      luts[li] = lut;
+      raws[li] = raw_g;
+      cids[li] = cid;
+      disp_lut[cid] = li;
+      mgr->disp[cid].lut = 1;
+      lut_mask[cid >> 6] |= UINT64_C(1) << (cid & 63);
       n++;
    }
 
-   if (n == 0) {
-      free(cids);
-      free(raws);
-      svsim_aligned_free(tmp);
-      return;
-   }
-
-   mgr->luts = svsim_aligned_alloc(64, (size_t)n * sizeof(svsim_lut_t));
-   if (mgr->luts == NULL)
-      fatal("out of memory");
-   memcpy(mgr->luts, tmp, (size_t)n * sizeof(svsim_lut_t));
+   mgr->luts = luts;
    mgr->lut_raw_g = raws;
-   mgr->disp_lut = xcalloc_array(mgr->ncomb, sizeof(uint32_t));
-   mgr->lut_mask = xcalloc_array(MAX(mgr->l0.nw, 1u), sizeof(uint64_t));
+   mgr->disp_lut = disp_lut;
+   mgr->lut_mask = lut_mask;
+   mgr->nluts = n;
+
    for (uint32_t i = 0; i < n; i++) {
       const uint32_t cid = cids[i];
-      mgr->disp_lut[cid] = i;
-      mgr->disp[cid].lut = 1;
-      mgr->lut_mask[cid >> 6] |= UINT64_C(1) << (cid & 63);
-
-      // The table is evaluated natively with its output in the byte
-      // mirror, so a run of cones of the chunk function must not go on
-      // through it: the run would store the output in the arena only
-      // (compare with a stale value) and leave the mirror behind
+      svsim_lut_t *lut = &(mgr->luts[i]);
+      if (lut->probed == 1 && !(lut->flags & SVSIM_LUT_HAS_B))
+         svsim_lut_apply_inline_mark(mgr, cid, i, lut);
       for (uint32_t p = cid; p-- > 0 && cid - p <= SVSIM_RUN_MAX; ) {
          if (mgr->disp[p].run_n > cid - p)
             mgr->disp[p].run_n = cid - p;
       }
+      mgr->disp[cid].run_n = 1;
    }
-   mgr->nluts = n;
+
    free(cids);
-   svsim_aligned_free(tmp);
 }
 
 static void svsim_build_armed_bits(rt_svsim_mgr_t *mgr)
@@ -17722,6 +18663,13 @@ static void svsim_build_all(rt_svsim_mgr_t *mgr)
    if (!mgr->pre_finished)
       svsim_finish(mgr);
    svsim_attach_kernel(mgr);
+   // Provisional mark table so the generated cones can be probed before
+   // dead-code pruning; rebuilt from the pruned fan-out below
+   svsim_build_mtab(mgr);
+   if (mgr->model != NULL)
+      svsim_run_guarded(mgr->model, mgr, svsim_prebuild_cb, NULL);
+   else
+      svsim_prebuild_luts(mgr);
    svsim_find_dead(mgr);
    svsim_build_edge_fwd(mgr);
    svsim_build_mtab(mgr);
@@ -18198,7 +19146,7 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
             }
             if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
                                    | SVSIM_HAUX_TCHECK)))
-               svsim_mark_stage_net(mgr, g);
+               svsim_mark_stage_net(mgr, g, h, h->aux);
          }
       }
    }
@@ -20651,6 +21599,35 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
       // Migrate any currently pending global dly_heap entries + ovf chains
       // into their owning tiles' private heaps and ovf pools.
       svsim_mt_t *mt = mgr->mt;
+      const uint64_t mig_now = model_now(m, NULL);
+      if (mgr->twheel != NULL) {
+         svsim_twheel_t *w = mgr->twheel;
+         for (uint32_t idx = 0; idx < SVSIM_WHEEL_SIZE; idx++) {
+            svsim_dslot_t *ds = w->slots[idx];
+            w->slots[idx] = NULL;
+            while (ds != NULL) {
+               svsim_dslot_t *next = ds->next;
+               ds->next = NULL;
+               const uint64_t when = ds->when;
+               for (unsigned i = 0; i < ds->nets.count; i++) {
+                  const uint32_t q = ds->nets.items[i];
+                  if (q >= mt->dly_cap)
+                     continue;
+                  const uint8_t tid = mt->dly_tile[q];
+                  svsim_mt_tile_t *tile = &(mt->tiles[tid]);
+                  svsim_mt_dslot_t *tds = svsim_mt_dslot_get(tile, when,
+                                                             mt->dly_bdy[q] != 0,
+                                                             mig_now);
+                  APUSH(tds->nets, q);
+               }
+               svsim_dslot_recycle(mgr, ds);
+               ds = next;
+            }
+         }
+         w->l0_map = 0;
+         memset(w->l1_map, 0, sizeof(w->l1_map));
+         w->base_time = 0;
+      }
       while (mgr->dly_heap_cnt > 0) {
          svsim_dslot_t *ds = svsim_dheap_pop(mgr);
          if (mgr->dly_last_slot == ds)
@@ -20663,7 +21640,8 @@ void rt_svsim_mt_init(rt_model_t *m, rt_svsim_mgr_t *mgr)
             const uint8_t tid = mt->dly_tile[q];
             svsim_mt_tile_t *tile = &(mt->tiles[tid]);
             svsim_mt_dslot_t *tds = svsim_mt_dslot_get(tile, when,
-                                                       mt->dly_bdy[q] != 0);
+                                                       mt->dly_bdy[q] != 0,
+                                                       mig_now);
             APUSH(tds->nets, q);
          }
          svsim_dslot_recycle(mgr, ds);
@@ -20719,12 +21697,14 @@ static void rt_svsim_mt_demote(rt_svsim_mgr_t *mgr)
       return;
 
    // Migrate pending tile delay heaps & overflow chains back to single-thread mgr
+   const uint64_t now = mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
    for (uint32_t t = 0; t < mt->n_tiles; t++) {
       svsim_mt_tile_t *tile = &(mt->tiles[t]);
-      while (tile->dly_heap_cnt > 0) {
-         svsim_mt_dslot_t *tds = svsim_mt_dheap_pop(tile);
+      uint64_t wnext;
+      while (svsim_mt_tile_next_when(tile, &wnext)) {
+         svsim_mt_dslot_t *tds = svsim_mt_dslot_pop(tile);
          const uint64_t when = tds->when;
-         svsim_dslot_t *ds = svsim_dslot_get(mgr, when);
+         svsim_dslot_t *ds = svsim_dslot_get(mgr, when, now);
          for (unsigned i = 0; i < tds->nets.count; i++)
             APUSH(ds->nets, tds->nets.items[i]);
          svsim_mt_dslot_recycle(tile, tds);
@@ -20779,7 +21759,7 @@ bool svsim_mt_rt_can_advance(rt_svsim_mgr_t *mgr)
 {
    return mgr != NULL && mgr->mt != NULL && mgr->finished && !mgr->error
       && mgr->nforced == 0 && mgr->vhold_pend == 0
-      && mgr->dly_heap_cnt == 0
+      && mgr->dly_heap_cnt == 0 && svsim_twheel_empty(mgr)
       && mgr->dnba_due.count == 0
       && mgr->trig_cur->count == 0
       && mgr->commits.count == 0
@@ -20874,7 +21854,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
       d->bits  = bits;
       d->flags |= SVSIM_DLY_VALID;
       tile->st_dly_sched++;
-      APUSH(svsim_mt_dslot_get(tile, when, is_bdy)->nets, q);
+      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
       return;
    }
 
@@ -20888,7 +21868,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
          d->due  = when;
          d->bits = bits;
          tile->st_dly_sched++;
-         APUSH(svsim_mt_dslot_get(tile, when, is_bdy)->nets, q);
+         { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
          return;
       }
       if (d->bits == bits)
@@ -20903,7 +21883,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
       d->flags |= SVSIM_DLY_DEEP;
       tile->st_dly_sched++;
       tile->st_dly_deep++;
-      APUSH(svsim_mt_dslot_get(tile, when, is_bdy)->nets, q);
+      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
       return;
    }
 
@@ -20970,7 +21950,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
       d->bits  = bits;
       d->flags |= SVSIM_DLY_VALID;
       tile->st_dly_sched++;
-      APUSH(svsim_mt_dslot_get(tile, when, is_bdy)->nets, q);
+      { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
       return;
    }
 
@@ -20992,7 +21972,7 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
    d->flags |= SVSIM_DLY_DEEP;
    tile->st_dly_sched++;
    tile->st_dly_deep++;
-   APUSH(svsim_mt_dslot_get(tile, when, is_bdy)->nets, q);
+   { svsim_mt_dslot_t *tds_ = svsim_mt_dslot_get(tile, when, is_bdy, now); APUSH(tds_->nets, q); }
 }
 
 static void svsim_mt_forward(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
@@ -21079,7 +22059,7 @@ static void svsim_mt_mark(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
       if (unlikely(h->flags & SVSIM_NET_CC_IN)) {
          if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC
                                 | SVSIM_HAUX_REPLAY_IN | SVSIM_HAUX_TCHECK)))
-            svsim_mark_stage_net(mgr, g);
+            svsim_mark_stage_net(mgr, g, h, h->aux);
       }
    }
 }
@@ -21112,19 +22092,20 @@ static inline bool svsim_mt_eval_lut(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
 {
    const uint32_t li = mgr->disp_lut[id];
    svsim_lut_t *lut = &(mgr->luts[li]);
-   if (unlikely(lut->probed != 1))
-      return svsim_call_impl(mgr, id, SVSIM_MODE_EXACT);
-
    uint8_t *v1 = mgr->val1;
    const uint32_t *io = lut->in_off;
    const uint32_t v0 = v1[io[0]], va = v1[io[1]], vb = v1[io[2]];
-   const uint32_t vc = v1[io[3]], vd = v1[io[4]], ve = v1[io[5]];
-   const uint32_t unk = v0 | va | vb | vc | vd | ve;
+   const uint32_t vc = v1[io[3]];
+   uint32_t unk = v0 | va | vb | vc;
+   uint32_t idx = (v0 & 1u) | ((va & 1u) << 1) | ((vb & 1u) << 2)
+      | ((vc & 1u) << 3);
+   if (lut->nin > 4) {
+      const uint32_t vd = v1[io[4]], ve = v1[io[5]];
+      unk |= vd | ve;
+      idx |= ((vd & 1u) << 4) | ((ve & 1u) << 5);
+   }
    if (unlikely(unk & 2u))
       return svsim_call_impl(mgr, id, SVSIM_MODE_EXACT);
-
-   const uint32_t idx = (v0 & 1u) | ((va & 1u) << 1) | ((vb & 1u) << 2)
-      | ((vc & 1u) << 3) | ((vd & 1u) << 4) | ((ve & 1u) << 5);
    const uint8_t flags = lut->flags;
    const uint64_t oa = (lut->tab_a >> idx) & 1u;
    const uint64_t ob = unlikely(flags & SVSIM_LUT_HAS_B)
@@ -21238,8 +22219,45 @@ static void svsim_mt_flush_stages(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
          continue;
       const uint32_t lo = mgr->stage_p_lo[g];
       const uint32_t hi = mgr->stage_p_lo[g + 1];
-      for (uint32_t k = lo; k < hi; k++)
-         svsim_eval_stage(mgr, mgr->stage_p_list[k], now);
+      for (uint32_t k = lo; k < hi; k++) {
+         const uint32_t s = mgr->stage_p_list[k];
+         const svsim_stage_fast_t *f =
+            mgr->stage_fast != NULL ? &(mgr->stage_fast[s]) : NULL;
+         if (likely(f != NULL && f->simple_2s && f->is_net)) {
+            const svsim_stage_t *st = &(mgr->stages[s]);
+            const uint32_t prev_off = mgr->stage_prev_off[s];
+            const uint8_t nv = svsim_stage_read_bit0(mgr, st->p_net);
+            const uint8_t ov = mgr->stage_prev[prev_off];
+            if (nv == ov)
+               continue;
+            mgr->stage_prev[prev_off] = nv;
+            tile->st_stage_net++;
+            const int64_t d = nv ? (int64_t)f->d01 : (int64_t)f->d10;
+            const int64_t r = nv ? (int64_t)f->r01 : (int64_t)f->r10;
+            const uint32_t dq = mgr->stage_dly_base[s];
+            if (likely(d > 0 && mgr->mt->dly_tile[dq] == tile->tid)) {
+               svsim_delay_t *dly = &(mgr->dly[dq]);
+               if (likely(!(dly->flags & SVSIM_DLY_VALID))) {
+                  if ((dly->flags & SVSIM_DLY_DRIVEN)
+                      && nv == dly->drv_bits)
+                     continue;
+                  const uint64_t when = now + (uint64_t)d;
+                  dly->due   = when;
+                  dly->bits  = nv;
+                  dly->flags |= SVSIM_DLY_VALID;
+                  tile->st_dly_sched++;
+                  svsim_mt_dslot_t *tds =
+                     svsim_mt_dslot_get(tile, when,
+                                        mgr->mt->dly_bdy[dq] != 0, now);
+                  APUSH(tds->nets, dq);
+                  continue;
+               }
+            }
+            svsim_delay_sched_at(mgr, dq, nv, now, d, r);
+            continue;
+         }
+         svsim_eval_stage(mgr, s, now);
+      }
    }
 
    if (q != q_stack)
@@ -21506,7 +22524,7 @@ static void svsim_mt_eval_tchecks(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
    const uint32_t *dirty = tile->tc_dirty.items;
    for (uint32_t i = 0; i < ndirty; i++) {
       svsim_tc_pin_t *pin = &(mgr->tc_pins[dirty[i]]);
-      mgr->hot[pin->net].aux &= (uint16_t)~SVSIM_HAUX_TCHECK_Q;
+      pin->queued = 0;
       pin->last_event = now;
    }
 
@@ -21537,22 +22555,38 @@ static void svsim_mt_eval_tchecks(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
          continue;
       }
 
-      if (pin->lvl_lo < pin->lvl_hi && (now > 0 || old < 2)) {
-         for (uint32_t t = pin->lvl_lo; t < pin->lvl_hi; t++)
-            svsim_tc_eval_target(mgr->model, mgr, mgr->tc_targets[t].check_id,
-                                 mgr->tc_targets[t].mode, now, 0);
+      if (pin->edge_filter == 1) {
+         if (svsim_tc_match_edge(true, old, cur, now)) {
+            for (uint32_t t = pin->pos_lo; t < pin->pos_hi; t++)
+               svsim_tc_eval_target(mgr->model, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, 0);
+         }
       }
-      if (pin->pos_lo < pin->pos_hi
-          && svsim_tc_match_edge(true, old, cur, now)) {
-         for (uint32_t t = pin->pos_lo; t < pin->pos_hi; t++)
-            svsim_tc_eval_target(mgr->model, mgr, mgr->tc_targets[t].check_id,
-                                 mgr->tc_targets[t].mode, now, 0);
+      else if (pin->edge_filter == 2) {
+         if (svsim_tc_match_edge(false, old, cur, now)) {
+            for (uint32_t t = pin->neg_lo; t < pin->neg_hi; t++)
+               svsim_tc_eval_target(mgr->model, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, 0);
+         }
       }
-      if (pin->neg_lo < pin->neg_hi
-          && svsim_tc_match_edge(false, old, cur, now)) {
-         for (uint32_t t = pin->neg_lo; t < pin->neg_hi; t++)
-            svsim_tc_eval_target(mgr->model, mgr, mgr->tc_targets[t].check_id,
-                                 mgr->tc_targets[t].mode, now, 0);
+      else {
+         if (pin->lvl_lo < pin->lvl_hi && (now > 0 || old < 2)) {
+            for (uint32_t t = pin->lvl_lo; t < pin->lvl_hi; t++)
+               svsim_tc_eval_target(mgr->model, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, 0);
+         }
+         if (pin->pos_lo < pin->pos_hi
+             && svsim_tc_match_edge(true, old, cur, now)) {
+            for (uint32_t t = pin->pos_lo; t < pin->pos_hi; t++)
+               svsim_tc_eval_target(mgr->model, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, 0);
+         }
+         if (pin->neg_lo < pin->neg_hi
+             && svsim_tc_match_edge(false, old, cur, now)) {
+            for (uint32_t t = pin->neg_lo; t < pin->neg_hi; t++)
+               svsim_tc_eval_target(mgr->model, mgr, mgr->tc_targets[t].check_id,
+                                    mgr->tc_targets[t].mode, now, 0);
+         }
       }
    }
 
@@ -21566,9 +22600,12 @@ void svsim_mt_rt_exec_tile_epoch(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
    svsim_batch_args = tile->batch_args;
    svsim_tlab       = tile->tlab;
 
-   while (tile->dly_heap_cnt > 0 && tile->dly_heap[0]->when < horizon) {
-      assert(!tile->dly_heap[0]->has_bdy);
-      svsim_mt_dslot_t *ds = svsim_mt_dheap_pop(tile);
+   uint64_t wnext;
+   while (svsim_mt_tile_next_when(tile, &wnext) && wnext < horizon) {
+      const svsim_mt_dslot_t *ns = svsim_mt_tile_next_slot(tile);
+      assert(ns == NULL || !ns->has_bdy);
+      (void)ns;
+      svsim_mt_dslot_t *ds = svsim_mt_dslot_pop(tile);
       const uint64_t ts = ds->when;
       tile->cur_now = ts;
       tile->max_exec_now = ts;

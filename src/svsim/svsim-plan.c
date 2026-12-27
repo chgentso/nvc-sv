@@ -703,27 +703,30 @@ static bool value_is_procedural(vlog_node_t v)
    return c.procedural;
 }
 
-static void add_driver(svsim_plan_t *p, vlog_node_t decl, const loc_t *loc)
+static void add_driver(svsim_plan_t *p, hash_t *drivers, vlog_node_t decl,
+                       const loc_t *loc)
 {
    if ((decl = plan_decl(decl)) == NULL)
       return;
 
-   const uintptr_t n = (uintptr_t)hash_get(p->drivers, decl) + 1;
-   hash_put(p->drivers, decl, (void *)n);
+   // Counted per body: instance bodies can share declaration nodes, and
+   // each instance drives its own copy of the net
+   const uintptr_t n = (uintptr_t)hash_get(drivers, decl) + 1;
+   hash_put(drivers, decl, (void *)n);
    if (n == 2)
       mark(p, decl, ACCESS_RW, OBS_MULTI_DRIVER, loc);
 }
 
-static void count_driver(svsim_plan_t *p, vlog_node_t target)
+static void count_driver(svsim_plan_t *p, hash_t *drivers, vlog_node_t target)
 {
    if (vlog_kind(target) == V_CONCAT) {
       const int nparams = vlog_params(target);
       for (int i = 0; i < nparams; i++)
-         count_driver(p, vlog_param(target, i));
+         count_driver(p, drivers, vlog_param(target, i));
    }
    else if (vlog_kind(target) == V_REF && vlog_has_ref(target)) {
       // A select drives only some of the bits: not counted
-      add_driver(p, vlog_ref(target), vlog_loc(target));
+      add_driver(p, drivers, vlog_ref(target), vlog_loc(target));
    }
 }
 
@@ -855,6 +858,7 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
       }
    }
 
+   hash_t *drivers = hash_new(MAX(16, vlog_decls(body) * 2));
    const int ndecls = vlog_decls(body);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
@@ -879,7 +883,7 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
          if (vlog_is_real(d) || vlog_is_dynamic_type(vlog_get_type(d)))
             mark(p, d, ACCESS_RW, OBS_KERNEL_TYPE, vlog_loc(d));
          if (vlog_has_value(d)) {
-            add_driver(p, d, vlog_loc(d));
+            add_driver(p, drivers, d, vlog_loc(d));
             scan_tree(p, d, vlog_value(d),
                       value_is_procedural(vlog_value(d)));
          }
@@ -923,7 +927,7 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
       vlog_node_t s = vlog_stmt(body, i);
       switch (vlog_kind(s)) {
       case V_ASSIGN:
-         count_driver(p, vlog_target(s));
+         count_driver(p, drivers, vlog_target(s));
          scan_tree(p, s, s, vlog_has_delay(s)
                    || value_is_procedural(vlog_value(s)));
          break;
@@ -946,6 +950,8 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
          break;
       }
    }
+
+   hash_free(drivers);
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -1360,7 +1366,11 @@ static access_level_t block_level_ex(svsim_plan_t *p, const plan_block_t *pb,
 
    if (pb->iface)
       CONSIDER(ACCESS_READ, OBS_INTERFACE, NULL);
-   if (p->dumpvars || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb)))
+   // $dumpvars is a no-op unless a waveform dump is active, so a dormant
+   // or conditional call must not pin internal nets (as in svcore)
+   const bool wave = access_has_wave_specs();
+   if (wave && (p->dumpvars
+                || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb))))
       CONSIDER(ACCESS_READ, OBS_DUMPVARS, &(p->dumpvars_loc));
 
    if (level < ACCESS_RW && access_has_specs()) {
@@ -1375,7 +1385,7 @@ static access_level_t block_level_ex(svsim_plan_t *p, const plan_block_t *pb,
          && vlog_ranges(decl) > 0;
       const access_level_t ol = memory
          ? access_match_memory(tb_get(tb), decl, &spec)
-         : access_match_path(tb_get(tb), &spec);
+         : access_match_path_ex(tb_get(tb), wave, &spec);
       if (ol > level) {
          level = ol;
          *kind = OBS_OPTION;

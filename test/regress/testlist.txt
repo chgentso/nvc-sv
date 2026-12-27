@@ -4538,3 +4538,5 @@ mixed_real_comb1 shell
 vlog_sdf_svsim_ntf1 shell
 vhdl_island_unhold_dirty1 shell
 cover_lcov1      shell
+svsim_param_ff_dce1 shell
+svsim_wheel_pulse1 shell

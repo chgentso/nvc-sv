@@ -1808,8 +1808,10 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
       }
       if (vlog_kind(s) == V_INST_LIST)
          scan_inst_list(m, &rs, s);
-      else
+      else if (vlog_kind(s) != V_SPECIFY)
          scan_kernel_stmt(s, &rs);
+      // Specify blocks become hosted path/timing-check stages; a kernel
+      // stage attaches its watches and marks its nets at run time
    }
 
    // The generate constructs the analysis expanded: the expansions of the

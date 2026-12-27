@@ -98,16 +98,31 @@ typedef struct {
 } svsim_mt_viol_t;
 
 // Per-tile delay queue slot
-typedef struct {
+typedef struct _svsim_mt_dslot {
    uint64_t     when;
    bool         has_bdy;
    A(uint32_t)  nets;
+   struct _svsim_mt_dslot *next;  // Next exact time in the same wheel bucket
 } svsim_mt_dslot_t;
 
 typedef struct {
    uint64_t          key;
    svsim_mt_dslot_t *val;
 } svsim_mt_dslot_ent_t;
+
+// Per-tile 4096-slot hierarchical bitmap timing wheel for near-horizon
+// delayed updates (same layout as the single-thread wheel in svsim-rt.c).
+#define SVSIM_MT_WHEEL_BITS    12u
+#define SVSIM_MT_WHEEL_SHIFT   13u
+#define SVSIM_MT_WHEEL_SIZE    (1u << SVSIM_MT_WHEEL_BITS)
+#define SVSIM_MT_WHEEL_HORIZON ((uint64_t)SVSIM_MT_WHEEL_SIZE << SVSIM_MT_WHEEL_SHIFT)
+
+typedef struct {
+   uint64_t        base_time;
+   uint64_t        l0_map;
+   uint64_t        l1_map[64];
+   svsim_mt_dslot_t *slots[SVSIM_MT_WHEEL_SIZE];
+} svsim_mt_twheel_t;
 
 // Per-tile private delay overflow node
 typedef struct {
@@ -162,7 +177,8 @@ struct __attribute__((aligned(64))) _svsim_mt_tile {
    A(uint32_t)          self_snap;
    A(svsim_mt_viol_t)   viols;
 
-   // Private delay priority queue (min-heap + open-addressed lookup + pool)
+   // Private delay priority queue (wheel + overflow min-heap + lookup + pool)
+   svsim_mt_twheel_t   *twheel;
    svsim_mt_dslot_t   **dly_heap;
    uint32_t             dly_heap_cnt;
    uint32_t             dly_heap_cap;
@@ -265,9 +281,52 @@ void svsim_mt_destroy(svsim_mt_t *mt);
 void svsim_mt_reset(svsim_mt_t *mt);
 void svsim_mt_print_stats(const svsim_mt_t *mt);
 
-svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *tile, uint64_t when,
-                                     bool is_bdy);
+svsim_mt_dslot_t *svsim_mt_dslot_get_slow(svsim_mt_tile_t *tile,
+                                         uint64_t when, bool is_bdy,
+                                         uint64_t now);
+void svsim_mt_dslot_set_bdy(svsim_mt_tile_t *tile, svsim_mt_dslot_t *ds,
+                            uint64_t when);
+static inline svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *tile,
+                                                   uint64_t when, bool is_bdy,
+                                                   uint64_t now)
+{
+   svsim_mt_twheel_t *w = tile->twheel;
+   if (likely(w != NULL && w->l0_map != 0)) {
+      const uint64_t base = w->base_time;
+      if (likely(when >= base && when - base < SVSIM_MT_WHEEL_HORIZON)) {
+         const uint32_t idx = (uint32_t)((when - base) >> SVSIM_MT_WHEEL_SHIFT);
+         svsim_mt_dslot_t **pp = &(w->slots[idx]);
+         svsim_mt_dslot_t *ds = *pp;
+         if (likely(ds == NULL)) {
+            if (likely(tile->dly_pool_cnt > 0))
+               ds = tile->dly_pool[--tile->dly_pool_cnt];
+            else
+               ds = xcalloc(sizeof(svsim_mt_dslot_t));
+            ds->when = when;
+            ds->has_bdy = is_bdy;
+            ds->nets.count = 0;
+            ds->next = NULL;
+            *pp = ds;
+            const uint32_t g = idx >> 6;
+            w->l1_map[g] |= UINT64_C(1) << (idx & 63);
+            w->l0_map |= UINT64_C(1) << g;
+            if (unlikely(is_bdy))
+               svsim_mt_dslot_set_bdy(tile, ds, when);
+            return ds;
+         }
+         if (likely(ds->when == when)) {
+            if (unlikely(is_bdy && !ds->has_bdy))
+               svsim_mt_dslot_set_bdy(tile, ds, when);
+            return ds;
+         }
+      }
+   }
+   return svsim_mt_dslot_get_slow(tile, when, is_bdy, now);
+}
 svsim_mt_dslot_t *svsim_mt_dheap_pop(svsim_mt_tile_t *tile);
+svsim_mt_dslot_t *svsim_mt_dslot_pop(svsim_mt_tile_t *tile);
+bool svsim_mt_tile_next_when(const svsim_mt_tile_t *tile, uint64_t *when_out);
+const svsim_mt_dslot_t *svsim_mt_tile_next_slot(const svsim_mt_tile_t *tile);
 void svsim_mt_dslot_recycle(svsim_mt_tile_t *tile, svsim_mt_dslot_t *ds);
 uint32_t svsim_mt_ovf_alloc(svsim_mt_tile_t *tile);
 void svsim_mt_ovf_free_chain(svsim_mt_tile_t *tile, uint32_t head);

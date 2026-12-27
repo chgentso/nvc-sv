@@ -56714,9 +56714,6 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
       }
    }
 
-   if (handled_tchecks != NULL)
-      hset_free(handled_tchecks);
-
    vlog_island_lower_emit_init(island_ctx, mu, self);
    vlog_svsim_emit_init(svsim_ctx, mu, self);
    if (is_gen_body && islands_enabled && parent != NULL) {
@@ -56809,6 +56806,9 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
                if (eid != 0 && eid < ENGINE_PROC_CCONE_BASE)
                   break;
             }
+            if (vlog_kind(s) == V_TCHECK && handled_tchecks != NULL
+                && hset_contains(handled_tchecks, s))
+               break;   // Hosted timing check, not a kernel process
             vlog_visit_prepost(s, vlog_collect_unfused_reads_pre,
                                vlog_collect_unfused_reads_post, &rc);
             break;
@@ -56836,6 +56836,9 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
       hset_free(rc.seen_decls);
       hset_free(rc.seen_funcs);
    }
+
+   if (handled_tchecks != NULL)
+      hset_free(handled_tchecks);
 
    mir_build_return(mu, MIR_NULL_VALUE);
 

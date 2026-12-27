@@ -312,6 +312,109 @@ static void svsim_mt_bdy_pop(svsim_mt_tile_t *t)
    }
 }
 
+static inline uint64_t svsim_mt_twheel_block(uint64_t t)
+{
+   return t & ~(SVSIM_MT_WHEEL_HORIZON - 1);
+}
+
+static inline bool svsim_mt_twheel_next(const svsim_mt_tile_t *t,
+                                        uint64_t *when)
+{
+   const svsim_mt_twheel_t *w = t->twheel;
+   if (w == NULL || w->l0_map == 0)
+      return false;
+   const uint32_t g = (uint32_t)__builtin_ctzll(w->l0_map);
+   const uint32_t b = (uint32_t)__builtin_ctzll(w->l1_map[g]);
+   const svsim_mt_dslot_t *ds = w->slots[g * 64u + b];
+   assert(ds != NULL);
+   *when = ds->when;
+   return true;
+}
+
+static inline svsim_mt_dslot_t *svsim_mt_twheel_take(svsim_mt_tile_t *t,
+                                                     uint64_t now)
+{
+   svsim_mt_twheel_t *w = t->twheel;
+   if (w == NULL || w->l0_map == 0)
+      return NULL;
+   const uint32_t g = (uint32_t)__builtin_ctzll(w->l0_map);
+   const uint32_t b = (uint32_t)__builtin_ctzll(w->l1_map[g]);
+   const uint32_t idx = g * 64u + b;
+   svsim_mt_dslot_t *ds = w->slots[idx];
+   assert(ds != NULL);
+   w->slots[idx] = ds->next;
+   ds->next = NULL;
+   if (w->slots[idx] == NULL) {
+      w->l1_map[g] &= ~(UINT64_C(1) << b);
+      if (w->l1_map[g] == 0)
+         w->l0_map &= ~(UINT64_C(1) << g);
+   }
+   if (w->l0_map == 0)
+      w->base_time = svsim_mt_twheel_block(now);
+   return ds;
+}
+
+static svsim_mt_dslot_t *svsim_mt_twheel_get_slot(svsim_mt_tile_t *t,
+                                                  uint64_t when, uint64_t now)
+{
+   svsim_mt_twheel_t *w = t->twheel;
+   if (w == NULL || when < now || when - now >= SVSIM_MT_WHEEL_HORIZON)
+      return NULL;
+   uint64_t base = w->l0_map != 0 ? w->base_time : svsim_mt_twheel_block(now);
+   if (when < base || when - base >= SVSIM_MT_WHEEL_HORIZON)
+      return NULL;
+   if (w->l0_map == 0)
+      w->base_time = base;
+
+   const uint32_t idx = (uint32_t)((when - base) >> SVSIM_MT_WHEEL_SHIFT);
+   svsim_mt_dslot_t **pp = &(w->slots[idx]);
+   while (*pp != NULL && (*pp)->when < when)
+      pp = &((*pp)->next);
+   if (*pp != NULL && (*pp)->when == when)
+      return *pp;
+
+   svsim_mt_dslot_t *ds;
+   if (t->dly_pool_cnt > 0)
+      ds = t->dly_pool[--t->dly_pool_cnt];
+   else
+      ds = xcalloc(sizeof(svsim_mt_dslot_t));
+   ds->when = when;
+   ds->has_bdy = false;
+   ds->nets.count = 0;
+   ds->next = *pp;
+   *pp = ds;
+
+   const uint32_t g = idx >> 6;
+   w->l1_map[g] |= UINT64_C(1) << (idx & 63);
+   w->l0_map |= UINT64_C(1) << g;
+   return ds;
+}
+
+static void svsim_mt_twheel_clear(svsim_mt_tile_t *t, bool recycle)
+{
+   svsim_mt_twheel_t *w = t->twheel;
+   if (w == NULL)
+      return;
+   for (uint32_t i = 0; i < SVSIM_MT_WHEEL_SIZE; i++) {
+      svsim_mt_dslot_t *ds = w->slots[i];
+      w->slots[i] = NULL;
+      while (ds != NULL) {
+         svsim_mt_dslot_t *next = ds->next;
+         ds->next = NULL;
+         if (recycle)
+            svsim_mt_dslot_recycle(t, ds);
+         else {
+            ACLEAR(ds->nets);
+            free(ds);
+         }
+         ds = next;
+      }
+   }
+   w->l0_map = 0;
+   memset(w->l1_map, 0, sizeof(w->l1_map));
+   w->base_time = 0;
+}
+
 static void svsim_mt_dheap_push(svsim_mt_tile_t *t, svsim_mt_dslot_t *ds)
 {
    if (t->dly_heap_cnt == t->dly_heap_cap) {
@@ -377,6 +480,8 @@ void svsim_mt_dslot_recycle(svsim_mt_tile_t *t, svsim_mt_dslot_t *ds)
 {
    ds->nets.count = 0;
    ds->has_bdy = false;
+   ds->next = NULL;
+   ds->when = 0;
    if (t->dly_pool_cnt < 64) {
       if (t->dly_pool_cnt == t->dly_pool_cap) {
          t->dly_pool_cap = MAX(t->dly_pool_cap * 2, 16u);
@@ -391,10 +496,26 @@ void svsim_mt_dslot_recycle(svsim_mt_tile_t *t, svsim_mt_dslot_t *ds)
    }
 }
 
-svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *t, uint64_t when,
-                                     bool is_bdy)
+void svsim_mt_dslot_set_bdy(svsim_mt_tile_t *t, svsim_mt_dslot_t *ds,
+                            uint64_t when)
 {
-   svsim_mt_dslot_t *ds = t->dly_last_slot;
+   ds->has_bdy = true;
+   svsim_mt_bdy_push(t, when);
+}
+
+svsim_mt_dslot_t *svsim_mt_dslot_get_slow(svsim_mt_tile_t *t, uint64_t when,
+                                          bool is_bdy, uint64_t now)
+{
+   svsim_mt_dslot_t *ds = svsim_mt_twheel_get_slot(t, when, now);
+   if (likely(ds != NULL)) {
+      if (unlikely(is_bdy && !ds->has_bdy)) {
+         ds->has_bdy = true;
+         svsim_mt_bdy_push(t, when);
+      }
+      return ds;
+   }
+
+   ds = t->dly_last_slot;
    if (likely(ds != NULL && ds->when == when)) {
       if (unlikely(is_bdy && !ds->has_bdy)) {
          ds->has_bdy = true;
@@ -423,6 +544,7 @@ svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *t, uint64_t when,
       ds->when = when;
       ds->has_bdy = is_bdy;
       ds->nets.count = 0;
+      ds->next = NULL;
       svsim_mt_dheap_push(t, ds);
       if (unlikely(is_bdy))
          svsim_mt_bdy_push(t, when);
@@ -432,6 +554,51 @@ svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *t, uint64_t when,
       svsim_mt_bdy_push(t, when);
    }
    t->dly_last_slot = ds;
+   return ds;
+}
+
+svsim_mt_dslot_t *svsim_mt_dslot_pop(svsim_mt_tile_t *t)
+{
+   uint64_t ww = TIME_HIGH;
+   const bool have_w = svsim_mt_twheel_next(t, &ww);
+   const uint64_t hw = t->dly_heap_cnt > 0 ? t->dly_heap[0]->when : TIME_HIGH;
+   if (have_w && ww <= hw) {
+      svsim_mt_dslot_t *ds = svsim_mt_twheel_take(t, ww);
+      if (unlikely(ds->has_bdy)) {
+         while (t->bdy_heap_cnt > 0 && t->bdy_heap[0] <= ds->when)
+            svsim_mt_bdy_pop(t);
+      }
+      return ds;
+   }
+   assert(t->dly_heap_cnt > 0);
+   return svsim_mt_dheap_pop(t);
+}
+
+bool svsim_mt_tile_next_when(const svsim_mt_tile_t *t, uint64_t *when_out)
+{
+   uint64_t w = TIME_HIGH;
+   if (!svsim_mt_twheel_next(t, &w))
+      w = TIME_HIGH;
+   if (t->dly_heap_cnt > 0 && t->dly_heap[0]->when < w)
+      w = t->dly_heap[0]->when;
+   if (w == TIME_HIGH)
+      return false;
+   *when_out = w;
+   return true;
+}
+
+const svsim_mt_dslot_t *svsim_mt_tile_next_slot(const svsim_mt_tile_t *t)
+{
+   const svsim_mt_twheel_t *w = t->twheel;
+   const svsim_mt_dslot_t *ds = NULL;
+   if (w != NULL && w->l0_map != 0) {
+      const uint32_t g = (uint32_t)__builtin_ctzll(w->l0_map);
+      const uint32_t b = (uint32_t)__builtin_ctzll(w->l1_map[g]);
+      ds = w->slots[g * 64u + b];
+   }
+   if (t->dly_heap_cnt > 0
+       && (ds == NULL || t->dly_heap[0]->when < ds->when))
+      ds = t->dly_heap[0];
    return ds;
 }
 
@@ -477,9 +644,9 @@ bool svsim_mt_global_next_due(const svsim_mt_t *mt, uint64_t *when_out)
 {
    uint64_t best = TIME_HIGH;
    for (uint32_t t = 0; t < mt->n_tiles; t++) {
-      const svsim_mt_tile_t *tile = &(mt->tiles[t]);
-      if (tile->dly_heap_cnt > 0 && tile->dly_heap[0]->when < best)
-         best = tile->dly_heap[0]->when;
+      uint64_t w;
+      if (svsim_mt_tile_next_when(&(mt->tiles[t]), &w) && w < best)
+         best = w;
    }
    if (best == TIME_HIGH)
       return false;
@@ -1090,6 +1257,7 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
                                       sizeof(uint64_t));
       tile->local_to_comb = xmalloc_array(MAX(tile->n_comb, 1u),
                                           sizeof(uint32_t));
+      tile->twheel = xcalloc(sizeof(svsim_mt_twheel_t));
       tile->trig_cur  = &(tile->trig_a);
       tile->trig_next = &(tile->trig_b);
    }
@@ -1133,8 +1301,10 @@ void svsim_mt_reset(svsim_mt_t *mt)
       return;
    for (uint32_t t = 0; t < mt->n_tiles; t++) {
       svsim_mt_tile_t *tile = &(mt->tiles[t]);
-      while (tile->dly_heap_cnt > 0)
-         svsim_mt_dslot_recycle(tile, svsim_mt_dheap_pop(tile));
+      uint64_t nw;
+      while (svsim_mt_tile_next_when(tile, &nw))
+         svsim_mt_dslot_recycle(tile, svsim_mt_dslot_pop(tile));
+      svsim_mt_twheel_clear(tile, true);
       tile->bdy_heap_cnt = 0;
       tile->dly_ovf_cnt  = 0;
       tile->dly_ovf_free = 0;
@@ -1205,6 +1375,9 @@ void svsim_mt_destroy(svsim_mt_t *mt)
 
    for (uint32_t t = 0; t < mt->n_tiles; t++) {
       svsim_mt_tile_t *tile = &(mt->tiles[t]);
+      svsim_mt_twheel_clear(tile, false);
+      free(tile->twheel);
+      tile->twheel = NULL;
       for (uint32_t i = 0; i < tile->dly_heap_cnt; i++) {
          ACLEAR(tile->dly_heap[i]->nets);
          free(tile->dly_heap[i]);
@@ -1285,8 +1458,9 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
       uint64_t t_bdy = TIME_HIGH;
       for (uint32_t t = 0; t < n_tiles; t++) {
          const svsim_mt_tile_t *tile = &(mt->tiles[t]);
-         if (tile->dly_heap_cnt > 0 && tile->dly_heap[0]->when < t_min)
-            t_min = tile->dly_heap[0]->when;
+         uint64_t w;
+         if (svsim_mt_tile_next_when(tile, &w) && w < t_min)
+            t_min = w;
          if (tile->bdy_heap_cnt > 0 && tile->bdy_heap[0] < t_bdy)
             t_bdy = tile->bdy_heap[0];
       }
@@ -1310,8 +1484,8 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
       const uint32_t base_serial = *serial_io + 1u;
       for (uint32_t t = 0; t < n_tiles; t++) {
          svsim_mt_tile_t *tile = &(mt->tiles[t]);
-         const bool act = (tile->dly_heap_cnt > 0
-                           && tile->dly_heap[0]->when < t_horizon);
+         uint64_t w = TIME_HIGH;
+         const bool act = svsim_mt_tile_next_when(tile, &w) && w < t_horizon;
          tile->active_in_epoch = act;
          tile->serial          = base_serial;
          tile->max_exec_now    = 0;
@@ -1319,7 +1493,8 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          if (act) {
             n_active++;
             solo_tid = t;
-            top_nets += tile->dly_heap[0]->nets.count;
+            const svsim_mt_dslot_t *ns = svsim_mt_tile_next_slot(tile);
+            top_nets += ns != NULL ? ns->nets.count : 0;
          }
       }
 
