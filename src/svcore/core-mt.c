@@ -33,22 +33,44 @@
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#elif defined(__MINGW32__)
+#include <pthread.h>
+#include <windows.h>
 #else
 #include <pthread.h>
+#include <sched.h>
 #endif
+
+static inline void svcore_cpu_pause(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+   __asm__ volatile ("pause" ::: "memory");
+#elif defined(__aarch64__)
+   __asm__ volatile ("yield; isb" ::: "memory");
+#elif defined(__arm__)
+   __asm__ volatile ("yield" ::: "memory");
+#else
+   spin_wait();
+#endif
+}
+
+static inline void svcore_yield(void)
+{
+#ifdef __MINGW32__
+   SwitchToThread();
+#else
+   sched_yield();
+#endif
+}
 
 static inline void svcore_spin_backoff(uint32_t *spins)
 {
    if (likely(++(*spins) < SVCORE_MT_BARRIER_SPIN_ITERS)) {
-      spin_wait();
+      svcore_cpu_pause();
    }
    else {
       *spins = 0;
-#ifdef __linux__
-      sched_yield();
-#else
-      spin_wait();
-#endif
+      svcore_yield();
    }
 }
 
@@ -108,15 +130,114 @@ static uint64_t svcore_mt_min_nba_ns(void)
    return (uint64_t)cached;
 }
 
+static uint64_t svcore_mt_spin_ns(void)
+{
+   static int64_t cached = -1;
+   if (unlikely(cached < 0)) {
+      const char *env = getenv("NVC_SV_CORE_MT_SPIN_NS");
+      cached = (env != NULL && *env != '\0')
+         ? MAX(0, atoll(env))
+         : (int64_t)SVCORE_MT_SPIN_NS;
+   }
+   return (uint64_t)cached;
+}
+
+static uint32_t svcore_mt_warmup_epochs(void)
+{
+   static int64_t cached = -1;
+   if (unlikely(cached < 0)) {
+      const char *env = getenv("NVC_SV_CORE_MT_WARMUP");
+      cached = (env != NULL && *env != '\0')
+         ? MAX(0, atoll(env))
+         : (int64_t)SVCORE_MT_WARMUP_EPOCHS;
+   }
+   return (uint32_t)cached;
+}
+
+static int cmp_u32(const void *a, const void *b)
+{
+   const uint32_t ua = *(const uint32_t *)a;
+   const uint32_t ub = *(const uint32_t *)b;
+   return ua < ub ? -1 : (ua > ub ? 1 : 0);
+}
+
+static uint64_t svcore_mt_median_ns(const uint32_t *samples, uint32_t count)
+{
+   if (count == 0u)
+      return 0u;
+   uint32_t buf[SVCORE_MT_PROBE_SAMPLES];
+   const uint32_t n = MIN(count, SVCORE_MT_PROBE_SAMPLES);
+   memcpy(buf, samples, n * sizeof(uint32_t));
+   qsort(buf, n, sizeof(uint32_t), cmp_u32);
+   return (uint64_t)buf[n / 2u];
+}
+
+bool svcore_mt_lazy_force(void)
+{
+   return svcore_mt_force() || svcore_mt_min_nba_ns() == 0u;
+}
+
+void svcore_mt_lazy_init(svcore_mt_lazy_t *lz, bool eligible)
+{
+   memset(lz, 0, sizeof(*lz));
+   lz->eligible = eligible ? 1u : 0u;
+   lz->force    = (eligible && svcore_mt_lazy_force()) ? 1u : 0u;
+}
+
+bool svcore_mt_lazy_record_st(svcore_mt_lazy_t *lz, uint64_t dt_ns,
+                              bool valid_sample)
+{
+   if (!lz->eligible || lz->tried)
+      return false;
+   if (lz->force) {
+      lz->tried = 1u;
+      return true;
+   }
+   lz->st_epochs++;
+   if (lz->st_epochs < svcore_mt_warmup_epochs())
+      return false;
+   if (!valid_sample)
+      return false;
+   const uint32_t idx = lz->st_samples++;
+   lz->probe_ns[idx] = dt_ns > UINT32_MAX ? UINT32_MAX : (uint32_t)dt_ns;
+   if (lz->st_samples < SVCORE_MT_PROBE_SAMPLES)
+      return false;
+   lz->tried = 1u;
+   lz->ewma_nba_ns = svcore_mt_median_ns(lz->probe_ns, lz->st_samples);
+   const uint64_t min_ns = svcore_mt_min_nba_ns();
+   if (min_ns > 0u && lz->ewma_nba_ns < min_ns) {
+      lz->bypassed = 1u;
+      return false;
+   }
+   return true;
+}
+
+void svcore_mt_seed_from_lazy(svcore_mt_reg_t *mt, const svcore_mt_lazy_t *lz)
+{
+   if (mt == NULL || lz == NULL || lz->force)
+      return;
+   mt->ewma_nba_ns = lz->ewma_nba_ns;
+   mt->st_probe_ns = lz->ewma_nba_ns;
+   mt->mt_probe_ns = 0;
+   mt->epoch_count = lz->st_epochs;
+   mt->cal_samples = 0;
+   mt->cal_phase   = 2u;   // Skip redundant ST probe; start directly in MT probe
+   mt->mt_bypass   = false;
+   mt->ewma_calibrated = false;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
-// Lock-Free 64-Bit Affinity-First Task Claim (Zero Deques, Zero Steal Scans)
+// Lock-Free 64-Bit Affinity-First Task Claim (Owner-Pinned Grace Before Steal)
 
 static inline bool pool_claim_task(svcore_mt_pool_t *pool, uint64_t aff,
-                                   uint16_t *out, bool *was_steal)
+                                   bool allow_steal, uint16_t *out,
+                                   bool *was_steal)
 {
    uint64_t cur = __atomic_load_n(&pool->ready_mask, __ATOMIC_ACQUIRE);
    while (cur != 0u) {
       const uint64_t pref = cur & aff;
+      if (pref == 0u && !allow_steal)
+         return false;
       const uint32_t bit = (uint32_t)__builtin_ctzll(pref != 0u ? pref : cur);
       const uint64_t next = cur & ~(UINT64_C(1) << bit);
       if (__atomic_compare_exchange_n(&pool->ready_mask, &cur, next, true,
@@ -239,6 +360,7 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
    if (T <= 1u)
       return NULL;
 
+   const uint64_t build_t0 = get_timestamp_us();
    svcore_mt_reg_t *mt = xcalloc(sizeof(svcore_mt_reg_t));
    mt->reg               = reg;
    mt->n_tiles           = T;
@@ -520,12 +642,13 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
          }
       }
 
-      // Target coarser waves of T tasks (M <= m_cap) so each macro-task
-      // carries >= 3-5 us of work and keeps dispatch/sync overhead < 5%.
+      // Coarsen into T..2*T large level-aware static-assigned macro-tasks
+      // (e.g. 4-8 super-tasks at T=4) so workers run long contiguous step
+      // slices with minimal atomic traffic and cache-line bouncing.
       const uint32_t m_cap =
-         MIN(24u, MAX(2u * T, MIN(3u * T, SVCORE_MT_MAX_TASKS)));
+         MIN(16u, MAX(T, MIN(2u * T, SVCORE_MT_MAX_TASKS)));
       const uint32_t m_target =
-         MIN(m_cap, MAX(2u * T, MAX(1u, S / 16u)));
+         MIN(m_cap, MAX(T, MAX(1u, S / 32u)));
       const uint32_t irs_budget =
          (uint32_t)MAX(1u, (uint32_t)(tot_step_irs / MAX(1u, m_target)));
 
@@ -715,6 +838,7 @@ svcore_mt_reg_t *svcore_mt_reg_build(core_rt_region_t *reg,
       // Steps were inserted in ascending si order, so each task's slice is sorted
    }
 
+   mt->build_us = (uint32_t)MIN((uint64_t)UINT32_MAX, get_timestamp_us() - build_t0);
    return mt;
 }
 
@@ -904,20 +1028,24 @@ static void worker_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_worker_t *w)
          svcore_spin_backoff(&sp);
    }
 
-   // Sub-Phase 2: Lock-Free 64-Bit Affinity-First Macro-Task DAG
+   // Sub-Phase 2: Static-Pinned Coarse Macro-Task DAG (grace before steal)
    if (mt->n_tasks > 0) {
       const uint64_t aff = tile->affinity_mask;
       uint32_t sp = 0;
+      uint32_t miss_sp = 0;
       while (__atomic_load_n(&pool->tasks_rem, __ATOMIC_ACQUIRE) > 0u) {
          uint16_t u = 0;
          bool stole = false;
-         if (pool_claim_task(pool, aff, &u, &stole)) {
+         const bool allow_steal = (miss_sp >= SVCORE_MT_STEAL_GRACE_ITERS);
+         if (pool_claim_task(pool, aff, allow_steal, &u, &stole)) {
             if (stole)
                w->st_steals++;
             sp = 0;
+            miss_sp = 0;
             execute_one_mtask(pool, mt, w, u);
          }
          else {
+            miss_sp++;
             svcore_spin_backoff(&sp);
          }
       }
@@ -1009,27 +1137,36 @@ static void svcore_worker_guarded_loop(void *arg)
    jit_batch_begin(jit, &bctx);
    svcore_rt_mt_init_tls(jit, w->tlab, w->batch_args);
 
+   const uint64_t spin_ns = svcore_mt_spin_ns();
    uint32_t my_seq = 0;
    for (;;) {
       bool got = false;
-      for (int spin = 0; spin < SVCORE_MT_SPIN_ITERS; spin++) {
+      uint32_t act = 0;
+      const uint64_t spin_t0 = spin_ns > 0u ? get_timestamp_ns() : 0u;
+      for (uint32_t spin = 0; ; spin++) {
          if (unlikely(__atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) != 0u)) {
             jit_batch_end(&bctx);
             return;
          }
          const uint32_t seq = __atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE);
-         if (seq != my_seq) {
+         if ((seq & ~SVCORE_MT_ACT_MASK) != (my_seq & ~SVCORE_MT_ACT_MASK)) {
             my_seq = seq;
+            act = seq & SVCORE_MT_ACT_MASK;
             got = true;
             break;
          }
-         spin_wait();
+         if (spin_ns == 0u)
+            break;
+         if ((spin & 63u) == 63u && (get_timestamp_ns() - spin_t0) >= spin_ns)
+            break;
+         svcore_cpu_pause();
       }
 
       if (!got) {
          __atomic_fetch_add(&pool->parked_count, 1u, __ATOMIC_SEQ_CST);
          while (__atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) == 0u
-                && __atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE) == my_seq) {
+                && (__atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE)
+                    & ~SVCORE_MT_ACT_MASK) == (my_seq & ~SVCORE_MT_ACT_MASK)) {
             svcore_futex_wait(&pool->epoch_seq, my_seq);
          }
          __atomic_fetch_sub(&pool->parked_count, 1u, __ATOMIC_SEQ_CST);
@@ -1039,12 +1176,13 @@ static void svcore_worker_guarded_loop(void *arg)
             return;
          }
          const uint32_t seq = __atomic_load_n(&pool->epoch_seq, __ATOMIC_ACQUIRE);
-         if (seq == my_seq)
+         if ((seq & ~SVCORE_MT_ACT_MASK) == (my_seq & ~SVCORE_MT_ACT_MASK))
             continue;
          my_seq = seq;
+         act = seq & SVCORE_MT_ACT_MASK;
       }
 
-      if (w->tid < pool->active_threads) {
+      if (w->tid < act) {
          tlab_reset(w->tlab);
          worker_exec_epoch(pool, w);
          tlab_reset(w->tlab);
@@ -1098,7 +1236,8 @@ void svcore_mt_pool_free(svcore_mt_pool_t *pool)
       return;
 
    __atomic_store_n(&pool->stop, 1u, __ATOMIC_SEQ_CST);
-   __atomic_add_fetch(&pool->epoch_seq, 1u, __ATOMIC_SEQ_CST);
+   __atomic_add_fetch(&pool->epoch_seq, (1u << SVCORE_MT_ACT_BITS),
+                      __ATOMIC_SEQ_CST);
    if (__atomic_load_n(&pool->parked_count, __ATOMIC_SEQ_CST) > 0u)
       svcore_futex_wake_all(&pool->epoch_seq);
 
@@ -1127,10 +1266,14 @@ void svcore_mt_pool_free(svcore_mt_pool_t *pool)
 
 static void pool_dispatch_and_wait(svcore_mt_pool_t *pool, uint32_t active_threads)
 {
+   assert(active_threads <= SVCORE_MT_MAX_THREADS);
    pool->active_threads = active_threads;
    __atomic_store_n(&pool->workers_done, active_threads, __ATOMIC_RELEASE);
-   const uint32_t next_seq =
-      __atomic_load_n(&pool->epoch_seq, __ATOMIC_RELAXED) + 1u;
+   const uint32_t cur_seq =
+      __atomic_load_n(&pool->epoch_seq, __ATOMIC_RELAXED);
+   const uint32_t next_gen = (cur_seq & ~SVCORE_MT_ACT_MASK)
+      + (1u << SVCORE_MT_ACT_BITS);
+   const uint32_t next_seq = next_gen | (active_threads & SVCORE_MT_ACT_MASK);
    __atomic_store_n(&pool->epoch_seq, next_seq, __ATOMIC_SEQ_CST);
 
    if (unlikely(__atomic_load_n(&pool->parked_count, __ATOMIC_SEQ_CST) > 0u))
@@ -1167,17 +1310,18 @@ void svcore_mt_record_st_sample(svcore_mt_reg_t *mt, uint64_t dt_ns)
       return;
    mt->epoch_count++;
    if (mt->cal_phase == 0u) {
-      if (mt->epoch_count >= 32u) {
+      if (mt->epoch_count >= svcore_mt_warmup_epochs()) {
          mt->cal_phase   = 1u;
          mt->cal_samples = 0;
          mt->st_probe_ns = 0;
       }
       return;
    }
-   mt->st_probe_ns += dt_ns;
-   mt->cal_samples++;
-   if (mt->cal_samples >= 64u) {
-      mt->ewma_nba_ns = mt->st_probe_ns / 64u;
+   mt->probe_ns[mt->cal_samples++] =
+      dt_ns > UINT32_MAX ? UINT32_MAX : (uint32_t)dt_ns;
+   if (mt->cal_samples >= SVCORE_MT_PROBE_SAMPLES) {
+      mt->ewma_nba_ns = svcore_mt_median_ns(mt->probe_ns, mt->cal_samples);
+      mt->st_probe_ns = mt->ewma_nba_ns;
       const uint64_t min_ns = svcore_mt_min_nba_ns();
       if (min_ns > 0u && mt->ewma_nba_ns < min_ns) {
          mt->mt_bypass       = true;
@@ -1196,15 +1340,17 @@ void svcore_mt_record_mt_sample(svcore_mt_reg_t *mt, uint64_t dt_ns)
 {
    if (mt == NULL || mt->ewma_calibrated || mt->cal_phase != 2u)
       return;
-   mt->mt_probe_ns += dt_ns;
-   mt->cal_samples++;
-   if (mt->cal_samples >= 64u) {
+   mt->probe_ns[mt->cal_samples++] =
+      dt_ns > UINT32_MAX ? UINT32_MAX : (uint32_t)dt_ns;
+   if (mt->cal_samples >= SVCORE_MT_PROBE_SAMPLES) {
+      mt->mt_probe_ns     = svcore_mt_median_ns(mt->probe_ns, mt->cal_samples);
       mt->cal_phase       = 3u;
       mt->ewma_calibrated = true;
-      // Require MT to beat ST by at least 3% (mt_ns < st_ns * 0.97) to keep
-      // running multi-threaded; otherwise auto-demote to single-thread so
-      // --threads > 1 never slows down a region below 1.00x.
-      if (mt->mt_probe_ns * 100u >= mt->st_probe_ns * 97u) {
+      // Require median MT to beat median ST by >= 10% for short epochs
+      // (< 100 us) and >= 5% for heavier epochs so noisy blips auto-demote
+      // to single-thread and --threads > 1 never burns 4x CPU on regressions.
+      const uint64_t margin = (mt->st_probe_ns < 100000ULL) ? 90u : 95u;
+      if (mt->mt_probe_ns * 100u >= mt->st_probe_ns * margin) {
          svcore_mt_invalidate_presample(mt);
          mt->mt_bypass = true;
       }
@@ -1263,8 +1409,19 @@ bool svcore_mt_run_nba_fused(svcore_mt_pool_t *pool, svcore_mt_reg_t *mt,
    *any_state_changed_out = any_st;
    *any_step_changed_out  = any_step;
 
-   if (unlikely(mt->presample_enabled && mt->mt_epochs == 64u)) {
-      if (mt->presample_hits * 2u < mt->presample_misses) {
+   // Evaluate presample effectiveness after warmup (avoid permanently disabling
+   // presampling during early reset or cold JIT compilation epochs).
+   if (unlikely(mt->presample_enabled
+                && (mt->mt_epochs == 128u || mt->mt_epochs == 512u))) {
+      const uint64_t ptot = mt->presample_hits + mt->presample_misses;
+      if (mt->mt_epochs == 512u && ptot >= 1024u
+          && mt->presample_hits * 2u < mt->presample_misses) {
+         svcore_mt_invalidate_presample(mt);
+         mt->presample_enabled = false;
+      }
+      else if (mt->mt_epochs == 128u && ptot >= 1024u
+               && mt->presample_hits * 4u < mt->presample_misses
+               && !svcore_mt_lazy_force()) {
          svcore_mt_invalidate_presample(mt);
          mt->presample_enabled = false;
       }

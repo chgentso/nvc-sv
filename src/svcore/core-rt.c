@@ -2203,6 +2203,7 @@ struct _core_rt_region {
    bool              force_4s;
    bool              two_state_mode;
    svcore_mt_reg_t  *mt;
+   svcore_mt_lazy_t  mt_lazy;
 
    // VHDL dual-mode (Mode B starts active; core 2-state after promotion)
    uint8_t           vhdl_mode;        // 0 = Mode B, 1 = core
@@ -9058,8 +9059,15 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          memset(reg->seq_viol_hit, 0, h->n_viols);
       }
       reg->dirty = false;
-      if (opt_get_int(OPT_SIM_THREADS) > 1)
+      const uint32_t mt_nthreads = (uint32_t)opt_get_int(OPT_SIM_THREADS);
+      const bool mt_elig = (mt_nthreads > 1u && h->step_gating_ok
+                            && (reg->bank_mask_ok || reg->bank_dyn_mask_ok)
+                            && (h->n_steps >= 32u || h->n_ff_banks >= 16u));
+      svcore_mt_lazy_init(&reg->mt_lazy, mt_elig);
+      if (reg->mt_lazy.force)
          svcore_mt_init_region(mgr, jit, reg);
+      else if (reg->mt != NULL)
+         svcore_mt_reg_reset(reg->mt);
 
       // Mark writable output signals with SIG_F_REGISTER iff procedural variable
       for (uint32_t i = 0; i < h->n_outputs; i++) {
@@ -10601,7 +10609,9 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       bool ran_steps = false;
       uint32_t n_clk_bks = reg->pending_ff_banks.count;
 
+      const uint32_t mt_min_bks = MIN(16u, MAX(1u, h->n_ff_banks));
       if (unlikely(reg->mt != NULL && svcore_mt_should_run(reg->mt)
+                   && (reg->mt->cal_phase != 2u || n_clk_bks >= mt_min_bks)
                    && reg->pending_arsts.count == 0
                    && reg->pending_arst_xp.count == 0)) {
          if (unlikely(mgr->mt_pool == NULL)) {
@@ -10639,7 +10649,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          ran_steps |= mt_step;
          reg->pending_ff_banks.count = 0;
 
-         if (unlikely(mt_probing && n_clk_bks >= 16u && any_state_changed))
+         if (unlikely(mt_probing && n_clk_bks >= mt_min_bks && any_state_changed))
             svcore_mt_record_mt_sample(reg->mt, get_timestamp_ns() - mt_t0);
 
          if (unlikely(reg->dirty_astars.count > 0)) {
@@ -10663,10 +10673,16 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          }
       }
       else {
-      const bool mt_calibrating = unlikely(reg->mt != NULL
-                                           && !reg->mt->ewma_calibrated
-                                           && reg->pending_arsts.count == 0
-                                           && reg->pending_arst_xp.count == 0);
+      const bool mt_lazy_cal = unlikely(reg->mt == NULL
+                                        && reg->mt_lazy.eligible
+                                        && !reg->mt_lazy.tried
+                                        && reg->pending_arsts.count == 0
+                                        && reg->pending_arst_xp.count == 0);
+      const bool mt_calibrating = unlikely(mt_lazy_cal
+                                           || (reg->mt != NULL
+                                               && !reg->mt->ewma_calibrated
+                                               && reg->pending_arsts.count == 0
+                                               && reg->pending_arst_xp.count == 0));
       const uint64_t mt_st_t0 = mt_calibrating ? get_timestamp_ns() : 0;
 
       any_state_changed = unlikely(reg->wdirty_bmap != NULL)
@@ -10838,8 +10854,19 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          reg->deriv_clk_step_chg = dclk;
          reg->deriv_arst_step_chg = darst;
       }
-      if (unlikely(mt_calibrating && n_clk_bks >= 16u && any_state_changed))
-         svcore_mt_record_st_sample(reg->mt, get_timestamp_ns() - mt_st_t0);
+      if (unlikely(mt_calibrating)) {
+         const uint64_t dt_ns = get_timestamp_ns() - mt_st_t0;
+         const bool valid = (n_clk_bks >= mt_min_bks && any_state_changed);
+         if (reg->mt == NULL) {
+            if (svcore_mt_lazy_record_st(&reg->mt_lazy, dt_ns, valid)) {
+               svcore_mt_init_region(mgr, rt_island_model_jit(m), reg);
+               svcore_mt_seed_from_lazy(reg->mt, &reg->mt_lazy);
+            }
+         }
+         else if (valid) {
+            svcore_mt_record_st_sample(reg->mt, dt_ns);
+         }
+      }
       }
 
       if (any_state_changed || ran_steps) {
@@ -12129,16 +12156,26 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
 
    for (unsigned i = 0; i < mgr->regions.count; i++) {
       const svcore_mt_reg_t *mt = mgr->regions.items[i]->mt;
-      if (mt == NULL)
+      const svcore_mt_lazy_t *lz = &(mgr->regions.items[i]->mt_lazy);
+      if (mt == NULL) {
+         if (lz->eligible && lz->st_epochs > 0)
+            printf("SVCORE-MT: region[%u] lazy-bypass st_epochs=%"PRIu64
+                   " st_samples=%u ewma=%.1fus\n",
+                   i, lz->st_epochs, lz->st_samples,
+                   (double)lz->ewma_nba_ns / 1000.0);
          continue;
+      }
       const uint64_t ptot = mt->presample_hits + mt->presample_misses;
       const double ppct = ptot > 0
          ? 100.0 * (double)mt->presample_hits / (double)ptot : 0.0;
       printf("SVCORE-MT: region[%u] threads=%u tasks=%u epochs=%"PRIu64
              " presample=%.1f%% (%"PRIu64"/%"PRIu64") steals=%"PRIu64
-             " ewma=%.1fus bypass=%s\n",
+             " build=%.2fms st=%.1fus mt=%.1fus ewma=%.1fus bypass=%s\n",
              i, mt->n_tiles, mt->n_tasks, mt->mt_epochs,
              ppct, mt->presample_hits, ptot, mt->total_steals,
+             (double)mt->build_us / 1000.0,
+             (double)mt->st_probe_ns / 1000.0,
+             (double)mt->mt_probe_ns / 1000.0,
              (double)mt->ewma_nba_ns / 1000.0,
              mt->mt_bypass ? "yes" : "no");
    }

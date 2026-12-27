@@ -28,9 +28,27 @@
 
 #define SVCORE_MT_MAX_THREADS        16u
 #define SVCORE_MT_MAX_TASKS          64u   // Fits in a single uint64_t DAG mask
-#define SVCORE_MT_SPIN_ITERS         320   // ~1-1.5 us spin before futex park
-#define SVCORE_MT_BARRIER_SPIN_ITERS 256   // Bounded spin before sched_yield
-#define SVCORE_MT_MIN_NBA_NS         16000 // Adaptive ST bypass threshold (16 us)
+#define SVCORE_MT_ACT_BITS           5u    // Active thread count packed in epoch_seq (1..16)
+#define SVCORE_MT_ACT_MASK           ((1u << SVCORE_MT_ACT_BITS) - 1u)
+#define SVCORE_MT_SPIN_NS            100000ULL // ~100 us busy-spin before futex park
+#define SVCORE_MT_BARRIER_SPIN_ITERS 2048u     // ~40-80 us spin before sched_yield inside an epoch
+#define SVCORE_MT_STEAL_GRACE_ITERS  24u       // Brief owner-tile affinity grace before steal
+#define SVCORE_MT_WARMUP_EPOCHS      64u       // ST warmup epochs before lazy probe/create
+#define SVCORE_MT_PROBE_SAMPLES      64u       // Median probe window (ST and MT)
+#define SVCORE_MT_MIN_NBA_NS         16000     // Adaptive ST bypass threshold (16 us)
+
+// Lightweight per-region lazy creation & ST-probe state (avoids building the
+// MT schedule or spawning workers on short/tiny regions).
+typedef struct {
+   uint64_t st_epochs;
+   uint64_t ewma_nba_ns;
+   uint32_t probe_ns[SVCORE_MT_PROBE_SAMPLES];
+   uint32_t st_samples;
+   uint8_t  eligible;
+   uint8_t  tried;
+   uint8_t  force;
+   uint8_t  bypassed;
+} svcore_mt_lazy_t;
 
 typedef struct _core_rt_region core_rt_region_t;
 typedef struct _rt_svcore_mgr  rt_svcore_mgr_t;
@@ -161,11 +179,13 @@ typedef struct _svcore_mt_reg {
    uint64_t             ewma_nba_ns;
    uint64_t             st_probe_ns;
    uint64_t             mt_probe_ns;
+   uint32_t             probe_ns[SVCORE_MT_PROBE_SAMPLES];
    uint64_t             epoch_count;
    uint64_t             mt_epochs;
    uint64_t             presample_hits;
    uint64_t             presample_misses;
    uint64_t             total_steals;
+   uint32_t             build_us;
    uint32_t             cal_samples;
    uint8_t              cal_phase;
    bool                 mt_bypass;         // Auto-true if ST beats MT or < min_ns
@@ -250,7 +270,12 @@ void svcore_mt_reg_free(svcore_mt_reg_t *mt);
 void svcore_mt_reg_reset(svcore_mt_reg_t *mt);
 void svcore_mt_invalidate_presample(svcore_mt_reg_t *mt);
 
-// Adaptive ST-vs-MT runtime self-calibration guard
+// Lazy creation & adaptive ST-vs-MT runtime self-calibration guard
+bool svcore_mt_lazy_force(void);
+void svcore_mt_lazy_init(svcore_mt_lazy_t *lz, bool eligible);
+bool svcore_mt_lazy_record_st(svcore_mt_lazy_t *lz, uint64_t dt_ns,
+                              bool valid_sample);
+void svcore_mt_seed_from_lazy(svcore_mt_reg_t *mt, const svcore_mt_lazy_t *lz);
 bool svcore_mt_should_run(svcore_mt_reg_t *mt);
 void svcore_mt_record_st_sample(svcore_mt_reg_t *mt, uint64_t dt_ns);
 void svcore_mt_record_mt_sample(svcore_mt_reg_t *mt, uint64_t dt_ns);
