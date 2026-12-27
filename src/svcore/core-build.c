@@ -352,6 +352,7 @@ core_region_t *svcore_find_region_member(tree_t block)
 }
 
 static hset_t *reheated_region_roots = NULL;
+static hset_t *reheated_cutout_shells = NULL;
 
 void svcore_note_region_root(tree_t block)
 {
@@ -360,6 +361,15 @@ void svcore_note_region_root(tree_t block)
    if (reheated_region_roots == NULL)
       reheated_region_roots = hset_new(64);
    hset_insert(reheated_region_roots, block);
+}
+
+void svcore_note_cutout_shell(tree_t block)
+{
+   if (block == NULL)
+      return;
+   if (reheated_cutout_shells == NULL)
+      reheated_cutout_shells = hset_new(64);
+   hset_insert(reheated_cutout_shells, block);
 }
 
 bool svcore_is_region_root(tree_t block)
@@ -378,10 +388,15 @@ bool svcore_region_has_cutouts(tree_t block)
 
 bool svcore_is_cutout_shell(tree_t block)
 {
-   if (current_design == NULL || block == NULL)
+   if (block == NULL)
       return false;
-   svcore_ensure_active_maps(current_design);
-   return hash_get(current_design->shell_map, block) != NULL;
+   if (current_design != NULL) {
+      svcore_ensure_active_maps(current_design);
+      if (hash_get(current_design->shell_map, block) != NULL)
+         return true;
+   }
+   return reheated_cutout_shells != NULL
+      && hset_contains(reheated_cutout_shells, block);
 }
 
 bool svcore_is_cutout_root(tree_t block)
