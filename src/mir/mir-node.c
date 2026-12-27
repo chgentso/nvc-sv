@@ -27,6 +27,89 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+#define MIR_MMAP_THRESHOLD (64u * 1024u)
+
+void *mir_node_array_alloc(size_t count, size_t elem)
+{
+   if (count == 0)
+      return NULL;
+   const size_t bytes = count * elem;
+#if defined(__linux__)
+   if (bytes >= MIR_MMAP_THRESHOLD) {
+      void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p == MAP_FAILED)
+         fatal("out of memory allocating %zu bytes", bytes);
+      return p;
+   }
+#endif
+   return xmalloc(bytes);
+}
+
+void *mir_node_array_realloc(void *ptr, size_t old_count, size_t new_count,
+                             size_t elem)
+{
+   if (new_count == 0) {
+      mir_node_array_free(ptr, old_count, elem);
+      return NULL;
+   }
+   if (ptr == NULL)
+      return mir_node_array_alloc(new_count, elem);
+
+   const size_t old_bytes = old_count * elem;
+   const size_t new_bytes = new_count * elem;
+#if defined(__linux__)
+   const bool old_mm = old_bytes >= MIR_MMAP_THRESHOLD;
+   const bool new_mm = new_bytes >= MIR_MMAP_THRESHOLD;
+   if (old_mm && new_mm) {
+      void *np = mremap(ptr, old_bytes, new_bytes, MREMAP_MAYMOVE);
+      if (np != MAP_FAILED)
+         return np;
+      np = mmap(NULL, new_bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (np == MAP_FAILED)
+         fatal("out of memory allocating %zu bytes", new_bytes);
+      memcpy(np, ptr, MIN(old_bytes, new_bytes));
+      munmap(ptr, old_bytes);
+      return np;
+   }
+   if (old_mm && !new_mm) {
+      void *np = xmalloc(new_bytes);
+      memcpy(np, ptr, new_bytes);
+      munmap(ptr, old_bytes);
+      return np;
+   }
+   if (!old_mm && new_mm) {
+      void *np = mmap(NULL, new_bytes, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (np == MAP_FAILED)
+         fatal("out of memory allocating %zu bytes", new_bytes);
+      memcpy(np, ptr, old_bytes);
+      free(ptr);
+      return np;
+   }
+#endif
+   return xrealloc(ptr, new_bytes);
+}
+
+void mir_node_array_free(void *ptr, size_t count, size_t elem)
+{
+   if (ptr == NULL)
+      return;
+   const size_t bytes = count * elem;
+#if defined(__linux__)
+   if (bytes >= MIR_MMAP_THRESHOLD) {
+      munmap(ptr, bytes);
+      return;
+   }
+#endif
+   (void)bytes;
+   free(ptr);
+}
 
 #define SMALL_CONST_BIAS (1 << (_MIR_ID_BITS - 1))
 #define SMALL_CONST_MIN  (-SMALL_CONST_BIAS)
@@ -302,15 +385,17 @@ static node_data_t *mir_alloc_node(mir_unit_t *mu)
    }
 
    if (bd->num_nodes == bd->max_nodes) {
+      const unsigned old_max = bd->max_nodes;
       bd->max_nodes = MAX(4, bd->num_nodes * 2);
-      bd->nodes = xrealloc_array(bd->nodes, bd->max_nodes,
-                                 sizeof(node_id_t));
+      bd->nodes = mir_node_array_realloc(bd->nodes, old_max, bd->max_nodes,
+                                         sizeof(node_id_t));
    }
 
    if (mu->num_nodes == mu->max_nodes) {
+      const unsigned old_max = mu->max_nodes;
       mu->max_nodes = MAX(8, mu->num_nodes * 2);
-      mu->nodes = xrealloc_array(mu->nodes, mu->max_nodes,
-                                 sizeof(node_data_t));
+      mu->nodes = mir_node_array_realloc(mu->nodes, old_max, mu->max_nodes,
+                                         sizeof(node_data_t));
    }
 
    const node_id_t id = mu->num_nodes++;

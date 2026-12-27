@@ -37,6 +37,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 typedef struct {
    uint32_t     width;
    uint32_t     nwords;
@@ -53,6 +57,7 @@ typedef struct {
 } mv_pool_t;
 
 typedef struct _shape_dedup shape_dedup_t;
+typedef struct _commit_pool commit_pool_t;
 
 typedef struct {
    const core_region_t *r;
@@ -128,6 +133,8 @@ typedef struct {
    ident_t             *cur_sym_out;
    core_u32_list_t     *cur_smap_out;
    shape_dedup_t       *dedup;
+   commit_pool_t       *cpool;
+   unsigned             units_remaining;
    uint32_t             shared_units;
    uint32_t             emitted_units;
 
@@ -3134,10 +3141,238 @@ static ident_t shape_dedup_lookup_or_insert(shape_dedup_t *sd, uint8_t kind,
    return cand_sym;
 }
 
+typedef struct _commit_worker_arg commit_worker_arg_t;
+
+typedef struct {
+   mir_unit_t *mu;
+   ident_t    *sym_out;
+   ident_t     cand_sym;
+   uint8_t     digest[32];
+   uint8_t     kind_flags;
+   bool        use_smap;
+   bool        hash_ok;
+   bool        has_loci;
+   bool        is_4s;
+   bool        done;
+} commit_job_t;
+
+struct _commit_pool {
+   emit_ctx_t    *ec;
+   commit_job_t  *jobs;
+   unsigned       cap;
+   unsigned       produced;
+   unsigned       consumed;
+   unsigned       applied;
+   unsigned       nworkers;
+   nvc_lock_t     mtx;
+   bool           done;
+   bool           active;
+   nvc_thread_t **threads;
+   commit_worker_arg_t *wargs;
+   uint32_t       shared;
+   uint32_t       emitted;
+};
+
+struct _commit_worker_arg {
+   commit_pool_t *pool;
+   unsigned       id;
+};
+
+static void commit_worker_process(commit_job_t *job)
+{
+   mir_optimise(job->mu, MIR_PASS_O0);
+   if (job->use_smap)
+      job->hash_ok = mir_unit_cache_hash_loci(
+         job->mu, job->digest, NULL, NULL, &job->has_loci);
+   store_release(&job->done, true);
+}
+
+static void *commit_worker_entry(void *arg)
+{
+   commit_worker_arg_t *wa = arg;
+   commit_pool_t *p = wa->pool;
+
+   for (;;) {
+      nvc_lock(&p->mtx);
+      if (p->consumed < p->produced) {
+         const unsigned idx = p->consumed++;
+         nvc_unlock(&p->mtx);
+         commit_worker_process(&(p->jobs[idx]));
+         continue;
+      }
+      const bool done = p->done;
+      nvc_unlock(&p->mtx);
+      if (done)
+         break;
+      thread_sleep(50);
+   }
+
+   return NULL;
+}
+
+static void commit_pool_start(commit_pool_t *p, emit_ctx_t *ec,
+                              unsigned max_jobs)
+{
+   memset(p, 0, sizeof(*p));
+   p->ec = ec;
+   p->cap = MAX(max_jobs, 1u);
+   p->jobs = xcalloc_array(p->cap, sizeof(commit_job_t));
+   ec->cpool = p;
+
+   const int lt = opt_get_int(OPT_LOWER_THREADS);
+   const bool verbose = opt_get_str(OPT_LOWER_VERBOSE) != NULL
+      || opt_get_str(OPT_CFG_VERBOSE) != NULL
+      || opt_get_str(OPT_RA_VERBOSE) != NULL;
+   if (lt <= 1 || verbose || ec->census || opt_get_int(OPT_UNIT_TEST)
+       || max_jobs < 2)
+      return;
+
+   p->nworkers = (unsigned)MIN(4, lt - 1);
+   if (p->nworkers == 0)
+      return;
+
+   p->wargs = xcalloc_array(p->nworkers, sizeof(commit_worker_arg_t));
+   p->threads = xcalloc_array(p->nworkers, sizeof(nvc_thread_t *));
+   for (unsigned i = 0; i < p->nworkers; i++) {
+      p->wargs[i].pool = p;
+      p->wargs[i].id = i;
+      p->threads[i] = thread_create(commit_worker_entry, &p->wargs[i],
+                                    "svcore-emit-%u", i);
+   }
+   p->active = true;
+}
+
+static void commit_pool_apply(commit_pool_t *p, emit_ctx_t *ec,
+                              commit_job_t *job)
+{
+   if (job->use_smap && job->hash_ok) {
+      bool shared = false;
+      ident_t canon = shape_dedup_lookup_or_insert(
+         ec->dedup, job->kind_flags, job->is_4s ? 1u : 0u,
+         job->digest, job->cand_sym, &shared);
+      if (shared) {
+         mir_unit_discard(job->mu);
+         if (job->sym_out != NULL)
+            *(job->sym_out) = canon;
+         p->shared++;
+      }
+      else {
+         mir_unit_set_precomputed_hash(job->mu, job->digest, job->has_loci);
+         mir_put_unit(ec->mc, job->mu);
+         p->emitted++;
+      }
+   }
+   else {
+      mir_put_unit(ec->mc, job->mu);
+      p->emitted++;
+   }
+   job->mu = NULL;
+}
+
+static void commit_trim_heap(void)
+{
+#ifdef __GLIBC__
+   malloc_trim(0);
+#endif
+}
+
+static void commit_pool_drain(commit_pool_t *p, emit_ctx_t *ec)
+{
+   while (p->applied < p->produced) {
+      commit_job_t *job = &(p->jobs[p->applied]);
+      if (!load_acquire(&job->done))
+         break;
+      commit_pool_apply(p, ec, job);
+      p->applied++;
+   }
+}
+
+static void commit_pool_enqueue(commit_pool_t *p, emit_ctx_t *ec,
+                                mir_unit_t *mu)
+{
+   mir_unit_shrink(mu);
+
+   if (ec->cur_smap_out != NULL && ec->smap_vals.count > 0) {
+      ec->cur_smap_out->count = 0;
+      for (unsigned i = 0; i < ec->smap_vals.count; i++)
+         APUSH(*(ec->cur_smap_out), ec->smap_vals.items[i]);
+   }
+   if (ec->rank_n > 0) {
+      ec->rank_n = 0;
+      memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
+   }
+   ec->smap_vals.count = 0;
+   ec->smap_off_val.count = 0;
+   ec->smap_off_bb.count = 0;
+   ec->smap_off_dom.count = 0;
+
+   commit_job_t job = {
+      .mu         = mu,
+      .sym_out    = ec->cur_sym_out,
+      .cand_sym   = ec->cur_sym_out != NULL ? *(ec->cur_sym_out) : NULL,
+      .kind_flags = (uint8_t)(ec->cur_kind
+                              | (ec->unit_wdirty ? 0x80u : 0u)),
+      .use_smap   = ec->use_smap && ec->dedup != NULL
+                    && ec->cur_sym_out != NULL,
+      .is_4s      = ec->is_4s,
+   };
+
+   job.done = false;
+   nvc_lock(&p->mtx);
+   assert(p->produced < p->cap);
+   p->jobs[p->produced++] = job;
+   nvc_unlock(&p->mtx);
+
+   commit_pool_drain(p, ec);
+}
+
+static void commit_pool_throttle(commit_pool_t *p, emit_ctx_t *ec)
+{
+   while (p->produced - p->applied > 32) {
+      commit_pool_drain(p, ec);
+      if (p->produced - p->applied > 32)
+         thread_sleep(20);
+   }
+}
+
+static void commit_pool_after_enqueue(emit_ctx_t *ec)
+{
+   if (ec->units_remaining > 0)
+      ec->units_remaining--;
+   if (ec->units_remaining > 0)
+      commit_pool_throttle(ec->cpool, ec);
+}
+
+static void commit_pool_finish(commit_pool_t *p, emit_ctx_t *ec)
+{
+   if (p->active) {
+      nvc_lock(&p->mtx);
+      p->done = true;
+      nvc_unlock(&p->mtx);
+      for (unsigned i = 0; i < p->nworkers; i++)
+         thread_join(p->threads[i]);
+      free(p->threads);
+      p->threads = NULL;
+      free(p->wargs);
+      p->wargs = NULL;
+   }
+
+   commit_pool_drain(p, ec);
+
+   ec->shared_units += p->shared;
+   ec->emitted_units += p->emitted;
+   ec->cpool = NULL;
+   free(p->jobs);
+   p->jobs = NULL;
+   if (p->active)
+      commit_trim_heap();
+}
+
 static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes)
 {
    if (ec->census) {
       mir_optimise(mu, MIR_PASS_O0);
+      mir_unit_shrink(mu);
       census_note(ec, nnodes);
    }
    if (ec->norm) {
@@ -3152,6 +3387,14 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
       ec->smap_off_dom.count = 0;
       return;
    }
+
+   // Optimise once before hashing so the digest used for shape sharing is
+   // also the precomputed cache hash of the emitted unit (no double SHA-256)
+   if (!ec->census) {
+      mir_optimise(mu, MIR_PASS_O0);
+      mir_unit_shrink(mu);
+   }
+
    if (ec->use_smap && ec->dedup != NULL && ec->cur_sym_out != NULL) {
       uint8_t digest[32];
       bool has_loci = false;
@@ -3167,17 +3410,12 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
             ec->shared_units++;
          }
          else {
-            if (!ec->census)
-               mir_optimise(mu, MIR_PASS_O0);
-            if (mir_unit_cache_hash_loci(mu, digest, NULL, NULL, &has_loci))
-               mir_unit_set_precomputed_hash(mu, digest, has_loci);
+            mir_unit_set_precomputed_hash(mu, digest, has_loci);
             mir_put_unit(ec->mc, mu);
             ec->emitted_units++;
          }
       }
       else {
-         if (!ec->census)
-            mir_optimise(mu, MIR_PASS_O0);
          mir_put_unit(ec->mc, mu);
          ec->emitted_units++;
       }
@@ -3196,8 +3434,6 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
       ec->smap_off_dom.count = 0;
    }
    else {
-      if (!ec->census)
-         mir_optimise(mu, MIR_PASS_O0);
       mir_put_unit(ec->mc, mu);
       ec->emitted_units++;
    }
@@ -3266,6 +3502,14 @@ static uint32_t finish_unit(emit_ctx_t *ec)
    for (unsigned b = 0; b < nb; b++)
       nnodes += mir_count_nodes(mu, mir_get_block(mu, b));
 
+   if (ec->cpool != NULL && ec->cpool->active) {
+      commit_pool_enqueue(ec->cpool, ec, mu);
+      commit_pool_after_enqueue(ec);
+      ec->mu = NULL;
+      pool_reset(ec);
+      return nnodes;
+   }
+
    commit_or_share_unit(ec, mu, nnodes);
    ec->mu = NULL;
    pool_reset(ec);
@@ -3286,6 +3530,14 @@ static uint32_t finish_mw_unit(emit_ctx_t *ec, mir_value_t en_mask)
    const unsigned nb = mir_count_blocks(mu);
    for (unsigned b = 0; b < nb; b++)
       nnodes += mir_count_nodes(mu, mir_get_block(mu, b));
+
+   if (ec->cpool != NULL && ec->cpool->active) {
+      commit_pool_enqueue(ec->cpool, ec, mu);
+      commit_pool_after_enqueue(ec);
+      ec->mu = NULL;
+      pool_reset(ec);
+      return nnodes;
+   }
 
    commit_or_share_unit(ec, mu, nnodes);
    ec->mu = NULL;
@@ -4080,6 +4332,14 @@ static void svcore_emit_region_ex(core_region_t *r, mir_context_t *mc,
       .ngen        = xcalloc_array(MAX(1u, r->nets.count), sizeof(uint32_t)),
    };
 
+   const unsigned njobs =
+      2u * (s->comb_parts.count + s->latch_steps.count
+            + s->ff_banks.count + s->mw_banks.count)
+      + s->arst_banks.count;
+   commit_pool_t cpool;
+   commit_pool_start(&cpool, &ec, MAX(njobs * 2u, 2u));
+   ec.units_remaining = njobs;
+
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
       ec.use_smap = (dedup != NULL
                      && prehash_get(ptbl, SHAPE_COMB,
@@ -4128,6 +4388,14 @@ static void svcore_emit_region_ex(core_region_t *r, mir_context_t *mc,
                   s->arst_banks.items[a]);
    }
 
+   free(ec.vcache);
+   free(ec.vgen);
+   free(ec.ncache);
+   free(ec.ngen);
+   ec.vcache = NULL; ec.vgen = NULL; ec.ncache = NULL; ec.ngen = NULL;
+
+   commit_pool_finish(&cpool, &ec);
+
    if (shared_out != NULL)  *shared_out  += ec.shared_units;
    if (emitted_out != NULL) *emitted_out += ec.emitted_units;
 
@@ -4137,11 +4405,7 @@ static void svcore_emit_region_ex(core_region_t *r, mir_context_t *mc,
    ACLEAR(ec.smap_off_dom);
    free(ec.rank_key);
    free(ec.rank_val);
-   free(ec.vcache);
-   free(ec.vgen);
    free(ec.slot_is_pub);
-   free(ec.ncache);
-   free(ec.ngen);
 
    s->emit_us = get_timestamp_us() - t0;
 }
@@ -4306,6 +4570,11 @@ void svcore_queue_precompile_design(core_design_t *d)
 
    svcore_collect_precompile_units(d, &pending_precompile);
    pending_precompile_mode = mode;
+}
+
+bool svcore_has_pending_precompile(void)
+{
+   return pending_precompile.count > 0 && pending_precompile_mode != 0;
 }
 
 void svcore_run_deferred_precompile(mir_context_t *mc)

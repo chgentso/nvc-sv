@@ -90,6 +90,7 @@ void mir_replay_svsim_plan(mir_context_t *mc, svsim_plan_t *plan);
 // Returns true on success (false if ineligible, disabled, or non-persistent
 // object encountered — caller continues cleanly).
 bool mir_persist_write(lib_t work, tree_t top, mir_context_t *mc);
+bool mir_persist_write_release(lib_t work, tree_t top, mir_context_t *mc);
 
 // Remove any stale <WORK>.<TOP>.elab.mir companion file
 void mir_persist_unlink(lib_t work, tree_t top);
@@ -107,6 +108,10 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
 // validation checks passed and MIR + svsim_plan + vlog state were loaded.
 bool mir_persist_try_load(lib_t work, tree_t top, mir_context_t *mc,
                           cover_data_t *cover);
+
+// Reopen a freshly persisted <WORK>.<TOP>.elab.mir into a released MIR
+// context so deferred precompile can materialize only hinted hot units.
+bool mir_persist_open(lib_t work, tree_t top, mir_context_t *mc);
 
 // The lowering of a run whose options differ from the elaboration (--wave
 // with the static engine, NVC_2STATE, --load, --access, ...) is kept next

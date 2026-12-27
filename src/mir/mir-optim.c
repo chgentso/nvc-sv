@@ -25,6 +25,7 @@
 #include "mir/mir-structs.h"
 #include "option.h"
 #include "printf.h"
+#include "thread.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -1177,11 +1178,96 @@ static void ra_compute_postorder(mir_optim_t *opt, mir_block_t block,
    *(*tailp)++ = block;
 }
 
+typedef struct {
+   live_range_t  *lrg;
+   size_t         lrg_cap;
+   unsigned      *cnt;
+   size_t         cnt_cap;
+   live_range_t  *sorted;
+   size_t         sorted_cap;
+   live_range_t **active;
+   size_t         active_cap;
+} ra_scratch_t;
+
+static ra_scratch_t ra_scratch[MAX_THREADS];
+
+static inline ra_scratch_t *ra_scratch_get(void)
+{
+   const int tid = thread_id();
+   return &ra_scratch[tid >= 0 && tid < MAX_THREADS ? tid : 0];
+}
+
+static live_range_t *ra_scratch_lrg(size_t n)
+{
+   ra_scratch_t *rs = ra_scratch_get();
+   if (n > rs->lrg_cap) {
+      rs->lrg_cap = MAX(n, rs->lrg_cap * 2u);
+      rs->lrg = xrealloc_array(rs->lrg, rs->lrg_cap, sizeof(live_range_t));
+   }
+   return rs->lrg;
+}
+
+static unsigned *ra_scratch_cnt(size_t n)
+{
+   ra_scratch_t *rs = ra_scratch_get();
+   if (n > rs->cnt_cap) {
+      rs->cnt_cap = MAX(n, rs->cnt_cap * 2u);
+      rs->cnt = xrealloc_array(rs->cnt, rs->cnt_cap, sizeof(unsigned));
+   }
+   return rs->cnt;
+}
+
+static live_range_t *ra_scratch_sorted(size_t n)
+{
+   ra_scratch_t *rs = ra_scratch_get();
+   if (n > rs->sorted_cap) {
+      rs->sorted_cap = MAX(n, rs->sorted_cap * 2u);
+      rs->sorted = xrealloc_array(rs->sorted, rs->sorted_cap,
+                                  sizeof(live_range_t));
+   }
+   return rs->sorted;
+}
+
+static live_range_t **ra_scratch_active(size_t n)
+{
+   ra_scratch_t *rs = ra_scratch_get();
+   if (n > rs->active_cap) {
+      rs->active_cap = MAX(n, rs->active_cap * 2u);
+      rs->active = xrealloc_array(rs->active, rs->active_cap,
+                                  sizeof(live_range_t *));
+   }
+   return rs->active;
+}
+
+static inline unsigned ra_node_slots(mir_unit_t *mu, mir_type_t type)
+{
+   if (mir_is_null(type))
+      return 1;
+
+   const type_data_t *td = mir_type_data(mu, type);
+   switch (td->class) {
+   case MIR_TYPE_UARRAY:
+      if (mir_get_class(mu, td->u.uarray.elem) == MIR_TYPE_SIGNAL)
+         return 2 + td->u.uarray.dims * 2;
+      else
+         return 1 + td->u.uarray.dims * 2;
+   case MIR_TYPE_SIGNAL:
+      return 2;
+   case MIR_TYPE_RESOLUTION:
+      return 3;
+   case MIR_TYPE_VEC4:
+      return 2;
+   default:
+      return 1;
+   }
+}
+
 static void mir_ra_linear_scan(mir_unit_t *mu, live_range_t *lrg,
                                unsigned total_rpo, unsigned *nlive_out)
 {
    // O(N) counting sort by lrg->first in [0, total_rpo), skipping void/dead nodes
-   unsigned *cnt LOCAL = xcalloc_array(total_rpo + 1u, sizeof(unsigned));
+   unsigned *cnt = ra_scratch_cnt(total_rpo + 1u);
+   memset(cnt, 0, (total_rpo + 1u) * sizeof(unsigned));
    for (int i = 0; i < mu->num_nodes; i++) {
       const live_range_t lr = lrg[i];
       if (!mir_is_null(lr.value)) {
@@ -1193,13 +1279,14 @@ static void mir_ra_linear_scan(mir_unit_t *mu, live_range_t *lrg,
       cnt[p] += cnt[p - 1u];
    const unsigned nlive = cnt[total_rpo];
 
-   live_range_t *sorted LOCAL = xmalloc_array(MAX(1u, nlive), sizeof(live_range_t));
+   live_range_t *sorted = ra_scratch_sorted(MAX(1u, nlive));
    for (int i = 0; i < mu->num_nodes; i++) {
       const live_range_t lr = lrg[i];
       if (!mir_is_null(lr.value))
          sorted[cnt[lr.first]++] = lr;
    }
-   if (nlive > 0)
+   if (nlive_out != NULL && nlive > 0
+       && opt_get_verbose(OPT_RA_VERBOSE, istr(mu->name)))
       memcpy(lrg, sorted, nlive * sizeof(live_range_t));
 
    assert(mu->vregs == NULL);
@@ -1209,15 +1296,17 @@ static void mir_ra_linear_scan(mir_unit_t *mu, live_range_t *lrg,
    for (int i = 0; i < mu->num_nodes; i++)
       mu->vregs[i] = null_vreg;
 
-   live_range_t **active LOCAL =
-      xmalloc_array(MAX(1u, nlive), sizeof(live_range_t *));
+   live_range_t **active = ra_scratch_active(MAX(1u, nlive));
 
    A(mir_vreg_t) free_small[9] = {};
    SCOPED_A(mir_vreg_t) free_large = AINIT;
 
+   mir_type_t last_type = MIR_NULL_TYPE;
+   unsigned last_width = 1;
+
    // Linear scan algorithm modified to remove spilling (min-heap on active->last)
    for (unsigned i = 0, nactive = 0; i < nlive; i++) {
-      const unsigned cur_first = lrg[i].first;
+      const unsigned cur_first = sorted[i].first;
       // Expire all active intervals ending strictly before cur_first
       while (nactive > 0 && active[0]->last < cur_first) {
          const live_range_t *next = active[0];
@@ -1248,10 +1337,18 @@ static void mir_ra_linear_scan(mir_unit_t *mu, live_range_t *lrg,
          }
       }
 
-      const live_range_t *this = &lrg[i];
+      const live_range_t *this = &sorted[i];
       assert(this->value.tag == MIR_TAG_NODE);
 
-      const int width = mir_get_slots(mu, mir_get_type(mu, this->value));
+      const mir_type_t ntype = mu->nodes[this->value.id].type;
+      int width;
+      if (ntype.bits == last_type.bits)
+         width = last_width;
+      else {
+         width = ra_node_slots(mu, ntype);
+         last_type = ntype;
+         last_width = width;
+      }
 
       bool reused = false;
       if (width >= 0 && width <= 8) {
@@ -1281,7 +1378,7 @@ static void mir_ra_linear_scan(mir_unit_t *mu, live_range_t *lrg,
       // Push onto active min-heap ordered by last
       assert(nactive < nlive);
       unsigned pos = nactive++;
-      live_range_t *item = &lrg[i];
+      live_range_t *item = &sorted[i];
       while (pos > 0) {
          unsigned parent = (pos - 1) >> 1;
          if (active[parent]->last <= item->last)
@@ -1301,56 +1398,217 @@ static void mir_ra_linear_scan(mir_unit_t *mu, live_range_t *lrg,
 
 static bool mir_try_fast_single_block_ra(mir_unit_t *mu)
 {
-   if (mu->blocks.count != 1 || mu->num_nodes == 0)
+   if (mu->blocks.count == 0 || mu->num_nodes == 0)
       return false;
 
-   const block_data_t *bd = &(mu->blocks.items[0]);
-   if (bd->num_nodes == 0)
-      return false;
-
-   // Verify single block has no control-flow/wait ops and ends in return
-   for (unsigned i = 0; i < bd->num_nodes; i++) {
-      const node_data_t *n = &(mu->nodes[bd->nodes[i]]);
-      switch (n->op) {
-      case MIR_OP_JUMP:
-      case MIR_OP_COND:
-      case MIR_OP_CASE:
-      case MIR_OP_WAIT:
-      case MIR_OP_RESUME:
-      case _MIR_DELETED_OP:
+   const unsigned nb = mu->blocks.count;
+   if (nb == 1) {
+      const block_data_t *bd = &(mu->blocks.items[0]);
+      if (bd->num_nodes == 0)
          return false;
-      default:
-         break;
+      for (unsigned i = 0; i < bd->num_nodes; i++) {
+         const node_data_t *n = &(mu->nodes[bd->nodes[i]]);
+         switch (n->op) {
+         case MIR_OP_JUMP:
+         case MIR_OP_COND:
+         case MIR_OP_CASE:
+         case MIR_OP_WAIT:
+         case MIR_OP_RESUME:
+         case _MIR_DELETED_OP:
+            return false;
+         default:
+            break;
+         }
       }
+      const live_range_t null_lrg = { MIR_NULL_VALUE, UINT_MAX, 0 };
+      live_range_t *lrg = ra_scratch_lrg(mu->num_nodes);
+      for (int i = 0; i < mu->num_nodes; i++)
+         lrg[i] = null_lrg;
+      for (unsigned i = 0; i < bd->num_nodes; i++) {
+         const node_id_t nid = bd->nodes[i];
+         const node_data_t *n = &(mu->nodes[nid]);
+         if (!mir_is_null(n->type)) {
+            live_range_t *r = &lrg[nid];
+            r->value = (mir_value_t){ .tag = MIR_TAG_NODE, .id = nid };
+            r->first = MIN(r->first, i);
+            r->last  = MAX(r->last, i);
+         }
+         const mir_value_t *args = mir_get_args(mu, n);
+         for (unsigned j = 0; j < n->nargs; j++) {
+            const mir_value_t arg = args[j];
+            if (arg.tag == MIR_TAG_NODE) {
+               live_range_t *r = &lrg[arg.id];
+               r->value = arg;
+               r->first = MIN(r->first, i);
+               r->last  = MAX(r->last, i);
+            }
+         }
+      }
+      mir_ra_linear_scan(mu, lrg, bd->num_nodes, NULL);
+      return true;
    }
 
+   if (nb > 256 || mu->kind == MIR_UNIT_PROCESS
+       || mu->kind == MIR_UNIT_PROPERTY)
+      return false;
+
+   // Acyclic straight-line control flow with branches to return blocks
+   // (the svcore _2s bail-block shape): topological linear scan is exact
+   // for register assignment without building liveness bitsets.
+   unsigned *indeg LOCAL = xcalloc_array(nb, sizeof(unsigned));
+   unsigned *nsucc LOCAL = xcalloc_array(nb, sizeof(unsigned));
+   unsigned *succ  LOCAL = xmalloc_array(nb * 2u, sizeof(unsigned));
+   bool *seen LOCAL = xcalloc_array(nb, sizeof(bool));
+   unsigned *queue LOCAL = xmalloc_array(nb, sizeof(unsigned));
+   unsigned *order LOCAL = xmalloc_array(nb, sizeof(unsigned));
+
+   bool ok = true;
+   for (unsigned b = 0; ok && b < nb; b++) {
+      const block_data_t *bd = &(mu->blocks.items[b]);
+      if (bd->num_nodes == 0) {
+         ok = false;
+         break;
+      }
+      for (unsigned i = 0; i < bd->num_nodes; i++) {
+         const node_data_t *n = &(mu->nodes[bd->nodes[i]]);
+         switch (n->op) {
+         case MIR_OP_PHI:
+         case MIR_OP_CASE:
+         case MIR_OP_WAIT:
+         case MIR_OP_RESUME:
+         case MIR_OP_PCALL:
+         case _MIR_DELETED_OP:
+            ok = false;
+            break;
+         case MIR_OP_JUMP:
+         case MIR_OP_COND:
+            if (i + 1u != bd->num_nodes)
+               ok = false;
+            break;
+         default:
+            break;
+         }
+         if (!ok)
+            break;
+      }
+      if (!ok)
+         break;
+      const node_data_t *last = &(mu->nodes[bd->nodes[bd->num_nodes - 1u]]);
+      if (last->op == MIR_OP_JUMP) {
+         const mir_value_t *a = mir_get_args(mu, last);
+         if (last->nargs < 1 || a[0].tag != MIR_TAG_BLOCK)
+            ok = false;
+         else {
+            const unsigned t = a[0].id;
+            if (t >= nb || t == b)
+               ok = false;
+            else {
+               succ[b * 2u + nsucc[b]++] = t;
+               indeg[t]++;
+            }
+         }
+      }
+      else if (last->op == MIR_OP_COND) {
+         const mir_value_t *a = mir_get_args(mu, last);
+         if (last->nargs < 3 || a[1].tag != MIR_TAG_BLOCK
+             || a[2].tag != MIR_TAG_BLOCK)
+            ok = false;
+         else {
+            const unsigned t1 = a[1].id, t2 = a[2].id;
+            if (t1 >= nb || t2 >= nb || t1 == b || t2 == b)
+               ok = false;
+            else {
+               succ[b * 2u + nsucc[b]++] = t1;
+               succ[b * 2u + nsucc[b]++] = t2;
+               indeg[t1]++;
+               indeg[t2]++;
+            }
+         }
+      }
+      else if (last->op != MIR_OP_RETURN)
+         ok = false;
+   }
+   if (ok && indeg[0] != 0)
+      ok = false;
+   if (ok) {
+      // Reachability and acyclicity (Kahn)
+      unsigned qh = 0, qt = 0;
+      queue[qt++] = 0;
+      seen[0] = true;
+      while (qh < qt && ok) {
+         const unsigned b = queue[qh++];
+         for (unsigned k = 0; k < nsucc[b]; k++) {
+            const unsigned t = succ[b * 2u + k];
+            if (!seen[t]) {
+               seen[t] = true;
+               queue[qt++] = t;
+            }
+         }
+      }
+      if (qt != nb)
+         ok = false;
+   }
+   if (ok) {
+      unsigned qh = 0, qt = 0;
+      for (unsigned b = 0; b < nb; b++)
+         if (indeg[b] == 0) {
+            if (b != 0) {
+               ok = false;
+               break;
+            }
+            queue[qt++] = b;
+         }
+      unsigned nout = 0;
+      while (ok && qh < qt) {
+         const unsigned b = queue[qh++];
+         order[nout++] = b;
+         for (unsigned k = 0; k < nsucc[b]; k++) {
+            const unsigned t = succ[b * 2u + k];
+            if (--indeg[t] == 0)
+               queue[qt++] = t;
+         }
+      }
+      if (!ok || nout != nb)
+         ok = false;
+   }
+   if (!ok)
+      return false;
+
+   unsigned total = 0;
+   for (unsigned bi = 0; bi < nb; bi++)
+      total += mu->blocks.items[order[bi]].num_nodes;
+
    const live_range_t null_lrg = { MIR_NULL_VALUE, UINT_MAX, 0 };
-   live_range_t *lrg LOCAL = xmalloc_array(mu->num_nodes, sizeof(live_range_t));
+   live_range_t *lrg = ra_scratch_lrg(mu->num_nodes);
    for (int i = 0; i < mu->num_nodes; i++)
       lrg[i] = null_lrg;
 
-   for (unsigned i = 0; i < bd->num_nodes; i++) {
-      const node_id_t nid = bd->nodes[i];
-      const node_data_t *n = &(mu->nodes[nid]);
-      if (!mir_is_null(n->type)) {
-         live_range_t *r = &lrg[nid];
-         r->value = (mir_value_t){ .tag = MIR_TAG_NODE, .id = nid };
-         r->first = MIN(r->first, i);
-         r->last  = MAX(r->last, i);
-      }
-      const mir_value_t *args = mir_get_args(mu, n);
-      for (unsigned j = 0; j < n->nargs; j++) {
-         const mir_value_t arg = args[j];
-         if (arg.tag == MIR_TAG_NODE) {
-            live_range_t *r = &lrg[arg.id];
-            r->value = arg;
-            r->first = MIN(r->first, i);
-            r->last  = MAX(r->last, i);
+   unsigned pos = 0;
+   for (unsigned bi = 0; bi < nb; bi++) {
+      const block_data_t *bd = &(mu->blocks.items[order[bi]]);
+      for (unsigned i = 0; i < bd->num_nodes; i++, pos++) {
+         const node_id_t nid = bd->nodes[i];
+         const node_data_t *n = &(mu->nodes[nid]);
+         if (!mir_is_null(n->type)) {
+            live_range_t *r = &lrg[nid];
+            r->value = (mir_value_t){ .tag = MIR_TAG_NODE, .id = nid };
+            r->first = MIN(r->first, pos);
+            r->last  = MAX(r->last, pos);
+         }
+         const mir_value_t *args = mir_get_args(mu, n);
+         for (unsigned j = 0; j < n->nargs; j++) {
+            const mir_value_t arg = args[j];
+            if (arg.tag == MIR_TAG_NODE) {
+               live_range_t *r = &lrg[arg.id];
+               r->value = arg;
+               r->first = MIN(r->first, pos);
+               r->last  = MAX(r->last, pos);
+            }
          }
       }
    }
 
-   mir_ra_linear_scan(mu, lrg, bd->num_nodes, NULL);
+   mir_ra_linear_scan(mu, lrg, total, NULL);
    return true;
 }
 

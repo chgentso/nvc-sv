@@ -2434,14 +2434,19 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       }
    }
 
+   bool persisted = false;
+   bool mir_released = false;
    if (!no_save) {
       lib_save(state->work);
       progress("saving library");
 
-      bool persisted = false;
       if (!check_crv && error_count() == 0
           && mir_persist_has_elab_meta(state->mir)) {
-         persisted = mir_persist_write(state->work, e, state->mir);
+         const bool release = next_cmd >= argc;
+         persisted = release
+            ? mir_persist_write_release(state->work, e, state->mir)
+            : mir_persist_write(state->work, e, state->mir);
+         mir_released = release;
          if (persisted)
             progress("persisting lowered MIR");
       }
@@ -2475,7 +2480,15 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          state->model = NULL;
       }
    }
-   svcore_run_deferred_precompile(state->mir);
+   if (mir_released) {
+      if (persisted && svcore_has_pending_precompile()
+          && mir_persist_open(state->work, e, state->mir))
+         svcore_run_deferred_precompile(state->mir);
+      else
+         svcore_clear_pending_precompile();
+   }
+   else
+      svcore_run_deferred_precompile(state->mir);
 
    return argc > 1 ? process_command(argc, argv, state) : EXIT_SUCCESS;
 }

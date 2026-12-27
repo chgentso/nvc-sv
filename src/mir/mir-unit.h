@@ -78,6 +78,9 @@ mir_unit_t *mir_unit_new(mir_context_t *mc, ident_t name, object_t *obj,
 void mir_dump(mir_unit_t *mu);
 void mir_annotate(mir_unit_t *mu, const mir_annotate_t *cb, void *ctx);
 void mir_unit_free(mir_unit_t *mu);
+void mir_unit_free_arrays(mir_unit_t *mu);
+void mir_unit_shrink(mir_unit_t *mu);
+void mir_context_drop_units(mir_context_t *mc);
 void mir_free_function(mir_context_t *mc, ident_t name);
 bool mir_is_instance(mir_context_t *mc, ident_t name);
 void mir_free_instance(mir_context_t *mc, ident_t name);
