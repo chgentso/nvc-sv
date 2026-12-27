@@ -651,6 +651,7 @@ typedef struct _rt_island {
    bool                   has_active_port_mirrors;
    uint8_t               *vhdl_core_mute; // Non-NULL while a VHDL core region owns it
    uint8_t                vhdl_muted;     // Cached *vhdl_core_mute for hot loops
+   uint8_t                vhdl_pre_edge_synced; // Pre-edge inputs loaded on demote
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb
@@ -778,9 +779,18 @@ typedef struct {
    uint8_t      prev_raw;
 } rt_vhdl_edge_sig_t;
 
+typedef struct {
+   rt_signal_t   *sig;
+   uint32_t       offset;
+   uint32_t       count;
+   const uint8_t *bytes;
+} rt_vhdl_pre_in_t;
+
 void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
                          const rt_vhdl_edge_sig_t *edge_sigs,
-                         unsigned n_edge_sigs);
+                         unsigned n_edge_sigs,
+                         const rt_vhdl_pre_in_t *pre_ins,
+                         unsigned n_pre_ins);
 bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab, bool first_pass, bool *progress);
 void rt_island_mark_sv_reset_edges(rt_island_mgr_t *mgr);

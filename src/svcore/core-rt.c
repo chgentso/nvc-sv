@@ -3466,6 +3466,16 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
 
 static bool ingest_dirty_inputs(core_rt_region_t *reg)
 {
+   if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
+       && reg->vhdl_mode == VHDL_MODE_CORE) {
+      for (unsigned i = 0; i < reg->dirty_ins.count; i++) {
+         const uint32_t idx = reg->dirty_ins.items[i];
+         if (!vhdl_input_clean(reg->mgr->model, reg, idx)) {
+            vhdl_core_demote(reg->mgr->model, reg);
+            return false;
+         }
+      }
+   }
    bool any_changed = false;
    for (unsigned i = 0; i < reg->dirty_ins.count; i++) {
       const uint32_t idx = reg->dirty_ins.items[i];
@@ -6070,7 +6080,7 @@ static bool vhdl_core_promote(rt_model_t *m, core_rt_region_t *reg)
    reg->vhdl_promotions++;
    reg->vhdl_promote_attempts = 0;
    reg->vhdl_next_try = 0;
-   rt_island_vhdl_mute(m, &reg->vhdl_muted, true, NULL, 0);
+   rt_island_vhdl_mute(m, &reg->vhdl_muted, true, NULL, 0, NULL, 0);
    return true;
 }
 
@@ -6457,7 +6467,72 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
        && !reg->vhdl_ext_observed && reg->vhdl_promote_attempts < 12
        && reg->vhdl_demotions < 4)
       reg->mgr->any_vhdl_core_tick++;
-   rt_island_vhdl_mute(m, &reg->vhdl_muted, false, edge_sigs, n_edge_sigs);
+   rt_vhdl_pre_in_t *pre_ins = NULL;
+   uint8_t *pre_bytes = NULL;
+   unsigned n_pre_ins = 0;
+   if (!have_pending && !pending_taint && n_edge_sigs > 0 && h->n_inputs > 0) {
+      size_t total_bytes = 0;
+      for (uint32_t i = 0; i < h->n_inputs; i++) {
+         const core_desc_io_t *io = &(d->inputs[i]);
+         const core_sig_bind_t *sb = &(reg->in_sigs[i]);
+         if (io->slot == CORE_NO_SLOT || sb->sig == NULL)
+            continue;
+         if (io->flags & CORE_IO_SCALAR_INT) {
+            const uint32_t sz = sb->sig->nexus.size > 0
+               ? sb->sig->nexus.size : sb->sig->shared.size;
+            total_bytes += sz;
+         }
+         else
+            total_bytes += io->width;
+      }
+      if (total_bytes > 0) {
+         pre_ins = xmalloc_array(h->n_inputs, sizeof(rt_vhdl_pre_in_t));
+         pre_bytes = xmalloc(total_bytes);
+         uint8_t *bp = pre_bytes;
+         for (uint32_t i = 0; i < h->n_inputs; i++) {
+            const core_desc_io_t *io = &(d->inputs[i]);
+            const core_sig_bind_t *sb = &(reg->in_sigs[i]);
+            if (io->slot == CORE_NO_SLOT || sb->sig == NULL)
+               continue;
+            const bool is_int = (io->flags & CORE_IO_SCALAR_INT) != 0;
+            uint32_t cnt = 0;
+            if (is_int) {
+               const uint32_t sz = sb->sig->nexus.size > 0
+                  ? sb->sig->nexus.size : sb->sig->shared.size;
+               const uint64_t v = reg->state_a[io->slot] & word_mask(io->width, 0);
+               if (sz == 1)      bp[0] = (uint8_t)v;
+               else if (sz == 2) { uint16_t t = (uint16_t)v; memcpy(bp, &t, 2); }
+               else if (sz == 4) { uint32_t t = (uint32_t)v; memcpy(bp, &t, 4); }
+               else              { memcpy(bp, &v, 8); }
+               pre_ins[n_pre_ins++] = (rt_vhdl_pre_in_t){
+                  .sig    = sb->sig,
+                  .offset = (uint32_t)sb->offset,
+                  .count  = 1,
+                  .bytes  = bp,
+               };
+               bp += sz;
+            }
+            else {
+               const bool ts = (io->flags & CORE_IO_TWO_STATE) != 0;
+               cnt = io->width;
+               encode_ab_to_bytes(reg->state_a + io->slot,
+                                  reg->state_b + io->slot,
+                                  io->width, io->nwords, ts, !ts, true, bp);
+               pre_ins[n_pre_ins++] = (rt_vhdl_pre_in_t){
+                  .sig    = sb->sig,
+                  .offset = (uint32_t)sb->offset,
+                  .count  = cnt,
+                  .bytes  = bp,
+               };
+               bp += cnt;
+            }
+         }
+      }
+   }
+   rt_island_vhdl_mute(m, &reg->vhdl_muted, false, edge_sigs, n_edge_sigs,
+                       pre_ins, n_pre_ins);
+   free(pre_ins);
+   free(pre_bytes);
    rt_model_wake_vhdl_muted(m, &reg->vhdl_muted);
 }
 
