@@ -3813,9 +3813,10 @@ bool svcore_schedule_region(core_region_t *r)
       // For non-SCC 4-state comb partitions, classify external read slots as
       // strict (bit 1) vs guarded (bit 0 only: every path to outputs passes
       // through MUX_IF/TERNARY/CASE_SEL arm or AND/OR).
-      const bool do_guard = (!cp->is_scc && !r->two_state_mode
-                             && cp->verts.count > 0
-                             && cp->verts.count <= 2048u);
+      // Disabled by default: excluding unreset FFs from dep_mask causes
+      // bail_on_bail exponential backoff thrashing (up to skip=2048) on
+      // gate-level netlists when an unreset FF carries X.
+      const bool do_guard = false;
       if (do_guard) {
          touched_slots.count = 0;
          for (unsigned i = 0; i < cp->verts.count; i++) {
