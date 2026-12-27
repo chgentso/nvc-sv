@@ -2700,6 +2700,30 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
             if (be->r->verts.items[rrv].op == CORE_OP_CONST && !r2s) extra |= 2u;
             out_2s = true;
          }
+         else if (v->op == CORE_OP_DIV || v->op == CORE_OP_MOD) {
+            // Division/modulo by zero produces X in 4-state mode even when
+            // both operands are 2-state. Only mark 2-state when proven safe
+            // (matching core-opt.c:update_vert_flags).
+            out_2s = (v->is_two_state != 0);
+            if (!out_2s && l2s) {
+               if (be->r->two_state_mode && r2s) {
+                  out_2s = true;
+               }
+               else {
+                  const int32_t rrv = bc_resolve_comb_vert(be->r, be->s, v->b);
+                  const core_vert_t *rvn = &(be->r->verts.items[rrv]);
+                  if (rvn->op == CORE_OP_CONST) {
+                     bool rhx = false, rnz = false;
+                     for (uint32_t i = 0; i < rvn->const_nwords; i++) {
+                        if (be->r->const_b.items[rvn->const_off + i] != 0) rhx = true;
+                        if (be->r->const_a.items[rvn->const_off + i] != 0) rnz = true;
+                     }
+                     if (!rhx && rnz)
+                        out_2s = true;
+                  }
+               }
+            }
+         }
          else {
             out_2s = (l2s && r2s) || (v->is_two_state != 0);
          }
@@ -2950,19 +2974,23 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
       {
          bool s2s = false;
          const uint32_t sr = bc_get_vert(be, v->a, &s2s);
+         const uint32_t src_w = be->r->verts.items[v->a].width;
+         const bool oob = !be->r->two_state_mode
+            && (v->bit_lo > src_w || width > src_w - v->bit_lo);
+         const bool e2s = s2s && !oob;
          const uint32_t dst = bc_alloc_reg(be);
          core_bc_ins_t in = {
             .op    = CBC_EXTRACT,
-            .flags = s2s ? CBC_F_IS_2S : 0,
+            .flags = e2s ? CBC_F_IS_2S : 0,
             .dst   = dst,
             .width = width,
             .a     = sr,
             .b     = v->bit_lo,
-            .c     = be->r->verts.items[v->a].width,
+            .c     = src_w,
          };
          bc_push_ins(&be->tmp, &in);
          be->est_irs += 3u * nw;
-         if (is_2s_out) *is_2s_out = s2s;
+         if (is_2s_out) *is_2s_out = e2s;
          return dst;
       }
 
