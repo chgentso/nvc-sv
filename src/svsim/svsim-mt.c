@@ -562,7 +562,7 @@ svsim_mt_dslot_t *svsim_mt_dslot_pop(svsim_mt_tile_t *t)
    uint64_t ww = TIME_HIGH;
    const bool have_w = svsim_mt_twheel_next(t, &ww);
    const uint64_t hw = t->dly_heap_cnt > 0 ? t->dly_heap[0]->when : TIME_HIGH;
-   if (have_w && ww <= hw) {
+   if (have_w && ww < hw) {
       svsim_mt_dslot_t *ds = svsim_mt_twheel_take(t, ww);
       if (unlikely(ds->has_bdy)) {
          while (t->bdy_heap_cnt > 0 && t->bdy_heap[0] <= ds->when)
@@ -1257,7 +1257,10 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
                                       sizeof(uint64_t));
       tile->local_to_comb = xmalloc_array(MAX(tile->n_comb, 1u),
                                           sizeof(uint32_t));
-      tile->twheel = xcalloc(sizeof(svsim_mt_twheel_t));
+      const char *nw_env = getenv("NVC_SVSIM_NO_WHEEL");
+      const bool use_wheel = !(nw_env != NULL && *nw_env != '\0'
+                               && strcmp(nw_env, "0") != 0);
+      tile->twheel = use_wheel ? xcalloc(sizeof(svsim_mt_twheel_t)) : NULL;
       tile->trig_cur  = &(tile->trig_a);
       tile->trig_next = &(tile->trig_b);
    }

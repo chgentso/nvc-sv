@@ -7288,7 +7288,14 @@ static void model_cycle_body(rt_model_t *m)
    (void)mtp_enter(MTP_SCHED);
 
    if (!is_delta_cycle) {
-      for (;;) {
+      if (m->svsim != NULL
+          && (heap_size(m->eventq_heap) == 0
+              || heap_min_key(m->eventq_heap) > m->now)) {
+         rt_svsim_delay_pop_due(m->svsim, m->now);
+         rt_svsim_rearm_timeout(m->svsim);
+      }
+      while (heap_size(m->eventq_heap) > 0
+             && heap_min_key(m->eventq_heap) <= m->now) {
          void *e = heap_extract_min(m->eventq_heap);
          switch (pointer_tag(e)) {
          case EVENT_PROCESS:
@@ -7345,11 +7352,6 @@ static void model_cycle_body(rt_model_t *m)
             }
             break;
          }
-
-         if (heap_size(m->eventq_heap) == 0)
-            break;
-         else if (heap_min_key(m->eventq_heap) > m->now)
-            break;
       }
    }
 
@@ -7765,9 +7767,13 @@ static bool svsim_fast_ready(rt_model_t *m)
    if (m->sva_batch.count > 0 || m->sva_batch_tmp.count > 0
        || m->ndeferred != 0)
       return false;
-   for (int i = 0; i <= END_OF_SIMULATION; i++)
-      if (m->phase_cbs[i] != NULL)
-         return false;
+   if (m->phase_cbs[NEXT_TIME_STEP] != NULL
+       || m->phase_cbs[NEXT_CYCLE] != NULL
+       || m->phase_cbs[START_OF_PROCESSES] != NULL
+       || m->phase_cbs[END_OF_PROCESSES] != NULL
+       || m->phase_cbs[LAST_KNOWN_DELTA_CYCLE] != NULL
+       || m->phase_cbs[END_TIME_STEP] != NULL)
+      return false;
    return !svsim_fast_kernel_work(m);
 }
 
@@ -7824,7 +7830,7 @@ void rt_svsim_run_until(rt_model_t *m, rt_svsim_mgr_t *mgr, uint64_t t_limit)
       rt_svsim_disarm_timeout(mgr);
       rt_svsim_delay_pop_due(mgr, t_sv);
       if (svsim_fast_kernel_work(m)) {
-         m->iteration = -1;
+         m->quiet.iteration = m->iteration = -1;
          m->quiet.next_is_delta = true;
          break;
       }
@@ -7832,12 +7838,13 @@ void rt_svsim_run_until(rt_model_t *m, rt_svsim_mgr_t *mgr, uint64_t t_limit)
       m->blocking_update = true;
       m->trigger_epoch++;
       bool stopped = false;
+      const int max_iter = m->stop_delta > 0 ? MIN(64, m->stop_delta) : 64;
       for (int iter = 0; ; iter++) {
          if (iter > 0) {
             m->quiet.iteration = m->iteration = iter;
             svsim_fast_level_event(m);
          }
-         if (iter >= 64) {
+         if (iter >= max_iter) {
             m->quiet.next_is_delta = true;
             stopped = true;
             break;
@@ -7860,28 +7867,22 @@ void rt_svsim_run_until(rt_model_t *m, rt_svsim_mgr_t *mgr, uint64_t t_limit)
          rt_svsim_set_update_loop(mgr, false);
          if (!ok) {
             m->force_stop = true;
-            return;
+            goto out;
          }
          if (stopped) {
-            if (m->quiet.next_is_delta)
-               m->iteration = -1;
-            else {
-               m->iteration = -1;
-               m->quiet.next_is_delta = true;
-            }
+            m->quiet.iteration = m->iteration = iter > 0 ? iter - 1 : -1;
+            m->quiet.next_is_delta = true;
             break;
          }
 
          if (!rt_svsim_eval(m, mgr, SVSIM_SLOT_PROCESS)) {
             m->force_stop = true;
-            return;
+            goto out;
          }
          m->procs_started = true;
          if (svsim_fast_kernel_work(m) || m->quiet.next_is_delta) {
-            if (!m->quiet.next_is_delta) {
-               m->iteration = -1;
-               m->quiet.next_is_delta = true;
-            }
+            m->quiet.iteration = m->iteration = iter;
+            m->quiet.next_is_delta = true;
             stopped = true;
             break;
          }
@@ -7892,9 +7893,11 @@ void rt_svsim_run_until(rt_model_t *m, rt_svsim_mgr_t *mgr, uint64_t t_limit)
             rt_svsim_commit(m, mgr);
             if (!rt_svsim_ok(mgr)) {
                m->force_stop = true;
-               return;
+               goto out;
             }
             if (svsim_fast_kernel_work(m) || m->quiet.next_is_delta) {
+               m->quiet.iteration = m->iteration = iter;
+               m->quiet.next_is_delta = true;
                stopped = true;
                break;
             }
@@ -7917,15 +7920,18 @@ void rt_svsim_run_until(rt_model_t *m, rt_svsim_mgr_t *mgr, uint64_t t_limit)
       }
 
       if (m->force_stop)
-         return;
+         goto out;
       if (stopped || m->quiet.next_is_delta)
          break;
       if (unlikely(m->has_verilog))
          sv_poll_end_cycle(m);
-      if (m->quiet.next_is_delta)
+      if (m->quiet.next_is_delta || svsim_fast_kernel_work(m)) {
+         m->quiet.next_is_delta = true;
          break;
+      }
    }
 
+out:
    rt_svsim_rearm_timeout(mgr);
 }
 
@@ -7989,6 +7995,7 @@ void model_run(rt_model_t *m, uint64_t stop_time)
           && m->phase_cbs[NEXT_TIME_STEP] == NULL
           && m->phase_cbs[NEXT_CYCLE] == NULL
           && m->phase_cbs[START_OF_PROCESSES] == NULL
+          && m->phase_cbs[END_OF_PROCESSES] == NULL
           && m->phase_cbs[LAST_KNOWN_DELTA_CYCLE] == NULL
           && m->phase_cbs[END_TIME_STEP] == NULL) {
          if (rt_svsim_mt_advance(m, m->svsim, stop_time))
@@ -8001,10 +8008,10 @@ void model_run(rt_model_t *m, uint64_t stop_time)
       }
       if (!no_fast && svsim_fast_ready(m)) {
          const uint64_t t_sv = rt_svsim_next_due(m->svsim);
-         if (t_sv < (uint64_t)TIME_HIGH && t_sv <= stop_time) {
+         if (t_sv < (uint64_t)TIME_HIGH && t_sv <= stop_time
+             && !rt_svsim_next_due_touches_kernel(m->svsim)) {
             const uint64_t t_next = svsim_peek_non_svsim_time(m, stop_time);
-            if (t_sv < t_next
-                && !rt_svsim_next_due_touches_kernel(m->svsim)) {
+            if (t_sv < t_next) {
                (void)model_next_non_svsim_time(m, rt_svsim_timeout_fn(),
                                                stop_time);
                rt_svsim_disarm_timeout(m->svsim);
@@ -20147,6 +20154,7 @@ void model_tcheck_stage_attach_kernel(rt_model_t *m, uint32_t idx)
       if (unlikely((sig->shared.flags & (SIG_F_ISLAND | SIG_F_OBSERVED))
                    == SIG_F_ISLAND))
          rt_island_on_observer_attached(m, sig);
+      sig->shared.flags |= SIG_F_EXT_READ;
       sig->shared.flags &= ~SIG_F_FAST_DIRECT;
    }
 

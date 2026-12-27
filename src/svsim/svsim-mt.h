@@ -293,7 +293,7 @@ static inline svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *tile,
    svsim_mt_twheel_t *w = tile->twheel;
    if (likely(w != NULL && w->l0_map != 0)) {
       const uint64_t base = w->base_time;
-      if (likely(when >= base && when - base < SVSIM_MT_WHEEL_HORIZON)) {
+      if (likely(when >= now && when >= base && when - base < SVSIM_MT_WHEEL_HORIZON)) {
          const uint32_t idx = (uint32_t)((when - base) >> SVSIM_MT_WHEEL_SHIFT);
          svsim_mt_dslot_t **pp = &(w->slots[idx]);
          svsim_mt_dslot_t *ds = *pp;

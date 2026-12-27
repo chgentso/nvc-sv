@@ -1391,6 +1391,36 @@ static void live_report_ref_cb(vlog_node_t v, void *arg)
    }
 }
 
+static bool specify_lit_simple(vlog_node_t e, int *nlits)
+{
+   if (vlog_kind(e) == V_BINARY) {
+      const vlog_binary_t op = vlog_subkind(e);
+      if (op == V_BINARY_LOG_AND || op == V_BINARY_AND)
+         return specify_lit_simple(vlog_left(e), nlits)
+            && specify_lit_simple(vlog_right(e), nlits);
+      return false;
+   }
+   if (*nlits >= 4)
+      return false;
+   while (vlog_kind(e) == V_UNARY) {
+      const vlog_unary_t op = vlog_subkind(e);
+      if (op == V_UNARY_NOT || op == V_UNARY_BITNEG)
+         e = vlog_value(e);
+      else
+         return false;
+   }
+   if (vlog_kind(e) != V_REF || !vlog_has_ref(e))
+      return false;
+   vlog_node_t decl = vlog_ref(e);
+   if (vlog_kind(decl) == V_PORT_DECL)
+      decl = vlog_ref(decl);
+   const vlog_kind_t dk = vlog_kind(decl);
+   if (dk != V_NET_DECL && dk != V_VAR_DECL)
+      return false;
+   (*nlits)++;
+   return true;
+}
+
 static void report_ref_cb(vlog_node_t v, void *arg)
 {
    ref_scan_t *rs = arg;
@@ -1416,6 +1446,17 @@ static void kernel_ref_cb(vlog_node_t v, void *arg)
       if (o != NULL)
          o->kernel_ref = true;
    }
+}
+
+static void specify_thunk_cb(vlog_node_t v, void *arg)
+{
+   if (vlog_kind(v) != V_PATH || !vlog_has_value(v))
+      return;
+   if (vlog_subkind(v) & (V_PATH_IFNONE | V_PATH_PULSE))
+      return;
+   int nlits = 0;
+   if (!specify_lit_simple(vlog_value(v), &nlits))
+      vlog_visit(vlog_value(v), kernel_ref_cb, arg);
 }
 
 typedef struct {
@@ -1808,10 +1849,15 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
       }
       if (vlog_kind(s) == V_INST_LIST)
          scan_inst_list(m, &rs, s);
-      else if (vlog_kind(s) != V_SPECIFY)
+      else if (vlog_kind(s) == V_SPECIFY) {
+         // Retain kernel signals for internal specify/tcheck references
+         // without publishing them; general path-condition expressions that
+         // lower to RT_PD_COND_THUNK still need kernel publication.
+         vlog_visit(s, report_ref_cb, &rs);
+         vlog_visit(s, specify_thunk_cb, &rs);
+      }
+      else
          scan_kernel_stmt(s, &rs);
-      // Specify blocks become hosted path/timing-check stages; a kernel
-      // stage attaches its watches and marks its nets at run time
    }
 
    // The generate constructs the analysis expanded: the expansions of the

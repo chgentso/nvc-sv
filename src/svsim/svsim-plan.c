@@ -100,6 +100,7 @@ typedef struct _plan_block {
    bool         shim;      // Generated shim for a VHDL entity
    bool         iface;
    hash_t      *marks;     // Declaration -> obs_t for this instance
+   hash_t      *drivers;   // Declaration -> continuous drivers (module root)
    struct _plan_block *next_same_body;
    struct _plan_block *parent;   // Enclosing Verilog instance or scope
 } plan_block_t;
@@ -140,7 +141,6 @@ struct _svsim_plan {
    A(obs_t *)        obs_pool;
    hset_t           *bodies;   // Bodies scanned
    hset_t           *port_nets;
-   hash_t           *drivers;  // Declaration -> continuous drivers
    hash_t           *body_first;   // Body -> first plan_block_t
    A(href_t)         hrefs;
    bool              dumpvars;     // Every signal
@@ -825,7 +825,7 @@ static void mark_inout_actuals(svsim_plan_t *p, tree_t b, vlog_node_t body)
       hash_free(insts);
 }
 
-static void scan_body(svsim_plan_t *p, vlog_node_t body)
+static void scan_body(svsim_plan_t *p, plan_block_t *pb, vlog_node_t body)
 {
    if (hset_contains(p->bodies, body))
       return;
@@ -858,7 +858,16 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
       }
    }
 
-   hash_t *drivers = hash_new(MAX(16, vlog_decls(body) * 2));
+   plan_block_t *owner = pb;
+   while (owner->parent != NULL
+          && (vlog_flags(owner->body) & VLOG_F_GEN_BODY))
+      owner = owner->parent;
+   plan_block_t *first_owner = hash_get(p->body_first, owner->body);
+   if (first_owner != NULL)
+      owner = first_owner;
+   if (owner->drivers == NULL)
+      owner->drivers = hash_new(MAX(16, vlog_decls(owner->body) * 2));
+   hash_t *drivers = owner->drivers;
    const int ndecls = vlog_decls(body);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
@@ -950,8 +959,6 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
          break;
       }
    }
-
-   hash_free(drivers);
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -1002,7 +1009,7 @@ static void walk_block(svsim_plan_t *p, tree_t b, const char *ppath,
       }
 
       if (first == NULL) {
-         scan_body(p, body);
+         scan_body(p, pb, body);
          mark_inout_actuals(p, b, body);
       }
    }
@@ -1175,7 +1182,6 @@ svsim_plan_t *svsim_plan_build(tree_t top)
    p->kernel    = hash_new(64);
    p->bodies    = hset_new(256);
    p->port_nets = hset_new(256);
-   p->drivers   = hash_new(1024);
    p->body_first = hash_new(256);
 
    const int ntops = tree_stmts(top);
@@ -1206,6 +1212,8 @@ void svsim_plan_free(svsim_plan_t *p)
    for (int i = 0; i < p->blocks.count; i++) {
       if (p->blocks.items[i]->marks != NULL)
          hash_free(p->blocks.items[i]->marks);
+      if (p->blocks.items[i]->drivers != NULL)
+         hash_free(p->blocks.items[i]->drivers);
       free(p->blocks.items[i]->path);
       free(p->blocks.items[i]);
    }
@@ -1247,7 +1255,6 @@ void svsim_plan_free(svsim_plan_t *p)
 
    hash_free(p->block_map);
    hash_free(p->obs);
-   hash_free(p->drivers);
    hash_free(p->body_first);
    hset_free(p->bodies);
    hset_free(p->port_nets);
