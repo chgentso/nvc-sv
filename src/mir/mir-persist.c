@@ -40,6 +40,7 @@
 #include "svsim/svsim-plan.h"
 #include "thread.h"
 #include "tree.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "vhdl/vhdl-lower.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
@@ -214,13 +215,19 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
    if (!elab_default) {
       if (access_is_full(NULL))
          flags |= MIR_FP_ACCESS_FULL;
+      const bool has_wave = access_has_wave_specs();
+      const bool implied_full = access_has_implied_full();
+      const bool sv_wave_relower = (fp->sv_engine == SV_ENGINE_CORE
+                                    || fp->sv_engine == SV_ENGINE_AUTO);
+      const bool vhdl_wave_relower =
+         (fp->vhdl_engine == VHDL_ENGINE_CORE
+          || (fp->vhdl_engine == VHDL_ENGINE_AUTO
+              && (has_wave || implied_full)
+              && top != NULL && vhdl_core_has_eligible_subtree(top)));
       if (access_has_non_cover_specs()
-          || ((fp->sv_engine == SV_ENGINE_CORE
-               || fp->sv_engine == SV_ENGINE_AUTO
-               || fp->sv_engine == SV_ENGINE_FAST
-               || fp->vhdl_engine == VHDL_ENGINE_CORE
-               || fp->vhdl_engine == VHDL_ENGINE_AUTO)
-              && (access_has_wave_specs() || access_has_implied_full())))
+          || ((sv_wave_relower || vhdl_wave_relower)
+              && (has_wave || implied_full))
+          || (fp->sv_engine == SV_ENGINE_FAST && implied_full))
          flags |= MIR_FP_ACCESS_SPECS;
       if (opt_get_str(OPT_LOWER_VERBOSE) != NULL)
          flags |= MIR_FP_LOWER_VERBOSE;
