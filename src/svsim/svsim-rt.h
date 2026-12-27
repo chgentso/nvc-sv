@@ -102,6 +102,7 @@ void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
 uint64_t model_next_non_svsim_time(rt_model_t *m, rt_event_fn_t skip_fn,
                                    uint64_t stop_time);
 void model_svsim_mt_set_now(rt_model_t *m, uint64_t now);
+bool model_svsim_mt_force_stopped(const rt_model_t *m);
 void watch_set_inline_svsim(rt_watch_t *w, bool enable);
 void model_svsim_wake_sva_procs(rt_model_t *m, rt_proc_t **procs,
                                 uint32_t count);

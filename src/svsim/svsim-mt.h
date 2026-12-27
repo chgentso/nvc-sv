@@ -36,11 +36,11 @@
 #endif
 
 #define SVSIM_MT_MAX_TILES            16u
-#define SVSIM_MT_SPIN_ITERS           300
-#define SVSIM_MT_BARRIER_SPIN         300
+#define SVSIM_MT_SPIN_ITERS           8000
+#define SVSIM_MT_BARRIER_SPIN         4000
 #define SVSIM_MT_MIN_STAGES_PER_TILE  1000u
-#define SVSIM_MT_ADAPT_WARMUP         8192u
-#define SVSIM_MT_ADAPT_WINDOW         16384u
+#define SVSIM_MT_ADAPT_WARMUP         16384u
+#define SVSIM_MT_ADAPT_WINDOW         65536u
 
 typedef struct _svsim_mt      svsim_mt_t;
 typedef struct _svsim_mt_tile svsim_mt_tile_t;
@@ -100,10 +100,17 @@ typedef struct {
 // Per-tile delay queue slot
 typedef struct _svsim_mt_dslot {
    uint64_t     when;
+   uint64_t     min_safe;        // Min (when + dly_safe[q]) over non-bdy q in nets
    bool         has_bdy;
    A(uint32_t)  nets;
    struct _svsim_mt_dslot *next;  // Next exact time in the same wheel bucket
 } svsim_mt_dslot_t;
+
+// Per-tile lazy min-heap entry for exact dynamic safe-horizon lookahead
+typedef struct {
+   uint64_t     safe_when;
+   uint64_t     when;
+} svsim_mt_safe_ent_t;
 
 typedef struct {
    uint64_t          key;
@@ -195,6 +202,13 @@ struct __attribute__((aligned(64))) _svsim_mt_tile {
    uint32_t             bdy_heap_cnt;
    uint32_t             bdy_heap_cap;
 
+   // Private lazy min-heap of safe-horizon timestamps (exact dynamic lookahead)
+   svsim_mt_safe_ent_t *safe_heap;
+   uint32_t             safe_heap_cnt;
+   uint32_t             safe_heap_cap;
+   uint64_t             safe_done_before;
+   bool                 sent_msg;
+
    // Private delay overflow node pool
    svsim_mt_ovf_t      *dly_ovf;
    uint32_t             dly_ovf_cnt;
@@ -233,7 +247,9 @@ struct _svsim_mt {
    uint32_t             dly_cap;
    uint8_t             *net_tile;       // [nnets]
    uint8_t             *dly_tile;       // [dly_cap]
-   uint8_t             *dly_bdy;        // [dly_cap]
+   uint8_t             *dly_bdy;        // [dly_cap] true kernel boundary only
+   uint64_t            *dly_safe;       // [dly_cap] min delay to cut edge or true bdy (fs)
+   uint64_t             tile_min_cut[SVSIM_MT_MAX_TILES];
    uint32_t            *comb_to_local;  // [ncomb]
    uint32_t            *tile_weights;   // [n_tiles] for stats
    svsim_mt_tile_t     *tiles;          // [n_tiles], 64B-aligned
@@ -251,6 +267,8 @@ struct _svsim_mt {
    __attribute__((aligned(64))) uint32_t workers_rem;
    uint32_t                              workers_waiters;
 
+   __attribute__((aligned(64))) uint32_t epoch_has_msgs;
+
 #if defined(__MINGW32__)
    CRITICAL_SECTION     park_mtx;
    CONDITION_VARIABLE   park_cv;
@@ -265,6 +283,17 @@ struct _svsim_mt {
    uint64_t             n_single_epochs;
    uint64_t             n_steps_coalesced;
    uint64_t             n_cross_msgs;
+   uint64_t             n_adv_calls;
+   uint64_t             n_bdy_stops;
+   uint64_t             n_kern_stops;
+   uint64_t             n_zero_msg_epochs;
+   uint64_t             n_worker_parks;
+   uint64_t             n_p1_futex;
+   uint64_t             n_w_futex;
+   uint64_t             n_cut_clamped;
+   uint64_t             n_bdy_clamped;
+   uint64_t             n_kern_clamped;
+   uint64_t             horizon_sum_fs;
    uint64_t             adapt_epochs;
    uint64_t             adapt_par_epochs;
    uint64_t             adapt_par_work;
@@ -286,6 +315,9 @@ svsim_mt_dslot_t *svsim_mt_dslot_get_slow(svsim_mt_tile_t *tile,
                                          uint64_t now);
 void svsim_mt_dslot_set_bdy(svsim_mt_tile_t *tile, svsim_mt_dslot_t *ds,
                             uint64_t when);
+void svsim_mt_safe_heap_push(svsim_mt_tile_t *tile, uint64_t safe_when,
+                             uint64_t when);
+void svsim_mt_mark_popped(svsim_mt_t *mt, uint64_t up_to_inclusive);
 static inline svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *tile,
                                                    uint64_t when, bool is_bdy,
                                                    uint64_t now)
@@ -303,6 +335,7 @@ static inline svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *tile,
             else
                ds = xcalloc(sizeof(svsim_mt_dslot_t));
             ds->when = when;
+            ds->min_safe = TIME_HIGH;
             ds->has_bdy = is_bdy;
             ds->nets.count = 0;
             ds->next = NULL;
@@ -322,6 +355,24 @@ static inline svsim_mt_dslot_t *svsim_mt_dslot_get(svsim_mt_tile_t *tile,
       }
    }
    return svsim_mt_dslot_get_slow(tile, when, is_bdy, now);
+}
+static inline void svsim_mt_dslot_push_q(svsim_mt_tile_t *tile,
+                                         svsim_mt_dslot_t *ds,
+                                         uint32_t q, uint64_t when)
+{
+   APUSH(ds->nets, q);
+   if (likely(!tile->mt->dly_bdy[q])) {
+      const uint64_t sd = tile->mt->dly_safe[q];
+      if (sd != TIME_HIGH) {
+         const uint64_t sw = (when >= (uint64_t)TIME_HIGH
+                              || sd > (uint64_t)TIME_HIGH - when)
+            ? (uint64_t)TIME_HIGH : (when + sd);
+         if (sw < ds->min_safe) {
+            ds->min_safe = sw;
+            svsim_mt_safe_heap_push(tile, sw, when);
+         }
+      }
+   }
 }
 svsim_mt_dslot_t *svsim_mt_dheap_pop(svsim_mt_tile_t *tile);
 svsim_mt_dslot_t *svsim_mt_dslot_pop(svsim_mt_tile_t *tile);
@@ -355,6 +406,9 @@ void svsim_mt_rt_sched_local(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile,
 void svsim_mt_rt_flush_stats(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile);
 void svsim_mt_rt_flush_pubq(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile);
 void svsim_mt_rt_arm_earliest(rt_svsim_mgr_t *mgr);
+void svsim_mt_rt_disarm_dly(rt_svsim_mgr_t *mgr);
+void svsim_mt_rt_clear_tls(void);
+void svsim_mt_rt_clear_tile_queued(rt_svsim_mgr_t *mgr, svsim_mt_tile_t *tile);
 void svsim_mt_rt_report_viol(rt_model_t *m, const svsim_mt_viol_t *v);
 bool svsim_mt_rt_can_advance(rt_svsim_mgr_t *mgr);
 rt_event_fn_t svsim_mt_rt_timeout_fn(void);

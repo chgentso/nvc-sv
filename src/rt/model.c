@@ -16014,6 +16014,11 @@ void model_svsim_mt_set_now(rt_model_t *m, uint64_t now)
    sync_quiet(m);
 }
 
+bool model_svsim_mt_force_stopped(const rt_model_t *m)
+{
+   return m->force_stop;
+}
+
 rt_svcore_mgr_t **rt_svcore_model_ref(rt_model_t *m)
 {
    return &(m->svcore);

@@ -43,33 +43,33 @@
 
 static inline void svsim_mt_park(svsim_mt_t *mt, uint32_t expected_seq)
 {
+   if (mt->stats_on)
+      __atomic_add_fetch(&mt->n_worker_parks, 1u, __ATOMIC_RELAXED);
    __atomic_add_fetch(&mt->parked_count, 1u, __ATOMIC_SEQ_CST);
 #ifdef __linux__
-   if (__atomic_load_n(&mt->epoch_seq, __ATOMIC_ACQUIRE) == expected_seq
-       && !__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE)) {
+   if (__atomic_load_n(&mt->epoch_seq, __ATOMIC_SEQ_CST) == expected_seq
+       && !__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST)) {
       syscall(SYS_futex, &mt->epoch_seq, FUTEX_WAIT_PRIVATE,
               expected_seq, NULL, NULL, 0);
    }
 #elif defined(__MINGW32__)
    EnterCriticalSection(&mt->park_mtx);
-   while (__atomic_load_n(&mt->epoch_seq, __ATOMIC_ACQUIRE) == expected_seq
-          && !__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE))
+   while (__atomic_load_n(&mt->epoch_seq, __ATOMIC_SEQ_CST) == expected_seq
+          && !__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))
       SleepConditionVariableCS(&mt->park_cv, &mt->park_mtx, INFINITE);
    LeaveCriticalSection(&mt->park_mtx);
 #else
    pthread_mutex_lock(&mt->park_mtx);
-   while (__atomic_load_n(&mt->epoch_seq, __ATOMIC_ACQUIRE) == expected_seq
-          && !__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE))
+   while (__atomic_load_n(&mt->epoch_seq, __ATOMIC_SEQ_CST) == expected_seq
+          && !__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))
       pthread_cond_wait(&mt->park_cv, &mt->park_mtx);
    pthread_mutex_unlock(&mt->park_mtx);
 #endif
    __atomic_sub_fetch(&mt->parked_count, 1u, __ATOMIC_RELAXED);
 }
 
-static inline void svsim_mt_wake_all(svsim_mt_t *mt)
+static inline void svsim_mt_wake_all_force(svsim_mt_t *mt)
 {
-   if (__atomic_load_n(&mt->parked_count, __ATOMIC_SEQ_CST) == 0u)
-      return;
 #ifdef __linux__
    syscall(SYS_futex, &mt->epoch_seq, FUTEX_WAKE_PRIVATE, INT_MAX,
            NULL, NULL, 0);
@@ -84,6 +84,24 @@ static inline void svsim_mt_wake_all(svsim_mt_t *mt)
 #endif
 }
 
+static inline void svsim_mt_wake_all(svsim_mt_t *mt)
+{
+   if (__atomic_load_n(&mt->parked_count, __ATOMIC_SEQ_CST) == 0u)
+      return;
+   svsim_mt_wake_all_force(mt);
+}
+
+static inline void svsim_mt_cpu_pause(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+   __builtin_ia32_pause();
+#elif defined(__aarch64__)
+   __asm__ __volatile__("yield; isb" ::: "memory");
+#else
+   spin_wait();
+#endif
+}
+
 static inline void svsim_mt_yield_cpu(void)
 {
 #if defined(__MINGW32__)
@@ -93,42 +111,59 @@ static inline void svsim_mt_yield_cpu(void)
 #endif
 }
 
-static inline void svsim_mt_phase1_wait(svsim_mt_t *mt, uint32_t my_seq)
+static inline bool svsim_mt_phase1_wait(svsim_mt_t *mt, uint32_t my_seq)
 {
+   const uint32_t target = my_seq << 1;
    for (int spin = 0; spin < SVSIM_MT_BARRIER_SPIN; spin++) {
-      if (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) == my_seq)
-         return;
-      spin_wait();
+      const uint32_t cur = __atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE);
+      if ((cur & ~1u) == target)
+         return (cur & 1u) != 0u;
+      svsim_mt_cpu_pause();
    }
    for (int y = 0; y < 4; y++) {
-      if (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) == my_seq)
-         return;
+      const uint32_t cur = __atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE);
+      if ((cur & ~1u) == target)
+         return (cur & 1u) != 0u;
       svsim_mt_yield_cpu();
    }
 #ifdef __linux__
+   if (mt->stats_on)
+      __atomic_add_fetch(&mt->n_p1_futex, 1u, __ATOMIC_RELAXED);
    __atomic_add_fetch(&mt->phase1_waiters, 1u, __ATOMIC_SEQ_CST);
+   uint32_t got = 0;
    for (;;) {
       const uint32_t cur = __atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE);
-      if (cur == my_seq)
+      if ((cur & ~1u) == target) {
+         got = cur;
          break;
+      }
       syscall(SYS_futex, &mt->phase1_seq, FUTEX_WAIT_PRIVATE,
               cur, NULL, NULL, 0);
    }
    __atomic_sub_fetch(&mt->phase1_waiters, 1u, __ATOMIC_RELAXED);
+   return (got & 1u) != 0u;
 #else
-   while (__atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE) != my_seq)
+   for (;;) {
+      const uint32_t cur = __atomic_load_n(&mt->phase1_seq, __ATOMIC_ACQUIRE);
+      if ((cur & ~1u) == target)
+         return (cur & 1u) != 0u;
       svsim_mt_yield_cpu();
+   }
 #endif
 }
 
-static inline void svsim_mt_phase1_release(svsim_mt_t *mt, uint32_t my_seq)
+static inline bool svsim_mt_phase1_release(svsim_mt_t *mt, uint32_t my_seq)
 {
-   __atomic_store_n(&mt->phase1_seq, my_seq, __ATOMIC_SEQ_CST);
+   const uint32_t has_msgs =
+      __atomic_load_n(&mt->epoch_has_msgs, __ATOMIC_ACQUIRE) ? 1u : 0u;
+   const uint32_t val = (my_seq << 1) | has_msgs;
+   __atomic_store_n(&mt->phase1_seq, val, __ATOMIC_SEQ_CST);
 #ifdef __linux__
    if (unlikely(__atomic_load_n(&mt->phase1_waiters, __ATOMIC_SEQ_CST) != 0u))
       syscall(SYS_futex, &mt->phase1_seq, FUTEX_WAKE_PRIVATE, INT_MAX,
               NULL, NULL, 0);
 #endif
+   return has_msgs != 0u;
 }
 
 static inline void svsim_mt_workers_wait(svsim_mt_t *mt)
@@ -136,7 +171,7 @@ static inline void svsim_mt_workers_wait(svsim_mt_t *mt)
    for (int spin = 0; spin < SVSIM_MT_BARRIER_SPIN; spin++) {
       if (__atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE) == 0u)
          return;
-      spin_wait();
+      svsim_mt_cpu_pause();
    }
    for (int y = 0; y < 4; y++) {
       if (__atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE) == 0u)
@@ -144,6 +179,8 @@ static inline void svsim_mt_workers_wait(svsim_mt_t *mt)
       svsim_mt_yield_cpu();
    }
 #ifdef __linux__
+   if (mt->stats_on)
+      __atomic_add_fetch(&mt->n_w_futex, 1u, __ATOMIC_RELAXED);
    __atomic_add_fetch(&mt->workers_waiters, 1u, __ATOMIC_SEQ_CST);
    for (;;) {
       const uint32_t cur = __atomic_load_n(&mt->workers_rem, __ATOMIC_ACQUIRE);
@@ -312,6 +349,63 @@ static void svsim_mt_bdy_pop(svsim_mt_tile_t *t)
    }
 }
 
+void svsim_mt_safe_heap_push(svsim_mt_tile_t *t, uint64_t safe_when,
+                             uint64_t when)
+{
+   if (unlikely(t->safe_heap_cnt == t->safe_heap_cap)) {
+      t->safe_heap_cap = MAX(t->safe_heap_cap * 2, 32u);
+      t->safe_heap = xrealloc_array(t->safe_heap, t->safe_heap_cap,
+                                    sizeof(svsim_mt_safe_ent_t));
+   }
+   uint32_t i = t->safe_heap_cnt++;
+   while (i > 0) {
+      const uint32_t p = (i - 1) >> 1;
+      if (t->safe_heap[p].safe_when <= safe_when)
+         break;
+      t->safe_heap[i] = t->safe_heap[p];
+      i = p;
+   }
+   t->safe_heap[i] = (svsim_mt_safe_ent_t){
+      .safe_when = safe_when,
+      .when      = when,
+   };
+}
+
+static inline void svsim_mt_safe_heap_pop(svsim_mt_tile_t *t)
+{
+   assert(t->safe_heap_cnt > 0);
+   const uint32_t n = --t->safe_heap_cnt;
+   if (n > 0) {
+      const svsim_mt_safe_ent_t last = t->safe_heap[n];
+      uint32_t i = 0;
+      for (;;) {
+         const uint32_t l = 2 * i + 1;
+         if (l >= n)
+            break;
+         const uint32_t r = l + 1;
+         const uint32_t s = (r < n
+                             && t->safe_heap[r].safe_when < t->safe_heap[l].safe_when)
+            ? r : l;
+         if (last.safe_when <= t->safe_heap[s].safe_when)
+            break;
+         t->safe_heap[i] = t->safe_heap[s];
+         i = s;
+      }
+      t->safe_heap[i] = last;
+   }
+}
+
+void svsim_mt_mark_popped(svsim_mt_t *mt, uint64_t up_to_inclusive)
+{
+   const uint64_t done_before = (up_to_inclusive < TIME_HIGH)
+      ? (up_to_inclusive + 1u) : TIME_HIGH;
+   for (uint32_t t = 0; t < mt->n_tiles; t++) {
+      svsim_mt_tile_t *tile = &(mt->tiles[t]);
+      if (done_before > tile->safe_done_before)
+         tile->safe_done_before = done_before;
+   }
+}
+
 static inline uint64_t svsim_mt_twheel_block(uint64_t t)
 {
    return t & ~(SVSIM_MT_WHEEL_HORIZON - 1);
@@ -379,6 +473,7 @@ static svsim_mt_dslot_t *svsim_mt_twheel_get_slot(svsim_mt_tile_t *t,
    else
       ds = xcalloc(sizeof(svsim_mt_dslot_t));
    ds->when = when;
+   ds->min_safe = TIME_HIGH;
    ds->has_bdy = false;
    ds->nets.count = 0;
    ds->next = *pp;
@@ -482,6 +577,7 @@ void svsim_mt_dslot_recycle(svsim_mt_tile_t *t, svsim_mt_dslot_t *ds)
    ds->has_bdy = false;
    ds->next = NULL;
    ds->when = 0;
+   ds->min_safe = TIME_HIGH;
    if (t->dly_pool_cnt < 64) {
       if (t->dly_pool_cnt == t->dly_pool_cap) {
          t->dly_pool_cap = MAX(t->dly_pool_cap * 2, 16u);
@@ -542,6 +638,7 @@ svsim_mt_dslot_t *svsim_mt_dslot_get_slow(svsim_mt_tile_t *t, uint64_t when,
       else
          ds = xcalloc(sizeof(svsim_mt_dslot_t));
       ds->when = when;
+      ds->min_safe = TIME_HIGH;
       ds->has_bdy = is_bdy;
       ds->nets.count = 0;
       ds->next = NULL;
@@ -638,6 +735,10 @@ void svsim_mt_outbox_push(svsim_mt_tile_t *src, uint32_t dst_tid,
    }
    ob->items[ob->count++] = *msg;
    src->st_cross_msgs++;
+   if (unlikely(!src->sent_msg)) {
+      src->sent_msg = true;
+      __atomic_store_n(&src->mt->epoch_has_msgs, 1u, __ATOMIC_RELEASE);
+   }
 }
 
 bool svsim_mt_global_next_due(const svsim_mt_t *mt, uint64_t *when_out)
@@ -749,7 +850,7 @@ static bool svsim_mt_try_threshold(uint32_t n_base,
    }
 
    // Require at least n_tiles non-empty super-components and bounded max size
-   const uint64_t limit = MAX(1u, (total_w * 118u) / (n_tiles * 100u));
+   const uint64_t limit = MAX(1u, (total_w * 125u) / (n_tiles * 100u));
    return (n_nonempty >= n_tiles) && (max_w <= limit);
 }
 
@@ -776,6 +877,38 @@ static void svsim_mt_drain_dst_outboxes(svsim_mt_t *mt, uint32_t dst)
    }
 }
 
+typedef struct {
+   rt_svsim_mgr_t  *mgr;
+   svsim_mt_tile_t *tile;
+   uint64_t         horizon;
+} svsim_mt_exec_ctx_t;
+
+static void svsim_mt_exec_tile_cb(void *arg)
+{
+   svsim_mt_exec_ctx_t *ctx = arg;
+   svsim_mt_rt_exec_tile_epoch(ctx->mgr, ctx->tile, ctx->horizon);
+}
+
+static inline void svsim_mt_exec_tile_guarded(svsim_mt_t *mt,
+                                              svsim_mt_tile_t *tile,
+                                              uint64_t horizon)
+{
+   if (likely(mt->jit != NULL)) {
+      svsim_mt_exec_ctx_t ctx = {
+         .mgr     = mt->mgr,
+         .tile    = tile,
+         .horizon = horizon,
+      };
+      if (unlikely(!jit_run_guarded(mt->jit, svsim_mt_exec_tile_cb, &ctx))) {
+         svsim_mt_rt_clear_tls();
+         tile->hit_error = true;
+      }
+   }
+   else {
+      svsim_mt_rt_exec_tile_epoch(mt->mgr, tile, horizon);
+   }
+}
+
 static void *svsim_mt_worker_entry(void *arg)
 {
    mspace_stack_limit(MSPACE_CURRENT_FRAME);
@@ -788,7 +921,7 @@ static void *svsim_mt_worker_entry(void *arg)
    for (;;) {
       bool got_work = false;
       for (int spin = 0; spin < SVSIM_MT_SPIN_ITERS; spin++) {
-         if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE))) {
+         if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))) {
             jit_exit_thread();
             return NULL;
          }
@@ -798,11 +931,11 @@ static void *svsim_mt_worker_entry(void *arg)
             got_work = true;
             break;
          }
-         spin_wait();
+         svsim_mt_cpu_pause();
       }
 
       if (!got_work) {
-         if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_ACQUIRE))) {
+         if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))) {
             jit_exit_thread();
             return NULL;
          }
@@ -810,20 +943,28 @@ static void *svsim_mt_worker_entry(void *arg)
          continue;
       }
 
-      // Phase 1: execute tile epoch up to horizon
-      if (tile->active_in_epoch) {
-         const uint64_t horizon = mt->epoch_horizon;
-         svsim_mt_rt_exec_tile_epoch(mt->mgr, tile, horizon);
+      if (unlikely(__atomic_load_n(&mt->stop, __ATOMIC_SEQ_CST))) {
+         jit_exit_thread();
+         return NULL;
       }
 
-      // Sense barrier before parallel per-dst outbox drain
+      // Phase 1: execute tile epoch up to horizon
+      tile->sent_msg = false;
+      if (tile->active_in_epoch) {
+         const uint64_t horizon = mt->epoch_horizon;
+         svsim_mt_exec_tile_guarded(mt, tile, horizon);
+      }
+
+      // Sense barrier before parallel per-dst outbox drain (skipped if no msgs)
+      bool need_drain;
       if (__atomic_sub_fetch(&mt->phase1_rem, 1u, __ATOMIC_ACQ_REL) == 0u)
-         svsim_mt_phase1_release(mt, my_seq);
+         need_drain = svsim_mt_phase1_release(mt, my_seq);
       else
-         svsim_mt_phase1_wait(mt, my_seq);
+         need_drain = svsim_mt_phase1_wait(mt, my_seq);
 
       // Phase 2: drain all incoming outboxes[0..T-1][tid] in canonical src order
-      svsim_mt_drain_dst_outboxes(mt, tile->tid);
+      if (need_drain)
+         svsim_mt_drain_dst_outboxes(mt, tile->tid);
 
       svsim_mt_worker_done(mt);
    }
@@ -1018,7 +1159,10 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
    free(sc_w);
    free(sc_root_map);
 
-   // Build undirected adjacency list between super-components for min-cut FM
+   // Build unweighted undirected adjacency list between super-components
+   // for BFS/LPT initial partitioning + multi-pass FM min-cut refinement.
+   // Minimizing raw cut count directly cuts cross-tile outbox traffic and
+   // maximizes interior safe_dist lookahead horizons.
    uint32_t *adj_cnt = xcalloc_array(n_sc, sizeof(uint32_t));
    for (uint32_t i = 0; i < n_bedges; i++) {
       const uint32_t su = base_to_sc[bedges[i].src_net];
@@ -1047,81 +1191,256 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
    free(adj_cnt);
    free(adj_cur);
 
-   // Step 4: Balanced LPT initial assignment + 2-pass FM min-cut refinement
+   // Step 4: Try two deterministic initializers (BFS region-growing from
+   // farthest-apart seeds, and balanced LPT) each followed by 8-pass FM
+   // min-cut refinement; keep whichever yields fewer cut edges.
    svsim_sc_sort_t *order = xmalloc_array(n_sc, sizeof(svsim_sc_sort_t));
    for (uint32_t c = 0; c < n_sc; c++)
       order[c] = (svsim_sc_sort_t){ .id = c, .weight = comp_w[c] };
    qsort(order, n_sc, sizeof(svsim_sc_sort_t), cmp_sc_desc);
 
-   uint8_t  *sc_tile = xmalloc_array(n_sc, sizeof(uint8_t));
-   memset(sc_tile, 0xff, n_sc);
-   uint32_t *tile_w  = xcalloc_array(n_tiles, sizeof(uint32_t));
+   uint8_t  *sc_tile_bfs = xmalloc_array(n_sc, sizeof(uint8_t));
+   uint32_t *tile_w_bfs  = xcalloc_array(n_tiles, sizeof(uint32_t));
+   memset(sc_tile_bfs, 0xff, n_sc);
 
+   // Pick farthest-apart heavy seeds via BFS distance (deterministic)
+   uint32_t seeds[SVSIM_MT_MAX_TILES] = { 0 };
+   uint32_t *bfs_dist = xmalloc_array(n_sc, sizeof(uint32_t));
+   uint32_t *bfs_q    = xmalloc_array(n_sc, sizeof(uint32_t));
+   for (uint32_t c = 0; c < n_sc; c++)
+      bfs_dist[c] = UINT32_MAX;
+
+   uint32_t s0 = order[0].id;
+   uint32_t best_deg = adj_lo[s0 + 1] - adj_lo[s0];
+   for (uint32_t i = 0; i < MIN(n_sc, 256u); i++) {
+      const uint32_t c = order[i].id;
+      const uint32_t deg = adj_lo[c + 1] - adj_lo[c];
+      if (deg > best_deg) {
+         best_deg = deg;
+         s0 = c;
+      }
+   }
+   seeds[0] = s0;
+
+   for (uint32_t t = 0; t < n_tiles; t++) {
+      if (t > 0) {
+         uint32_t best_c = UINT32_MAX, best_d = 0, best_cw = 0;
+         for (uint32_t c = 0; c < n_sc; c++) {
+            if (comp_w[c] == 0 || bfs_dist[c] == 0)
+               continue;
+            const uint32_t d = bfs_dist[c];
+            if (d != UINT32_MAX
+                && (d > best_d || (d == best_d && comp_w[c] > best_cw))) {
+               best_d = d;
+               best_c = c;
+               best_cw = comp_w[c];
+            }
+         }
+         if (best_c == UINT32_MAX) {
+            for (uint32_t i = 0; i < n_sc; i++) {
+               const uint32_t c = order[i].id;
+               if (comp_w[c] > 0 && bfs_dist[c] != 0) {
+                  best_c = c;
+                  break;
+               }
+            }
+         }
+         seeds[t] = (best_c != UINT32_MAX) ? best_c : order[t % n_sc].id;
+      }
+      uint32_t qh = 0, qt = 0;
+      bfs_dist[seeds[t]] = 0;
+      bfs_q[qt++] = seeds[t];
+      while (qh < qt) {
+         const uint32_t u = bfs_q[qh++];
+         const uint32_t nd = bfs_dist[u] + 1u;
+         for (uint32_t e = adj_lo[u]; e < adj_lo[u + 1]; e++) {
+            const uint32_t v = adj[e];
+            if (nd < bfs_dist[v]) {
+               bfs_dist[v] = nd;
+               bfs_q[qt++] = v;
+            }
+         }
+      }
+   }
+   free(bfs_dist);
+
+   uint32_t *front_q[SVSIM_MT_MAX_TILES];
+   uint32_t  front_h[SVSIM_MT_MAX_TILES] = { 0 };
+   uint32_t  front_t[SVSIM_MT_MAX_TILES] = { 0 };
+   uint32_t  front_cap[SVSIM_MT_MAX_TILES] = { 0 };
+   uint32_t  assigned = 0, fallback_idx = 0;
+   for (uint32_t t = 0; t < n_tiles; t++) {
+      front_cap[t] = MAX(64u, (n_sc / n_tiles) + 16u);
+      front_q[t] = xmalloc_array(front_cap[t], sizeof(uint32_t));
+      const uint32_t s = seeds[t];
+      if (sc_tile_bfs[s] == 0xffu) {
+         sc_tile_bfs[s] = (uint8_t)t;
+         tile_w_bfs[t] += comp_w[s];
+         assigned++;
+         for (uint32_t e = adj_lo[s]; e < adj_lo[s + 1]; e++) {
+            const uint32_t v = adj[e];
+            if (sc_tile_bfs[v] == 0xffu) {
+               if (front_t[t] == front_cap[t]) {
+                  front_cap[t] *= 2u;
+                  front_q[t] = xrealloc_array(front_q[t], front_cap[t],
+                                              sizeof(uint32_t));
+               }
+               front_q[t][front_t[t]++] = v;
+            }
+         }
+      }
+   }
+   while (assigned < n_sc) {
+      uint32_t pick_t = n_tiles, min_tw = UINT32_MAX;
+      for (uint32_t t = 0; t < n_tiles; t++) {
+         while (front_h[t] < front_t[t]
+                && sc_tile_bfs[front_q[t][front_h[t]]] != 0xffu)
+            front_h[t]++;
+         if (front_h[t] < front_t[t] && tile_w_bfs[t] < min_tw) {
+            min_tw = tile_w_bfs[t];
+            pick_t = t;
+         }
+      }
+      uint32_t c;
+      if (pick_t < n_tiles) {
+         c = front_q[pick_t][front_h[pick_t]++];
+      }
+      else {
+         while (fallback_idx < n_sc
+                && sc_tile_bfs[order[fallback_idx].id] != 0xffu)
+            fallback_idx++;
+         if (fallback_idx >= n_sc)
+            break;
+         c = order[fallback_idx++].id;
+         uint32_t best_t = 0, best_tw = UINT32_MAX;
+         for (uint32_t t = 0; t < n_tiles; t++) {
+            if (tile_w_bfs[t] < best_tw) {
+               best_tw = tile_w_bfs[t];
+               best_t = t;
+            }
+         }
+         pick_t = best_t;
+      }
+      sc_tile_bfs[c] = (uint8_t)pick_t;
+      tile_w_bfs[pick_t] += comp_w[c];
+      assigned++;
+      for (uint32_t e = adj_lo[c]; e < adj_lo[c + 1]; e++) {
+         const uint32_t v = adj[e];
+         if (sc_tile_bfs[v] == 0xffu) {
+            if (front_t[pick_t] == front_cap[pick_t]) {
+               front_cap[pick_t] *= 2u;
+               front_q[pick_t] = xrealloc_array(front_q[pick_t],
+                                                front_cap[pick_t],
+                                                sizeof(uint32_t));
+            }
+            front_q[pick_t][front_t[pick_t]++] = v;
+         }
+      }
+   }
+   for (uint32_t t = 0; t < n_tiles; t++)
+      free(front_q[t]);
+   free(bfs_q);
+
+   // Candidate 2: balanced LPT initial assignment
+   uint8_t  *sc_tile_lpt = xmalloc_array(n_sc, sizeof(uint8_t));
+   uint32_t *tile_w_lpt  = xcalloc_array(n_tiles, sizeof(uint32_t));
+   memset(sc_tile_lpt, 0xff, n_sc);
    for (uint32_t i = 0; i < n_sc; i++) {
       const uint32_t c = order[i].id;
       const uint32_t w = order[i].weight;
       uint32_t aff[SVSIM_MT_MAX_TILES] = { 0 };
       for (uint32_t e = adj_lo[c]; e < adj_lo[c + 1]; e++) {
-         const uint8_t nt = sc_tile[adj[e]];
+         const uint8_t nt = sc_tile_lpt[adj[e]];
          if (nt < n_tiles)
             aff[nt]++;
       }
       uint32_t min_tw = UINT32_MAX;
       for (uint32_t t = 0; t < n_tiles; t++) {
-         if (tile_w[t] < min_tw)
-            min_tw = tile_w[t];
+         if (tile_w_lpt[t] < min_tw)
+            min_tw = tile_w_lpt[t];
       }
       const uint32_t slack = min_tw + MAX(1u, (uint32_t)(total_w / (n_tiles * 16u)));
-      uint32_t best_t = 0;
-      uint32_t best_aff = 0;
-      uint32_t best_tw = UINT32_MAX;
+      uint32_t best_t = 0, best_aff = 0, best_tw = UINT32_MAX;
       for (uint32_t t = 0; t < n_tiles; t++) {
-         if (tile_w[t] <= slack) {
-            if (aff[t] > best_aff
-                || (aff[t] == best_aff && tile_w[t] < best_tw)) {
-               best_t   = t;
-               best_aff = aff[t];
-               best_tw  = tile_w[t];
-            }
+         if (tile_w_lpt[t] <= slack
+             && (aff[t] > best_aff
+                 || (aff[t] == best_aff && tile_w_lpt[t] < best_tw))) {
+            best_t = t;
+            best_aff = aff[t];
+            best_tw = tile_w_lpt[t];
          }
       }
-      sc_tile[c] = (uint8_t)best_t;
-      tile_w[best_t] += w;
+      sc_tile_lpt[c] = (uint8_t)best_t;
+      tile_w_lpt[best_t] += w;
    }
 
-   // 2-pass greedy FM refinement
-   const uint32_t max_tile_w = MAX(1u, (uint32_t)((total_w * 112u)
+   // Refine both candidates with 8-pass unweighted FM (balance <= 1.18 * avg)
+   const uint32_t max_tile_w = MAX(1u, (uint32_t)((total_w * 118u)
                                                    / (n_tiles * 100u)));
-   for (int pass = 0; pass < 2; pass++) {
-      bool moved = false;
-      for (uint32_t i = 0; i < n_sc; i++) {
-         const uint32_t c = order[i].id;
-         const uint32_t w = order[i].weight;
-         const uint32_t cur_t = sc_tile[c];
-         if (adj_lo[c] == adj_lo[c + 1])
-            continue;
-         uint32_t aff[SVSIM_MT_MAX_TILES] = { 0 };
-         for (uint32_t e = adj_lo[c]; e < adj_lo[c + 1]; e++)
-            aff[sc_tile[adj[e]]]++;
-         uint32_t best_t = cur_t;
-         uint32_t best_aff = aff[cur_t];
-         for (uint32_t t = 0; t < n_tiles; t++) {
-            if (t == cur_t)
+   uint8_t  *cands[2] = { sc_tile_bfs, sc_tile_lpt };
+   uint32_t *cand_tw[2] = { tile_w_bfs, tile_w_lpt };
+   uint32_t  cand_cuts[2] = { 0, 0 };
+   for (int k = 0; k < 2; k++) {
+      uint8_t *st = cands[k];
+      uint32_t *tw = cand_tw[k];
+      for (int pass = 0; pass < 8; pass++) {
+         bool moved = false;
+         for (uint32_t idx = 0; idx < n_sc; idx++) {
+            const uint32_t i = (pass & 1) ? (n_sc - 1u - idx) : idx;
+            const uint32_t c = order[i].id;
+            const uint32_t w = order[i].weight;
+            const uint32_t cur_t = st[c];
+            if (adj_lo[c] == adj_lo[c + 1])
                continue;
-            if (tile_w[t] + w <= max_tile_w && aff[t] > best_aff) {
-               best_t = t;
-               best_aff = aff[t];
+            uint32_t aff[SVSIM_MT_MAX_TILES] = { 0 };
+            for (uint32_t e = adj_lo[c]; e < adj_lo[c + 1]; e++)
+               aff[st[adj[e]]]++;
+            uint32_t best_t = cur_t;
+            uint32_t best_aff = aff[cur_t];
+            uint32_t best_tw = tw[cur_t];
+            for (uint32_t t = 0; t < n_tiles; t++) {
+               if (t == cur_t || tw[t] + w > max_tile_w)
+                  continue;
+               if (aff[t] > best_aff
+                   || (aff[t] == best_aff && tw[t] + w < best_tw)) {
+                  best_t = t;
+                  best_aff = aff[t];
+                  best_tw = tw[t];
+               }
+            }
+            if (best_t != cur_t) {
+               tw[cur_t] -= w;
+               tw[best_t] += w;
+               st[c] = (uint8_t)best_t;
+               moved = true;
             }
          }
-         if (best_t != cur_t) {
-            tile_w[cur_t] -= w;
-            tile_w[best_t] += w;
-            sc_tile[c] = (uint8_t)best_t;
-            moved = true;
+         if (!moved)
+            break;
+      }
+      uint32_t cuts = 0;
+      for (uint32_t c = 0; c < n_sc; c++) {
+         for (uint32_t e = adj_lo[c]; e < adj_lo[c + 1]; e++) {
+            if (adj[e] > c && st[c] != st[adj[e]])
+               cuts++;
          }
       }
-      if (!moved)
-         break;
+      cand_cuts[k] = cuts;
+   }
+
+   uint8_t *sc_tile;
+   uint32_t *tile_w;
+   if (cand_cuts[0] <= cand_cuts[1]) {
+      sc_tile = sc_tile_bfs;
+      tile_w = tile_w_bfs;
+      free(sc_tile_lpt);
+      free(tile_w_lpt);
+   }
+   else {
+      sc_tile = sc_tile_lpt;
+      tile_w = tile_w_lpt;
+      free(sc_tile_bfs);
+      free(tile_w_bfs);
    }
 
    free(order);
@@ -1132,11 +1451,18 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
    // Step 5: Compute exact achieved delta_cut across all cross-tile stage edges
    uint64_t delta_cut = UINT64_MAX;
    uint32_t n_cut_edges = 0;
+   uint64_t tile_min_out[SVSIM_MT_MAX_TILES];
+   uint32_t tile_cut_cnt[SVSIM_MT_MAX_TILES] = { 0 };
+   for (uint32_t t = 0; t < SVSIM_MT_MAX_TILES; t++)
+      tile_min_out[t] = UINT64_MAX;
    for (uint32_t i = 0; i < n_bedges; i++) {
       const uint8_t tu = sc_tile[base_to_sc[bedges[i].src_net]];
       const uint8_t tv = sc_tile[base_to_sc[bedges[i].dst_net]];
       if (tu != tv) {
          n_cut_edges++;
+         tile_cut_cnt[tu]++;
+         if (bedges[i].d_min < tile_min_out[tu])
+            tile_min_out[tu] = bedges[i].d_min;
          if (bedges[i].d_min < delta_cut)
             delta_cut = bedges[i].d_min;
       }
@@ -1162,33 +1488,103 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
       return NULL;
    }
 
-   // Exact shortest-path backward closure: mark base component u as boundary
-   // iff its shortest directed path delay to any original boundary component
-   // is strictly less than delta_cut. Any component with dist[u] >= delta_cut
-   // cannot reach any true boundary component within [t_min, t_min + delta_cut).
-   uint64_t *bdy_dist = xmalloc_array(n_base, sizeof(uint64_t));
+   // Exact reverse Dijkstra: compute base_safe_dist[b] = shortest positive-delay
+   // directed path from base component b to either:
+   //   (a) any cross-tile cut edge (u -> v, d_min) with tile(u) != tile(v)
+   //       (contributing d_min to u), or
+   //   (b) any true kernel boundary component (base_bdy[v] == 1, distance 0).
+   // Any pending event (q, ts) with dly_bdy[q] == 0 can only emit a cross-tile
+   // message or trigger a true boundary event at timestamp >= ts + safe_dist[q].
+   uint64_t *safe_dist = xmalloc_array(n_base, sizeof(uint64_t));
    for (uint32_t b = 0; b < n_base; b++)
-      bdy_dist[b] = base_bdy[b] ? 0u : delta_cut;
-   for (;;) {
-      bool changed = false;
-      for (uint32_t i = 0; i < n_bedges; i++) {
-         const uint64_t dv = bdy_dist[bedges[i].dst_net];
-         if (dv >= delta_cut)
+      safe_dist[b] = base_bdy[b] ? 0u : TIME_HIGH;
+
+   uint32_t *rev_cnt = xcalloc_array(n_base, sizeof(uint32_t));
+   for (uint32_t i = 0; i < n_bedges; i++)
+      rev_cnt[bedges[i].dst_net]++;
+   uint32_t *rev_lo = xmalloc_array(n_base + 1, sizeof(uint32_t));
+   rev_lo[0] = 0;
+   for (uint32_t b = 0; b < n_base; b++)
+      rev_lo[b + 1] = rev_lo[b] + rev_cnt[b];
+   const uint32_t rev_tot = rev_lo[n_base];
+   uint32_t *rev_src = xmalloc_array(MAX(rev_tot, 1u), sizeof(uint32_t));
+   uint64_t *rev_dly = xmalloc_array(MAX(rev_tot, 1u), sizeof(uint64_t));
+   uint32_t *rev_cur = xmalloc_array(n_base, sizeof(uint32_t));
+   memcpy(rev_cur, rev_lo, n_base * sizeof(uint32_t));
+   for (uint32_t i = 0; i < n_bedges; i++) {
+      const uint32_t u = bedges[i].src_net;
+      const uint32_t v = bedges[i].dst_net;
+      const uint64_t d = bedges[i].d_min;
+      const uint32_t p = rev_cur[v]++;
+      rev_src[p] = u;
+      rev_dly[p] = d;
+      if (sc_tile[base_to_sc[u]] != sc_tile[base_to_sc[v]] && d < safe_dist[u])
+         safe_dist[u] = d;
+   }
+   free(rev_cnt);
+   free(rev_cur);
+
+   // Min-heap for Dijkstra
+   typedef struct { uint64_t dist; uint32_t node; } dijk_ent_t;
+   uint32_t pq_cap = MAX(64u, n_base);
+   uint32_t pq_cnt = 0;
+   dijk_ent_t *pq = xmalloc_array(pq_cap, sizeof(dijk_ent_t));
+#define DIJK_PUSH(d_, n_) do {                                          \
+      if (unlikely(pq_cnt == pq_cap)) {                                 \
+         pq_cap *= 2u;                                                  \
+         pq = xrealloc_array(pq, pq_cap, sizeof(dijk_ent_t));           \
+      }                                                                 \
+      uint32_t _i = pq_cnt++;                                           \
+      while (_i > 0) {                                                  \
+         const uint32_t _p = (_i - 1u) >> 1;                            \
+         if (pq[_p].dist <= (d_)) break;                                \
+         pq[_i] = pq[_p]; _i = _p;                                      \
+      }                                                                 \
+      pq[_i] = (dijk_ent_t){ (d_), (n_) };                              \
+   } while (0)
+
+   for (uint32_t b = 0; b < n_base; b++) {
+      if (safe_dist[b] < TIME_HIGH)
+         DIJK_PUSH(safe_dist[b], b);
+   }
+
+   while (pq_cnt > 0) {
+      const dijk_ent_t top = pq[0];
+      const uint32_t pn = --pq_cnt;
+      if (pn > 0) {
+         const dijk_ent_t last = pq[pn];
+         uint32_t i = 0;
+         for (;;) {
+            const uint32_t l = 2u * i + 1u;
+            if (l >= pn) break;
+            const uint32_t r = l + 1u;
+            const uint32_t s = (r < pn && pq[r].dist < pq[l].dist) ? r : l;
+            if (last.dist <= pq[s].dist) break;
+            pq[i] = pq[s];
+            i = s;
+         }
+         pq[i] = last;
+      }
+      if (top.dist != safe_dist[top.node])
+         continue;
+      const uint32_t v = top.node;
+      for (uint32_t e = rev_lo[v]; e < rev_lo[v + 1]; e++) {
+         const uint32_t u = rev_src[e];
+         const uint64_t d = rev_dly[e];
+         if (d >= TIME_HIGH - top.dist)
             continue;
-         const uint64_t cand = dv + bedges[i].d_min;
-         if (cand < bdy_dist[bedges[i].src_net]) {
-            bdy_dist[bedges[i].src_net] = cand;
-            changed = true;
+         const uint64_t cand = top.dist + d;
+         if (cand < safe_dist[u]) {
+            safe_dist[u] = cand;
+            DIJK_PUSH(cand, u);
          }
       }
-      if (!changed)
-         break;
    }
-   for (uint32_t b = 0; b < n_base; b++) {
-      if (bdy_dist[b] < delta_cut)
-         base_bdy[b] = 1;
-   }
-   free(bdy_dist);
+#undef DIJK_PUSH
+   free(pq);
+   free(rev_lo);
+   free(rev_src);
+   free(rev_dly);
 
    // Step 6: Allocate svsim_mt_t and populate tile maps
    svsim_mt_t *mt = xcalloc_aligned(64, sizeof(svsim_mt_t));
@@ -1201,8 +1597,12 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
    mt->net_tile     = xmalloc_array(g->nnets, sizeof(uint8_t));
    mt->dly_tile     = xcalloc_array(MAX(g->dly_cap, 1u), sizeof(uint8_t));
    mt->dly_bdy      = xcalloc_array(MAX(g->dly_cap, 1u), sizeof(uint8_t));
+   mt->dly_safe     = xcalloc_array(MAX(g->dly_cap, 1u), sizeof(uint64_t));
    mt->comb_to_local = xmalloc_array(MAX(g->ncomb, 1u), sizeof(uint32_t));
    mt->tile_weights = tile_w;
+   for (uint32_t t = 0; t < SVSIM_MT_MAX_TILES; t++)
+      mt->tile_min_cut[t] = (t < n_tiles && tile_min_out[t] != UINT64_MAX)
+         ? tile_min_out[t] : 0;
 
    uint32_t n_bdy = 0;
    for (uint32_t i = 0; i < g->nnets; i++) {
@@ -1219,12 +1619,16 @@ svsim_mt_t *svsim_mt_create(rt_svsim_mgr_t *mgr, jit_t *jit,
          const uint32_t b = net_base[ng];
          mt->dly_tile[q] = sc_tile[base_to_sc[b]];
          mt->dly_bdy[q]  = base_bdy[b];
+         mt->dly_safe[q] = base_bdy[b] ? 0u : safe_dist[b];
       }
       else {
          mt->dly_tile[q] = 0;
          mt->dly_bdy[q]  = 1;
+         mt->dly_safe[q] = 0;
       }
    }
+
+   free(safe_dist);
 
    free(net_base);
    free(base_w);
@@ -1309,6 +1713,9 @@ void svsim_mt_reset(svsim_mt_t *mt)
          svsim_mt_dslot_recycle(tile, svsim_mt_dslot_pop(tile));
       svsim_mt_twheel_clear(tile, true);
       tile->bdy_heap_cnt = 0;
+      tile->safe_heap_cnt = 0;
+      tile->safe_done_before = 0;
+      tile->sent_msg = false;
       tile->dly_ovf_cnt  = 0;
       tile->dly_ovf_free = 0;
       tile->dly_last_slot = NULL;
@@ -1325,6 +1732,7 @@ void svsim_mt_reset(svsim_mt_t *mt)
       tile->ff_chg.count = 0;
       tile->commits.count = 0;
       tile->sequdp_chg.count = 0;
+      svsim_mt_rt_clear_tile_queued(mt->mgr, tile);
       tile->stage_q.count = 0;
       tile->tc_dirty.count = 0;
       tile->pubq.count = 0;
@@ -1349,6 +1757,18 @@ void svsim_mt_print_stats(const svsim_mt_t *mt)
    for (uint32_t t = 0; t < mt->n_tiles; t++)
       printf("%s%u", t ? "," : "", mt->tile_weights[t]);
    printf("]\n");
+   printf("SVSIM-MT-SYNC: adv=%"PRIu64" bdy_stops=%"PRIu64" kern_stops=%"PRIu64
+          " zero_msg_par=%"PRIu64" parks=%"PRIu64" p1_futex=%"PRIu64
+          " w_futex=%"PRIu64" avg_win=%.1fps (clamped: cut=%"PRIu64
+          " bdy=%"PRIu64" kern=%"PRIu64") tile_min_cut=[",
+          mt->n_adv_calls, mt->n_bdy_stops, mt->n_kern_stops,
+          mt->n_zero_msg_epochs, mt->n_worker_parks, mt->n_p1_futex,
+          mt->n_w_futex,
+          mt->n_epochs ? (double)mt->horizon_sum_fs / (1000.0 * (double)mt->n_epochs) : 0.0,
+          mt->n_cut_clamped, mt->n_bdy_clamped, mt->n_kern_clamped);
+   for (uint32_t t = 0; t < mt->n_tiles; t++)
+      printf("%s%.1fps", t ? "," : "", (double)mt->tile_min_cut[t] / 1000.0);
+   printf("]\n");
 }
 
 void svsim_mt_destroy(svsim_mt_t *mt)
@@ -1358,8 +1778,9 @@ void svsim_mt_destroy(svsim_mt_t *mt)
 
    svsim_mt_print_stats(mt);
 
-   __atomic_store_n(&mt->stop, 1u, __ATOMIC_RELEASE);
-   svsim_mt_wake_all(mt);
+   __atomic_store_n(&mt->stop, 1u, __ATOMIC_SEQ_CST);
+   __atomic_add_fetch(&mt->epoch_seq, 1u, __ATOMIC_SEQ_CST);
+   svsim_mt_wake_all_force(mt);
 
    for (uint32_t t = 1; t < mt->n_tiles; t++) {
       svsim_mt_tile_t *tile = &(mt->tiles[t]);
@@ -1393,6 +1814,7 @@ void svsim_mt_destroy(svsim_mt_t *mt)
       free(tile->dly_pool);
       free(tile->dly_slot_map);
       free(tile->bdy_heap);
+      free(tile->safe_heap);
       free(tile->dly_ovf);
       free(tile->l0_w);
       free(tile->l0_s);
@@ -1415,6 +1837,7 @@ void svsim_mt_destroy(svsim_mt_t *mt)
    free(mt->net_tile);
    free(mt->dly_tile);
    free(mt->dly_bdy);
+   free(mt->dly_safe);
    free(mt->comb_to_local);
    free(mt->tile_weights);
    free(mt);
@@ -1447,39 +1870,91 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
    if (!svsim_mt_rt_can_advance(mgr))
       return false;
 
+   const uint32_t n_tiles = mt->n_tiles;
+   if (mt->stats_on) mt->n_adv_calls++;
+
+   // Fast check before calling model_next_non_svsim_time (which walks eventq_heap):
+   // if there is no pending event, or a true boundary event is due right now,
+   // bounce back to model_cycle immediately.
+   uint64_t t_min0 = TIME_HIGH;
+   uint64_t t_bdy0 = TIME_HIGH;
+   for (uint32_t t = 0; t < n_tiles; t++) {
+      const svsim_mt_tile_t *tile = &(mt->tiles[t]);
+      uint64_t w;
+      if (svsim_mt_tile_next_when(tile, &w) && w < t_min0)
+         t_min0 = w;
+      if (tile->bdy_heap_cnt > 0 && tile->bdy_heap[0] < t_bdy0)
+         t_bdy0 = tile->bdy_heap[0];
+   }
+   if (t_min0 == TIME_HIGH || t_min0 > stop_time || t_bdy0 <= t_min0) {
+      if (mt->stats_on && t_min0 != TIME_HIGH && t_bdy0 <= t_min0)
+         mt->n_bdy_stops++;
+      return false;
+   }
+
    // Expose the earliest external kernel event (popping any leading svsim
    // timeout callbacks; we will re-arm a fresh timeout before returning).
+   svsim_mt_rt_disarm_dly(mgr);
    const uint64_t t_next_kernel =
       model_next_non_svsim_time(m, svsim_mt_rt_timeout_fn(), stop_time);
 
    bool did_any = false;
    uint64_t max_exec = model_now(m, NULL);
-   const uint32_t n_tiles = mt->n_tiles;
 
    for (;;) {
       uint64_t t_min = TIME_HIGH;
       uint64_t t_bdy = TIME_HIGH;
+      uint64_t t_safe = TIME_HIGH;
       for (uint32_t t = 0; t < n_tiles; t++) {
-         const svsim_mt_tile_t *tile = &(mt->tiles[t]);
+         svsim_mt_tile_t *tile = &(mt->tiles[t]);
          uint64_t w;
          if (svsim_mt_tile_next_when(tile, &w) && w < t_min)
             t_min = w;
          if (tile->bdy_heap_cnt > 0 && tile->bdy_heap[0] < t_bdy)
             t_bdy = tile->bdy_heap[0];
+         while (tile->safe_heap_cnt > 0
+                && tile->safe_heap[0].when < tile->safe_done_before)
+            svsim_mt_safe_heap_pop(tile);
+         if (tile->safe_heap_cnt > 0 && tile->safe_heap[0].safe_when < t_safe)
+            t_safe = tile->safe_heap[0].safe_when;
       }
 
-      if (t_min == TIME_HIGH || t_min >= t_next_kernel || t_min > stop_time)
+      if (t_min == TIME_HIGH || t_min >= t_next_kernel || t_min > stop_time) {
+         if (mt->stats_on) mt->n_kern_stops++;
          break;
-      if (t_bdy <= t_min)
+      }
+      if (t_bdy <= t_min) {
+         if (mt->stats_on) mt->n_bdy_stops++;
          break;   // Boundary event due right now: let model_cycle handle it
+      }
 
-      uint64_t t_horizon = t_min + mt->delta_cut;
-      if (t_horizon < t_min)
-         t_horizon = TIME_HIGH;
-      if (t_horizon > t_next_kernel)
+      uint64_t t_horizon = t_safe;
+      if (t_horizon <= t_min) {
+         // Defensive floor: non-boundary events always have safe_dist >= 1,
+         // so this can only trigger if a stale entry slipped past.
+         t_horizon = t_min + 1u;
+      }
+      int clamp = 0;
+      if (t_horizon > t_next_kernel) {
          t_horizon = t_next_kernel;
-      if (t_horizon > t_bdy)
+         clamp = 2;
+      }
+      if (t_horizon > t_bdy) {
          t_horizon = t_bdy;
+         clamp = 1;
+      }
+      if (mt->stats_on) {
+         if (clamp == 0) mt->n_cut_clamped++;
+         else if (clamp == 1) mt->n_bdy_clamped++;
+         else mt->n_kern_clamped++;
+         if (t_horizon < TIME_HIGH && t_horizon > t_min) {
+            const uint64_t delta = t_horizon - t_min;
+            if (delta <= UINT64_MAX - mt->horizon_sum_fs)
+               mt->horizon_sum_fs += delta;
+            else
+               mt->horizon_sum_fs = UINT64_MAX;
+         }
+      }
 
       uint32_t n_active = 0;
       uint32_t solo_tid = 0;
@@ -1512,9 +1987,10 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          // Single active tile in window: run directly on thread 0 (0 wakeups)
          mt->n_single_epochs++;
          svsim_mt_tile_t *tile = &(mt->tiles[solo_tid]);
+         tile->sent_msg = false;
          tlab_t *saved_tlab = tile->tlab;
          tile->tlab = rt_svsim_model_tlab(m);
-         svsim_mt_rt_exec_tile_epoch(mgr, tile, t_horizon);
+         svsim_mt_exec_tile_guarded(mt, tile, t_horizon);
          tile->tlab = saved_tlab;
       }
       else if (n_active == 2 && top_nets <= 4u) {
@@ -1524,34 +2000,39 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
             if (!mt->tiles[t].active_in_epoch)
                continue;
             svsim_mt_tile_t *tile = &(mt->tiles[t]);
+            tile->sent_msg = false;
             tlab_t *saved_tlab = tile->tlab;
             tile->tlab = rt_svsim_model_tlab(m);
-            svsim_mt_rt_exec_tile_epoch(mgr, tile, t_horizon);
+            svsim_mt_exec_tile_guarded(mt, tile, t_horizon);
             tile->tlab = saved_tlab;
          }
       }
       else {
-         // Multi-tile parallel YAWNS epoch + parallel per-dst outbox drain
+         // Multi-tile parallel YAWNS epoch + optional parallel outbox drain
          par_ran = true;
          mt->n_par_epochs++;
          mt->epoch_horizon = t_horizon;
+         __atomic_store_n(&mt->epoch_has_msgs, 0u, __ATOMIC_RELAXED);
          __atomic_store_n(&mt->phase1_rem, n_tiles, __ATOMIC_RELAXED);
          __atomic_store_n(&mt->workers_rem, n_tiles - 1u, __ATOMIC_RELAXED);
          const uint32_t cur_seq =
-            __atomic_add_fetch(&mt->epoch_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&mt->epoch_seq, 1u, __ATOMIC_SEQ_CST);
          svsim_mt_wake_all(mt);
 
+         mt->tiles[0].sent_msg = false;
          if (mt->tiles[0].active_in_epoch) {
             mt->tiles[0].tlab = rt_svsim_model_tlab(m);
-            svsim_mt_rt_exec_tile_epoch(mgr, &(mt->tiles[0]), t_horizon);
+            svsim_mt_exec_tile_guarded(mt, &(mt->tiles[0]), t_horizon);
          }
 
+         bool need_drain;
          if (__atomic_sub_fetch(&mt->phase1_rem, 1u, __ATOMIC_ACQ_REL) == 0u)
-            svsim_mt_phase1_release(mt, cur_seq);
+            need_drain = svsim_mt_phase1_release(mt, cur_seq);
          else
-            svsim_mt_phase1_wait(mt, cur_seq);
+            need_drain = svsim_mt_phase1_wait(mt, cur_seq);
 
-         svsim_mt_drain_dst_outboxes(mt, 0u);
+         if (need_drain)
+            svsim_mt_drain_dst_outboxes(mt, 0u);
 
          svsim_mt_workers_wait(mt);
       }
@@ -1561,6 +2042,7 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
       uint32_t max_serial = base_serial;
       uint32_t total_viols = 0;
       uint64_t epoch_work = 0;
+      uint64_t epoch_msgs = 0;
       bool any_err = false;
       for (uint32_t src = 0; src < n_tiles; src++) {
          svsim_mt_tile_t *st = &(mt->tiles[src]);
@@ -1573,6 +2055,7 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          total_viols += st->viols.count;
          mt->n_steps_coalesced += st->st_steps;
          mt->n_cross_msgs += st->st_cross_msgs;
+         epoch_msgs += st->st_cross_msgs;
          if (par_ran && !mt->adapt_done)
             epoch_work += st->st_steps + st->st_lut_evals + st->st_ff_runs
                + st->st_stage_net + st->st_stage_path;
@@ -1594,6 +2077,14 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
          }
       }
       *serial_io = max_serial + 1u;
+      if (!any_err) {
+         for (uint32_t t = 0; t < n_tiles; t++) {
+            if (t_horizon > mt->tiles[t].safe_done_before)
+               mt->tiles[t].safe_done_before = t_horizon;
+         }
+      }
+      if (mt->stats_on && par_ran && epoch_msgs == 0)
+         mt->n_zero_msg_epochs++;
 
       // Adaptive work-per-epoch guardrail: after warmup, sample activity and
       // demote to single-threaded svsim if parallel work cannot amortize barriers.
@@ -1632,11 +2123,19 @@ bool svsim_mt_advance_loop(rt_model_t *m, rt_svsim_mgr_t *mgr,
             tile->viols.count = 0;
          }
          qsort(vs, total_viols, sizeof(svsim_mt_viol_sort_t), cmp_viol_sort);
+         bool force_stopped = false;
          for (uint32_t i = 0; i < total_viols; i++) {
             model_svsim_mt_set_now(m, vs[i].v.now);
             svsim_mt_rt_report_viol(m, &(vs[i].v));
+            if (unlikely(model_svsim_mt_force_stopped(m))) {
+               max_exec = vs[i].v.now;
+               force_stopped = true;
+               break;
+            }
          }
          free(vs);
+         if (unlikely(force_stopped))
+            break;
       }
 
       if (unlikely(any_err)) {
