@@ -6557,7 +6557,7 @@ void rt_svcore_attach_vhdl_mode_b(rt_model_t *m, rt_scope_t *root_scope,
       if (cs != NULL)
          cuts[n_cuts++] = cs;
    }
-   if (h->n_vhdl_cutouts > 0) {
+   if (h->n_vhdl_cutouts > 0 && n_cuts < h->n_vhdl_cutouts) {
       shash_t *cut_names = shash_new(MAX(16u, h->n_vhdl_cutouts * 2u));
       for (uint32_t i = 0; i < h->n_vhdl_cutouts; i++) {
          shash_put(cut_names, desc_str(&reg->d, reg->d.vhdl_cutouts[i]),
@@ -8852,6 +8852,9 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
 
    jit_t *jit = rt_island_model_jit(m);
 
+   mgr->any_vhdl_core_active = 0;
+   mgr->any_vhdl_core_tick = 0;
+
    for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
       core_rt_region_t *reg = mgr->regions.items[ri];
       const core_desc_view_t *d = &(reg->d);
@@ -8869,7 +8872,9 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       reg->vhdl_promotions = 0;
       reg->vhdl_demotions = 0;
       reg->vhdl_publish_suppressed = false;
-      mgr->any_vhdl_core_active = 0;
+      if ((h->flags & CORE_REG_VHDL) && (h->flags & CORE_REG_VHDL_PROMOTABLE)
+          && !reg->vhdl_ext_observed)
+         mgr->any_vhdl_core_tick++;
 
       // Reset flat state & X bitmask
       memset(reg->state_a, 0, MAX(1u, h->n_state_words) * sizeof(uint64_t));

@@ -1484,6 +1484,10 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
       if (core_ss != NULL && unlikely(core_ss->flags & SIG_F_ISLAND))
          rt_island_on_hier_bound(m, container_of(core_ss, rt_signal_t,
                                                  shared));
+      else if (core_ss != NULL && unlikely(core_ss->flags & SIG_F_VHDL_CORE))
+         rt_svcore_vhdl_on_observer_attached(m, container_of(core_ss,
+                                                             rt_signal_t,
+                                                             shared));
       if (expect > 0) {
          sig_shared_t *ss = *(sig_shared_t **)core_ptr;
          rt_signal_t *sig = container_of(ss, rt_signal_t, shared);
@@ -1540,6 +1544,10 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
             if (ss != NULL && unlikely(ss->flags & SIG_F_ISLAND))
                rt_island_on_hier_bound(m, container_of(ss, rt_signal_t,
                                                        shared));
+            else if (ss != NULL && unlikely(ss->flags & SIG_F_VHDL_CORE))
+               rt_svcore_vhdl_on_observer_attached(m, container_of(ss,
+                                                                   rt_signal_t,
+                                                                   shared));
          }
       }
    }

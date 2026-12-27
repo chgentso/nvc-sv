@@ -909,6 +909,7 @@ static inline void core_smask_set_all(uint64_t *m, uint32_t nwords,
 
 core_design_t *svcore_build_regions(tree_t top);
 core_design_t *svcore_get_design(void);
+void core_region_free(core_region_t *r);
 void svcore_reset(void);
 void svcore_release_region_graph(core_region_t *r);
 void svcore_release_sched(core_design_t *d);

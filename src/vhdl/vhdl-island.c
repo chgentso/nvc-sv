@@ -5977,6 +5977,16 @@ static bool vi_parent_worth_inlining(tree_t root)
    return n_procs > 0 || n_children > 1;
 }
 
+static inline bool vi_block_excluded_from_inline(tree_t blk)
+{
+   return blk != NULL
+      && (svcore_is_region_root(blk)
+          || svcore_is_cutout_shell(blk)
+          || svcore_is_cutout_root(blk)
+          || vhdl_core_block_is_cutout(blk)
+          || vhdl_core_block_is_dirty_cutout(blk));
+}
+
 bool vhdl_island_is_inlined_child(tree_t block, const tree_t *ancestors,
                                   int n_ancestors)
 {
@@ -5991,6 +6001,8 @@ bool vhdl_island_is_inlined_child(tree_t block, const tree_t *ancestors,
    tree_t bu = tree_ref(bh);
    if (bu == NULL || !is_design_unit(bu))
       return false;
+   if (vi_block_excluded_from_inline(block))
+      return false;
 
    tree_t child_blk = block;
    int idx = 0;
@@ -6004,6 +6016,8 @@ bool vhdl_island_is_inlined_child(tree_t block, const tree_t *ancestors,
          idx = 1;
       }
    }
+   if (child_blk != block && vi_block_excluded_from_inline(child_blk))
+      return false;
 
    if (idx >= n_ancestors)
       return false;
@@ -6038,8 +6052,15 @@ bool vhdl_island_is_inlined_child(tree_t block, const tree_t *ancestors,
          return false;
    }
 
-   return vi_check_child_inline(child_blk, cur_blk, cur_ancs, n_cur_ancs,
-                                NULL, NULL, NULL, NULL, NULL, 0);
+   tree_t ent_chk = NULL;
+   bool is_comp_chk = false;
+   if (!vi_check_child_inline(child_blk, cur_blk, cur_ancs, n_cur_ancs,
+                              NULL, &ent_chk, &is_comp_chk, NULL, NULL, 0))
+      return false;
+   if (ent_chk != NULL && ent_chk != child_blk
+       && vi_block_excluded_from_inline(ent_chk))
+      return false;
+   return true;
 }
 
 static void scan_ancestor_outside(vhdl_island_ctx_t *ctx, tree_t cur_blk,
@@ -6525,15 +6546,14 @@ static void collect_block_contents(vhdl_island_ctx_t *ctx, tree_t cur_blk,
             vhdl_port_alias_t stack_aliases[64];
             uint32_t n_aliases = 0;
             const bool can_inline =
-               !svcore_is_region_root(s) && !svcore_is_cutout_shell(s)
-               && !svcore_is_cutout_root(s)
-               && !vhdl_core_block_is_dirty_cutout(s)
+               !vi_block_excluded_from_inline(s)
                && vi_parent_worth_inlining(ctx->block)
                && (cur_blk == ctx->block || vhdl_island_can_inline_gen_block(cur_blk))
                && vi_check_child_inline(s, cur_blk, ancs, n_ancs, ctx,
                                         &ent_blk, &is_comp,
                                         stack_aliases, &n_aliases,
-                                        ARRAY_LEN(stack_aliases));
+                                        ARRAY_LEN(stack_aliases))
+               && (ent_blk == NULL || !vi_block_excluded_from_inline(ent_blk));
             if (can_inline) {
                // Append port aliases for this inlined child instance
                if (ctx->n_port_aliases + n_aliases > ctx->cap_port_aliases) {

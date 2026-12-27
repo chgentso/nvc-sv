@@ -16,11 +16,11 @@ mkdir cand ref
   && grep -q 'VHDL-CORE: lowered .*DUT' elab.log \
   && NVC_SV_CORE_STATS=1 nvc --std=2008 -r --threads=1 --exit-severity=failure vhdl_svcore_rec_var1 \
     > raw_t1.txt 2> err_t1.txt \
-  && grep -v '^SVCORE-' raw_t1.txt > out_t1.txt || true \
+  && { grep -v '^SVCORE-' raw_t1.txt > out_t1.txt || true; } \
   && grep -q 'SVCORE-VHDL: promoted=[1-9]' raw_t1.txt \
   && NVC_SV_CORE_STATS=1 nvc --std=2008 -r --threads=4 --exit-severity=failure vhdl_svcore_rec_var1 \
     > raw_t4.txt 2> err_t4.txt \
-  && grep -v '^SVCORE-' raw_t4.txt > out_t4.txt || true \
+  && { grep -v '^SVCORE-' raw_t4.txt > out_t4.txt || true; } \
   && grep -q 'SVCORE-VHDL: promoted=[1-9]' raw_t4.txt)
 
 diff -u ref/out.txt cand/out_t1.txt

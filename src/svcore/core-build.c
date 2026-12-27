@@ -116,7 +116,7 @@ static inline uint64_t width_mask64(uint32_t w)
    return w >= 64 ? UINT64_MAX : (w == 0 ? 0 : ((UINT64_C(1) << w) - 1));
 }
 
-static void core_region_free(core_region_t *r)
+void core_region_free(core_region_t *r)
 {
    if (r == NULL)
       return;

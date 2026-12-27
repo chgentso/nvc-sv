@@ -241,6 +241,19 @@ static int32_t vc_const_words(core_region_t *r, uint32_t width, bool is_signed,
    return vid;
 }
 
+static int32_t vc_const_all_u(core_region_t *r, uint32_t width)
+{
+   if (width <= 64u)
+      return vc_const_u64(r, width, false, false, 0, UINT64_MAX);
+   const uint32_t nw = core_nwords(width);
+   uint64_t *bw = xmalloc_array(nw, sizeof(uint64_t));
+   for (uint32_t w = 0; w < nw; w++)
+      bw[w] = UINT64_MAX;
+   const int32_t vid = vc_const_words(r, width, false, false, NULL, bw, nw);
+   free(bw);
+   return vid;
+}
+
 static int32_t vc_net_rd(core_region_t *r, int32_t nid)
 {
    nid = core_net_find(r, nid);
@@ -284,13 +297,15 @@ static int32_t vc_mux(core_region_t *r, int32_t cond, int32_t t_v, int32_t f_v,
 }
 
 // Return true if every leaf of a MUX_IF tree rooted at `vid` is a
-// PART_INSERT covering [lo, lo+width) over a common base (or that base itself).
+// PART_INSERT covering [lo, lo+width) over a common non-MUX base (or that base).
 static bool vc_mux_tree_has_common_base(const core_region_t *r, int32_t vid,
                                         int32_t *base_io, uint32_t lo,
-                                        uint32_t width, unsigned depth)
+                                        uint32_t width, unsigned depth,
+                                        unsigned *budget)
 {
-   if (vid < 0 || depth > 12)
+   if (vid < 0 || depth > 12 || *budget == 0)
       return false;
+   (*budget)--;
    if (*base_io >= 0 && vid == *base_io)
       return true;
    const core_vert_t *v = &(r->verts.items[vid]);
@@ -299,6 +314,10 @@ static bool vc_mux_tree_has_common_base(const core_region_t *r, int32_t vid,
       const uint32_t ihi = ilo + v->ins_width;
       if ((lo >= ilo && lo + width <= ihi)
           || (lo + width <= ilo || lo >= ihi)) {
+         // Sequential conditional bit-update loops chain PART_INSERT over a
+         // previous MUX_IF; pushing extract across that triggers O(2^N) blowup.
+         if (v->a >= 0 && r->verts.items[v->a].op == CORE_OP_MUX_IF)
+            return false;
          if (*base_io < 0)
             *base_io = v->a;
          return v->a == *base_io;
@@ -306,10 +325,10 @@ static bool vc_mux_tree_has_common_base(const core_region_t *r, int32_t vid,
       return false;
    }
    if (v->op == CORE_OP_MUX_IF) {
-      if (vc_mux_tree_has_common_base(r, v->b, base_io, lo, width, depth + 1)
-          && vc_mux_tree_has_common_base(r, v->c, base_io, lo, width, depth + 1))
-         return true;
-      return false;
+      return vc_mux_tree_has_common_base(r, v->b, base_io, lo, width,
+                                         depth + 1, budget)
+         && vc_mux_tree_has_common_base(r, v->c, base_io, lo, width,
+                                        depth + 1, budget);
    }
    if (v->op == CORE_OP_NET_RD && *base_io < 0) {
       *base_io = vid;
@@ -318,8 +337,8 @@ static bool vc_mux_tree_has_common_base(const core_region_t *r, int32_t vid,
    return false;
 }
 
-static int32_t vc_extract(core_region_t *r, int32_t src, uint32_t lo,
-                          uint32_t width)
+static int32_t vc_extract_depth(core_region_t *r, int32_t src, uint32_t lo,
+                                uint32_t width, unsigned mux_depth)
 {
    for (unsigned iter = 0; iter < 512; iter++) {
       const core_vert_t sv = r->verts.items[src];
@@ -346,31 +365,41 @@ static int32_t vc_extract(core_region_t *r, int32_t src, uint32_t lo,
          }
          const core_vert_t bv = r->verts.items[sv.b];
          const core_vert_t cv = r->verts.items[sv.c];
-         int32_t common_base = -1;
-         if ((bv.op == CORE_OP_PART_INSERT && cv.op == CORE_OP_PART_INSERT
-              && bv.a == cv.a)
-             || vc_mux_tree_has_common_base(r, src, &common_base, lo, width, 0)) {
-            // All arms update slices of the same base: extract each arm
-            // instead of keeping a read of the whole signal in the result
-            const int32_t tv = vc_extract(r, sv.b, lo, width);
-            const int32_t fv = vc_extract(r, sv.c, lo, width);
-            if (tv == fv)
-               return tv;
-            return vc_mux(r, sv.a, tv, fv, width, false,
-                          sv.is_two_state != 0);
-         }
-         // Only unwrap when one branch is a disjoint PART_INSERT over the
-         // other branch; pushing extract down both branches of a MUX DAG
-         // causes exponential O(2^N) vertex blowup.
-         if (bv.op == CORE_OP_PART_INSERT && bv.a == sv.c
-             && (lo + width <= bv.bit_lo || lo >= bv.bit_lo + bv.ins_width)) {
+         // Run O(1) disjoint PART_INSERT unwrapping before any recursive
+         // common-base check so 32/64-iteration bit-update loops stay O(N).
+         const bool b_pi = (bv.op == CORE_OP_PART_INSERT);
+         const bool c_pi = (cv.op == CORE_OP_PART_INSERT);
+         const bool b_disj = b_pi
+            && (lo + width <= bv.bit_lo || lo >= bv.bit_lo + bv.ins_width);
+         const bool c_disj = c_pi
+            && (lo + width <= cv.bit_lo || lo >= cv.bit_lo + cv.ins_width);
+         if (b_disj && bv.a == sv.c) {
             src = sv.c;
             continue;
          }
-         if (cv.op == CORE_OP_PART_INSERT && cv.a == sv.b
-             && (lo + width <= cv.bit_lo || lo >= cv.bit_lo + cv.ins_width)) {
+         if (c_disj && cv.a == sv.b) {
             src = sv.b;
             continue;
+         }
+         if (b_disj && c_disj && bv.a == cv.a) {
+            src = bv.a;
+            continue;
+         }
+         if (mux_depth < 8) {
+            int32_t common_base = -1;
+            unsigned budget = 64;
+            if ((b_pi && c_pi && bv.a == cv.a)
+                || vc_mux_tree_has_common_base(r, src, &common_base, lo, width,
+                                               0, &budget)) {
+               const int32_t tv = vc_extract_depth(r, sv.b, lo, width,
+                                                   mux_depth + 1);
+               const int32_t fv = vc_extract_depth(r, sv.c, lo, width,
+                                                   mux_depth + 1);
+               if (tv == fv)
+                  return tv;
+               return vc_mux(r, sv.a, tv, fv, width, false,
+                             sv.is_two_state != 0);
+            }
          }
       }
       break;
@@ -381,6 +410,12 @@ static int32_t vc_extract(core_region_t *r, int32_t src, uint32_t lo,
    r->verts.items[vid].a = src;
    r->verts.items[vid].bit_lo = lo;
    return vid;
+}
+
+static int32_t vc_extract(core_region_t *r, int32_t src, uint32_t lo,
+                          uint32_t width)
+{
+   return vc_extract_depth(r, src, lo, width, 0);
 }
 
 static int32_t vc_resize(core_region_t *r, int32_t src, uint32_t dst_w,
@@ -687,9 +722,6 @@ typedef struct {
    int32_t          ret_v;
    bool             has_ret;
    int32_t          ret_guard;   // 1-bit cond: 1 if already returned
-   int32_t         *ret_leaves;  // non-NULL for composite-returning functions
-   uint32_t         ret_nleaves;
-   type_t           ret_type;
 } vc_call_frame_t;
 
 typedef struct {
@@ -714,6 +746,7 @@ typedef struct {
    A(vc_memwr_rec_t) pending_memwrs;
    A(vc_ff_bind_t) ff_binds;
    bool           has_local_var_ff;
+   bool           obs_unsafe;
    bool           in_clk_body;
 
    // Block parent map inside region (for nested for-generate / generic resolution)
@@ -923,37 +956,50 @@ static bool vc_ceval_int(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t e,
             int64_t a = 0;
             if (!vc_ceval_int(ctx, env, tree_value(tree_param(e, 0)), &a))
                return false;
-            if (strcmp(fn, "\"-\"") == 0) { *out = -a; return true; }
+            if (strcmp(fn, "\"-\"") == 0) {
+               if (a == INT64_MIN) return false;
+               *out = -a;
+               return true;
+            }
             if (strcmp(fn, "\"+\"") == 0) { *out = a; return true; }
-            if (strcmp(fn, "\"abs\"") == 0) { *out = a < 0 ? -a : a; return true; }
+            if (strcmp(fn, "\"abs\"") == 0) {
+               if (a == INT64_MIN) return false;
+               *out = a < 0 ? -a : a;
+               return true;
+            }
          }
          else if (np == 2) {
             int64_t a = 0, b = 0;
             if (!vc_ceval_int(ctx, env, tree_value(tree_param(e, 0)), &a)
                 || !vc_ceval_int(ctx, env, tree_value(tree_param(e, 1)), &b))
                return false;
-            if (strcmp(fn, "\"+\"") == 0)  { *out = a + b; return true; }
-            if (strcmp(fn, "\"-\"") == 0)  { *out = a - b; return true; }
-            if (strcmp(fn, "\"*\"") == 0)  { *out = a * b; return true; }
-            if (strcmp(fn, "\"/\"") == 0 && b != 0) { *out = a / b; return true; }
+            if (strcmp(fn, "\"+\"") == 0)  return !__builtin_add_overflow(a, b, out);
+            if (strcmp(fn, "\"-\"") == 0)  return !__builtin_sub_overflow(a, b, out);
+            if (strcmp(fn, "\"*\"") == 0)  return !__builtin_mul_overflow(a, b, out);
+            if (strcmp(fn, "\"/\"") == 0 && b != 0
+                && !(a == INT64_MIN && b == -1)) { *out = a / b; return true; }
             if (strcmp(fn, "\"=\"") == 0)  { *out = (a == b); return true; }
             if (strcmp(fn, "\"/=\"") == 0) { *out = (a != b); return true; }
             if (strcmp(fn, "\"<\"") == 0)  { *out = (a < b); return true; }
             if (strcmp(fn, "\"<=\"") == 0) { *out = (a <= b); return true; }
             if (strcmp(fn, "\">\"") == 0)  { *out = (a > b); return true; }
             if (strcmp(fn, "\">=\"") == 0) { *out = (a >= b); return true; }
-            if (strcmp(fn, "\"mod\"") == 0 && b != 0) {
+            if (strcmp(fn, "\"mod\"") == 0 && b != 0
+                && !(a == INT64_MIN && b == -1)) {
                int64_t r = a % b;
                if (r != 0 && ((r < 0) != (b < 0))) r += b;
                *out = r;
                return true;
             }
-            if (strcmp(fn, "\"rem\"") == 0 && b != 0) { *out = a % b; return true; }
+            if (strcmp(fn, "\"rem\"") == 0 && b != 0
+                && !(a == INT64_MIN && b == -1)) { *out = a % b; return true; }
             if (strcmp(fn, "\"**\"") == 0 && b >= 0 && b <= 62) {
                int64_t res = 1, base = a, exp = b;
                while (exp > 0) {
-                  if (exp & 1) res *= base;
-                  base *= base;
+                  if ((exp & 1) && __builtin_mul_overflow(res, base, &res))
+                     return false;
+                  if (exp > 1 && __builtin_mul_overflow(base, base, &base))
+                     return false;
                   exp >>= 1;
                }
                *out = res;
@@ -1234,32 +1280,45 @@ static bool vc_eval_const_int(vc_ctx_t *ctx, tree_t expr, int64_t *out)
             int64_t a = 0;
             if (!vc_eval_const_int(ctx, tree_value(tree_param(expr, 0)), &a))
                return false;
-            if (strcmp(fn, "\"-\"") == 0) { *out = -a; return true; }
+            if (strcmp(fn, "\"-\"") == 0) {
+               if (a == INT64_MIN) return false;
+               *out = -a;
+               return true;
+            }
             if (strcmp(fn, "\"+\"") == 0) { *out = a; return true; }
-            if (strcmp(fn, "\"abs\"") == 0) { *out = a < 0 ? -a : a; return true; }
+            if (strcmp(fn, "\"abs\"") == 0) {
+               if (a == INT64_MIN) return false;
+               *out = a < 0 ? -a : a;
+               return true;
+            }
          }
          else if (np == 2 && fn[0] == '"') {
             int64_t a = 0, b = 0;
             if (!vc_eval_const_int(ctx, tree_value(tree_param(expr, 0)), &a)
                 || !vc_eval_const_int(ctx, tree_value(tree_param(expr, 1)), &b))
                return false;
-            if (strcmp(fn, "\"+\"") == 0) { *out = a + b; return true; }
-            if (strcmp(fn, "\"-\"") == 0) { *out = a - b; return true; }
-            if (strcmp(fn, "\"*\"") == 0) { *out = a * b; return true; }
-            if (strcmp(fn, "\"/\"") == 0 && b != 0) { *out = a / b; return true; }
-            if (strcmp(fn, "\"mod\"") == 0 && b != 0) {
+            if (strcmp(fn, "\"+\"") == 0) return !__builtin_add_overflow(a, b, out);
+            if (strcmp(fn, "\"-\"") == 0) return !__builtin_sub_overflow(a, b, out);
+            if (strcmp(fn, "\"*\"") == 0) return !__builtin_mul_overflow(a, b, out);
+            if (strcmp(fn, "\"/\"") == 0 && b != 0
+                && !(a == INT64_MIN && b == -1)) { *out = a / b; return true; }
+            if (strcmp(fn, "\"mod\"") == 0 && b != 0
+                && !(a == INT64_MIN && b == -1)) {
                int64_t r = a % b;
                if (r != 0 && ((r < 0) != (b < 0))) r += b;
                *out = r;
                return true;
             }
-            if (strcmp(fn, "\"rem\"") == 0 && b != 0) { *out = a % b; return true; }
+            if (strcmp(fn, "\"rem\"") == 0 && b != 0
+                && !(a == INT64_MIN && b == -1)) { *out = a % b; return true; }
             if (strcmp(fn, "\"**\"") == 0 && b >= 0 && b <= 62) {
                int64_t res = 1, base = a;
                int64_t exp = b;
                while (exp > 0) {
-                  if (exp & 1) res *= base;
-                  base *= base;
+                  if ((exp & 1) && __builtin_mul_overflow(res, base, &res))
+                     return false;
+                  if (exp > 1 && __builtin_mul_overflow(base, base, &base))
+                     return false;
                   exp >>= 1;
                }
                *out = res;
@@ -1618,7 +1677,7 @@ static bool vc_expand_var_leaves(vc_ctx_t *ctx, tree_t decl, type_t t,
       if (ti.is_two_state)
          v.cur_v = vc_const_u64(ctx->r, ti.width, ti.is_signed, true, 0, 0);
       else
-         v.cur_v = vc_const_u64(ctx->r, ti.width, false, false, 0, UINT64_MAX);
+         v.cur_v = vc_const_all_u(ctx->r, ti.width);
       const uintptr_t idx = ctx->vars.count;
       APUSH(ctx->vars, v);
       if (add_to_map && ctx->var_map != NULL)
@@ -2117,7 +2176,7 @@ static int32_t vc_inline_user_func(vc_ctx_t *ctx, tree_t fcall, tree_t body,
             if (tree_has_value(d)
                 && !vc_lower_composite_assign_ex(ctx, vstart, vcnt,
                                                  tree_type(d), tree_value(d),
-                                                 true, false))
+                                                 true, use_ssa))
                goto fn_done;
             continue;
          }
@@ -2130,7 +2189,7 @@ static int32_t vc_inline_user_func(vc_ctx_t *ctx, tree_t fcall, tree_t body,
       else if (v.ti.is_two_state)
          v.cur_v = vc_const_u64(ctx->r, v.ti.width, v.ti.is_signed, true, 0, 0);
       else
-         v.cur_v = vc_const_u64(ctx->r, v.ti.width, false, false, 0, UINT64_MAX);
+         v.cur_v = vc_const_all_u(ctx->r, v.ti.width);
       const uintptr_t idx = ctx->vars.count;
       APUSH(ctx->vars, v);
       hash_put(ctx->var_map, d, (void *)(idx + 1));
@@ -3110,68 +3169,128 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
          }
          cur += flen[i];
       }
+      // Snapshot pre-statement var leaves so simultaneous aggregate swaps
+      // such as vr := (a => vr.b, b => vr.a) read pre-assignment values.
+      int32_t *orig_v = NULL, *new_v = NULL;
+      bool *orig_is_ci = NULL, *new_is_ci = NULL;
+      int64_t *orig_ci = NULL, *new_ci = NULL;
+      if (is_var && dst_cnt > 0) {
+         orig_v = xmalloc_array(dst_cnt, sizeof(int32_t));
+         new_v = xmalloc_array(dst_cnt, sizeof(int32_t));
+         orig_is_ci = xmalloc_array(dst_cnt, sizeof(bool));
+         new_is_ci = xmalloc_array(dst_cnt, sizeof(bool));
+         orig_ci = xmalloc_array(dst_cnt, sizeof(int64_t));
+         new_ci = xmalloc_array(dst_cnt, sizeof(int64_t));
+         for (uint32_t k = 0; k < dst_cnt; k++) {
+            const vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+            orig_v[k] = new_v[k] = vk->cur_v;
+            orig_is_ci[k] = new_is_ci[k] = vk->is_const_int;
+            orig_ci[k] = new_ci[k] = vk->const_ival;
+         }
+      }
+      bool ok = true;
       tree_t others_e = NULL;
       int pos = 0;
       const int na = tree_assocs(rhs_expr);
       for (int i = 0; i < na; i++) {
          tree_t a = tree_assoc(rhs_expr, i);
          tree_t val_e = tree_value(a);
+         int fi = -1;
          if (tree_subkind(a) == A_POS) {
             if (pos >= nf) {
-               free(foff); free(flen); free(fset);
-               return vc_fail(ctx, "record aggregate pos overflow");
+               ok = vc_fail(ctx, "record aggregate pos overflow");
+               break;
             }
-            if (!vc_lower_composite_assign_ex(ctx, dst_start + foff[pos], flen[pos],
-                                              tree_type(type_field(base, pos)),
-                                              val_e, is_var, use_ssa)) {
-               free(foff); free(flen); free(fset);
-               return false;
-            }
-            fset[pos++] = true;
+            fi = pos++;
          }
          else if (tree_subkind(a) == A_NAMED && tree_kind(tree_name(a)) == T_REF) {
             tree_t fd = tree_ref(tree_name(a));
-            int fi = -1;
             for (int k = 0; k < nf; k++) {
                tree_t f = type_field(base, k);
                if (f == fd || tree_ident(f) == tree_ident(fd)) { fi = k; break; }
             }
             if (fi < 0) {
-               free(foff); free(flen); free(fset);
-               return vc_fail(ctx, "record aggregate unknown field");
+               ok = vc_fail(ctx, "record aggregate unknown field");
+               break;
             }
-            if (!vc_lower_composite_assign_ex(ctx, dst_start + foff[fi], flen[fi],
-                                              tree_type(type_field(base, fi)),
-                                              val_e, is_var, use_ssa)) {
-               free(foff); free(flen); free(fset);
-               return false;
-            }
-            fset[fi] = true;
          }
          else if (tree_subkind(a) == A_OTHERS) {
             others_e = val_e;
+            continue;
          }
          else {
-            free(foff); free(flen); free(fset);
-            return vc_fail(ctx, "unsupported record aggregate assoc");
+            ok = vc_fail(ctx, "unsupported record aggregate assoc");
+            break;
          }
-      }
-      for (int i = 0; i < nf; i++) {
-         if (!fset[i]) {
-            if (others_e == NULL) {
-               free(foff); free(flen); free(fset);
-               return vc_fail(ctx, "record aggregate missing field");
-            }
-            if (!vc_lower_composite_assign_ex(ctx, dst_start + foff[i], flen[i],
-                                              tree_type(type_field(base, i)),
-                                              others_e, is_var, use_ssa)) {
-               free(foff); free(flen); free(fset);
-               return false;
+         if (is_var && dst_cnt > 0) {
+            for (uint32_t k = 0; k < dst_cnt; k++) {
+               vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+               vk->cur_v = orig_v[k];
+               vk->is_const_int = orig_is_ci[k];
+               vk->const_ival = orig_ci[k];
             }
          }
+         if (!vc_lower_composite_assign_ex(ctx, dst_start + foff[fi], flen[fi],
+                                           tree_type(type_field(base, fi)),
+                                           val_e, is_var, use_ssa)) {
+            ok = false;
+            break;
+         }
+         if (is_var && dst_cnt > 0) {
+            for (uint32_t k = foff[fi]; k < foff[fi] + flen[fi]; k++) {
+               const vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+               new_v[k] = vk->cur_v;
+               new_is_ci[k] = vk->is_const_int;
+               new_ci[k] = vk->const_ival;
+            }
+         }
+         fset[fi] = true;
       }
+      if (ok) {
+         for (int i = 0; i < nf; i++) {
+            if (!fset[i]) {
+               if (others_e == NULL) {
+                  ok = vc_fail(ctx, "record aggregate missing field");
+                  break;
+               }
+               if (is_var && dst_cnt > 0) {
+                  for (uint32_t k = 0; k < dst_cnt; k++) {
+                     vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+                     vk->cur_v = orig_v[k];
+                     vk->is_const_int = orig_is_ci[k];
+                     vk->const_ival = orig_ci[k];
+                  }
+               }
+               if (!vc_lower_composite_assign_ex(ctx, dst_start + foff[i], flen[i],
+                                                 tree_type(type_field(base, i)),
+                                                 others_e, is_var, use_ssa)) {
+                  ok = false;
+                  break;
+               }
+               if (is_var && dst_cnt > 0) {
+                  for (uint32_t k = foff[i]; k < foff[i] + flen[i]; k++) {
+                     const vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+                     new_v[k] = vk->cur_v;
+                     new_is_ci[k] = vk->is_const_int;
+                     new_ci[k] = vk->const_ival;
+                  }
+               }
+            }
+         }
+      }
+      if (ok && is_var && dst_cnt > 0) {
+         for (uint32_t k = 0; k < dst_cnt; k++) {
+            vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+            vk->cur_v = new_v[k];
+            vk->is_const_int = new_is_ci[k];
+            vk->const_ival = new_ci[k];
+         }
+      }
+      free(orig_v); free(new_v);
+      free(orig_is_ci); free(new_is_ci);
+      free(orig_ci); free(new_ci);
       free(foff); free(flen); free(fset);
-      return true;
+      return ok;
    }
 
    // Case 3: RHS is an unpacked array aggregate (e.g. (others => (others => '0')))
@@ -3188,51 +3307,119 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
          return vc_fail(ctx, "array aggregate len mismatch");
       const uint32_t el = dst_cnt / (uint32_t)len;
       bool *eset = xcalloc_array((size_t)len, sizeof(bool));
+      int32_t *orig_v = NULL, *new_v = NULL;
+      bool *orig_is_ci = NULL, *new_is_ci = NULL;
+      int64_t *orig_ci = NULL, *new_ci = NULL;
+      if (is_var && dst_cnt > 0) {
+         orig_v = xmalloc_array(dst_cnt, sizeof(int32_t));
+         new_v = xmalloc_array(dst_cnt, sizeof(int32_t));
+         orig_is_ci = xmalloc_array(dst_cnt, sizeof(bool));
+         new_is_ci = xmalloc_array(dst_cnt, sizeof(bool));
+         orig_ci = xmalloc_array(dst_cnt, sizeof(int64_t));
+         new_ci = xmalloc_array(dst_cnt, sizeof(int64_t));
+         for (uint32_t k = 0; k < dst_cnt; k++) {
+            const vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+            orig_v[k] = new_v[k] = vk->cur_v;
+            orig_is_ci[k] = new_is_ci[k] = vk->is_const_int;
+            orig_ci[k] = new_ci[k] = vk->const_ival;
+         }
+      }
+      bool ok = true;
       tree_t others_e = NULL;
       int64_t pos = 0;
       const int na = tree_assocs(rhs_expr);
       for (int i = 0; i < na; i++) {
          tree_t a = tree_assoc(rhs_expr, i);
          tree_t val_e = tree_value(a);
+         int64_t ep = -1;
          if (tree_subkind(a) == A_POS) {
-            if (pos >= len) { free(eset); return vc_fail(ctx, "array agg pos OOB"); }
-            if (!vc_lower_composite_assign_ex(ctx, dst_start + (uint32_t)pos * el,
-                                              el, type_elem(dst_type), val_e, is_var, use_ssa)) {
-               free(eset); return false;
-            }
-            eset[pos++] = true;
+            if (pos >= len) { ok = vc_fail(ctx, "array agg pos OOB"); break; }
+            ep = pos++;
          }
          else if (tree_subkind(a) == A_NAMED) {
             int64_t idx = 0;
             if (!vc_eval_const_int(ctx, tree_name(a), &idx)) {
-               free(eset); return vc_fail(ctx, "array agg non-const index");
+               ok = vc_fail(ctx, "array agg non-const index");
+               break;
             }
-            int64_t ep = asc ? (idx - l) : (l - idx);
-            if (ep < 0 || ep >= len) { free(eset); return vc_fail(ctx, "array agg idx OOB"); }
-            if (!vc_lower_composite_assign_ex(ctx, dst_start + (uint32_t)ep * el,
-                                              el, type_elem(dst_type), val_e, is_var, use_ssa)) {
-               free(eset); return false;
-            }
-            eset[ep] = true;
+            ep = asc ? (idx - l) : (l - idx);
+            if (ep < 0 || ep >= len) { ok = vc_fail(ctx, "array agg idx OOB"); break; }
          }
          else if (tree_subkind(a) == A_OTHERS) {
             others_e = val_e;
+            continue;
          }
          else {
-            free(eset); return vc_fail(ctx, "unsupported array agg assoc");
+            ok = vc_fail(ctx, "unsupported array agg assoc");
+            break;
          }
+         if (is_var && dst_cnt > 0) {
+            for (uint32_t k = 0; k < dst_cnt; k++) {
+               vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+               vk->cur_v = orig_v[k];
+               vk->is_const_int = orig_is_ci[k];
+               vk->const_ival = orig_ci[k];
+            }
+         }
+         if (!vc_lower_composite_assign_ex(ctx, dst_start + (uint32_t)ep * el,
+                                           el, type_elem(dst_type), val_e, is_var, use_ssa)) {
+            ok = false;
+            break;
+         }
+         if (is_var && dst_cnt > 0) {
+            for (uint32_t k = (uint32_t)ep * el; k < ((uint32_t)ep + 1u) * el; k++) {
+               const vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+               new_v[k] = vk->cur_v;
+               new_is_ci[k] = vk->is_const_int;
+               new_ci[k] = vk->const_ival;
+            }
+         }
+         eset[ep] = true;
       }
-      for (int64_t ep = 0; ep < len; ep++) {
-         if (!eset[ep]) {
-            if (others_e == NULL) { free(eset); return vc_fail(ctx, "array agg missing elem"); }
-            if (!vc_lower_composite_assign_ex(ctx, dst_start + (uint32_t)ep * el,
-                                              el, type_elem(dst_type), others_e, is_var, use_ssa)) {
-               free(eset); return false;
+      if (ok) {
+         for (int64_t ep = 0; ep < len; ep++) {
+            if (!eset[ep]) {
+               if (others_e == NULL) {
+                  ok = vc_fail(ctx, "array agg missing elem");
+                  break;
+               }
+               if (is_var && dst_cnt > 0) {
+                  for (uint32_t k = 0; k < dst_cnt; k++) {
+                     vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+                     vk->cur_v = orig_v[k];
+                     vk->is_const_int = orig_is_ci[k];
+                     vk->const_ival = orig_ci[k];
+                  }
+               }
+               if (!vc_lower_composite_assign_ex(ctx, dst_start + (uint32_t)ep * el,
+                                                 el, type_elem(dst_type), others_e, is_var, use_ssa)) {
+                  ok = false;
+                  break;
+               }
+               if (is_var && dst_cnt > 0) {
+                  for (uint32_t k = (uint32_t)ep * el; k < ((uint32_t)ep + 1u) * el; k++) {
+                     const vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+                     new_v[k] = vk->cur_v;
+                     new_is_ci[k] = vk->is_const_int;
+                     new_ci[k] = vk->const_ival;
+                  }
+               }
             }
          }
       }
+      if (ok && is_var && dst_cnt > 0) {
+         for (uint32_t k = 0; k < dst_cnt; k++) {
+            vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+            vk->cur_v = new_v[k];
+            vk->is_const_int = new_is_ci[k];
+            vk->const_ival = new_ci[k];
+         }
+      }
+      free(orig_v); free(new_v);
+      free(orig_is_ci); free(new_is_ci);
+      free(orig_ci); free(new_ci);
       free(eset);
-      return true;
+      return ok;
    }
 
    // Case 4: RHS is a constant decl, generic decl, type conv, or qualified expr
@@ -3260,17 +3447,41 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
    // Case 5: RHS is T_COND_VALUE (rec <= a when cond else b)
    if (tree_kind(rhs_expr) == T_COND_VALUE) {
       const int nconds = tree_conds(rhs_expr);
+      if (nconds <= 0)
+         return vc_fail_at(ctx, "empty conditional composite assignment", rhs_expr);
+      int32_t *orig_v = NULL;
+      bool *orig_is_ci = NULL;
+      int64_t *orig_ci = NULL;
+      if (is_var) {
+         orig_v = xmalloc_array(dst_cnt, sizeof(int32_t));
+         orig_is_ci = xmalloc_array(dst_cnt, sizeof(bool));
+         orig_ci = xmalloc_array(dst_cnt, sizeof(int64_t));
+         for (uint32_t k = 0; k < dst_cnt; k++) {
+            const vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+            orig_v[k] = vk->cur_v;
+            orig_is_ci[k] = vk->is_const_int;
+            orig_ci[k] = vk->const_ival;
+         }
+      }
       int32_t **br_v = xcalloc_array(nconds, sizeof(int32_t *));
       int32_t *conds = xmalloc_array(nconds, sizeof(int32_t));
       bool has_else = false;
+      bool ok = true;
       for (int c = 0; c < nconds; c++) {
          tree_t ce = tree_cond(rhs_expr, c);
+         if (is_var) {
+            for (uint32_t k = 0; k < dst_cnt; k++) {
+               vc_var_t *vk = &(ctx->vars.items[dst_start + k]);
+               vk->cur_v = orig_v[k];
+               vk->is_const_int = orig_is_ci[k];
+               vk->const_ival = orig_ci[k];
+            }
+         }
          if (tree_has_value(ce)) {
             conds[c] = vc_lower_expr(ctx, tree_value(ce), use_ssa);
             if (conds[c] < 0) {
-               for (int j = 0; j < c; j++) free(br_v[j]);
-               free(br_v); free(conds);
-               return false;
+               ok = false;
+               break;
             }
             conds[c] = vc_coerce_bool1(ctx, conds[c]);
          }
@@ -3278,53 +3489,63 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
             conds[c] = -1;
             has_else = true;
          }
-         if (is_var) {
-            for (uint32_t k = 0; k < dst_cnt; k++)
-               ctx->vars.items[dst_start + k].cur_v = -1;
-         }
-         else {
+         if (!is_var) {
             for (uint32_t k = 0; k < dst_cnt; k++)
                ctx->sig_val[dst_start + k] = -1;
          }
          if (!vc_lower_composite_assign_ex(ctx, dst_start, dst_cnt, dst_type,
                                            tree_result(ce), is_var, use_ssa)) {
-            for (int j = 0; j < c; j++) free(br_v[j]);
-            free(br_v); free(conds);
-            return false;
+            ok = false;
+            break;
          }
          br_v[c] = xmalloc_array(dst_cnt, sizeof(int32_t));
          for (uint32_t k = 0; k < dst_cnt; k++)
             br_v[c][k] = is_var ? ctx->vars.items[dst_start + k].cur_v
                                 : ctx->sig_val[dst_start + k];
       }
-      for (uint32_t k = 0; k < dst_cnt; k++) {
-         const vc_type_info_t *dti = is_var
-            ? &(ctx->vars.items[dst_start + k].ti)
-            : &(ctx->sigs.items[dst_start + k].ti);
-         int32_t cur = has_else ? br_v[nconds - 1][k]
-            : (is_var ? ctx->vars.items[dst_start + k].cur_v
-                      : vc_net_rd(ctx->r, ctx->sigs.items[dst_start + k].net_id));
-         for (int c = (has_else ? nconds - 2 : nconds - 1); c >= 0; c--) {
-            int32_t tv = br_v[c][k];
-            if (tv != cur) {
-               const bool ts = (ctx->r->verts.items[tv].is_two_state != 0)
-                  && (ctx->r->verts.items[cur].is_two_state != 0);
-               cur = vc_mux(ctx->r, conds[c], tv, cur, dti->width,
-                            dti->is_signed, ts);
+      if (ok) {
+         for (uint32_t k = 0; k < dst_cnt; k++) {
+            const vc_type_info_t *dti = is_var
+               ? &(ctx->vars.items[dst_start + k].ti)
+               : &(ctx->sigs.items[dst_start + k].ti);
+            int32_t cur = has_else ? br_v[nconds - 1][k]
+               : (is_var ? orig_v[k]
+                         : vc_net_rd(ctx->r, ctx->sigs.items[dst_start + k].net_id));
+            if (cur < 0) {
+               ok = vc_fail_at(ctx, "uninitialized composite var in cond assign",
+                               rhs_expr);
+               break;
             }
-         }
-         if (is_var) {
-            ctx->vars.items[dst_start + k].cur_v = cur;
-            ctx->vars.items[dst_start + k].is_const_int = false;
-         }
-         else {
-            ctx->sig_val[dst_start + k] = cur;
-            vc_note_sig_write_range(ctx, (int32_t)(dst_start + k), 0, dti->width, true);
+            for (int c = (has_else ? nconds - 2 : nconds - 1); c >= 0; c--) {
+               int32_t tv = br_v[c][k];
+               if (tv < 0) {
+                  ok = vc_fail_at(ctx, "uninitialized composite branch in cond assign",
+                                  rhs_expr);
+                  break;
+               }
+               if (tv != cur) {
+                  const bool ts = (ctx->r->verts.items[tv].is_two_state != 0)
+                     && (ctx->r->verts.items[cur].is_two_state != 0);
+                  cur = vc_mux(ctx->r, conds[c], tv, cur, dti->width,
+                               dti->is_signed, ts);
+               }
+            }
+            if (!ok)
+               break;
+            if (is_var) {
+               ctx->vars.items[dst_start + k].cur_v = cur;
+               ctx->vars.items[dst_start + k].is_const_int = false;
+            }
+            else {
+               ctx->sig_val[dst_start + k] = cur;
+               vc_note_sig_write_range(ctx, (int32_t)(dst_start + k), 0, dti->width, true);
+            }
          }
       }
       for (int c = 0; c < nconds; c++) free(br_v[c]);
       free(br_v); free(conds);
-      return true;
+      free(orig_v); free(orig_is_ci); free(orig_ci);
+      return ok;
    }
 
    return vc_fail_at(ctx, "unsupported composite assignment RHS", rhs_expr);
@@ -4484,14 +4705,8 @@ static bool vc_finalize_slice_drivers(vc_ctx_t *ctx)
       if (has_gap && base_v < 0) {
          if (net->is_two_state)
             base_v = vc_const_u64(ctx->r, net_w, net->is_signed, true, 0, 0);
-         else {
-            const uint32_t nw = core_nwords(net_w);
-            uint64_t *bw = xmalloc_array(nw, sizeof(uint64_t));
-            for (uint32_t w = 0; w < nw; w++) bw[w] = UINT64_MAX;
-            base_v = vc_const_words(ctx->r, net_w, net->is_signed, false,
-                                    NULL, bw, nw);
-            free(bw);
-         }
+         else
+            base_v = vc_const_all_u(ctx->r, net_w);
       }
 
       // Assemble one flat MSB-first CORE_OP_CONCAT (depth 1, no PART_INSERT chain)
@@ -4703,7 +4918,7 @@ static bool vc_init_proc_vars(vc_ctx_t *ctx, tree_t proc)
          else if (v.ti.is_two_state)
             v.cur_v = vc_const_u64(ctx->r, v.ti.width, v.ti.is_signed, true, 0, 0);
          else
-            v.cur_v = vc_const_u64(ctx->r, v.ti.width, false, false, 0, UINT64_MAX);
+            v.cur_v = vc_const_all_u(ctx->r, v.ti.width);
          const uintptr_t idx = ctx->vars.count;
          APUSH(ctx->vars, v);
          hash_put(ctx->var_map, d, (void *)(idx + 1));
@@ -4814,6 +5029,7 @@ typedef struct {
    vc_ctx_t *ctx;
    tree_t    block;
    hset_t   *seen_nids;
+   hset_t   *seen_subps;
 } vc_obs_mat_ctx_t;
 
 static void vc_add_cutout_shell_chain(vc_ctx_t *ctx, tree_t blk)
@@ -4835,14 +5051,48 @@ static void vc_add_cutout_shell_chain(vc_ctx_t *ctx, tree_t blk)
 static void vc_obs_mat_visit(tree_t t, void *arg)
 {
    vc_obs_mat_ctx_t *mc = arg;
-   if (tree_kind(t) != T_REF || !tree_has_ref(t))
+   const tree_kind_t tk = tree_kind(t);
+   if (tk == T_FCALL || tk == T_PCALL) {
+      if (!tree_has_ref(t)) {
+         mc->ctx->obs_unsafe = true;
+         return;
+      }
+      tree_t fn = tree_ref(t);
+      const tree_kind_t fk = tree_kind(fn);
+      if (fk == T_FUNC_BODY || fk == T_PROC_BODY) {
+         if (mc->seen_subps == NULL || hset_contains(mc->seen_subps, fn))
+            return;
+         hset_insert(mc->seen_subps, fn);
+         const int nstmts = tree_stmts(fn);
+         for (int i = 0; i < nstmts; i++) {
+            tree_visit_only(tree_stmt(fn, i), vc_obs_mat_visit, mc, T_REF);
+            tree_visit_only(tree_stmt(fn, i), vc_obs_mat_visit, mc, T_FCALL);
+            tree_visit_only(tree_stmt(fn, i), vc_obs_mat_visit, mc, T_PCALL);
+         }
+         return;
+      }
+      if (fk == T_FUNC_DECL || fk == T_PROC_DECL) {
+         const char *fn_full = tree_has_ident2(fn)
+            ? istr(tree_ident2(fn)) : istr(tree_ident(fn));
+         if (strncmp(fn_full, "STD.", 4) != 0
+             && strncmp(fn_full, "IEEE.", 5) != 0
+             && strncmp(fn_full, "NVC.", 4) != 0)
+            mc->ctx->obs_unsafe = true;
+      }
+      return;
+   }
+   if (tk != T_REF || !tree_has_ref(t))
       return;
    tree_t d = tree_ref(t);
    if (tree_kind(d) != T_SIGNAL_DECL && tree_kind(d) != T_PORT_DECL)
       return;
    vc_decl_entry_t *de = vc_find_decl_in_block(mc->ctx, mc->block, d);
-   if (de == NULL || de->is_mem)
+   if (de == NULL)
       return;
+   if (de->is_mem) {
+      mc->ctx->obs_unsafe = true;
+      return;
+   }
    if (de->owner_block != mc->ctx->root_block)
       vc_add_cutout_shell_chain(mc->ctx, de->owner_block);
    for (uint32_t k = 0; k < de->n_leaves; k++) {
@@ -4869,6 +5119,159 @@ static void vc_obs_mat_visit(tree_t t, void *arg)
          vb.field_path[pi] = sg->field_path[pi];
       APUSH(mc->ctx->r->mat_nets, cm);
       APUSH(mc->ctx->r->vhdl_mat_binds, vb);
+   }
+}
+
+typedef struct {
+   tree_t vdecl;
+   bool   written;
+} vc_var_wr_ctx_t;
+
+static void vc_ast_var_wr_cb(tree_t t, void *arg)
+{
+   vc_var_wr_ctx_t *wc = arg;
+   if (wc->written)
+      return;
+   if (tree_kind(t) == T_VAR_ASSIGN) {
+      tree_t tgt = tree_target(t);
+      while (tgt != NULL && (tree_kind(tgt) == T_ARRAY_REF
+                             || tree_kind(tgt) == T_ARRAY_SLICE
+                             || tree_kind(tgt) == T_RECORD_REF))
+         tgt = tree_value(tgt);
+      if (tgt != NULL && tree_kind(tgt) == T_REF && tree_has_ref(tgt)
+          && tree_ref(tgt) == wc->vdecl)
+         wc->written = true;
+   }
+   else if (tree_kind(t) == T_PCALL) {
+      const int np = tree_params(t);
+      for (int i = 0; i < np; i++) {
+         tree_t arg_e = tree_value(tree_param(t, i));
+         while (arg_e != NULL && (tree_kind(arg_e) == T_ARRAY_REF
+                                  || tree_kind(arg_e) == T_ARRAY_SLICE
+                                  || tree_kind(arg_e) == T_RECORD_REF))
+            arg_e = tree_value(arg_e);
+         if (arg_e != NULL && tree_kind(arg_e) == T_REF && tree_has_ref(arg_e)
+             && tree_ref(arg_e) == wc->vdecl)
+            wc->written = true;
+      }
+   }
+}
+
+static bool vc_ast_var_is_assigned(tree_t proc, tree_t vdecl)
+{
+   vc_var_wr_ctx_t wc = { .vdecl = vdecl, .written = false };
+   tree_visit(proc, vc_ast_var_wr_cb, &wc);
+   return wc.written;
+}
+
+typedef struct {
+   int32_t  vid;
+   uint32_t qlo;
+   uint32_t qhi;
+} vc_sent_key_t;
+
+#define VC_SENT_MEMO_CAP 2048u
+
+static bool vc_sent_memo_mark(vc_sent_key_t *memo, int32_t vid,
+                              uint32_t qlo, uint32_t qhi)
+{
+   uint32_t h = ((uint32_t)vid * 2654435761u)
+      ^ (qlo * 2246822519u) ^ (qhi * 3266489917u);
+   uint32_t idx = h & (VC_SENT_MEMO_CAP - 1u);
+   for (uint32_t p = 0; p < 16u; p++) {
+      vc_sent_key_t *e = &(memo[(idx + p) & (VC_SENT_MEMO_CAP - 1u)]);
+      if (e->vid == vid && e->qlo == qlo && e->qhi == qhi)
+         return true;   // already visited and known false
+      if (e->vid < 0) {
+         e->vid = vid;
+         e->qlo = qlo;
+         e->qhi = qhi;
+         return false;
+      }
+   }
+   return false;
+}
+
+static bool vc_range_uses_sentinel(const core_region_t *r, int32_t vid,
+                                   int32_t sent_vid, uint32_t qlo,
+                                   uint32_t qhi, unsigned *budget,
+                                   vc_sent_key_t *memo)
+{
+   if (vid < 0 || qlo >= qhi)
+      return false;
+   if (vid == sent_vid)
+      return true;
+   if (memo != NULL && vc_sent_memo_mark(memo, vid, qlo, qhi))
+      return false;
+   if (*budget == 0)
+      return true;   // conservative
+   (*budget)--;
+   const core_vert_t *v = &(r->verts.items[vid]);
+   switch (v->op) {
+   case CORE_OP_CONST:
+   case CORE_OP_NET_RD:
+   case CORE_OP_OPAQUE:
+      return false;
+   case CORE_OP_PART_INSERT: {
+      const uint32_t ilo = v->bit_lo;
+      const uint32_t ihi = ilo + v->ins_width;
+      // Check inserted value only on the overlapping range
+      const uint32_t olo = MAX(qlo, ilo);
+      const uint32_t ohi = MIN(qhi, ihi);
+      if (olo < ohi
+          && vc_range_uses_sentinel(r, v->b, sent_vid, olo - ilo, ohi - ilo,
+                                    budget, memo))
+         return true;
+      // Check base only on uncovered portions below and above the insert
+      if (qlo < ilo
+          && vc_range_uses_sentinel(r, v->a, sent_vid, qlo, MIN(qhi, ilo),
+                                    budget, memo))
+         return true;
+      if (qhi > ihi
+          && vc_range_uses_sentinel(r, v->a, sent_vid, MAX(qlo, ihi), qhi,
+                                    budget, memo))
+         return true;
+      return false;
+   }
+   case CORE_OP_EXTRACT: {
+      const uint32_t elo = v->bit_lo;
+      return vc_range_uses_sentinel(r, v->a, sent_vid, elo + qlo, elo + qhi,
+                                    budget, memo);
+   }
+   case CORE_OP_MUX_IF: {
+      const uint32_t cw = (v->a >= 0) ? r->verts.items[v->a].width : 0;
+      if (vc_range_uses_sentinel(r, v->a, sent_vid, 0, cw, budget, memo))
+         return true;
+      if (vc_range_uses_sentinel(r, v->b, sent_vid, qlo, qhi, budget, memo))
+         return true;
+      if (vc_range_uses_sentinel(r, v->c, sent_vid, qlo, qhi, budget, memo))
+         return true;
+      return false;
+   }
+   default:
+      if (v->a >= 0
+          && vc_range_uses_sentinel(r, v->a, sent_vid, 0,
+                                    r->verts.items[v->a].width, budget, memo))
+         return true;
+      if (v->b >= 0
+          && vc_range_uses_sentinel(r, v->b, sent_vid, 0,
+                                    r->verts.items[v->b].width, budget, memo))
+         return true;
+      if (v->c >= 0
+          && vc_range_uses_sentinel(r, v->c, sent_vid, 0,
+                                    r->verts.items[v->c].width, budget, memo))
+         return true;
+      if (v->nargs > 0 && v->arg_off + v->nargs <= r->arg_pool.count) {
+         for (uint32_t k = 0; k < v->nargs; k++) {
+            int32_t av = r->arg_pool.items[v->arg_off + k];
+            if (av >= 0
+                && vc_range_uses_sentinel(r, av, sent_vid, 0,
+                                          r->verts.items[av].width, budget,
+                                          memo))
+               return true;
+         }
+      }
+      return false;
    }
 }
 
@@ -4961,7 +5364,8 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
                                    v->ti.is_two_state, nfl, ctx->cur_block, vn);
             if (v->cur_v >= 0 && ctx->r->verts.items[v->cur_v].op == CORE_OP_CONST) {
                ctx->r->nets.items[v->ff_nid].init_v = v->cur_v;
-               ctx->r->nets.items[v->ff_nid].flags &= ~CORE_NET_INIT_STD_U;
+               if (ctx->r->verts.items[v->cur_v].is_two_state != 0)
+                  ctx->r->nets.items[v->ff_nid].flags &= ~CORE_NET_INIT_STD_U;
             }
          }
 
@@ -5205,12 +5609,70 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
 
    // Combinational (or init-only constant tie-off) process
    const unsigned ns = ctx->sigs.count;
+   const unsigned nv = ctx->vars.count;
+   int32_t *comb_sentinels = NULL;
+   if (!is_init_only && nv > 0) {
+      comb_sentinels = xmalloc_array(nv, sizeof(int32_t));
+      for (unsigned i = 0; i < nv; i++) {
+         vc_var_t *v = &(ctx->vars.items[i]);
+         if (vc_ast_var_is_assigned(proc, v->decl)) {
+            comb_sentinels[i] = vc_add_vert(ctx->r, CORE_OP_OPAQUE,
+                                            v->ti.width, v->ti.is_signed,
+                                            v->ti.is_two_state);
+            v->cur_v = comb_sentinels[i];
+            v->is_const_int = false;
+         }
+         else
+            comb_sentinels[i] = -1;
+      }
+   }
    for (unsigned i = 0; i < ns; i++) ctx->sig_val[i] = -1;
    memset(ctx->sig_written, 0, ns);
    memset(ctx->sig_wr_whole, 0, ns);
 
-   if (!vc_lower_stmt_list(ctx, proc, 0, body_end, false))
+   if (!vc_lower_stmt_list(ctx, proc, 0, body_end, false)) {
+      free(comb_sentinels);
       return false;
+   }
+
+   if (comb_sentinels != NULL) {
+      vc_sent_key_t *memo = NULL;
+      for (unsigned vi = 0; vi < nv; vi++) {
+         if (comb_sentinels[vi] < 0)
+            continue;
+         bool any_ref = vc_vertex_referenced(ctx->r, comb_sentinels[vi]);
+         if (!any_ref) {
+            for (unsigned si = 0; si < ns; si++) {
+               if (ctx->sig_written[si]
+                   && ctx->sig_val[si] == comb_sentinels[vi]) {
+                  any_ref = true;
+                  break;
+               }
+            }
+         }
+         if (!any_ref)
+            continue;
+         if (memo == NULL)
+            memo = xmalloc_array(VC_SENT_MEMO_CAP, sizeof(vc_sent_key_t));
+         for (unsigned si = 0; si < ns; si++) {
+            if (!ctx->sig_written[si] || ctx->sig_val[si] < 0)
+               continue;
+            memset(memo, 0xff, VC_SENT_MEMO_CAP * sizeof(vc_sent_key_t));
+            unsigned budget = 8192;
+            const uint32_t sw = ctx->r->verts.items[ctx->sig_val[si]].width;
+            if (vc_range_uses_sentinel(ctx->r, ctx->sig_val[si],
+                                       comb_sentinels[vi], 0, sw, &budget,
+                                       memo)) {
+               free(memo);
+               free(comb_sentinels);
+               return vc_fail_at(ctx, "combinational variable read before write (latch)",
+                                 proc);
+            }
+         }
+      }
+      free(memo);
+      free(comb_sentinels);
+   }
 
    for (unsigned i = 0; i < ns; i++) {
       if (!ctx->sig_written[i])
@@ -5791,14 +6253,21 @@ static bool vc_ast_block_has_dirty_state(tree_t block, const char **why_out)
    return false;
 }
 
+static int vc_suppress_dump = 0;
+
+static inline bool vc_dump_enabled(int min_level)
+{
+   if (vc_suppress_dump > 0)
+      return false;
+   const char *denv = getenv("NVC_VHDL_CORE_DUMP");
+   return denv != NULL && atoi(denv) >= min_level;
+}
+
 static bool vc_block_is_dirty_state_cutout(tree_t block, const char **why_out)
 {
-   static int disabled = -1;
-   if (disabled < 0) {
-      const char *env = getenv("NVC_VHDL_NO_DIRTY_CUTOUT");
-      disabled = (env != NULL && env[0] == '1') ? 1 : 0;
-   }
-   if (disabled || !vc_block_is_port_cutout_candidate(block))
+   const char *env = getenv("NVC_VHDL_NO_DIRTY_CUTOUT");
+   if ((env != NULL && env[0] == '1')
+       || !vc_block_is_port_cutout_candidate(block))
       return false;
    // Under --vhdl-engine=auto, do not carve out dirty child blocks (unreset-heavy
    // SoCs like neorv32 would pay high boundary churn and elab cost); --vhdl-engine=core
@@ -5836,7 +6305,7 @@ static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent
          const char *dirty_why = NULL;
          if (vc_block_is_dirty_state_cutout(s, &dirty_why)) {
             tree_t sh = tree_decl(s, 0);
-            if (getenv("NVC_VHDL_CORE_DUMP") != NULL)
+            if (vc_dump_enabled(1))
                printf("VHDL-CORE: dirty cutout %s (%s)\n",
                       (sh != NULL && tree_kind(sh) == T_HIER)
                       ? istr(tree_ident(sh)) : istr(tree_ident(s)),
@@ -6129,16 +6598,18 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
    APUSH(ctx->sig_decls, de);
    vc_put_decl_in_block(ctx, block, d, didx);
 
-   // Apply scalar/vector initial value if present (root PORT_IN defaults are
-   // external Mode-B inputs; child PORT_IN defaults apply when left open and
-   // are overridden by alias_to/driver_v when connected by the parent).
-   if (count == 1 && !(is_root && is_port && pmode == PORT_IN)
+   // Apply scalar/vector initial value if present for non-PORT_IN decls.
+   // PORT_IN defaults are deferred until after vc_connect_child_ports() so
+   // connected child ports declaring ':=' 'L'/'H'/'Z' are not falsely rejected.
+   if (count == 1 && !(is_port && pmode == PORT_IN)
        && tree_has_value(d)) {
       int32_t iv = vc_lower_expr(ctx, tree_value(d), false);
       if (iv < 0)
          return false;
-      ctx->r->nets.items[ctx->sigs.items[start].net_id].init_v = iv;
-      ctx->r->nets.items[ctx->sigs.items[start].net_id].flags &= ~CORE_NET_INIT_STD_U;
+      core_net_t *net = &(ctx->r->nets.items[ctx->sigs.items[start].net_id]);
+      net->init_v = iv;
+      if (ctx->r->verts.items[iv].is_two_state != 0)
+         net->flags &= ~CORE_NET_INIT_STD_U;
    }
    return true;
 }
@@ -6338,6 +6809,9 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
                                            const tree_t *outer_anc,
                                            int n_outer_anc)
 {
+   if (vc_block_is_readonly_cutout(root))
+      return NULL;
+
    bool has_non_vhdl = false;
    const unsigned n_procs = vc_count_subtree_procs(root, &has_non_vhdl);
    if (has_non_vhdl || n_procs < min_procs || n_procs == 0)
@@ -6354,8 +6828,7 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
 
    const char *prescan_reason = NULL;
    if (!vc_prescan_block(root, true, &prescan_reason)) {
-      const char *denv = getenv("NVC_VHDL_CORE_DUMP");
-      if (denv != NULL && atoi(denv) > 0)
+      if (vc_dump_enabled(1))
          printf("VHDL-CORE: reject %s (%s [prescan])\n",
                 istr(tree_ident(hier)), prescan_reason ?: "unknown");
       return NULL;
@@ -6409,8 +6882,69 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
          goto cleanup;
    }
 
+   // 3b. Lower default initializers for open (unconnected) child PORT_IN ports
+   for (unsigned di = 0; di < ctx.sig_decls.count; di++) {
+      const vc_decl_entry_t *de = &(ctx.sig_decls.items[di]);
+      if (de->is_mem || de->owner_block == root
+          || tree_kind(de->decl) != T_PORT_DECL
+          || tree_subkind(de->decl) != PORT_IN
+          || !tree_has_value(de->decl))
+         continue;
+      bool is_cutout = false;
+      for (unsigned ci = 0; ci < ctx.port_cutouts.count; ci++) {
+         if (ctx.port_cutouts.items[ci] == de->owner_block) {
+            is_cutout = true;
+            break;
+         }
+      }
+      if (is_cutout)
+         continue;
+      bool any_open = false;
+      for (uint32_t k = 0; k < de->n_leaves; k++) {
+         const core_net_t *net =
+            &(r->nets.items[ctx.sigs.items[de->leaf_start + k].net_id]);
+         if (net->alias_to < 0 && net->driver_v < 0
+             && net->slice_wrs.count == 0 && net->init_v < 0) {
+            any_open = true;
+            break;
+         }
+      }
+      if (!any_open)
+         continue;
+      ctx.cur_block = de->owner_block;
+      vc_load_block_generics(&ctx, de->owner_block);
+      if (de->n_leaves == 1) {
+         int32_t iv = vc_lower_expr(&ctx, tree_value(de->decl), false);
+         if (iv < 0)
+            goto cleanup;
+         core_net_t *net = &(r->nets.items[ctx.sigs.items[de->leaf_start].net_id]);
+         net->init_v = iv;
+         if (r->verts.items[iv].is_two_state != 0)
+            net->flags &= ~CORE_NET_INIT_STD_U;
+      }
+      else {
+         for (uint32_t k = 0; k < de->n_leaves; k++)
+            ctx.sig_val[de->leaf_start + k] = -1;
+         if (!vc_lower_composite_assign(&ctx, de->leaf_start, de->n_leaves,
+                                        de->type, tree_value(de->decl), false))
+            goto cleanup;
+         for (uint32_t k = 0; k < de->n_leaves; k++) {
+            core_net_t *net =
+               &(r->nets.items[ctx.sigs.items[de->leaf_start + k].net_id]);
+            const int32_t iv = ctx.sig_val[de->leaf_start + k];
+            if (net->alias_to < 0 && net->driver_v < 0
+                && net->slice_wrs.count == 0 && net->init_v < 0 && iv >= 0) {
+               net->init_v = iv;
+               if (r->verts.items[iv].is_two_state != 0)
+                  net->flags &= ~CORE_NET_INIT_STD_U;
+            }
+         }
+      }
+   }
+
    // 4. Lower all processes in all blocks (coexisting read-only observers on root)
    hset_t *obs_mat_seen = hset_new(16);
+   hset_t *obs_subp_seen = hset_new(16);
 
    // Materialise any signals read by carved-out read-only child blocks
    for (unsigned ci = 0; ci < r->cutouts.count; ci++) {
@@ -6419,11 +6953,14 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       if (pblk == NULL)
          pblk = root;
       vc_obs_mat_ctx_t omc = {
-         .ctx       = &ctx,
-         .block     = pblk,
-         .seen_nids = obs_mat_seen,
+         .ctx        = &ctx,
+         .block      = pblk,
+         .seen_nids  = obs_mat_seen,
+         .seen_subps = obs_subp_seen,
       };
       tree_visit_only(cb, vc_obs_mat_visit, &omc, T_REF);
+      tree_visit_only(cb, vc_obs_mat_visit, &omc, T_FCALL);
+      tree_visit_only(cb, vc_obs_mat_visit, &omc, T_PCALL);
    }
    for (unsigned bi = 0; bi < r->blocks.count; bi++) {
       tree_t b = r->blocks.items[bi];
@@ -6437,21 +6974,26 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
                if (b == root)
                   APUSH(r->vhdl_obs_procs, s);
                vc_obs_mat_ctx_t omc = {
-                  .ctx       = &ctx,
-                  .block     = b,
-                  .seen_nids = obs_mat_seen,
+                  .ctx        = &ctx,
+                  .block      = b,
+                  .seen_nids  = obs_mat_seen,
+                  .seen_subps = obs_subp_seen,
                };
                tree_visit_only(s, vc_obs_mat_visit, &omc, T_REF);
+               tree_visit_only(s, vc_obs_mat_visit, &omc, T_FCALL);
+               tree_visit_only(s, vc_obs_mat_visit, &omc, T_PCALL);
                continue;
             }
             if (!vc_lower_process(&ctx, s)) {
                hset_free(obs_mat_seen);
+               hset_free(obs_subp_seen);
                goto cleanup;
             }
          }
       }
    }
    hset_free(obs_mat_seen);
+   hset_free(obs_subp_seen);
 
    // 5. Assemble disjoint slice drivers into canonical driver_v
    if (!vc_finalize_slice_drivers(&ctx))
@@ -6493,7 +7035,7 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
          }
       }
       if (found == NULL) {
-         if (getenv("NVC_VHDL_CORE_DUMP") != NULL)
+         if (vc_dump_enabled(1))
             printf("VHDL-CORE: unpromotable %s: unbound mem %s\n",
                    istr(r->root_name),
                    r->nets.items[core_net_find(r, nid)].hier_name
@@ -6515,10 +7057,16 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       sb.bind.owner_block = found->owner_block;
       APUSH(r->vhdl_state_binds, sb);
    }
+   if (ctx.obs_unsafe) {
+      if (vc_dump_enabled(1))
+         printf("VHDL-CORE: unpromotable %s: observer reads memory or impure subprogram\n",
+                istr(r->root_name));
+      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   }
    if (ctx.has_local_var_ff)
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
    if (r->ffs.count != ctx.ff_binds.count) {
-      if (getenv("NVC_VHDL_CORE_DUMP") != NULL)
+      if (vc_dump_enabled(1))
          printf("VHDL-CORE: unpromotable %s: ffs=%u != binds=%u\n",
                 istr(r->root_name), r->ffs.count, ctx.ff_binds.count);
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
@@ -6526,19 +7074,21 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    if (r->latches.count != 0)
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
    if (r->flags & CORE_REG_VHDL_PROMOTABLE) {
-      // Undriven uninitialized std_logic nets ('U') that are read inside the
+      // Undriven uninitialized/X std_logic nets ('U'/'X') that are read inside the
       // region can feed NUMERIC_STD metavalue-warning ops (COERCE_2S) whose
-      // 2-state output hides the 'U'; keep such regions in Mode B (P2-R2-1).
+      // 2-state output hides the 'U'/'X'; keep such regions in Mode B (P2-R2-1).
       for (unsigned vi = 0; vi < r->verts.count; vi++) {
          const core_vert_t *v = &(r->verts.items[vi]);
          if (v->op != CORE_OP_NET_RD || v->a < 0)
             continue;
          const int32_t nid = core_net_find(r, v->a);
          const core_net_t *net = &(r->nets.items[nid]);
+         const bool uninit_or_x = (net->init_v < 0)
+            || (r->verts.items[net->init_v].is_two_state == 0);
          if ((net->flags & CORE_NET_INIT_STD_U) && !net->is_mem
              && !(net->flags & (CORE_NET_INPUT | CORE_NET_FF))
-             && net->driver_v < 0 && net->init_v < 0) {
-            if (getenv("NVC_VHDL_CORE_DUMP") != NULL)
+             && net->driver_v < 0 && uninit_or_x) {
+            if (vc_dump_enabled(1))
                printf("VHDL-CORE: unpromotable %s: undriven STD_U net %s\n",
                       istr(r->root_name),
                       net->hier_name ? istr(net->hier_name) : "?");
@@ -6546,6 +7096,12 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
             break;
          }
       }
+   }
+
+   if (r->cutouts.count > 0 && r->ffs.count == 0 && r->memories.count == 0
+       && r->n_expr_verts == 0) {
+      vc_fail(&ctx, "cutout-only wrapper region");
+      goto cleanup;
    }
 
    // Smart --vhdl-engine=auto filtering: do not dual-lower regions that cannot
@@ -6599,9 +7155,8 @@ cleanup:
       hash_free(ctx.var_decl_map);
 
    if (ctx.failed) {
-      const char *denv = getenv("NVC_VHDL_CORE_DUMP");
-      if (denv != NULL && atoi(denv) > 0) {
-         if (atoi(denv) >= 2 && ctx.fail_node != NULL) {
+      if (vc_dump_enabled(1)) {
+         if (vc_dump_enabled(2) && ctx.fail_node != NULL) {
             const loc_t *fl = tree_loc(ctx.fail_node);
             const char *fn = fl ? loc_file_str(fl) : NULL;
             const char *bn = fn ? (strrchr(fn, '/') ? strrchr(fn, '/') + 1 : fn) : "?";
@@ -6614,34 +7169,11 @@ cleanup:
             printf("VHDL-CORE: reject %s (%s)\n", istr(r->root_name),
                    ctx.fail_reason ?: "unknown");
       }
-      for (unsigned i = 0; i < r->nets.count; i++)
-         ACLEAR(r->nets.items[i].slice_wrs);
-      ACLEAR(r->blocks);
-      ACLEAR(r->nets);
-      ACLEAR(r->verts);
-      ACLEAR(r->arg_pool);
-      ACLEAR(r->const_a);
-      ACLEAR(r->const_b);
-      ACLEAR(r->ffs);
-      ACLEAR(r->memories);
-      ACLEAR(r->memwrs);
-      ACLEAR(r->inputs);
-      ACLEAR(r->outputs);
-      ACLEAR(r->input_ports);
-      ACLEAR(r->output_ports);
-      ACLEAR(r->vhdl_in_binds);
-      ACLEAR(r->vhdl_out_binds);
-      ACLEAR(r->vhdl_mat_binds);
-      ACLEAR(r->vhdl_state_binds);
-      ACLEAR(r->vhdl_obs_procs);
-      ACLEAR(r->cutouts);
-      ACLEAR(r->cutout_shells);
-      free(r);
+      core_region_free(r);
       return NULL;
    }
 
-   if (getenv("NVC_VHDL_CORE_DUMP") != NULL
-       && atoi(getenv("NVC_VHDL_CORE_DUMP")) > 0)
+   if (vc_dump_enabled(1))
       printf("VHDL-CORE: lowered %s (blocks=%u procs=%u nets=%u collapsed=%u ffs=%u in=%u out=%u promotable=%d lvff=%d ffb=%u lat=%u)\n",
              istr(r->root_name), r->blocks.count, n_procs, r->nets.count,
              r->n_collapsed_nets, r->ffs.count, r->inputs.count, r->outputs.count,
@@ -6652,29 +7184,7 @@ cleanup:
 
 static void vc_free_region(core_region_t *r)
 {
-   for (unsigned i = 0; i < r->nets.count; i++)
-      ACLEAR(r->nets.items[i].slice_wrs);
-   ACLEAR(r->blocks);
-   ACLEAR(r->nets);
-   ACLEAR(r->verts);
-   ACLEAR(r->arg_pool);
-   ACLEAR(r->const_a);
-   ACLEAR(r->const_b);
-   ACLEAR(r->ffs);
-   ACLEAR(r->memories);
-   ACLEAR(r->memwrs);
-   ACLEAR(r->inputs);
-   ACLEAR(r->outputs);
-   ACLEAR(r->input_ports);
-   ACLEAR(r->output_ports);
-   ACLEAR(r->vhdl_in_binds);
-   ACLEAR(r->vhdl_out_binds);
-   ACLEAR(r->vhdl_mat_binds);
-   ACLEAR(r->vhdl_state_binds);
-   ACLEAR(r->vhdl_obs_procs);
-   ACLEAR(r->cutouts);
-   ACLEAR(r->cutout_shells);
-   free(r);
+   core_region_free(r);
 }
 
 static void vc_walk_blocks(tree_t block, unsigned min_procs,
@@ -6719,6 +7229,9 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
        && tree_subkind(hier) == T_VERILOG)
       return false;
 
+   if (vc_block_is_readonly_cutout(block))
+      return false;
+
    if (tree_ports(block) > 0 && hier != NULL && tree_kind(hier) == T_HIER) {
       bool has_non_vhdl = false;
       const unsigned n_procs = vc_count_subtree_procs(block, &has_non_vhdl);
@@ -6730,8 +7243,10 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
             if (vc_prescan_block(block, true, &reason)) {
                if (opt_get_int(OPT_VHDL_ENGINE) != VHDL_ENGINE_AUTO)
                   return true;
+               vc_suppress_dump++;
                core_region_t *probe =
                   vc_try_lower_subtree(block, min_procs, anc, n_anc);
+               vc_suppress_dump--;
                if (probe != NULL) {
                   vc_free_region(probe);
                   return true;

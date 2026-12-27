@@ -257,6 +257,8 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
    sha256_env(&ectx, "NVC_SV_CORE_AUTO_MAX_IO_PER_FF");
    sha256_env(&ectx, "NVC_SV_CORE_AUTO_MAX_CUT_PCT");
    sha256_env(&ectx, "NVC_SVCORE_WAVE_DIRTY");
+   sha256_env(&ectx, "NVC_VHDL_NO_DIRTY_CUTOUT");
+   sha256_env(&ectx, "NVC_VHDL_CORE_FILTER");
    sha256_env(&ectx, "NVC_SPARSE_THRESHOLD");
    sha256_u64(&ectx, (uint64_t)opt_get_size(OPT_SPARSE_THRESHOLD));
    if (!elab_default) {
@@ -277,6 +279,7 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
       sha256_u32(&dctx, fp->svsim_abi);
       sha256_u32(&dctx, fp->rtl_islands);
       sha256_u32(&dctx, fp->sv_engine);
+      sha256_u32(&dctx, fp->vhdl_engine);
       sha256_u32(&dctx, fp->two_state);
       sha256_u32(&dctx, fp->sim_threads_gt1);
       sha256_u32(&dctx, fp->opt_flags);

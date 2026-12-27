@@ -1175,6 +1175,14 @@ void rt_island_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
       if (island_scope_is_cutout(isl->root_scope, cutout_scopes, n_cutouts))
          continue;
       isl->vhdl_core_mute = flag;
+      const uint8_t new_m = (*flag != 0) ? 1 : 0;
+      if (isl->vhdl_muted != new_m) {
+         isl->vhdl_muted = new_m;
+         if (new_m)
+            mgr->n_vhdl_muted++;
+         else if (mgr->n_vhdl_muted > 0)
+            mgr->n_vhdl_muted--;
+      }
    }
 }
 
@@ -12753,6 +12761,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    mgr->checker_verify = rt_checker_verify_enabled(mgr->model);
    mgr->psl_verify_active.count = 0;
    mgr->n_forced_islands = 0;
+   mgr->n_vhdl_muted = 0;
    island_dom_prog_stale(mgr);
    island_spec_reset(mgr);
    mgr->late_pending = false;
@@ -12799,6 +12808,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
       isl->ff_pending_head = NULL;
       isl->ff_pending_tail = NULL;
       isl->pending_vhdl_ff = 0;
+      isl->vhdl_muted = 0;
       for (uint32_t f = 0; f < isl->n_forces; f++)
          free(isl->forces[f].mask);
       isl->n_forces = 0;
@@ -19033,8 +19043,12 @@ bool rt_island_put_bytes(rt_model_t *m, rt_signal_t *sig,
                          const uint8_t *bytes, uint32_t offset, uint32_t count,
                          bool is_force)
 {
-   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE)))
-      rt_svcore_vhdl_on_sig_write(m, sig);
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE))) {
+      if (is_force)
+         rt_svcore_vhdl_on_sig_force(m, sig);
+      else
+         rt_svcore_vhdl_on_sig_write(m, sig);
+   }
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig)))
@@ -19153,8 +19167,12 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
                           uint64_t a_val, uint64_t b_val, uint32_t src_flags,
                           bool is_force)
 {
-   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE)))
-      rt_svcore_vhdl_on_sig_write(m, sig);
+   if (unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE))) {
+      if (is_force)
+         rt_svcore_vhdl_on_sig_force(m, sig);
+      else
+         rt_svcore_vhdl_on_sig_write(m, sig);
+   }
    if (unlikely(island_wdirect_leave(m, sig)))
       return false;
    if (unlikely(rt_svsim_owns(sig)))
