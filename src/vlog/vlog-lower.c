@@ -130,6 +130,8 @@ struct _gen_stack {
    cover_obj_t   cscope;
 };
 
+typedef struct _sva_past sva_past_t;
+
 typedef struct {
    mir_unit_t    *mu;
    mir_context_t *mir;
@@ -186,7 +188,9 @@ typedef struct {
    hash_t        *fork_escape;
    gen_stack_t   *wait_gs;
    hash_t        *past;
+   A(sva_past_t *) past_order;
    hash_t        *proc_past;   // Sampled value functions of a procedure
+   A(sva_past_t *) proc_past_order;
    vlog_node_t    proc_past_timing;
    bool           in_sva;
    vlog_node_t    sva_clock;
@@ -799,6 +803,9 @@ static unsigned sv_classes_by_id_known = 0;
 static bool    sv_elaborating = false;
 static bool    sv_elab_only = false;
 static uint32_t vlog_class_id(vlog_node_t c);
+static int sv_class_cmp(const void *a, const void *b);
+static int sv_ident_cmp(const void *a, const void *b);
+static vlog_node_t *sv_sorted_classes(unsigned *count_out);
 static void vlog_lower_event_wait(vlog_gen_t *g, mir_value_t event);
 static void vlog_lower_event_trigger(vlog_gen_t *g, mir_value_t event);
 static void vlog_lower_queue_wait(vlog_gen_t *g, mir_value_t event);
@@ -12190,7 +12197,7 @@ typedef enum {
 
 #define SVA_MAX_PAST 64
 
-typedef struct {
+typedef struct _sva_past {
    int         n;
    mir_type_t  type;
    mir_value_t hist[SVA_MAX_PAST];
@@ -12356,6 +12363,7 @@ static void vlog_sva_past_cb(vlog_node_t v, void *ctx)
    }
 
    hash_put(g->past, v, st);
+   APUSH(g->past_order, st);
 }
 
 static void vlog_sva_prepare_past(vlog_gen_t *g, vlog_node_t expr)
@@ -12391,11 +12399,8 @@ static void vlog_sva_action_results(vlog_gen_t *g, vlog_node_t owner)
    if (g->past == NULL)
       return;
 
-   hash_iter_t it = HASH_BEGIN;
-   const void *key;
-   void *value;
-   while (hash_iter(g->past, &it, &key, &value)) {
-      sva_past_t *st = value;
+   for (unsigned i = 0; i < g->past_order.count; i++) {
+      sva_past_t *st = g->past_order.items[i];
       if (st->call == NULL || st->owner != owner)
          continue;
 
@@ -12445,11 +12450,8 @@ static void vlog_sva_update_past(vlog_gen_t *g)
    if (g->past == NULL)
       return;
 
-   hash_iter_t it = HASH_BEGIN;
-   const void *key;
-   void *value;
-   while (hash_iter(g->past, &it, &key, &value)) {
-      sva_past_t *st = value;
+   for (unsigned i = 0; i < g->past_order.count; i++) {
+      sva_past_t *st = g->past_order.items[i];
       mir_value_t cur = mir_build_cast(g->mu, st->type,
                                        vlog_lower_rvalue(g, st->arg));
 
@@ -12486,11 +12488,8 @@ static mir_value_t vlog_sva_steady(vlog_gen_t *g)
    mir_type_t t_bool = mir_bool_type(g->mu);
    mir_value_t steady = mir_const(g->mu, t_bool, 1);
 
-   hash_iter_t it = HASH_BEGIN;
-   const void *key;
-   void *value;
-   while (hash_iter(g->past, &it, &key, &value)) {
-      sva_past_t *st = value;
+   for (unsigned i = 0; i < g->past_order.count; i++) {
+      sva_past_t *st = g->past_order.items[i];
       mir_value_t cur = mir_build_cast(g->mu, st->type,
                                        vlog_lower_rvalue(g, st->arg));
 
@@ -12626,6 +12625,7 @@ static void vlog_proc_past_cb(vlog_node_t v, void *ctx)
    }
 
    hash_put(g->proc_past, v, st);
+   APUSH(g->proc_past_order, st);
 }
 
 static void vlog_proc_past_prepare(vlog_gen_t *g, vlog_node_t v)
@@ -12653,11 +12653,8 @@ static void vlog_proc_past_prepare(vlog_gen_t *g, vlog_node_t v)
 
 static void vlog_proc_past_shift(vlog_gen_t *g)
 {
-   hash_iter_t it = HASH_BEGIN;
-   const void *key;
-   void *value;
-   while (hash_iter(g->proc_past, &it, &key, &value)) {
-      sva_past_t *st = value;
+   for (unsigned i = 0; i < g->proc_past_order.count; i++) {
+      sva_past_t *st = g->proc_past_order.items[i];
       mir_value_t cur = mir_build_cast(g->mu, st->type,
                                        vlog_lower_rvalue(g, st->arg));
 
@@ -30274,9 +30271,14 @@ static void vlog_lower_super_call(vlog_gen_t *g, vlog_node_t v)
                          vlog_lower_this(g));
 }
 
+typedef struct {
+   hash_t        *set;
+   A(vlog_node_t) order;
+} fork_capture_t;
+
 static void vlog_fork_capture_cb(vlog_node_t v, void *context)
 {
-   hash_t *set = context;
+   fork_capture_t *fc = context;
    if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
       return;
 
@@ -30284,7 +30286,10 @@ static void vlog_fork_capture_cb(vlog_node_t v, void *context)
    switch (vlog_kind(d)) {
    case V_LOCAL_DECL:
    case V_TF_PORT_DECL:
-      hash_put(set, d, d);
+      if (hash_get(fc->set, d) == NULL) {
+         hash_put(fc->set, d, d);
+         APUSH(fc->order, d);
+      }
       break;
    default:
       break;
@@ -30565,8 +30570,8 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       // writes to the variable, as the parent can then see the result, and
       // the parent has a frame that remains valid after it suspends.  With
       // join and join_any the parent is suspended and variables are shared.
-      hash_t *set = hash_new(16);
-      vlog_visit(s, vlog_fork_capture_cb, set);
+      fork_capture_t fc = { .set = hash_new(16) };
+      vlog_visit(s, vlog_fork_capture_cb, &fc);
 
       hash_t *written = hash_new(16);
       vlog_visit(s, vlog_fork_written_cb, written);
@@ -30574,11 +30579,9 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       fork_caps_t *caps = xcalloc(sizeof(fork_caps_t));
       caps->shared = kind != V_FORK_JOIN_NONE;
 
-      const void *key;
-      void *dval;
-      for (hash_iter_t it = HASH_BEGIN; hash_iter(set, &it, &key, &dval); ) {
+      for (unsigned k = 0; k < fc.order.count; k++) {
          int hops;
-         vlog_node_t d = dval;
+         vlog_node_t d = fc.order.items[k];
          mir_value_t var = mir_search_object(g->mu, d, &hops);
          if (!mir_is_null(var) && hops == 0) {
             if (caps->count == caps->capacity) {
@@ -30603,7 +30606,8 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          }
       }
 
-      hash_free(set);
+      hash_free(fc.set);
+      ACLEAR(fc.order);
       hash_free(written);
 
       fork_up_t *up = xmalloc(sizeof(fork_up_t));
@@ -30927,6 +30931,44 @@ static void sv_class_cache_record(sv_class_cache_t *cache, vlog_node_t leaf,
    }
 }
 
+static int sv_ident_cmp(const void *a, const void *b)
+{
+   ident_t ia = *(const ident_t *)a;
+   ident_t ib = *(const ident_t *)b;
+   return strcmp(istr(ia), istr(ib));
+}
+
+static int sv_class_cmp(const void *a, const void *b)
+{
+   vlog_node_t ca = *(const vlog_node_t *)a;
+   vlog_node_t cb = *(const vlog_node_t *)b;
+   const uint32_t ida = vlog_class_id(ca);
+   const uint32_t idb = vlog_class_id(cb);
+   if (ida != idb)
+      return ida < idb ? -1 : 1;
+   return strcmp(istr(vlog_subr_name(ca)), istr(vlog_subr_name(cb)));
+}
+
+static vlog_node_t *sv_sorted_classes(unsigned *count_out)
+{
+   const unsigned nclasses = hash_members(sv_classes);
+   *count_out = nclasses;
+   if (nclasses == 0)
+      return NULL;
+
+   vlog_node_t *sorted = xmalloc_array(nclasses, sizeof(vlog_node_t));
+   unsigned n = 0;
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN;
+        n < nclasses && hash_iter(sv_classes, &it, &key, &value); )
+      sorted[n++] = value;
+
+   qsort(sorted, n, sizeof(vlog_node_t), sv_class_cmp);
+   *count_out = n;
+   return sorted;
+}
+
 static void vlog_scan_namespace(mir_context_t *mc)
 {
    // Every class that an object can have must be known before the code which
@@ -30957,6 +30999,8 @@ static void vlog_scan_namespace(mir_context_t *mc)
       for (hash_iter_t it = HASH_BEGIN;
            n < known && hash_iter(sv_spec_scopes, &it, &key, &value); )
          names[n++] = (ident_t)key;
+
+      qsort(names, n, sizeof(ident_t), sv_ident_cmp);
 
       for (unsigned i = 0; i < n; i++)
          vlog_defer_scope(mc, names[i]);
@@ -30994,11 +31038,11 @@ static const sv_class_node_t *sv_class_subclasses(mir_context_t *mc,
       hash_t *seen_spec = hash_new(MAX(32, nclasses));
       uintptr_t gen = 0;
 
-      const void *key;
-      void *value;
-      for (hash_iter_t it = HASH_BEGIN;
-           hash_iter(sv_classes, &it, &key, &value); ) {
-         vlog_node_t c = value;
+      unsigned sorted_n = 0;
+      vlog_node_t *sorted LOCAL = sv_sorted_classes(&sorted_n);
+      // Reverse iterate because sv_class_cache_add prepends to the list
+      for (unsigned i = sorted_n; i > 0; i--) {
+         vlog_node_t c = sorted[i - 1];
          void *stamp = (void *)(++gen);
          sv_class_cache_record(cache, c, c, impl_id, stamp,
                                seen_anc, seen_subr, seen_spec);
@@ -44654,11 +44698,10 @@ vlog_node_t vlog_class_by_id(uint64_t vid)
          hash_free(sv_classes_by_id);
       sv_classes_by_id = hash_new(hash_members(sv_classes) * 2 + 16);
 
-      const void *key;
-      void *value;
-      for (hash_iter_t it = HASH_BEGIN;
-           hash_iter(sv_classes, &it, &key, &value); ) {
-         vlog_node_t c = value;
+      unsigned sorted_n = 0;
+      vlog_node_t *sorted LOCAL = sv_sorted_classes(&sorted_n);
+      for (unsigned i = 0; i < sorted_n; i++) {
+         vlog_node_t c = sorted[i];
          const uint32_t id = vlog_class_id(c);
          if (hash_get(sv_classes_by_id, (void *)(uintptr_t)id) == NULL)
             hash_put(sv_classes_by_id, (void *)(uintptr_t)id, c);
@@ -44688,13 +44731,17 @@ vlog_node_t vlog_class_any(void)
    if (sv_classes == NULL)
       return NULL;
 
+   vlog_node_t best = NULL;
    const void *key;
    void *value;
-   hash_iter_t it = HASH_BEGIN;
-   if (hash_iter(sv_classes, &it, &key, &value))
-      return value;
+   for (hash_iter_t it = HASH_BEGIN;
+        hash_iter(sv_classes, &it, &key, &value); ) {
+      vlog_node_t c = value;
+      if (best == NULL || sv_class_cmp(&c, &best) < 0)
+         best = c;
+   }
 
-   return NULL;
+   return best;
 }
 
 ident_t vlog_class_unit(vlog_node_t c)
@@ -50235,20 +50282,16 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
 static void vlog_lower_cleanup(vlog_gen_t *g)
 {
    if (g->past != NULL) {
-      hash_iter_t it = HASH_BEGIN;
-      const void *key;
-      void *value;
-      while (hash_iter(g->past, &it, &key, &value))
-         free(value);
+      for (unsigned i = 0; i < g->past_order.count; i++)
+         free(g->past_order.items[i]);
+      ACLEAR(g->past_order);
       hash_free(g->past);
    }
 
    if (g->proc_past != NULL) {
-      hash_iter_t it = HASH_BEGIN;
-      const void *key;
-      void *value;
-      while (hash_iter(g->proc_past, &it, &key, &value))
-         free(value);
+      for (unsigned i = 0; i < g->proc_past_order.count; i++)
+         free(g->proc_past_order.items[i]);
+      ACLEAR(g->proc_past_order);
       hash_free(g->proc_past);
    }
 
@@ -58621,6 +58664,7 @@ static void vlog_lower_ccone_prepare_hist(vlog_gen_t *g,
       }
 
       hash_put(g->past, h->call, st);
+      APUSH(g->past_order, st);
    }
    g->in_sva = saved_sva;
 }
