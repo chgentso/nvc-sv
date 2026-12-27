@@ -874,11 +874,22 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          ctx.in_core_cutout_walk = true;
    }
    else if (rt_svcore_is_shell_scope(ctx.model, ctx.scope)) {
+      svcore_note_cutout_shell(b);
       ctx.in_core_cutout_walk = !vc_dual;
    }
    else {
       ctx.in_core_cutout_walk = false;
    }
+
+   if (vc_dual && parent->in_vhdl_core
+       && (rt_svcore_is_vhdl_cutout_name(ctx.model, istr(ctx.dotted))
+           || mir_contains_unit(ctx.mir,
+                                ident_sprintf("%s.$vhdl_island_comb_0",
+                                              istr(ctx.dotted)))
+           || mir_contains_unit(ctx.mir,
+                                ident_sprintf("%s.$vhdl_island_ff_0_0",
+                                              istr(ctx.dotted)))))
+      svcore_note_cutout_shell(b);
 
    const int nstmts = tree_stmts(b);
    for (int i = 0; i < nstmts; i++) {

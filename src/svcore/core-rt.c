@@ -4100,6 +4100,16 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
 
 static bool ingest_dirty_inputs(core_rt_region_t *reg)
 {
+   if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
+       && reg->vhdl_mode == VHDL_MODE_CORE) {
+      for (unsigned i = 0; i < reg->dirty_ins.count; i++) {
+         const uint32_t idx = reg->dirty_ins.items[i];
+         if (!vhdl_input_clean(reg->mgr->model, reg, idx)) {
+            vhdl_core_demote(reg->mgr->model, reg);
+            return false;
+         }
+      }
+   }
    bool any_changed = false;
    for (unsigned i = 0; i < reg->dirty_ins.count; i++) {
       const uint32_t idx = reg->dirty_ins.items[i];
@@ -6622,7 +6632,7 @@ static bool vhdl_core_promote(rt_model_t *m, core_rt_region_t *reg)
    reg->vhdl_promotions++;
    reg->vhdl_promote_attempts = 0;
    reg->vhdl_next_try = 0;
-   rt_island_vhdl_mute(m, &reg->vhdl_muted, true, NULL, 0);
+   rt_island_vhdl_mute(m, &reg->vhdl_muted, true, NULL, 0, NULL, 0);
    return true;
 }
 
@@ -6918,6 +6928,22 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
       reg->pending_ff_banks.count > 0 || reg->pending_mw_banks.count > 0
       || reg->pending_arsts.count > 0 || reg->pending_arst_xp.count > 0;
    const bool apply_pending = have_pending && !pending_taint;
+   bool same_delta_in_taint = false;
+   if (!have_pending && !pending_taint && reg->triggered_clks.count == 0
+       && h->n_inputs > 0) {
+      // If a non-clock/non-arst input transitioned to X/U in the exact same
+      // delta as the clock edge (not queued from an earlier delta in
+      // triggered_clks), IEEE 1076 requires the FF to sample that new
+      // tainted value rather than the previous delta's clean state_a/state_b.
+      for (unsigned i = 0; i < reg->dirty_ins.count; i++) {
+         const uint32_t idx = reg->dirty_ins.items[i];
+         if ((d->inputs[idx].flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) == 0
+             && !vhdl_input_clean(m, reg, idx)) {
+            same_delta_in_taint = true;
+            break;
+         }
+      }
+   }
    rt_vhdl_edge_sig_t edge_sigs[128];
    unsigned n_edge_sigs = 0;
    vhdl_collect_edge_sigs(reg, have_pending, apply_pending,
@@ -6971,10 +6997,10 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                                  ds->width, ds->nwords, ds->flags);
       }
    }
-   // When demoting due to X-taint, skip unpacking combinational outputs/mats
-   // (which hold 4-state collapsed 'X') so Mode B recomputes exact 9-state
-   // values without firing spurious 'X' events before 'U' (P1-3).
-   if (!pending_taint) {
+   // When demoting due to X-taint or with pending dirty inputs, skip
+   // unpacking combinational outputs/mats so Mode B recomputes exact 9-state
+   // values without overwriting live cutout-driven or newly updated signals.
+   if (!pending_taint && reg->dirty_ins.count == 0) {
       for (uint32_t i = 0; i < h->n_outputs; i++) {
          const core_desc_io_t *io = &(d->outputs[i]);
          const core_sig_bind_t *sb = &(reg->out_sigs[i]);
@@ -7009,7 +7035,76 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
        && !reg->vhdl_ext_observed && reg->vhdl_promote_attempts < 12
        && reg->vhdl_demotions < 4)
       reg->mgr->any_vhdl_core_tick++;
-   rt_island_vhdl_mute(m, &reg->vhdl_muted, false, edge_sigs, n_edge_sigs);
+   rt_vhdl_pre_in_t *pre_ins = NULL;
+   uint8_t *pre_bytes = NULL;
+   unsigned n_pre_ins = 0;
+   if (!have_pending && !pending_taint && !same_delta_in_taint
+       && n_edge_sigs > 0 && h->n_inputs > 0) {
+      size_t total_bytes = 0;
+      for (uint32_t i = 0; i < h->n_inputs; i++) {
+         const core_desc_io_t *io = &(d->inputs[i]);
+         const core_sig_bind_t *sb = &(reg->in_sigs[i]);
+         if (io->slot == CORE_NO_SLOT || sb->sig == NULL)
+            continue;
+         if (io->flags & CORE_IO_SCALAR_INT) {
+            const uint32_t sz = sb->sig->nexus.size > 0
+               ? sb->sig->nexus.size : sb->sig->shared.size;
+            if (sz != 1 && sz != 2 && sz != 4 && sz != 8)
+               continue;
+            total_bytes += sz;
+         }
+         else
+            total_bytes += io->width;
+      }
+      if (total_bytes > 0) {
+         pre_ins = xmalloc_array(h->n_inputs, sizeof(rt_vhdl_pre_in_t));
+         pre_bytes = xmalloc(total_bytes);
+         uint8_t *bp = pre_bytes;
+         for (uint32_t i = 0; i < h->n_inputs; i++) {
+            const core_desc_io_t *io = &(d->inputs[i]);
+            const core_sig_bind_t *sb = &(reg->in_sigs[i]);
+            if (io->slot == CORE_NO_SLOT || sb->sig == NULL)
+               continue;
+            const bool is_int = (io->flags & CORE_IO_SCALAR_INT) != 0;
+            uint32_t cnt = 0;
+            if (is_int) {
+               const uint32_t sz = sb->sig->nexus.size > 0
+                  ? sb->sig->nexus.size : sb->sig->shared.size;
+               const uint64_t v = reg->state_a[io->slot] & word_mask(io->width, 0);
+               if (sz == 1)      bp[0] = (uint8_t)v;
+               else if (sz == 2) { uint16_t t = (uint16_t)v; memcpy(bp, &t, 2); }
+               else if (sz == 4) { uint32_t t = (uint32_t)v; memcpy(bp, &t, 4); }
+               else if (sz == 8) { memcpy(bp, &v, 8); }
+               else              continue;
+               pre_ins[n_pre_ins++] = (rt_vhdl_pre_in_t){
+                  .sig    = sb->sig,
+                  .offset = (uint32_t)sb->offset,
+                  .count  = 1,
+                  .bytes  = bp,
+               };
+               bp += sz;
+            }
+            else {
+               const bool ts = (io->flags & CORE_IO_TWO_STATE) != 0;
+               cnt = io->width;
+               encode_ab_to_bytes(reg->state_a + io->slot,
+                                  reg->state_b + io->slot,
+                                  io->width, io->nwords, ts, !ts, true, bp);
+               pre_ins[n_pre_ins++] = (rt_vhdl_pre_in_t){
+                  .sig    = sb->sig,
+                  .offset = (uint32_t)sb->offset,
+                  .count  = cnt,
+                  .bytes  = bp,
+               };
+               bp += cnt;
+            }
+         }
+      }
+   }
+   rt_island_vhdl_mute(m, &reg->vhdl_muted, false, edge_sigs, n_edge_sigs,
+                       pre_ins, n_pre_ins);
+   free(pre_ins);
+   free(pre_bytes);
    rt_model_wake_vhdl_muted(m, &reg->vhdl_muted);
 }
 
@@ -9367,6 +9462,27 @@ bool rt_svcore_is_shell_scope(rt_model_t *m, rt_scope_t *s)
       return false;
    rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
    return mgr != NULL && hset_contains(mgr->shell_scopes, s);
+}
+
+bool rt_svcore_is_vhdl_cutout_name(rt_model_t *m, const char *dotted)
+{
+   if (m == NULL || dotted == NULL)
+      return false;
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   if (mgr == NULL)
+      return false;
+   for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+      const core_rt_region_t *reg = mgr->regions.items[ri];
+      const core_desc_hdr_t *h = reg->d.hdr;
+      if (h == NULL || h->n_vhdl_cutouts == 0 || reg->d.vhdl_cutouts == NULL)
+         continue;
+      for (uint32_t i = 0; i < h->n_vhdl_cutouts; i++) {
+         const char *cname = desc_str(&reg->d, reg->d.vhdl_cutouts[i]);
+         if (cname != NULL && strcmp(cname, dotted) == 0)
+            return true;
+      }
+   }
+   return false;
 }
 
 void *rt_svcore_hier_var(rt_model_t *m, tree_t block, ident_t name)

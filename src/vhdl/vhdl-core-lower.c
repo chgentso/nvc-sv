@@ -763,6 +763,9 @@ typedef struct {
    A(vc_decl_entry_t) var_decls;
    hash_t            *var_decl_map;  // tree_t decl -> (void *)(uintptr_t)(idx + 1)
    A(tree_t)          port_cutouts;  // Child blocks carved out with PORT_OUT ports
+   hset_t            *cutout_drv_nids; // Canonical nets driven whole-leaf by cutout PORT_OUT
+   bool               cutout_partial_drv; // Cutout PORT_OUT drives a proper sub-slice
+   bool               in_port_cutout;
    int32_t       *sig_val;       // [sigs.count] current SSA vertex
    uint8_t       *sig_written;   // [sigs.count] 1 if written
    uint32_t      *sig_wr_lo;     // [sigs.count] lowest bit written in this proc
@@ -5100,6 +5103,9 @@ static void vc_obs_mat_visit(tree_t t, void *arg)
       const int32_t nid = core_net_find(mc->ctx->r, sg->net_id);
       if ((mc->ctx->r->nets.items[nid].flags & CORE_NET_INPUT) != 0)
          continue;
+      if (mc->ctx->cutout_drv_nids != NULL
+          && hset_contains(mc->ctx->cutout_drv_nids, (void *)(intptr_t)(nid + 1)))
+         continue;
       if (hset_contains(mc->seen_nids, (void *)(intptr_t)(nid + 1)))
          continue;
       hset_insert(mc->seen_nids, (void *)(intptr_t)(nid + 1));
@@ -5796,6 +5802,13 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
                      if (!vc_attach_comb_driver(ctx, (int32_t)(astart + k), fv, 0,
                                                 ctx->sigs.items[astart + k].ti.width, true))
                         return false;
+                     if (ctx->in_port_cutout) {
+                        if (ctx->cutout_drv_nids == NULL)
+                           ctx->cutout_drv_nids = hset_new(16);
+                        const int32_t an = core_net_find(
+                           ctx->r, ctx->sigs.items[astart + k].net_id);
+                        hset_insert(ctx->cutout_drv_nids, (void *)(intptr_t)(an + 1));
+                     }
                   }
                   else
                      return vc_fail(ctx, "inout composite child port");
@@ -5877,9 +5890,12 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
          if (tree_kind(act) == T_TYPE_CONV || tree_kind(act) == T_CONV_FUNC)
             act = tree_value(act);
          uint32_t astart = 0, acnt = 0;
+         int32_t target_sidx = -1;
+         bool target_whole = true;
          if (vc_resolve_sig_leaf_range(ctx, parent, act, &astart, &acnt, NULL)
              && acnt == 1) {
             const int32_t asidx = (int32_t)astart;
+            target_sidx = asidx;
             fval = vc_resize(ctx->r, fval, ctx->sigs.items[asidx].ti.width,
                              ctx->sigs.items[asidx].ti.is_signed);
             if (!vc_attach_comb_driver(ctx, asidx, fval, 0,
@@ -5890,6 +5906,7 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
             const int32_t asidx = vc_find_sig_idx(ctx, tree_ref(act));
             if (asidx < 0)
                return vc_fail(ctx, "unknown actual out port");
+            target_sidx = asidx;
             fval = vc_resize(ctx->r, fval, ctx->sigs.items[asidx].ti.width,
                              ctx->sigs.items[asidx].ti.is_signed);
             if (!vc_attach_comb_driver(ctx, asidx, fval, 0,
@@ -5904,11 +5921,14 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
                 || !vc_eval_const_int(ctx, tree_value(tree_param(act, 0)), &idx))
                return vc_fail_at(ctx, "unsupported actual array ref out", act);
             const int32_t asidx = (int32_t)bs;
-            int64_t bit = vc_idx_to_bit(&(ctx->sigs.items[asidx].ti), idx);
-            if (bit < 0 || bit >= (int64_t)ctx->sigs.items[asidx].ti.width)
+            target_sidx = asidx;
+            const vc_type_info_t *ati = &(ctx->sigs.items[asidx].ti);
+            int64_t bit = vc_idx_to_bit(ati, idx);
+            if (bit < 0 || bit >= (int64_t)ati->width)
                return vc_fail(ctx, "actual array ref out OOB");
+            target_whole = (bit == 0 && ati->width == 1u);
             if (!vc_attach_comb_driver(ctx, asidx, fval, (uint32_t)bit,
-                                       (uint32_t)bit + 1u, false))
+                                       (uint32_t)bit + 1u, target_whole))
                return false;
          }
          else if (tree_kind(act) == T_ARRAY_SLICE) {
@@ -5919,16 +5939,29 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
                 || bc != 1 || !vc_eval_range(ctx, rng, &l, &r, NULL))
                return vc_fail_at(ctx, "unsupported actual slice out", act);
             const int32_t asidx = (int32_t)bs;
+            target_sidx = asidx;
             const vc_type_info_t *ati = &(ctx->sigs.items[asidx].ti);
             int64_t b0 = vc_idx_to_bit(ati, l), b1 = vc_idx_to_bit(ati, r);
             uint32_t alo = (uint32_t)MIN(b0, b1);
             uint32_t ahi = (uint32_t)MAX(b0, b1) + 1u;
+            target_whole = (alo == 0 && ahi == ati->width);
             if (!vc_attach_comb_driver(ctx, asidx, fval, alo, ahi,
-                                       (alo == 0 && ahi == ati->width)))
+                                       target_whole))
                return false;
          }
          else
             return vc_fail(ctx, "unsupported actual out port");
+         if (ctx->in_port_cutout && target_sidx >= 0) {
+            if (target_whole) {
+               if (ctx->cutout_drv_nids == NULL)
+                  ctx->cutout_drv_nids = hset_new(16);
+               const int32_t an = core_net_find(
+                  ctx->r, ctx->sigs.items[target_sidx].net_id);
+               hset_insert(ctx->cutout_drv_nids, (void *)(intptr_t)(an + 1));
+            }
+            else
+               ctx->cutout_partial_drv = true;
+         }
       }
       else
          return vc_fail(ctx, "inout child port");
@@ -6876,10 +6909,39 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       if (!vc_connect_child_ports(&ctx, r->blocks.items[bi]))
          goto cleanup;
    }
+   ctx.in_port_cutout = true;
    for (unsigned ci = 0; ci < ctx.port_cutouts.count; ci++) {
       vc_load_block_generics(&ctx, ctx.port_cutouts.items[ci]);
       if (!vc_connect_child_ports(&ctx, ctx.port_cutouts.items[ci]))
          goto cleanup;
+   }
+   ctx.in_port_cutout = false;
+
+   // 3a. Drop cutout PORT_IN outputs that alias directly to a region PORT_IN:
+   // those signals are already driven externally (e.g. clk/rst), so re-driving
+   // them as region outputs would publish a laggy copy onto the input signal.
+   {
+      unsigned dst = 0;
+      for (unsigned oi = 0; oi < r->outputs.count; oi++) {
+         const int32_t onid = r->outputs.items[oi];
+         const int32_t rnid = core_net_find(r, onid);
+         if (r->vhdl_out_binds.items[oi].owner_block != root
+             && rnid != onid
+             && ((r->nets.items[rnid].flags & CORE_NET_INPUT)
+                 || (ctx.cutout_drv_nids != NULL
+                     && hset_contains(ctx.cutout_drv_nids,
+                                      (void *)(intptr_t)(rnid + 1))))) {
+            r->nets.items[onid].flags &= ~CORE_NET_OUTPUT;
+            continue;
+         }
+         r->outputs.items[dst] = onid;
+         r->output_ports.items[dst] = r->output_ports.items[oi];
+         r->vhdl_out_binds.items[dst] = r->vhdl_out_binds.items[oi];
+         dst++;
+      }
+      r->outputs.count = dst;
+      r->output_ports.count = dst;
+      r->vhdl_out_binds.count = dst;
    }
 
    // 3b. Lower default initializers for open (unconnected) child PORT_IN ports
@@ -7063,6 +7125,12 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
                 istr(r->root_name));
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
    }
+   if (ctx.cutout_partial_drv) {
+      if (vc_dump_enabled(1))
+         printf("VHDL-CORE: unpromotable %s: cutout PORT_OUT drives partial sub-slice\n",
+                istr(r->root_name));
+      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   }
    if (ctx.has_local_var_ff)
       r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
    if (r->ffs.count != ctx.ff_binds.count) {
@@ -7137,6 +7205,8 @@ cleanup:
    ACLEAR(ctx.vars);
    ACLEAR(ctx.var_decls);
    ACLEAR(ctx.port_cutouts);
+   if (ctx.cutout_drv_nids != NULL)
+      hset_free(ctx.cutout_drv_nids);
    ACLEAR(ctx.gen_vals);
    if (ctx.gen_map != NULL)
       hash_free(ctx.gen_map);
