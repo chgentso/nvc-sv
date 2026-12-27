@@ -373,20 +373,20 @@ typedef struct _jit_func {
    frame_layout_t *frame;    // Variables passed to the statement probe
    unsigned        signal_only : 1;
    unsigned        c_entry : 1;   // Entry is an intrinsic or foreign call
-   unsigned        deps_prepared : 1;
-   unsigned        mt_unsafe : 1;
    unsigned        hint_pending : 1;
-   unsigned        was_hot : 1;
    unsigned        spec_owned : 1;
    unsigned        mir_has_loci : 1;
-   unsigned        mir_cache_missed : 1;
    unsigned        ir_released : 1;
    unsigned        is_svcore : 1;
-   unsigned        mir_eval_state : 2;
-   unsigned        in_cold_ring : 1;
    unsigned        cache_probed : 1;   // Looked up in the code cache when cold
-   unsigned        cold_queued : 1;    // Queued for a background compile
    unsigned        mir_hash_stored : 1; // Digest came from persisted MIR header
+   uint8_t         deps_prepared;
+   uint8_t         mt_unsafe;
+   uint8_t         was_hot;
+   uint8_t         mir_cache_missed;
+   uint8_t         mir_eval_state;
+   uint8_t         in_cold_ring;
+   uint8_t         cold_queued;        // Queued for a background compile
    uint8_t         mir_hash_state;   // 0 = uncomputed, 1 = eligible, 2 = ineligible
    uint8_t         mir_digest[32];
    mir_locus_map_t *loci_map;

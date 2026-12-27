@@ -366,7 +366,8 @@ static bool code_cache_contains(code_cache_t *code, uint8_t *base, size_t size)
 #endif
 
 static code_span_t *code_span_new_locked(code_cache_t *code, ident_t name,
-                                         uint8_t *base, size_t size)
+                                         uint8_t *base, size_t size,
+                                         bool publish)
 {
    assert_lock_held(&code->lock);
 
@@ -374,13 +375,15 @@ static code_span_t *code_span_new_locked(code_cache_t *code, ident_t name,
 
    code_span_t *span = xcalloc(sizeof(code_span_t));
    span->name  = name;
-   span->next  = code->spans;
    span->base  = base;
    span->entry = base;
    span->size  = size;
    span->owner = code;
 
-   store_release(&code->spans, span);
+   if (publish) {
+      span->next = code->spans;
+      store_release(&code->spans, span);
+   }
    return span;
 }
 
@@ -774,7 +777,7 @@ code_blob_t *code_blob_new(code_cache_t *code, ident_t name, size_t hint)
 
       code_span_t *free = code->freelist[tid];
       if (free == NULL) {
-         free = code_span_new_locked(code, NULL, code->pages->mem, 0);
+         free = code_span_new_locked(code, NULL, code->pages->mem, 0, true);
          code->freelist[tid] = free;
       }
 
@@ -830,7 +833,7 @@ code_blob_t *code_blob_new(code_cache_t *code, ident_t name, size_t hint)
       assert(reqsz <= free->size);
       assert(((uintptr_t)free->base & (CODE_BLOB_ALIGN - 1)) == 0);
 
-      span = code_span_new_locked(code, name, free->base, free->size);
+      span = code_span_new_locked(code, name, free->base, free->size, false);
 
       free->base += span->size;
       free->size -= span->size;
@@ -866,10 +869,10 @@ void code_blob_finalise(code_blob_t *blob, jit_entry_fn_t *entry)
       assert(freespan != NULL && freespan->size == 0);
 
       if (unlikely(blob->overflow)) {
-         // Return all the memory
-         span->size = 0;
+         // Return all the memory; span was not published to code->spans
          freespan->size = freespan->base - span->base;
          freespan->base = span->base;
+         free(span);
          free(blob);
          thread_wx_mode(WX_EXECUTE);
          return;
@@ -879,6 +882,8 @@ void code_blob_finalise(code_blob_t *blob, jit_entry_fn_t *entry)
          fatal_trace("code span %s is empty", istr(span->name));
 
       span->size = span_size;
+      span->next = code->spans;
+      store_release(&code->spans, span);
 
       uint8_t *aligned = ALIGN_UP(wptr, CODE_BLOB_ALIGN);
       freespan->size = freespan->base - aligned;
@@ -1188,7 +1193,7 @@ static void *code_emit_got(code_blob_t *blob, void *dest)
 {
    const uint8_t data[] = { __IMM64((uintptr_t)dest) };
 
-   void *prev = memmem(blob->veneers, blob->veneers - blob->wptr,
+   void *prev = memmem(blob->veneers, blob->wptr - blob->veneers,
                        data, ARRAY_LEN(data));
    if (prev != NULL)
       return prev;

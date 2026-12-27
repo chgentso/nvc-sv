@@ -205,7 +205,7 @@ static void jit_mark_cb(mspace_t *m, void *cookie, void *ctx)
 {
    jit_t *j = ctx;
 
-   for (linked_tlab_t *lt = j->live_tlabs; lt; lt = lt->next)
+   for (linked_tlab_t *lt = load_acquire(&j->live_tlabs); lt; lt = lt->next)
       mspace_user_mark(m, cookie, lt->tlab.data, lt->tlab.alloc);
 }
 
@@ -1133,7 +1133,7 @@ void *jit_get_frame_var(jit_t *j, jit_handle_t handle, void *p, ident_t name)
 void *jit_get_frame_slot(jit_t *j, jit_handle_t handle, void *p, unsigned slot)
 {
    jit_func_t *f = jit_get_func(j, handle);
-   if (unlikely(f->linktab == NULL))
+   if (unlikely(load_acquire(&(f->linktab)) == NULL))
       jit_fill_irbuf(f);
 
    assert(slot < f->nvars);
@@ -3141,14 +3141,16 @@ tlab_t *tlab_acquire(jit_t *j)
       j->live_tlabs->prev = lt;
    }
 
-   j->live_tlabs = lt;
-
    // Ensure proper starting alignment on 32-bit systems
    const size_t data_off = offsetof(tlab_t, data);
    lt->tlab.alloc = ALIGN_UP(data_off, sizeof(double)) - data_off;
    lt->tlab.limit = TLAB_SIZE - OVERRUN_MARGIN;
    lt->tlab.mem_dirty = 0;
    lt->tlab.quiet = NULL;
+
+   // Publish only after every field is initialized so stop_world marks
+   // cannot observe stale alloc/limit values
+   store_release(&j->live_tlabs, lt);
 
    return &(lt->tlab);
 }
@@ -3188,7 +3190,8 @@ void *tlab_alloc(tlab_t *t, size_t size)
    assert(t->alloc <= t->limit);
    assert((t->alloc & (sizeof(double) - 1)) == 0);
 
-   if (t->alloc + size <= t->limit) {
+   if ((size > 0 || t->limit > 0) && size <= t->limit
+       && t->alloc <= t->limit - size) {
       void *p = t->data + t->alloc;
       t->alloc += ALIGN_UP(size, sizeof(double));
       return p;
