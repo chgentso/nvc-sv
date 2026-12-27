@@ -4598,3 +4598,4 @@ vhdl_svcore_bitloop1 shell
 vhdl_svcore_port_init1 shell
 svcore_mt_lazy1 shell
 svsim_mt_lookahead1 shell
+vhdl_textio_intrin1 normal,2008
