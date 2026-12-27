@@ -925,6 +925,7 @@ bool svcore_region_has_cutouts(tree_t block);
 bool svcore_is_cutout_shell(tree_t block);
 bool svcore_is_cutout_root(tree_t block);
 const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out);
+core_region_t *svcore_find_cutout_region(tree_t block);
 const core_obs_block_t *svcore_find_obs_block(tree_t block,
                                               core_region_t **reg_out);
 void svcore_register_obs_sva(ident_t proc_sym, uint32_t sva_idx);

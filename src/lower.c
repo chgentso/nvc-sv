@@ -15508,6 +15508,20 @@ static void lower_emit_svcore_vhdl_binds(lower_unit_t *lu, tree_t block,
                break;
             }
       }
+      if (!any_child) {
+         for (unsigned i = 0; i < r->vhdl_in_binds.count; i++)
+            if (r->vhdl_in_binds.items[i].owner_block == block) {
+               any_child = true;
+               break;
+            }
+      }
+      if (!any_child) {
+         for (unsigned i = 0; i < r->vhdl_out_binds.count; i++)
+            if (r->vhdl_out_binds.items[i].owner_block == block) {
+               any_child = true;
+               break;
+            }
+      }
       if (!any_child)
          return;
    }
@@ -15532,33 +15546,31 @@ static void lower_emit_svcore_vhdl_binds(lower_unit_t *lu, tree_t block,
    const vcode_reg_t kind_out   = emit_const(voffset, SVCORE_BIND_OUTPUT);
    const vcode_reg_t kind_state = emit_const(voffset, SVCORE_BIND_STATE);
 
-   if (is_root) {
-      for (unsigned i = 0; i < r->vhdl_in_binds.count; i++) {
-         const core_vhdl_bind_t *b = &(r->vhdl_in_binds.items[i]);
-         if (b->decl == NULL)
-            continue;
-         vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
-                                                     b->field_path, b->path_len);
-         if (b->bit_off > 0)
-            sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
-         vcode_reg_t args[4] = {
-            reg, kind_in, emit_const(voffset, (int64_t)i), sig,
-         };
-         emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
-      }
-      for (unsigned i = 0; i < r->vhdl_out_binds.count; i++) {
-         const core_vhdl_bind_t *b = &(r->vhdl_out_binds.items[i]);
-         if (b->decl == NULL)
-            continue;
-         vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
-                                                     b->field_path, b->path_len);
-         if (b->bit_off > 0)
-            sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
-         vcode_reg_t args[4] = {
-            reg, kind_out, emit_const(voffset, (int64_t)i), sig,
-         };
-         emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
-      }
+   for (unsigned i = 0; i < r->vhdl_in_binds.count; i++) {
+      const core_vhdl_bind_t *b = &(r->vhdl_in_binds.items[i]);
+      if (b->decl == NULL || b->owner_block != block)
+         continue;
+      vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
+                                                  b->field_path, b->path_len);
+      if (b->bit_off > 0)
+         sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+      vcode_reg_t args[4] = {
+         reg, kind_in, emit_const(voffset, (int64_t)i), sig,
+      };
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
+   }
+   for (unsigned i = 0; i < r->vhdl_out_binds.count; i++) {
+      const core_vhdl_bind_t *b = &(r->vhdl_out_binds.items[i]);
+      if (b->decl == NULL || b->owner_block != block)
+         continue;
+      vcode_reg_t sig = lower_get_island_leaf_sig(lu, b->decl,
+                                                  b->field_path, b->path_len);
+      if (b->bit_off > 0)
+         sig = emit_array_ref(sig, emit_const(voffset, (int64_t)b->bit_off));
+      vcode_reg_t args[4] = {
+         reg, kind_out, emit_const(voffset, (int64_t)i), sig,
+      };
+      emit_fcall(bind_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP, args, 4);
    }
 
    for (unsigned i = 0; i < r->vhdl_mat_binds.count; i++) {
@@ -15669,6 +15681,20 @@ static lower_unit_t *lower_instance_ex(unit_registry_t *ur, lower_unit_t *parent
       lower_emit_svcore_vhdl_binds(lu, block, vcore,
                                    block == vcore->root_block,
                                    svcore_is_cutout_shell(block));
+   else if (svcore_is_cutout_root(block)) {
+      core_region_t *cvcore = svcore_find_cutout_region(block);
+      if (cvcore != NULL && (cvcore->flags & CORE_REG_VHDL)) {
+         bool has_port_bind = false;
+         for (unsigned bi = 0; bi < cvcore->vhdl_in_binds.count && !has_port_bind; bi++)
+            if (cvcore->vhdl_in_binds.items[bi].owner_block == block)
+               has_port_bind = true;
+         for (unsigned bi = 0; bi < cvcore->vhdl_out_binds.count && !has_port_bind; bi++)
+            if (cvcore->vhdl_out_binds.items[bi].owner_block == block)
+               has_port_bind = true;
+         if (has_port_bind)
+            lower_emit_svcore_vhdl_binds(lu, block, cvcore, false, false);
+      }
+   }
 
    const bool use_mir = opt_get_int(OPT_LOWER_MIR);
    ident_t sym_prefix = tree_ident2(hier);

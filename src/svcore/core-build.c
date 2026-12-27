@@ -405,6 +405,15 @@ const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out)
    return &(e->region->cutouts.items[e->cutout_idx]);
 }
 
+core_region_t *svcore_find_cutout_region(tree_t block)
+{
+   if (current_design == NULL || block == NULL)
+      return NULL;
+   svcore_ensure_active_maps(current_design);
+   core_cutout_entry_t *e = hash_get(current_design->cutout_map, block);
+   return e != NULL ? e->region : NULL;
+}
+
 const core_obs_block_t *svcore_find_obs_block(tree_t block,
                                               core_region_t **reg_out)
 {

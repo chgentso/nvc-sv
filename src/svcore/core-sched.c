@@ -599,7 +599,7 @@ static uint32_t bypass_slice_extracts(core_region_t *r)
       const uint32_t w = v->width;
       bool changed = false;
 
-      for (unsigned depth = 0; depth < 16; depth++) {
+      for (unsigned depth = 0; depth < 256; depth++) {
          const core_vert_t *sv = &(r->verts.items[src]);
          int32_t drv = src;
          if (sv->op == CORE_OP_NET_RD && sv->a >= 0) {
@@ -1427,6 +1427,21 @@ bool svcore_schedule_region(core_region_t *r)
                   if (sz > CORE_SCC_MAX_SIZE) {
                      s->failed = true;
                      s->fail_reason = "large combinational SCC (>64 vertices)";
+                     const char *denv = getenv("NVC_SV_CORE_DUMP");
+                     if (denv != NULL && atoi(denv) >= 2) {
+                        fprintf(stderr, "SVCORE-SCC size=%u:\n", sz);
+                        unsigned shown = 0;
+                        for (uint32_t k = start; k < scc_verts.count && shown < 24; k++) {
+                           const core_vert_t *sv = &(r->verts.items[scc_verts.items[k]]);
+                           const char *nn = (sv->op == CORE_OP_NET_RD && sv->a >= 0
+                                             && r->nets.items[sv->a].hier_name != NULL)
+                              ? istr(r->nets.items[sv->a].hier_name) : "";
+                           fprintf(stderr, "  v=%d op=%s w=%u lo=%u a=%d %s\n",
+                                   scc_verts.items[k], core_op_name(sv->op),
+                                   sv->width, sv->bit_lo, sv->a, nn);
+                           shown++;
+                        }
+                     }
                   }
                   else {
                      for (uint32_t k = start; k < scc_verts.count; k++) {
