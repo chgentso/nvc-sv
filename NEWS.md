@@ -4,7 +4,7 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
-## Unreleased
+## nvc-sv 0.32.0 - 2026-12-28
 - JIT cache:
   - Include fused direct-ABI intrinsic classification (`jit_classify_direct_intrinsic()`) and `__svsim_mark` identity in `jit_cache_prepare_slots_sym()` cache keys and bump `NVC_JIT_CACHE_ABI` to `7`. Previously, non-MIR functions with identical IR shape differing only in a fused callee (such as `cl_fix_add` vs `cl_fix_sub` calling `numeric_std."+"` vs `"-"`) could share a cached object file and execute the wrong operation (`jitcache_direct1`).
 - SystemVerilog / VHDL `svcore` direct LLVM backend:
@@ -70,6 +70,9 @@ upstream releases up to 1.23.1.
   - Guard `INT_MIN / -1` constant folding in `jit_lvn_div` and `mir_build_div`, guard negative constant exponents in `jit_lvn_exp` and `ipow_safe`, preserve IEEE-754 `NaN`/`Inf` and signed-zero semantics in `mir_build_add_op`/`mir_build_sub_op`, and use `llabs()` for 64-bit differences in `vlog-lower.c` and `jit-dpi.c` (`mir_div_min1`, `jit_exp_neg1`, `mir_real_sub_nan1`).
 - Runtime: add zero-overhead-when-off statistical profiler `nvc -r --profile[=FILE]` using a 1 kHz async-signal-safe `SIGPROF` sampler and JIT code-range table (`src/rt/prof.c`) with `dladdr` runtime symbol fallback, category breakdown (`vhdl`, `sv`, `svcore`, `svsim`, `island`, `sva`, `runtime`), top-20 hotspot report, `.json` and folded flamegraph (`.folded`) output formats, and concise `NVC_MT_PROFILE` / `NVC_CRV_STATS` summary integration (`rt_prof_vhdl1`, `rt_prof_sv1`).
 - Coverage: add `--cover-export --format=lcov` (`COV_EXPORT_LCOV`) emitting standard LCOV tracefiles (`TN:`/`SF:`/`DA:`/`LF:`/`LH:`/`BRDA:`/`BRF:`/`BRH:`/`end_of_record`) for VHDL, SystemVerilog, and merged `.ncdb` databases, and wire `--exclude-file` into `--cover-export` so LCOV, Cobertura, XML, and JSON exports honor waived coverage exclusions (`cover_lcov1`).
+- Windows & `svcore` soundness fixes:
+  - Keep `DIV`/`MOD` and out-of-bounds `EXTRACT` 4-state in `core_bc` lowering, require `oob_zero` for 2-state `MEM_RD`, and harden `NOOPT` flags (`svcore_s164_1`).
+  - Fix Windows MSYS2 CLANG64 stability: emit register-preserving veneers for out-of-range `REL32`/`PC32` calls, fix PE `.pdata` unwinding, handle overflow retry and temp-path fallbacks, avoid `fatal_win32` recursion in `term_init` when stdout is `NUL`, pair `xcalloc_aligned` with `xfree_aligned`, and guard `inout` init / lazy MT budget / LUT pre-probe order.
 
 ## nvc-sv 0.31.0 - 2026-12-25
 - SystemVerilog: accelerate eligible single-clock, local-variable-free, liveness-free, call-free concurrent SVA assertions, assumptions, `cover property`, and `cover sequence` directives by precompiling them via the shared backend-neutral SVA automaton engine (`src/formal/sva-automaton.c`) into compact `MIR_OP_CONST_BYTES` DFA transition tables stepped in fixed-size bitvectors (for layered DAG automata) or exact per-state multiplicity counts (for cyclic/diamond automata), and fuse inline DFA execution directly into the RTL islands (`--sv-engine=islands`), `svsim` (`--sv-engine=fast`), and `svcore` (`--sv-engine=core`/`auto`) engines — retiring synthetic `$postponed_a`/`$tick_sync`/`$disable_watch` helpers inside `svcore`, bypassing `sva_batch`/`sva_tick()` on quiet/passing/continuing ticks, and waking kernel action processes only when an action or failure fires — with `NVC_SVA_DFA=0` fallback toggle and full parity on overlapping multiplicity, vacuity, `disable iff`, `$past`/`$rose`/`$fell`/`$stable`/`$changed`, `$assertcontrol`, coverage, and end-of-simulation flush (`sva_dfa1`, `sva_dfa_engines1`).
