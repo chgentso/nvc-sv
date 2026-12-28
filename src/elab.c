@@ -5201,7 +5201,8 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
 }
 
 static void elab_vhdl_in_verilog(tree_t entity, vlog_node_t inst,
-                                 const elab_instance_t *ei, elab_ctx_t *ctx);
+                                 vlog_node_t list, const elab_instance_t *ei,
+                                 elab_ctx_t *ctx);
 
 static void elab_early_iface_conns(const elab_ctx_t *ctx, int first);
 
@@ -8307,7 +8308,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    elab_check_defparams(ei->body, &new_ctx);
 
    if (entity != NULL && elab_new_errors(&new_ctx) == 0)
-      elab_vhdl_in_verilog(entity, inst, ei, &new_ctx);
+      elab_vhdl_in_verilog(entity, inst, list, ei, &new_ctx);
 
    elab_pop_scope(&new_ctx);
 }
@@ -9088,6 +9089,45 @@ static bool elab_vlog_number(vlog_node_t v, number_t *n)
    }
 }
 
+static bool elab_vlog_binary_string(vlog_node_t v, number_t *n)
+{
+   // A string literal of only zero and one digits maps to a bit vector
+   // with one bit per character when it crosses into a VHDL vector generic
+
+   switch (vlog_kind(v)) {
+   case V_STRING:
+      {
+         LOCAL_TEXT_BUF tb = tb_new();
+         if (!elab_vlog_string_value(v, tb) || tb_len(tb) == 0)
+            return false;
+
+         const char *str = tb_get(tb);
+         LOCAL_TEXT_BUF bits = tb_new();
+         for (size_t i = 0; i < tb_len(tb); i++) {
+            if (str[i] == '_')
+               continue;
+            if (str[i] != '0' && str[i] != '1')
+               return false;
+            tb_append(bits, str[i]);
+         }
+         if (tb_len(bits) == 0)
+            return false;
+
+         char *lit = xasprintf("%zu'b%s", tb_len(bits), tb_get(bits));
+         *n = number_new(lit, vlog_loc(v));
+         free(lit);
+         return true;
+      }
+   case V_REF:
+      return elab_vlog_binary_string(vlog_ref(v), n);
+   case V_LOCALPARAM:
+   case V_PARAM_DECL:
+      return vlog_has_value(v) && elab_vlog_binary_string(vlog_value(v), n);
+   default:
+      return false;
+   }
+}
+
 static void elab_vhdl_name(ident_t id, text_buf_t *tb)
 {
    // Append the name of a VHDL port or generic as it would be spelled in
@@ -9733,9 +9773,14 @@ static vlog_node_t elab_vhdl_shim_module(vlog_node_t list, tree_t entity,
          if (width < 0 && overridden) {
             // An unconstrained generic takes the width of the actual
             vlog_node_t o = elab_vlog_param_override(list, g, i);
-            if (o != NULL && vlog_has_value(o)
-                && vlog_kind(vlog_value(o)) == V_NUMBER)
-               width = vlog_width(vlog_value(o));
+            if (o != NULL && vlog_has_value(o)) {
+               vlog_node_t val = vlog_value(o);
+               number_t bnum;
+               if (vlog_kind(val) == V_NUMBER)
+                  width = vlog_width(val);
+               else if (elab_vlog_binary_string(val, &bnum))
+                  width = number_width(bnum);
+            }
          }
 
          LOCAL_TEXT_BUF bits = tb_new();
@@ -9972,7 +10017,8 @@ static tree_t elab_enum_string_literal(tree_t g, type_t type, vlog_node_t d)
 }
 
 static void elab_vhdl_in_verilog(tree_t entity, vlog_node_t inst_v,
-                                 const elab_instance_t *ei, elab_ctx_t *ctx)
+                                 vlog_node_t list, const elab_instance_t *ei,
+                                 elab_ctx_t *ctx)
 {
    // Instantiate the VHDL entity inside the shim block and connect its
    // ports to the ports of the shim
@@ -10052,7 +10098,11 @@ static void elab_vhdl_in_verilog(tree_t entity, vlog_node_t inst_v,
          }
          else if (elab_is_vector_generic(type)) {
             number_t num;
-            if (!elab_vlog_number(d, &num)) {
+            bool have_num = false;
+            vlog_node_t o = elab_vlog_param_override(list, g, i);
+            if (o != NULL && vlog_has_value(o))
+               have_num = elab_vlog_binary_string(vlog_value(o), &num);
+            if (!have_num && !elab_vlog_number(d, &num)) {
                error_at(tree_loc(g), "value of parameter %pQ is not a "
                         "constant vector", vlog_ident(d));
                return;
@@ -11071,7 +11121,8 @@ static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
           && !type_eq(ctype, std_type(NULL, STD_BOOLEAN))
           && !elab_is_enum_generic(ctype)
           && !type_eq(ctype, std_type(NULL, STD_STRING))
-          && !elab_is_vector_generic(ctype)) {
+          && !elab_is_vector_generic(ctype)
+          && !elab_is_logic_generic(ctype)) {
          elab_mixed_bad_generic(cg, d);
          return NULL;
       }
@@ -11135,6 +11186,18 @@ static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
       else if (elab_is_enum_generic(ctype)
                && elab_eval_generic_expr(value, NULL, NULL, &ival, ctx))
          n = number_from_int(ival);
+      else if (elab_is_logic_generic(ctype)
+               && tree_kind(value) == T_REF && tree_has_ref(value)
+               && tree_kind(tree_ref(value)) == T_ENUM_LIT) {
+         const char ch = elab_logic_char(tree_ref(value));
+         if (ch != '0' && ch != '1') {
+            error_at(tree_loc(cg), "value of std_logic generic %pI must be "
+                     "'0' or '1' to match a Verilog parameter",
+                     tree_ident(cg));
+            return NULL;
+         }
+         n = number_from_bool(ch == '1');
+      }
       else if (type_eq(ctype, std_type(NULL, STD_STRING))
                && tree_kind(value) == T_STRING) {
          const int nchars = tree_chars(value);

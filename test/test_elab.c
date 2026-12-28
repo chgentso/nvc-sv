@@ -1458,9 +1458,6 @@ START_TEST(test_mixed1)
       { 37, "port FOUR not found in Verilog module 'mod1'" },
       { 56, "missing matching VHDL generic declaration for Verilog parameter "
         "'g1' with no default value in component MOD1" },
-      { 67, "generic G1 should have type INTEGER, BOOLEAN, REAL, an "
-        "enumeration type, or a bit vector to match corresponding Verilog "
-        "parameter 'g1' of untyped type" },
       { 79, "generic G2 not found in Verilog module 'mod1'" },
       { 93, "VHDL port direction IN does not match corresponding Verilog "
         "port 'three' which is declared as output" },

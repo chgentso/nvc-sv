@@ -4620,3 +4620,5 @@ compat0321_crv1 verilog
 compat0321_sens1 verilog
 compat0321_iface1 verilog
 compat0321_vhpi normal,vhpi
+compat0321_m5b mixed
+compat0321_mvec mixed
