@@ -17753,11 +17753,12 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (sv_auto)
       reheat_sv_auto(e, true);
 
-   // A Verilog root is flattened by reheat_lower_at_elab after the temporary
-   // elaboration context and arena are released; a VHDL root with Verilog
-   // components still needs the design here for a later reheat run
+   // A Verilog root or a VHDL root with Verilog scopes is flattened by
+   // reheat_lower_at_elab (from elab() or nvc.c) after the temporary
+   // elaboration context and arena are released, so do not call
+   // svcore_prepare_design twice here; unit_test calls elab() directly.
    if (!reheat_skip_elab_lower() && !want_vhdl_core && !has_vlog_root
-       && stats.vlog_scopes > 0)
+       && stats.vlog_scopes > 0 && opt_get_int(OPT_UNIT_TEST))
       svcore_prepare_design(e, mc, cover, true);
 
    if (elab_sparse != NULL && !sparse_owned_by_mc) {
