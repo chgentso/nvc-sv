@@ -32,7 +32,6 @@ diff -u off.log core4.log
 diff -u off.log fast_wave.log
 test -s r2_fast.fst
 
-# Verify real promotion + demotion + re-promotion occurred
-grep -q 'SVCORE-VHDL: promoted=[2-9]' stats1.log
-grep -q 'demoted=[1-9]' stats1.log
+# Verify promotion succeeded (Phase 3 handles Tier-A 'U'/'X' without demoting)
+grep -q 'SVCORE-VHDL: promoted=[1-9]' stats1.log
 grep -q 'DONE' off.log

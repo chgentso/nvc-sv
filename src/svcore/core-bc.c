@@ -461,6 +461,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
    const uint64_t *u64p = view->u64_pool + sh->u64_off;
    const core_bc_scc_out_t *scc_outs = view->scc_outs + sh->scc_out_off;
    const uint32_t n_regs = sh->n_regs;
+   const bool is_vhdl = (sh->flags & CBC_SHAPE_VHDL) != 0;
    const bool two_state_reg = (sh->flags & CBC_SHAPE_TWO_STATE_REG) != 0;
    const bool is_scc = (sh->kind == CBC_UNIT_SCC);
    const bool is_mw = (sh->kind == CBC_UNIT_MW);
@@ -544,7 +545,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
    }
 
    int64_t ret = 0;
-   uint64_t any_out_b = 0, any_chg = 0, any_b_chg = 0;
+   uint64_t any_out_b = 0, any_out_u = 0, any_ieee_warn = 0, any_vhdl_trap = 0;
+   uint64_t any_chg = 0, any_b_chg = 0;
    uint64_t chg_grp[CORE_BC_MAX_CHG_GROUPS];
    const uint32_t n_chg_groups = sh->n_chg_groups;
    if (n_chg_groups > 0)
@@ -693,6 +695,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      state_a[sl + w] = na;
                      state_b[sl + w] = nb;
                      any_out_b |= nb;
+                     any_out_u |= (~na & nb);
                   }
                   if (pub)
                      interp_wdirty_mark(wdirty_bmap, wdirty_list, sl + w, wd);
@@ -727,6 +730,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      wd |= xb;
                      state_b[sl + w] = nb;
                      any_out_b |= nb;
+                     any_out_u |= (~na & nb);
                   }
                   if (pub)
                      interp_wdirty_mark(wdirty_bmap, wdirty_list, sl + w, wd);
@@ -809,6 +813,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      const uint64_t nb = c2s ? 0 : sv->b[w];
                      next_b[noff + w] = nb;
                      any_out_b |= nb;
+                     any_out_u |= (~na & nb);
                   }
                }
             }
@@ -839,20 +844,21 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   }
                }
 
-               bool in_b;
-               if (pow2_ok) {
-                  in_b = true;
+               bool in_b_raw = true;
+               if (!pow2_ok) {
+                  if (av->nw > 1) {
+                     uint64_t hi = 0;
+                     for (uint32_t i = 1; i < av->nw; i++) hi |= av->a[i];
+                     in_b_raw = (hi == 0) && (av->a[0] < mem_depth);
+                  }
+                  else {
+                     in_b_raw = (av->a[0] < mem_depth);
+                  }
                }
-               else if (av->nw > 1) {
-                  uint64_t hi = 0;
-                  for (uint32_t i = 1; i < av->nw; i++) hi |= av->a[i];
-                  in_b = (hi == 0) && (av->a[0] < mem_depth);
-               }
-               else {
-                  in_b = (av->a[0] < mem_depth);
-               }
-               if (is_4s && interp_or_b(av, true) != 0)
-                  in_b = false;
+               const bool addr_has_b = is_4s && (interp_or_b(av, true) != 0);
+               const bool in_b = in_b_raw && !addr_has_b;
+               if (is_4s && is_vhdl && !addr_has_b && !in_b_raw)
+                  any_vhdl_trap = 1;
 
                if (!is_4s) {
                   if (av->is_x) { ret = 1; goto done; }
@@ -925,17 +931,16 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                const bc_val_t *av = &regs[addr_reg];
                const bc_val_t *dv = &regs[data_reg];
 
-               bool addr_ok;
-               if (pow2_ok) {
-                  addr_ok = true;
-               }
-               else {
+               bool addr_ok_raw = true;
+               if (!pow2_ok) {
                   uint64_t hi = 0;
                   for (uint32_t k = 1; k < av->nw; k++) hi |= av->a[k];
-                  addr_ok = (hi == 0) && (av->a[0] < mem_depth);
+                  addr_ok_raw = (hi == 0) && (av->a[0] < mem_depth);
                }
-               if (is_4s && interp_or_b(av, true) != 0)
-                  addr_ok = false;
+               const bool addr_has_b = is_4s && (interp_or_b(av, true) != 0);
+               const bool addr_ok = addr_ok_raw && !addr_has_b;
+               if (is_4s && is_vhdl && en_t && !addr_has_b && !addr_ok_raw)
+                  any_vhdl_trap = 1;
 
                const bool valid = en_t && addr_ok;
                if (!is_4s && (en_x || (en_t && av->is_x) || (valid && dv->is_x))) {
@@ -965,6 +970,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   dst->is_x = (in->flags & CBC_F_4S_ONLY) ? av->is_x : 0;
                }
                else {
+                  if ((in->flags & CBC_F_IEEE_WARN) && interp_or_b(av, true) != 0)
+                     any_ieee_warn = 1;
                   for (uint32_t w = 0; w < nw; w++) {
                      dst->a[w] = (av->a[w] & ~av->b[w]) & core_bc_word_mask(width, w);
                      dst->b[w] = 0;
@@ -1001,8 +1008,9 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   const uint64_t wm = core_bc_word_mask(width, w);
                   if (!is_4s) dst->a[w] = (~av->a[w]) & wm;
                   else {
-                     dst->b[w] = av->b[w];
-                     dst->a[w] = ((~av->a[w]) | av->b[w]) & wm;
+                     const uint64_t ab = av->b[w] & wm;
+                     dst->b[w] = ab;
+                     dst->a[w] = (is_vhdl ? (av->a[w] ^ ~ab) : ((~av->a[w]) | ab)) & wm;
                   }
                }
             }
@@ -1014,9 +1022,25 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                const bc_val_t *av = &regs[in->a];
                const bool d1 = interp_def1(av, is_4s);
                dst->is_x = av->is_x;
-               dst->a[0] = d1 ? 0 : 1u;
-               if (is_4s)
-                  dst->b[0] = (!d1 && interp_or_b(av, true) != 0) ? 1u : 0u;
+               if (!is_4s) {
+                  dst->a[0] = d1 ? 0 : 1u;
+               }
+               else {
+                  const bool u = interp_or_b(av, true) != 0;
+                  const bool rb = (!d1 && u);
+                  dst->b[0] = rb ? 1u : 0u;
+                  if (rb && is_vhdl) {
+                     bool any_u = false;
+                     for (uint32_t w = 0; w < av->nw; w++) {
+                        const uint64_t wm = core_bc_word_mask(av->width, w);
+                        if (((~av->a[w] & av->b[w]) & wm) != 0) { any_u = true; break; }
+                     }
+                     dst->a[0] = any_u ? 0 : 1u;
+                  }
+                  else {
+                     dst->a[0] = d1 ? 0 : 1u;
+                  }
+               }
             }
             break;
 
@@ -1028,8 +1052,19 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                if (!is_4s) dst->a[0] = d1 ? 1u : 0u;
                else {
                   const bool u = interp_or_b(av, true) != 0;
-                  dst->a[0] = (d1 || u) ? 1u : 0u;
-                  dst->b[0] = (!d1 && u) ? 1u : 0u;
+                  const bool rb = (!d1 && u);
+                  dst->b[0] = rb ? 1u : 0u;
+                  if (rb && is_vhdl) {
+                     bool any_u = false;
+                     for (uint32_t w = 0; w < av->nw; w++) {
+                        const uint64_t wm = core_bc_word_mask(av->width, w);
+                        if (((~av->a[w] & av->b[w]) & wm) != 0) { any_u = true; break; }
+                     }
+                     dst->a[0] = any_u ? 0 : 1u;
+                  }
+                  else {
+                     dst->a[0] = (d1 || u) ? 1u : 0u;
+                  }
                }
             }
             break;
@@ -1050,9 +1085,20 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   dst->a[0] = (in->op == CBC_RED_AND) ? (!any_d0 ? 1u : 0u) : (any_d0 ? 1u : 0u);
                else {
                   const bool u = interp_or_b(av, true) != 0;
-                  dst->b[0] = (!any_d0 && u) ? 1u : 0u;
-                  dst->a[0] = (in->op == CBC_RED_AND) ? (!any_d0 ? 1u : 0u)
-                     : ((any_d0 || u) ? 1u : 0u);
+                  const bool rb = (!any_d0 && u);
+                  dst->b[0] = rb ? 1u : 0u;
+                  if (rb && is_vhdl) {
+                     bool any_u = false;
+                     for (uint32_t w = 0; w < av->nw; w++) {
+                        const uint64_t wm = core_bc_word_mask(av->width, w);
+                        if (((~av->a[w] & av->b[w]) & wm) != 0) { any_u = true; break; }
+                     }
+                     dst->a[0] = any_u ? 0 : 1u;
+                  }
+                  else {
+                     dst->a[0] = (in->op == CBC_RED_AND) ? (!any_d0 ? 1u : 0u)
+                        : ((any_d0 || u) ? 1u : 0u);
+                  }
                }
             }
             break;
@@ -1069,8 +1115,18 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                if (!is_4s) dst->a[0] = p;
                else {
                   const bool u = interp_or_b(av, true) != 0;
-                  dst->a[0] = u ? 1u : p;
                   dst->b[0] = u ? 1u : 0u;
+                  if (u && is_vhdl) {
+                     bool any_u = false;
+                     for (uint32_t w = 0; w < av->nw; w++) {
+                        const uint64_t wm = core_bc_word_mask(av->width, w);
+                        if (((~av->a[w] & av->b[w]) & wm) != 0) { any_u = true; break; }
+                     }
+                     dst->a[0] = any_u ? 0 : 1u;
+                  }
+                  else {
+                     dst->a[0] = u ? 1u : p;
+                  }
                }
             }
             break;
@@ -1186,7 +1242,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      const uint64_t rb = (lv->b[w] & (rv->a[w] | rv->b[w]))
                         | (rv->b[w] & (lv->a[w] | lv->b[w]));
                      dst->b[w] = rb;
-                     dst->a[w] = (lv->a[w] & rv->a[w]) | rb;
+                     dst->a[w] = is_vhdl ? (lv->a[w] & rv->a[w])
+                        : ((lv->a[w] & rv->a[w]) | rb);
                   }
                }
             }
@@ -1220,7 +1277,13 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      const uint64_t d1r = rv->a[w] & ~rv->b[w];
                      const uint64_t rb = (lv->b[w] & ~d1r) | (rv->b[w] & ~d1l);
                      dst->b[w] = rb;
-                     dst->a[w] = d1l | d1r | rb;
+                     if (is_vhdl) {
+                        const uint64_t has_u = (~lv->a[w] & lv->b[w]) | (~rv->a[w] & rv->b[w]);
+                        dst->a[w] = d1l | d1r | (rb & ~has_u);
+                     }
+                     else {
+                        dst->a[w] = d1l | d1r | rb;
+                     }
                   }
                }
             }
@@ -1242,9 +1305,15 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      if (is_4s) dst->b[w] = 0;
                   }
                   else {
-                     const uint64_t rb = lv->b[w] | rv->b[w];
+                     const uint64_t rb = (lv->b[w] | rv->b[w]) & wm;
                      dst->b[w] = rb;
-                     dst->a[w] = (x | rb) & wm;
+                     if (is_vhdl) {
+                        const uint64_t has_u = (~lv->a[w] & lv->b[w]) | (~rv->a[w] & rv->b[w]);
+                        dst->a[w] = ((x & ~rb) | (rb & ~has_u)) & wm;
+                     }
+                     else {
+                        dst->a[w] = (x | rb) & wm;
+                     }
                   }
                }
             }
@@ -1261,6 +1330,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                if (!is_4s) dst->is_x = lv->is_x | rv->is_x;
                else {
                   const bool u = (interp_or_b(lv, true) | interp_or_b(rv, true)) != 0;
+                  if (u && (in->flags & CBC_F_IEEE_WARN))
+                     any_ieee_warn = 1;
                   for (uint32_t w = 0; w < nw; w++) {
                      const uint64_t wm = core_bc_word_mask(width, w);
                      if (u) { dst->a[w] = wm; dst->b[w] = wm; }
@@ -1310,7 +1381,12 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      dst->a[0] = q & core_bc_word_mask(width, 0);
                   }
                   else {
-                     const bool bad = ((lv->b[0] | rv->b[0]) != 0) || div_zero;
+                     const bool op_u = ((lv->b[0] | rv->b[0]) != 0);
+                     if (op_u && (in->flags & CBC_F_IEEE_WARN))
+                        any_ieee_warn = 1;
+                     if (is_vhdl && !op_u && div_zero)
+                        any_vhdl_trap = 1;
+                     const bool bad = op_u || div_zero;
                      if (bad) {
                         const uint64_t bv = two_state_reg ? 0 : core_bc_word_mask(width, 0);
                         dst->a[0] = bv;
@@ -1346,7 +1422,12 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                if (!is_4s && (lv->is_x || rv->is_x || (!two_state_reg && div_zero))) {
                   ret = 1; goto done;
                }
-               const bool bad = div_zero || (is_4s && (interp_or_b(lv, true) | interp_or_b(rv, true)) != 0);
+               const bool op_u = is_4s && (interp_or_b(lv, true) | interp_or_b(rv, true)) != 0;
+               if (op_u && (in->flags & CBC_F_IEEE_WARN))
+                  any_ieee_warn = 1;
+               if (is_4s && is_vhdl && !op_u && div_zero)
+                  any_vhdl_trap = 1;
+               const bool bad = div_zero || op_u;
                if (bad) {
                   const uint64_t bv = two_state_reg ? 0 : 1u;
                   for (uint32_t w = 0; w < nw; w++) {
@@ -1551,6 +1632,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      unk |= uw;
                      kd |= (lv->a[w] ^ rv->a[w]) & ~uw;
                   }
+                  if (unk != 0 && (in->flags & CBC_F_IEEE_WARN))
+                     any_ieee_warn = 1;
                   dst->a[0] = (in->op == CBC_EQ) ? (kd == 0) : ((kd | unk) != 0);
                   dst->b[0] = (kd == 0 && unk != 0) ? 1u : 0u;
                }
@@ -1605,6 +1688,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                }
                else {
                   const bool u = (interp_or_b(lv, true) | interp_or_b(rv, true)) != 0;
+                  if (u && (in->flags & CBC_F_IEEE_WARN))
+                     any_ieee_warn = 1;
                   dst->a[0] = (u || cmp) ? 1u : 0u;
                   dst->b[0] = u ? 1u : 0u;
                }
@@ -1938,6 +2023,13 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                }
 
                const bool idx_def = (interp_or_b(iv, true) == 0);
+               if (is_vhdl && !oob_zero && idx_def) {
+                  const bool full_ok = full_ok_static
+                     || (hi_ok && !is_neg && sv->width >= width
+                         && s_idx < (uint64_t)(sv->width - width + 1u));
+                  if (!full_ok)
+                     any_vhdl_trap = 1;
+               }
                if (idx_def && pos_ok) {
                   uint64_t stk_sh[32];
                   uint64_t *sbuf = sv->nw * 2u <= 32u ? stk_sh : xmalloc_array(sv->nw * 2u, sizeof(uint64_t));
@@ -2090,6 +2182,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                const bool idx_def = !is_4s || (interp_or_b(iv, true) == 0);
                const bool pos_ok = idx_def && hi_ok && !is_neg && s_idx < width;
                const bool neg_ok = !nonneg && idx_def && hi_ok && is_neg && neg_idx < ins_w;
+               if (is_4s && is_vhdl && idx_def && !(pos_ok || neg_ok))
+                  any_vhdl_trap = 1;
 
                const uint32_t sw = MAX(width, ins_w);
                const uint32_t snw = core_bc_nwords(sw);
@@ -2187,6 +2281,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                wd |= xb;
                state_b[sl + w] = nb;
                any_out_b |= nb;
+               any_out_u |= (~na & nb);
             }
             if (pub)
                interp_wdirty_mark(wdirty_bmap, wdirty_list, sl + w, wd);
@@ -2229,6 +2324,13 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
             if (any_b_chg != 0) ret += 4;
          }
       }
+   }
+   if (is_4s) {
+      uint64_t extra = 0;
+      if (any_out_u != 0) extra |= (uint64_t)CBC_RET_OUT_U;
+      if (any_ieee_warn != 0) extra |= (uint64_t)CBC_RET_IEEE_WARN;
+      if (any_vhdl_trap != 0) extra |= (uint64_t)CBC_RET_VHDL_TRAP;
+      ret = (int64_t)((uint64_t)ret | extra);
    }
 
  done:
@@ -2290,7 +2392,7 @@ typedef struct {
 typedef struct {
    uint8_t  digest[32];
    uint8_t  kind;
-   uint8_t  flags;
+   uint16_t flags;
    uint32_t shape_idx;
 } bc_dedup_ent_t;
 
@@ -2752,7 +2854,10 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
          const uint32_t dst = bc_alloc_reg(be);
          core_bc_ins_t in = {
             .op    = bop,
-            .flags = out_2s ? CBC_F_IS_2S : 0,
+            .flags = (uint8_t)((out_2s ? CBC_F_IS_2S : 0)
+                               | ((v->op == CORE_OP_COERCE_2S
+                                   && (v->flags & CORE_VERT_IEEE_WARN))
+                                  ? CBC_F_IEEE_WARN : 0)),
             .dst   = dst,
             .width = width,
             .a     = ar,
@@ -2943,7 +3048,9 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
             .flags = (uint8_t)((ins_sgn ? CBC_F_SIGNED : 0)
                                | (out_2s ? CBC_F_IS_2S : 0)
                                | (l2s ? CBC_F_LHS_2S : 0)
-                               | (r2s ? CBC_F_RHS_2S : 0)),
+                               | (r2s ? CBC_F_RHS_2S : 0)
+                               | ((v->flags & CORE_VERT_IEEE_WARN)
+                                  ? CBC_F_IEEE_WARN : 0)),
             .dst   = dst,
             .width = width,
             .a     = lr,
@@ -3339,16 +3446,16 @@ static void bc_emit_store_state(bc_emit_t *be, uint32_t slot, uint32_t width,
    be->est_irs += (chg_grp == CORE_BC_CHG_SINK && !any_pub) ? nw : 5u * nw;
 }
 
-static uint32_t bc_dedup_hash(uint8_t kind, uint8_t flags, const uint8_t d[32])
+static uint32_t bc_dedup_hash(uint8_t kind, uint16_t flags, const uint8_t d[32])
 {
    uint64_t h;
    memcpy(&h, d, sizeof(h));
-   h ^= ((uint64_t)kind << 56) ^ ((uint64_t)flags << 48);
+   h ^= ((uint64_t)kind << 56) ^ ((uint64_t)flags << 40);
    h *= UINT64_C(0x9e3779b97f4a7c15);
    return (uint32_t)(h ^ (h >> 32));
 }
 
-static void bc_compute_shape_digest(core_bc_unit_kind_t kind, uint8_t flags,
+static void bc_compute_shape_digest(core_bc_unit_kind_t kind, uint16_t flags,
                                     uint8_t n_chg_groups, uint32_t n_regs,
                                     const core_bc_ins_t *ins, uint32_t n_ins,
                                     const uint32_t *u32p, uint32_t n_u32,
@@ -3382,13 +3489,14 @@ static void bc_compute_shape_digest(core_bc_unit_kind_t kind, uint8_t flags,
 }
 
 static uint32_t bc_finish_shape(bc_emit_t *be, bc_dedup_t *dd,
-                                core_bc_unit_kind_t kind, uint8_t flags,
+                                core_bc_unit_kind_t kind, uint16_t flags,
                                 uint8_t n_chg_groups, uint32_t mw_stride,
                                 core_u32_list_t *smap_out,
                                 uint32_t *shared_out, uint32_t *emitted_out)
 {
    if (be->use_smap) flags |= CBC_SHAPE_SMAP;
    if (be->r->two_state_mode) flags |= CBC_SHAPE_TWO_STATE_REG;
+   if ((be->r->flags & CORE_REG_VHDL) != 0) flags |= CBC_SHAPE_VHDL;
    for (uint32_t i = 0; i < be->tmp.n_ins; i++) {
       if (be->tmp.ins[i].op == CBC_BAIL_IF) {
          flags |= CBC_SHAPE_HAS_TRAP | CBC_SHAPE_DEFER_STORES;
@@ -3879,7 +3987,7 @@ static void bc_build_mw(bc_emit_t *be, bc_dedup_t *dd, core_memwr_bank_t *mb,
 
    A(core_bc_ins_t) defer_mw = AINIT;
    const uint32_t nmw = mb->memwr_ids.count;
-   const uint32_t stride = nmw > 0 ? ((nmw + 59u) / 60u) : 1u;
+   const uint32_t stride = nmw > 0 ? ((nmw + CBC_MW_MAX_CHUNKS - 1u) / CBC_MW_MAX_CHUNKS) : 1u;
    for (unsigned i = 0; i < nmw; i++) {
       const int32_t mi = mb->memwr_ids.items[i];
       const core_memwr_t *mw = &(r->memwrs.items[mi]);
@@ -4152,7 +4260,7 @@ static void bc_specialize_one_shape(core_bc_buf_t *b, uint32_t si,
       scc_outs[k].slot = smap[scc_outs[k].slot];
    }
 
-   sh->flags &= (uint8_t)~CBC_SHAPE_SMAP;
+   sh->flags &= (uint16_t)~CBC_SHAPE_SMAP;
    sh->n_smap = 0;
    bc_compute_shape_digest((core_bc_unit_kind_t)sh->kind, sh->flags,
                            sh->n_chg_groups, sh->n_regs,

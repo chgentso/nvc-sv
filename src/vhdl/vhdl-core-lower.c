@@ -2507,6 +2507,18 @@ static bool vc_is_null_vec_expr(vc_ctx_t *ctx, tree_t e)
    return false;
 }
 
+static bool vc_fn_is_numeric_pkg(tree_t fn)
+{
+   if (fn == NULL || !tree_has_ident2(fn))
+      return false;
+   const char *fn_full = istr(tree_ident2(fn));
+   return strncmp(fn_full, "IEEE.NUMERIC_STD.", 17) == 0
+      || strncmp(fn_full, "IEEE.NUMERIC_STD_UNSIGNED.", 26) == 0
+      || strncmp(fn_full, "IEEE.STD_LOGIC_ARITH.", 21) == 0
+      || strncmp(fn_full, "IEEE.STD_LOGIC_UNSIGNED.", 24) == 0
+      || strncmp(fn_full, "IEEE.STD_LOGIC_SIGNED.", 22) == 0;
+}
+
 static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
 {
    tree_t fn = tree_ref(expr);
@@ -2529,7 +2541,7 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
             int32_t masked = vc_binary(ctx->r, CORE_OP_AND, w, false,
                                        ctx->r->verts.items[lhs].is_two_state != 0,
                                        lhs, m_v);
-            return vc_binary(ctx->r, CORE_OP_EQ, 1, false, true, masked, p_v);
+            return vc_binary(ctx->r, CORE_OP_CEQ, 1, false, true, masked, p_v);
          }
       }
       vc_fail(ctx, "non-constant std_match");
@@ -2576,8 +2588,21 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
       const bool r2s = have_r ? rti.is_two_state : false;
       const bool rsgn = have_r ? rti.is_signed : src_sgn;
       int32_t r = vc_resize(ctx->r, a, rw, src_sgn);
-      if (r2s && !ctx->r->verts.items[r].is_two_state)
-         r = vc_unary(ctx->r, CORE_OP_COERCE_2S, rw, rsgn, true, r);
+      if (r2s && !ctx->r->verts.items[r].is_two_state) {
+         const bool is_num_conv = (strcasecmp(fname, "TO_INTEGER") == 0
+                                   || strcasecmp(fname, "CONV_INTEGER") == 0
+                                   || strcasecmp(fname, "TO_01") == 0);
+         int32_t c2 = vc_unary(ctx->r, CORE_OP_COERCE_2S, rw, rsgn, true, r);
+         if (is_num_conv) {
+            ctx->r->verts.items[c2].flags |= CORE_VERT_IEEE_WARN;
+            int32_t has_meta = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, r, c2);
+            int32_t zero_v = vc_const_u64(ctx->r, rw, rsgn, true, 0, 0);
+            r = vc_mux(ctx->r, has_meta, zero_v, c2, rw, rsgn, true);
+         }
+         else {
+            r = c2;
+         }
+      }
       return r;
    }
 
@@ -2963,16 +2988,28 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
             : MAX(aw, bw);
          a = vc_resize(ctx->r, a, cw, a_sgn);
          b = vc_resize(ctx->r, b, cw, b_sgn);
+         const bool num_pkg = vc_fn_is_numeric_pkg(fn);
          core_op_t op;
-         if (strcmp(fname, "\"=\"") == 0)       op = CORE_OP_CEQ;
-         else if (strcmp(fname, "\"/=\"") == 0) op = CORE_OP_CNEQ;
+         if (strcmp(fname, "\"=\"") == 0)
+            op = (num_pkg && !ts) ? CORE_OP_EQ : CORE_OP_CEQ;
+         else if (strcmp(fname, "\"/=\"") == 0)
+            op = (num_pkg && !ts) ? CORE_OP_EQ : CORE_OP_CNEQ;
          else if (strcmp(fname, "\"<\"") == 0)  op = CORE_OP_LT;
          else if (strcmp(fname, "\"<=\"") == 0) op = CORE_OP_LE;
          else if (strcmp(fname, "\">\"") == 0)  op = CORE_OP_GT;
          else                                   op = CORE_OP_GE;
-         int32_t res = vc_binary(ctx->r, op, 1, sgn, true, a, b);
-         if (op != CORE_OP_CEQ && op != CORE_OP_CNEQ && !ts)
+         int32_t res = vc_binary(ctx->r, op, 1, sgn,
+                                 (num_pkg && !ts) ? false : true, a, b);
+         if (num_pkg && !ts) {
+            ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
             res = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, res);
+            ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
+            if (strcmp(fname, "\"/=\"") == 0)
+               res = vc_unary(ctx->r, CORE_OP_NOT, 1, false, true, res);
+         }
+         else if (op != CORE_OP_CEQ && op != CORE_OP_CNEQ && !ts) {
+            res = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, res);
+         }
          return res;
       }
 
@@ -3041,6 +3078,8 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          else if (strcmp(fname, "\"mod\"") == 0) op = CORE_OP_VMOD;
          else                                    op = CORE_OP_MOD;
          int32_t res = vc_binary(ctx->r, op, cw, sgn, ts && r2s, a, b);
+         if (!ts && vc_fn_is_numeric_pkg(fn))
+            ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
          if (is_divmod) {
             const core_vert_t *bv = &(ctx->r->verts.items[b]);
             bool b_nz_const = false;
@@ -7703,10 +7742,28 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
          }
 
          // Emit clocked memory writes (CORE_OP_MEM_WR)
+         int32_t not_rst_v = -1;
+         if (ctx->pending_memwrs.count > 0 && rst_nid >= 0
+             && rst_edge != CORE_EDGE_NONE) {
+            int32_t r_rd = vc_net_rd(ctx->r, rst_nid);
+            if (ctx->r->nets.items[rst_nid].width > 1)
+               r_rd = vc_extract(ctx->r, r_rd, rst_bit, 1);
+            int32_t act_lvl = vc_const_u64(
+               ctx->r, 1, false, true,
+               rst_edge == CORE_EDGE_POS ? 1u : 0u, 0);
+            int32_t r_act = vc_binary(ctx->r, CORE_OP_CEQ, 1, false, true,
+                                      r_rd, act_lvl);
+            not_rst_v = vc_unary(ctx->r, CORE_OP_NOT, 1, false, true, r_act);
+         }
          for (unsigned k = 0; k < ctx->pending_memwrs.count; k++) {
             const vc_memwr_rec_t *mw = &(ctx->pending_memwrs.items[k]);
             int32_t en_v = (mw->en_v >= 0)
                ? mw->en_v : vc_const_u64(ctx->r, 1, false, true, 1, 0);
+            if (not_rst_v >= 0) {
+               const bool e2s = (ctx->r->verts.items[en_v].is_two_state != 0);
+               en_v = vc_binary(ctx->r, CORE_OP_AND, 1, false, e2s,
+                                not_rst_v, en_v);
+            }
             en_v = vc_wrap_pending_guards(ctx, en_v);
             const int32_t mvid = vc_add_vert(ctx->r, CORE_OP_MEM_WR,
                                              mw->bit_width, false, false);
@@ -8609,14 +8666,10 @@ static inline bool vc_dump_enabled(int min_level)
 
 static bool vc_block_is_dirty_state_cutout(tree_t block, const char **why_out)
 {
-   const char *env = getenv("NVC_VHDL_NO_DIRTY_CUTOUT");
-   if ((env != NULL && env[0] == '1')
-       || !vc_block_is_port_cutout_candidate(block))
+   const char *en = getenv("NVC_VHDL_DIRTY_CUTOUT");
+   if (en == NULL || en[0] != '1')
       return false;
-   // Under --vhdl-engine=auto, do not carve out dirty child blocks (unreset-heavy
-   // SoCs like neorv32 would pay high boundary churn and elab cost); --vhdl-engine=core
-   // enables Option C dirty-state child cutouts explicitly.
-   if (opt_get_int(OPT_VHDL_ENGINE) != VHDL_ENGINE_CORE)
+   if (!vc_block_is_port_cutout_candidate(block))
       return false;
    return vc_ast_block_has_dirty_state(block, why_out);
 }
@@ -9566,13 +9619,6 @@ static void vc_prescan_proc_cb(tree_t t, void *arg)
 static bool vc_prescan_block(tree_t block, bool is_root,
                              const char **reason_out)
 {
-   if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
-      const char *dirty_why = NULL;
-      if (vc_ast_block_has_dirty_state(block, &dirty_why)) {
-         *reason_out = dirty_why ?: "unreset state in auto mode";
-         return false;
-      }
-   }
    const int nports = tree_ports(block);
    for (int i = 0; i < nports; i++) {
       tree_t p = tree_port(block, i);
@@ -9762,30 +9808,6 @@ static bool vc_record_vhdl_state_binds(vc_ctx_t *ctx,
    const unsigned vhdl_latches = (r->latches.count - base_latches) - sv_latches;
    if (vhdl_latches != 0)
       ok = false;
-   if (ok) {
-      // Undriven uninitialized/X std_logic nets ('U'/'X') that are read inside the
-      // region can feed NUMERIC_STD metavalue-warning ops (COERCE_2S) whose
-      // 2-state output hides the 'U'/'X'; keep such regions in Mode B (P2-R2-1).
-      for (unsigned vi = 0; vi < r->verts.count; vi++) {
-         const core_vert_t *v = &(r->verts.items[vi]);
-         if (v->op != CORE_OP_NET_RD || v->a < 0)
-            continue;
-         const int32_t nid = core_net_find(r, v->a);
-         const core_net_t *net = &(r->nets.items[nid]);
-         const bool uninit_or_x = (net->init_v < 0)
-            || (r->verts.items[net->init_v].is_two_state == 0);
-         if ((net->flags & CORE_NET_INIT_STD_U) && !net->is_mem
-             && !(net->flags & (CORE_NET_INPUT | CORE_NET_FF))
-             && net->driver_v < 0 && uninit_or_x) {
-            if (vc_dump_enabled(1))
-               printf("VHDL-CORE: unpromotable %s: undriven STD_U net %s\n",
-                      istr(r->root_name),
-                      net->hier_name ? istr(net->hier_name) : "?");
-            ok = false;
-            break;
-         }
-      }
-   }
    if (set_promotable_flag) {
       if (ok && !r->vhdl_fusion_unpromotable)
          r->flags |= CORE_REG_VHDL_PROMOTABLE;
@@ -10588,17 +10610,8 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
       if (!(r->flags & CORE_REG_VHDL_PROMOTABLE))
          vc_fail(&ctx, "unpromotable in auto mode");
-      else if (r->ffs.count < 256u)
+      else if (r->ffs.count < 64u && r->memories.count == 0)
          vc_fail(&ctx, "too few FFs in auto mode");
-      else {
-         for (unsigned mi = 0; mi < r->memories.count; mi++) {
-            const core_net_t *mn = &(r->nets.items[r->memories.items[mi]]);
-            if (mn->flags & CORE_NET_INIT_STD_U) {
-               vc_fail(&ctx, "unreset std_logic memory in auto mode");
-               break;
-            }
-         }
-      }
    }
 
 cleanup:

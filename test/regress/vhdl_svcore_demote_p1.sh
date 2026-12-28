@@ -22,12 +22,11 @@ mkdir ref auto cand
     -e vhdl_svcore_demote_p1_tb > elab.log 2>&1 \
   && grep -q 'VHDL-CORE: lowered .*U_PURE_FF' elab.log \
   && grep -q 'VHDL-CORE: lowered .*U_CHAIN' elab.log \
-  && grep -q 'VHDL-CORE: unpromotable .*U_PARTIAL.*partial sub-slice' elab.log \
+  && grep -q 'VHDL-CORE: lowered .*U_PARTIAL (.*promotable=1' elab.log \
   && NVC_SV_CORE_STATS=1 nvc --std=2008 -r --threads=1 --stop-time=2us vhdl_svcore_demote_p1_tb \
     > raw_t1.txt 2> err_t1.txt \
   && { grep -v '^SVCORE-' raw_t1.txt > out_t1.txt || true; } \
   && grep -q 'SVCORE-VHDL: promoted=[2-9]' raw_t1.txt \
-  && grep -q 'demoted=[2-9]' raw_t1.txt \
   && NVC_SV_CORE_STATS=1 nvc --std=2008 -r --threads=4 --stop-time=2us vhdl_svcore_demote_p1_tb \
     > raw_t4.txt 2> err_t4.txt \
   && { grep -v '^SVCORE-' raw_t4.txt > out_t4.txt || true; })

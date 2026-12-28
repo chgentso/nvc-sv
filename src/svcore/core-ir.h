@@ -368,6 +368,7 @@ typedef enum {
    CORE_VERT_GUARDED_MEM_RD = (1u << 2),
    CORE_VERT_GUARD_INV      = (1u << 3),
    CORE_VERT_GUARD_ON_X     = (1u << 4),
+   CORE_VERT_IEEE_WARN      = (1u << 5),
 } core_vert_flags_t;
 
 typedef enum {

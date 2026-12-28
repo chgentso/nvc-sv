@@ -28,12 +28,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SVCORE_DIRECT_ABI_VERSION 4u
+#define SVCORE_DIRECT_ABI_VERSION 5u
 #define CORE_BC_SCC_MAX_ITERS     16u
 #define CORE_BC_MAX_CHG_GROUPS    32u
 #define CORE_BC_NO_REG            UINT32_MAX
 #define CORE_BC_CHG_SCALAR        0xFEu
 #define CORE_BC_CHG_SINK          0xFFu
+#define CBC_MW_MAX_CHUNKS         58u
+#define CBC_MW_EN_MASK            ((UINT64_C(1) << CBC_MW_MAX_CHUNKS) - 1u)
+#define CBC_RET_OUT_U             (INT64_C(1) << 60)
+#define CBC_RET_IEEE_WARN         (INT64_C(1) << 61)
+#define CBC_RET_VHDL_TRAP         (INT64_C(1) << 62)
 
 // Case matching kinds (must match vlog_case_kind_t; verified in core-bc.c)
 enum {
@@ -118,6 +123,7 @@ typedef enum {
    CBC_SHAPE_TWO_STATE_REG = (1u << 5),  // region->two_state_mode
    CBC_SHAPE_HAS_WDIRTY    = (1u << 6),  // region had wave_dirty enabled at emit
    CBC_SHAPE_HAS_TRAP      = (1u << 7),  // shape contains CBC_BAIL_IF
+   CBC_SHAPE_VHDL          = (1u << 8),  // VHDL IEEE 1164 UX01 _4s semantics
 } core_bc_shape_flags_t;
 
 typedef enum {
@@ -151,6 +157,7 @@ enum {
    CBC_F_LATCH_STORE    = CBC_F_MEM_INV,
    CBC_F_CONST_2S       = CBC_F_IS_2S,
    CBC_F_GUARD_ON_X     = CBC_F_SIGNED,
+   CBC_F_IEEE_WARN      = CBC_F_POW2_INBOUNDS,
 };
 
 typedef enum {
@@ -261,9 +268,8 @@ typedef struct {
 typedef struct {
    uint8_t  digest[32]; // canonical SHA-256 of normalized shape & bytecode
    uint8_t  kind;       // core_bc_unit_kind_t
-   uint8_t  flags;      // core_bc_shape_flags_t
    uint8_t  n_chg_groups;
-   uint8_t  reserved;
+   uint16_t flags;      // core_bc_shape_flags_t
    uint32_t n_regs;
    uint32_t n_ins;
    uint32_t ins_off;

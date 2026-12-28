@@ -24,8 +24,7 @@ mkdir ref auto cand
   && NVC_SV_CORE_STATS=1 nvc --std=2008 -r --threads=1 --stop-time=2us vhdl_svcore_edge_demote1_tb \
     > raw_t1.txt 2> err_t1.txt \
   && { grep -v '^SVCORE-' raw_t1.txt > out_t1.txt || true; } \
-  && grep -q 'SVCORE-VHDL: promoted=[1-9]' raw_t1.txt \
-  && grep -q 'demoted=[1-9]' raw_t1.txt \
+  && grep -q 'SVCORE-VHDL: promoted=[1-9].*demoted=0' raw_t1.txt \
   && NVC_SV_CORE_STATS=1 nvc --std=2008 -r --threads=4 --stop-time=2us vhdl_svcore_edge_demote1_tb \
     > raw_t4.txt 2> err_t4.txt \
   && { grep -v '^SVCORE-' raw_t4.txt > out_t4.txt || true; })

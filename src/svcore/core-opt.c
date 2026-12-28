@@ -1477,6 +1477,12 @@ static int32_t fold_unary_const(opt_ctx_t *oc, const core_vert_t *v,
                                 const core_vert_t *av)
 {
    core_region_t *r = oc->r;
+   if ((v->flags & CORE_VERT_IEEE_WARN) != 0) {
+      const uint64_t *cb = const_b_ptr(r, av);
+      for (uint32_t i = 0; i < av->const_nwords; i++)
+         if (cb[i] != 0)
+            return -1;
+   }
    const uint32_t width = v->width;
    const uint32_t nw = core_nwords(width);
    const uint32_t anw = av->const_nwords;
@@ -1680,6 +1686,16 @@ static int32_t fold_binary_const(opt_ctx_t *oc, const core_vert_t *v,
                                  const core_vert_t *lv, const core_vert_t *rv)
 {
    core_region_t *r = oc->r;
+   if ((v->flags & CORE_VERT_IEEE_WARN) != 0) {
+      const uint64_t *clb = const_b_ptr(r, lv);
+      const uint64_t *crb = const_b_ptr(r, rv);
+      for (uint32_t i = 0; i < lv->const_nwords; i++)
+         if (clb[i] != 0)
+            return -1;
+      for (uint32_t i = 0; i < rv->const_nwords; i++)
+         if (crb[i] != 0)
+            return -1;
+   }
    const uint32_t width = v->width;
    const uint32_t nw = core_nwords(width);
    const uint64_t *la = const_a_ptr(r, lv);
@@ -4431,6 +4447,7 @@ static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
    case CORE_OP_GT:
    case CORE_OP_GE:
       h = hash_mix64(h, v->is_signed);
+      h = hash_mix64(h, (uint64_t)(v->flags & CORE_VERT_IEEE_WARN));
       h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
       return hash_mix64(h, (uint64_t)(uint32_t)v->b);
 
@@ -4497,6 +4514,7 @@ static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
       return h;
 
    default:
+      h = hash_mix64(h, (uint64_t)(v->flags & CORE_VERT_IEEE_WARN));
       h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
       h = hash_mix64(h, (uint64_t)(uint32_t)v->b);
       return hash_mix64(h, (uint64_t)(uint32_t)v->c);
@@ -4506,7 +4524,8 @@ static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
 static bool cse_verts_equal(const core_region_t *r, const core_vert_t *x,
                             const core_vert_t *y)
 {
-   if (x->op != y->op || x->width != y->width)
+   if (x->op != y->op || x->width != y->width
+       || (x->flags & CORE_VERT_IEEE_WARN) != (y->flags & CORE_VERT_IEEE_WARN))
       return false;
 
    switch (x->op) {

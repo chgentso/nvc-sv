@@ -4212,7 +4212,7 @@ static void emit_memwr_bank(emit_ctx_t *ec, core_memwr_bank_t *mb, bool is_4s)
    begin_unit(ec, sym, is_4s, true);
 
    const uint32_t nmw = mb->memwr_ids.count;
-   const uint32_t stride = nmw > 0 ? ((nmw + 59u) / 60u) : 1u;
+   const uint32_t stride = nmw > 0 ? ((nmw + 57u) / 58u) : 1u;
    mir_value_t en_mask = ec->c_zero;
 
    for (unsigned i = 0; i < nmw; i++) {

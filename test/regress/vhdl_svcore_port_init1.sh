@@ -15,12 +15,11 @@ mkdir cand ref
   && NVC_VHDL_CORE_DUMP=1 nvc --std=2008 --vhdl-engine=core \
     -e vhdl_svcore_port_init1 > elab.log 2>&1 \
   && grep -q 'VHDL-CORE: lowered .*DUT_L (.*promotable=1' elab.log \
-  && grep -q 'VHDL-CORE: unpromotable .*DUT_U: undriven STD_U net .*IN_U' elab.log \
-  && grep -q 'VHDL-CORE: lowered .*DUT_U (.*promotable=0' elab.log \
+  && grep -q 'VHDL-CORE: lowered .*DUT_U (.*promotable=1' elab.log \
   && NVC_SV_CORE_STATS=1 nvc --std=2008 -r --exit-severity=failure \
     vhdl_svcore_port_init1 > raw.txt 2> err.txt \
   && { grep -v '^SVCORE-' raw.txt > out.txt || true; } \
-  && grep -q 'SVCORE-VHDL: promoted=[1-9].*demoted=0.*regions_core=1' raw.txt)
+  && grep -q 'SVCORE-VHDL: promoted=[1-9].*demoted=0.*regions_core=[1-9]' raw.txt)
 
 diff -u ref/out.txt cand/out.txt
 diff -u ref/err.txt cand/err.txt
