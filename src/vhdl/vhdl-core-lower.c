@@ -289,7 +289,7 @@ static int32_t vc_mux(core_region_t *r, int32_t cond, int32_t t_v, int32_t f_v,
 {
    if (cond >= 0) {
       const core_vert_t *cv = &(r->verts.items[cond]);
-      if (cv->op == CORE_OP_CONST && cv->const_nwords >= 1
+      if (cv->op == CORE_OP_CONST && cv->width == 1 && cv->const_nwords >= 1
           && r->const_b.items[cv->const_off] == 0)
          return (r->const_a.items[cv->const_off] & 1u) ? t_v : f_v;
    }
@@ -998,12 +998,6 @@ static bool vc_try_eval_const_fcall_depth(vc_ctx_t *ctx,
 static bool vc_ceval_int_depth(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t e,
                                int64_t *out, unsigned depth);
 
-static bool vc_ceval_int(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t e,
-                         int64_t *out)
-{
-   return vc_ceval_int_depth(ctx, env, e, out, 0);
-}
-
 static bool vc_ceval_int_depth(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t e,
                                int64_t *out, unsigned depth)
 {
@@ -1134,18 +1128,18 @@ static bool vc_ceval_int_depth(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t e,
 }
 
 static bool vc_ceval_exec(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t s,
-                          unsigned *budget)
+                          unsigned *budget, unsigned depth)
 {
    if (s == NULL || env->returned)
       return true;
-   if (++(*budget) > 16384)
+   if (depth > 8 || ++(*budget) > 16384)
       return false;
    switch (tree_kind(s)) {
    case T_NULL:
       return true;
    case T_SEQUENCE:
       for (int i = 0; i < tree_stmts(s) && !env->returned; i++)
-         if (!vc_ceval_exec(ctx, env, tree_stmt(s, i), budget))
+         if (!vc_ceval_exec(ctx, env, tree_stmt(s, i), budget, depth))
             return false;
       return true;
    case T_VAR_ASSIGN:
@@ -1153,7 +1147,7 @@ static bool vc_ceval_exec(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t s,
          tree_t tgt = tree_target(s);
          int64_t val = 0;
          if (tree_kind(tgt) != T_REF
-             || !vc_ceval_int(ctx, env, tree_value(s), &val))
+             || !vc_ceval_int_depth(ctx, env, tree_value(s), &val, depth))
             return false;
          vc_ceval_var_t *cv = vc_ceval_find(env, tree_ref(tgt));
          if (cv == NULL || cv->is_arr)
@@ -1162,7 +1156,8 @@ static bool vc_ceval_exec(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t s,
          return true;
       }
    case T_RETURN:
-      if (!tree_has_value(s) || !vc_ceval_int(ctx, env, tree_value(s), &env->ret_val))
+      if (!tree_has_value(s)
+          || !vc_ceval_int_depth(ctx, env, tree_value(s), &env->ret_val, depth))
          return false;
       env->returned = true;
       return true;
@@ -1171,11 +1166,11 @@ static bool vc_ceval_exec(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t s,
          tree_t ce = tree_cond(s, c);
          int64_t cond = 1;
          if (tree_has_value(ce)
-             && !vc_ceval_int(ctx, env, tree_value(ce), &cond))
+             && !vc_ceval_int_depth(ctx, env, tree_value(ce), &cond, depth))
             return false;
          if (cond != 0) {
             for (int j = 0; j < tree_stmts(ce) && !env->returned; j++)
-               if (!vc_ceval_exec(ctx, env, tree_stmt(ce, j), budget))
+               if (!vc_ceval_exec(ctx, env, tree_stmt(ce, j), budget, depth))
                   return false;
             return true;
          }
@@ -1188,12 +1183,12 @@ static bool vc_ceval_exec(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t s,
             if (++iter > 4096)
                return false;
             int64_t cond = 0;
-            if (!vc_ceval_int(ctx, env, tree_value(s), &cond))
+            if (!vc_ceval_int_depth(ctx, env, tree_value(s), &cond, depth))
                return false;
             if (cond == 0)
                break;
             for (int j = 0; j < tree_stmts(s) && !env->returned; j++)
-               if (!vc_ceval_exec(ctx, env, tree_stmt(s, j), budget))
+               if (!vc_ceval_exec(ctx, env, tree_stmt(s, j), budget, depth))
                   return false;
          }
          return true;
@@ -1222,8 +1217,8 @@ static bool vc_ceval_exec(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t s,
          }
          else if (vc_range_is_explicit(rng)) {
             asc = (tree_subkind(rng) == RANGE_TO);
-            if (!vc_ceval_int(ctx, env, tree_left(rng), &lo)
-                || !vc_ceval_int(ctx, env, tree_right(rng), &hi))
+            if (!vc_ceval_int_depth(ctx, env, tree_left(rng), &lo, depth)
+                || !vc_ceval_int_depth(ctx, env, tree_right(rng), &hi, depth))
                return false;
          }
          else
@@ -1239,7 +1234,7 @@ static bool vc_ceval_exec(vc_ctx_t *ctx, vc_ceval_env_t *env, tree_t s,
          for (int64_t k = 0, val = lo; k < len && !env->returned; k++, val += step) {
             lv->ival = val;
             for (int j = 0; j < tree_stmts(s) && !env->returned; j++)
-               if (!vc_ceval_exec(ctx, env, tree_stmt(s, j), budget)) {
+               if (!vc_ceval_exec(ctx, env, tree_stmt(s, j), budget, depth)) {
                   env->nvars = saved_nv;
                   return false;
                }
@@ -1385,7 +1380,7 @@ static bool vc_try_eval_const_fcall_depth(vc_ctx_t *ctx,
    }
    unsigned budget = 0;
    for (int i = 0; i < tree_stmts(body) && !env.returned; i++)
-      if (!vc_ceval_exec(ctx, &env, tree_stmt(body, i), &budget))
+      if (!vc_ceval_exec(ctx, &env, tree_stmt(body, i), &budget, depth))
          return false;
    if (!env.returned)
       return false;
@@ -1396,6 +1391,54 @@ static bool vc_try_eval_const_fcall_depth(vc_ctx_t *ctx,
 static bool vc_try_eval_const_fcall(vc_ctx_t *ctx, tree_t expr, int64_t *out)
 {
    return vc_try_eval_const_fcall_depth(ctx, NULL, expr, out, 0);
+}
+
+static bool vc_expr_is_trap_free(tree_t e, unsigned depth)
+{
+   if (e == NULL || depth > 8)
+      return false;
+   while (tree_kind(e) == T_TYPE_CONV || tree_kind(e) == T_QUALIFIED)
+      e = tree_value(e);
+   switch (tree_kind(e)) {
+   case T_LITERAL:
+   case T_STRING:
+      return true;
+   case T_REF:
+      return tree_has_ref(e) && tree_kind(tree_ref(e)) != T_FILE_DECL;
+   case T_FCALL:
+      {
+         tree_t fn = tree_ref(e);
+         if (fn == NULL || (tree_flags(fn) & TREE_F_IMPURE))
+            return false;
+         const char *nm = istr(tree_ident(fn));
+         if (nm[0] != '"')
+            return false;
+         const int np = tree_params(e);
+         if (np == 1) {
+            if (strcmp(nm, "\"not\"") != 0 && strcmp(nm, "\"+\"") != 0
+                && strcmp(nm, "\"-\"") != 0 && strcmp(nm, "\"??\"") != 0)
+               return false;
+         }
+         else if (np == 2) {
+            if (strcmp(nm, "\"=\"") != 0 && strcmp(nm, "\"/=\"") != 0
+                && strcmp(nm, "\"<\"") != 0 && strcmp(nm, "\"<=\"") != 0
+                && strcmp(nm, "\">\"") != 0 && strcmp(nm, "\">=\"") != 0
+                && strcmp(nm, "\"and\"") != 0 && strcmp(nm, "\"or\"") != 0
+                && strcmp(nm, "\"xor\"") != 0 && strcmp(nm, "\"nand\"") != 0
+                && strcmp(nm, "\"nor\"") != 0 && strcmp(nm, "\"xnor\"") != 0
+                && strcmp(nm, "\"+\"") != 0 && strcmp(nm, "\"-\"") != 0)
+               return false;
+         }
+         else
+            return false;
+         for (int i = 0; i < np; i++)
+            if (!vc_expr_is_trap_free(tree_value(tree_param(e, i)), depth + 1))
+               return false;
+         return true;
+      }
+   default:
+      return false;
+   }
 }
 
 static bool vc_eval_const_bool(vc_ctx_t *ctx, tree_t expr, bool *out)
@@ -1411,10 +1454,10 @@ static bool vc_eval_const_bool(vc_ctx_t *ctx, tree_t expr, bool *out)
          tree_t e1 = tree_value(tree_param(expr, 1));
          bool b0 = false, b1 = false;
          bool ok0 = vc_eval_const_bool(ctx, e0, &b0);
-         if (ok0 && !b0) { *out = false; return true; }
          bool ok1 = vc_eval_const_bool(ctx, e1, &b1);
-         if (ok1 && !b1) { *out = false; return true; }
          if (ok0 && ok1) { *out = (b0 && b1); return true; }
+         if (ok0 && !b0 && vc_expr_is_trap_free(e1, 0)) { *out = false; return true; }
+         if (ok1 && !b1 && vc_expr_is_trap_free(e0, 0)) { *out = false; return true; }
          return false;
       }
       if (strcmp(fn, "\"or\"") == 0) {
@@ -1422,10 +1465,10 @@ static bool vc_eval_const_bool(vc_ctx_t *ctx, tree_t expr, bool *out)
          tree_t e1 = tree_value(tree_param(expr, 1));
          bool b0 = false, b1 = false;
          bool ok0 = vc_eval_const_bool(ctx, e0, &b0);
-         if (ok0 && b0) { *out = true; return true; }
          bool ok1 = vc_eval_const_bool(ctx, e1, &b1);
-         if (ok1 && b1) { *out = true; return true; }
          if (ok0 && ok1) { *out = (b0 || b1); return true; }
+         if (ok0 && b0 && vc_expr_is_trap_free(e1, 0)) { *out = true; return true; }
+         if (ok1 && b1 && vc_expr_is_trap_free(e0, 0)) { *out = true; return true; }
          return false;
       }
    }
@@ -1444,7 +1487,7 @@ static bool vc_eval_const_bool(vc_ctx_t *ctx, tree_t expr, bool *out)
    int64_t val = 0;
    if (!vc_eval_const_int(ctx, expr, &val))
       return false;
-   if (ti.elem_kind == VISIG_BOOL || ti.elem_kind == VISIG_BIT) {
+   if ((ti.elem_kind == VISIG_BOOL || ti.elem_kind == VISIG_BIT) && !ti.is_vector) {
       *out = (val != 0);
       return true;
    }
@@ -2067,17 +2110,40 @@ static bool vc_same_base_expr(tree_t a, tree_t b)
    case T_REF:
       return tree_ref(a) == tree_ref(b);
    case T_ATTR_REF:
-      return tree_subkind(a) == tree_subkind(b)
-         && tree_params(a) == tree_params(b)
-         && vc_same_base_expr(tree_name(a), tree_name(b));
-   case T_FCALL:
-      if (tree_ref(a) != tree_ref(b) || tree_params(a) != tree_params(b))
+      if (tree_subkind(a) != tree_subkind(b)
+          || tree_params(a) != tree_params(b)
+          || !vc_same_base_expr(tree_name(a), tree_name(b)))
          return false;
-      for (int i = 0; i < tree_params(a); i++)
-         if (!vc_same_base_expr(tree_value(tree_param(a, i)),
-                                tree_value(tree_param(b, i))))
+      for (int i = 0; i < tree_params(a); i++) {
+         tree_t pa = tree_param(a, i), pb = tree_param(b, i);
+         if (tree_subkind(pa) != tree_subkind(pb))
             return false;
+         if (!vc_same_base_expr(tree_value(pa), tree_value(pb)))
+            return false;
+      }
       return true;
+   case T_FCALL:
+      {
+         tree_t fn = tree_ref(a);
+         if (fn == NULL || fn != tree_ref(b)
+             || (tree_flags(fn) & TREE_F_IMPURE)
+             || tree_params(a) != tree_params(b))
+            return false;
+         tree_t body = vhdl_island_resolve_func_body(fn);
+         if (body != NULL && (tree_flags(body) & TREE_F_IMPURE))
+            return false;
+         for (int i = 0; i < tree_params(a); i++) {
+            tree_t pa = tree_param(a, i), pb = tree_param(b, i);
+            if (tree_subkind(pa) != tree_subkind(pb))
+               return false;
+            if (tree_subkind(pa) == P_NAMED
+                && !vc_same_base_expr(tree_name(pa), tree_name(pb)))
+               return false;
+            if (!vc_same_base_expr(tree_value(pa), tree_value(pb)))
+               return false;
+         }
+         return true;
+      }
    case T_ARRAY_REF:
       if (tree_params(a) != tree_params(b)
           || !vc_same_base_expr(tree_value(a), tree_value(b)))
@@ -2185,8 +2251,8 @@ static int32_t vc_emit_slice_oob_guard(vc_ctx_t *ctx, int32_t bit_v,
       oob = vc_const_u64(ctx->r, 1, false, true, 1, 0);
    }
    else {
-      int32_t zero_v = vc_const_u64(ctx->r, 32, true, true, 0, 0);
-      int32_t max_v = vc_const_u64(ctx->r, 32, true, true,
+      int32_t zero_v = vc_const_u64(ctx->r, 64, true, true, 0, 0);
+      int32_t max_v = vc_const_u64(ctx->r, 64, true, true,
                                    (uint64_t)(vec_w - slice_w), 0);
       int32_t lt0 = vc_binary(ctx->r, CORE_OP_LT, 1, true, ts, bit_v, zero_v);
       int32_t gt_m = vc_binary(ctx->r, CORE_OP_GT, 1, true, ts, bit_v, max_v);
@@ -3209,11 +3275,14 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          tree_t e = p0;
          while (tree_kind(e) == T_TYPE_CONV || tree_kind(e) == T_QUALIFIED)
             e = tree_value(e);
-         if (tree_kind(e) == T_REF && tree_kind(tree_ref(e)) == T_ENUM_LIT) {
+         {
             vc_type_info_t eti;
+            int64_t ord = 0;
             if (vc_classify_type_ctx(ctx, tree_type(e), &eti)
-                && eti.elem_kind == VISIG_STD_LOGIC && !eti.is_vector) {
-               const int64_t ord = tree_pos(tree_ref(e));
+                && eti.elem_kind == VISIG_STD_LOGIC && !eti.is_vector
+                && ((tree_kind(e) == T_REF && tree_kind(tree_ref(e)) == T_ENUM_LIT
+                     && (ord = tree_pos(tree_ref(e)), true))
+                    || vc_eval_const_int(ctx, e, &ord))) {
                return vc_const_u64(ctx->r, 1, false, true,
                                    (ord == 3 || ord == 7) ? 1u : 0u, 0);
             }
@@ -3263,7 +3332,8 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          type_t t0 = tree_type(p0);
          const bool is_comp = (t0 != NULL)
             && (type_is_record(t0)
-                || (type_is_array(t0) && !vc_classify_type_ctx(ctx, t0, &tmp_ti)));
+                || (type_is_array(t0) && !vc_classify_type_ctx(ctx, t0, &tmp_ti)))
+            && (fn == NULL || vhdl_island_resolve_func_body(fn) == NULL);
          if (is_comp) {
             const bool is_neq = (fname[1] == '/');
             int32_t *lv0 = NULL, *lv1 = NULL;
@@ -4403,28 +4473,36 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          int64_t lsb_off = 0;
          if (!vc_eval_const_range_width(ctx, rng, &is_downto, &sw,
                                         &lsb_e, &lsb_off)
-             || sw == 0 || sw > bti.width) {
+             || sw == 0 || sw > bti.width
+             || is_downto != !bti.is_ascending) {
             vc_fail(ctx, "non-constant array slice");
+            return -1;
+         }
+         int64_t rel_off = 0;
+         const bool ro_ovf = bti.is_ascending
+            ? __builtin_sub_overflow(bti.right, lsb_off, &rel_off)
+            : __builtin_sub_overflow(lsb_off, bti.right, &rel_off);
+         if (ro_ovf) {
+            vc_fail(ctx, "dynamic slice offset overflow");
             return -1;
          }
          int32_t idx_v = vc_lower_expr(ctx, lsb_e, use_ssa);
          if (idx_v < 0)
             return -1;
-         idx_v = vc_resize(ctx->r, idx_v, 32, true);
-         const int64_t rel_off = bti.is_ascending
-            ? (bti.right - lsb_off) : (lsb_off - bti.right);
+         const bool idx_sgn = (ctx->r->verts.items[idx_v].is_signed != 0);
+         idx_v = vc_resize(ctx->r, idx_v, 64, idx_sgn);
          int32_t bit_v = idx_v;
          if (bti.is_ascending) {
-            int32_t ro_v = vc_const_u64(ctx->r, 32, true, true,
+            int32_t ro_v = vc_const_u64(ctx->r, 64, true, true,
                                         (uint64_t)rel_off, 0);
-            bit_v = vc_binary(ctx->r, CORE_OP_SUB, 32, true,
+            bit_v = vc_binary(ctx->r, CORE_OP_SUB, 64, true,
                               ctx->r->verts.items[idx_v].is_two_state != 0,
                               ro_v, idx_v);
          }
          else if (rel_off != 0) {
-            int32_t ro_v = vc_const_u64(ctx->r, 32, true, true,
+            int32_t ro_v = vc_const_u64(ctx->r, 64, true, true,
                                         (uint64_t)rel_off, 0);
-            bit_v = vc_binary(ctx->r, CORE_OP_ADD, 32, true,
+            bit_v = vc_binary(ctx->r, CORE_OP_ADD, 64, true,
                               ctx->r->verts.items[idx_v].is_two_state != 0,
                               idx_v, ro_v);
          }
@@ -5326,31 +5404,37 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
          }
          return true;
       }
-      if (dyn_w > bti->width)
+      if (dyn_w > bti->width || is_downto != !bti->is_ascending)
          return vc_fail_at(ctx, "slice target wider than base", target);
+      int64_t rel_off = 0;
+      const bool ro_ovf = bti->is_ascending
+         ? __builtin_sub_overflow(bti->right, lsb_off, &rel_off)
+         : __builtin_sub_overflow(lsb_off, bti->right, &rel_off);
+      if (ro_ovf)
+         return vc_fail_at(ctx, "dynamic slice offset overflow", target);
       int32_t idx_v = vc_lower_expr(ctx, lsb_e, use_ssa);
       if (idx_v < 0)
          return false;
-      idx_v = vc_resize(ctx->r, idx_v, 32, true);
-      const int64_t rel_off = bti->is_ascending
-         ? (bti->right - lsb_off) : (lsb_off - bti->right);
+      const bool idx_sgn = (ctx->r->verts.items[idx_v].is_signed != 0);
+      idx_v = vc_resize(ctx->r, idx_v, 64, idx_sgn);
       int32_t bit_v = idx_v;
       if (bti->is_ascending) {
-         int32_t ro_v = vc_const_u64(ctx->r, 32, true, true,
+         int32_t ro_v = vc_const_u64(ctx->r, 64, true, true,
                                      (uint64_t)rel_off, 0);
-         bit_v = vc_binary(ctx->r, CORE_OP_SUB, 32, true,
+         bit_v = vc_binary(ctx->r, CORE_OP_SUB, 64, true,
                            ctx->r->verts.items[idx_v].is_two_state != 0,
                            ro_v, idx_v);
       }
       else if (rel_off != 0) {
-         int32_t ro_v = vc_const_u64(ctx->r, 32, true, true,
+         int32_t ro_v = vc_const_u64(ctx->r, 64, true, true,
                                      (uint64_t)rel_off, 0);
-         bit_v = vc_binary(ctx->r, CORE_OP_ADD, 32, true,
+         bit_v = vc_binary(ctx->r, CORE_OP_ADD, 64, true,
                            ctx->r->verts.items[idx_v].is_two_state != 0,
                            idx_v, ro_v);
       }
       rhs = vc_resize(ctx->r, rhs, dyn_w, false);
       const bool ts = (ctx->r->verts.items[cur_v].is_two_state != 0)
+         && (ctx->r->verts.items[bit_v].is_two_state != 0)
          && (ctx->r->verts.items[rhs].is_two_state != 0);
       int32_t updated = vc_add_vert(ctx->r, CORE_OP_DYN_INSERT, bti->width,
                                     bti->is_signed, ts);
@@ -7014,9 +7098,12 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
             if (sel_t != NULL && type_is_integer(sel_t) && !is_match) {
                range_kind_t sdir = RANGE_TO;
                if (vc_eval_range(ctx, range_of(sel_t, 0), &exh_lo, &exh_hi, &sdir)) {
-                  if (exh_lo > exh_hi) { int64_t t = exh_lo; exh_lo = exh_hi; exh_hi = t; }
-                  if (exh_hi >= exh_lo && (uint64_t)(exh_hi - exh_lo) < 4096u) {
-                     exh_span = (uint64_t)(exh_hi - exh_lo) + 1u;
+                  if (sdir == RANGE_DOWNTO) { int64_t t = exh_lo; exh_lo = exh_hi; exh_hi = t; }
+                  int64_t diff = 0;
+                  if (exh_hi >= exh_lo
+                      && !__builtin_sub_overflow(exh_hi, exh_lo, &diff)
+                      && diff < 4096) {
+                     exh_span = (uint64_t)diff + 1u;
                      memset(exh_cov, 0, sizeof(exh_cov));
                      track_exh = true;
                   }
@@ -7034,9 +7121,17 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                if (tree_ranges(ch) > 0) {
                   tree_t rng = tree_range(ch, 0);
                   int64_t lo = 0, hi = 0;
-                  if (!vc_eval_range(ctx, rng, &lo, &hi, NULL))
+                  range_kind_t cdir = RANGE_TO;
+                  if (!vc_eval_range(ctx, rng, &lo, &hi, &cdir))
                      goto case_fail;
-                  if (lo > hi) { int64_t t = lo; lo = hi; hi = t; }
+                  if (cdir == RANGE_DOWNTO) { int64_t t = lo; lo = hi; hi = t; }
+                  if (lo > hi) {
+                     // Null range covers nothing
+                     int32_t f_v = vc_const_u64(ctx->r, 1, false, true, 0, 0);
+                     cond = (cond < 0) ? f_v : vc_binary(ctx->r, CORE_OP_OR, 1,
+                                                         false, true, cond, f_v);
+                     continue;
+                  }
                   if (track_exh) {
                      int64_t cl = MAX(lo, exh_lo);
                      int64_t ch_hi = MIN(hi, exh_hi);
@@ -8363,7 +8458,7 @@ static bool vc_vertex_referenced(const core_region_t *r, int32_t vid)
           || v->op == CORE_OP_NET_RD)
          continue;
       if (v->op == CORE_OP_MEM_RD) {
-         if (v->b == vid)
+         if (v->b == vid || v->c == vid)
             return true;
          continue;
       }
@@ -8590,8 +8685,7 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             for (unsigned i = 0; i < nv; i++) {
                vc_var_t *v = &(ctx->vars.items[i]);
                int32_t q_rd = vc_net_rd(ctx->r, v->ff_nid);
-               if (v->cur_v >= 0 && v->cur_v != q_rd
-                   && vc_vertex_referenced(ctx->r, q_rd)) {
+               if (v->cur_v >= 0 && v->cur_v != q_rd) {
                   const bool ts = (ctx->r->verts.items[v->cur_v].is_two_state != 0)
                      && (ctx->r->verts.items[q_rd].is_two_state != 0);
                   v->cur_v = vc_mux(ctx->r, clk_en_v, v->cur_v, q_rd,
@@ -8613,54 +8707,90 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
          if (rst_nid >= 0)
             ctx->r->nets.items[rst_nid].flags |= CORE_NET_ASYNC_RST;
 
+         // Exact backward reachability closure for clocked local variables:
+         // mark q_rd_k live iff reachable from signal next-states, resets,
+         // mem writes, or guards (expanding q_rd_k -> vars[k].cur_v / var_rst[k]).
+         uint8_t *var_live = (nv > 0) ? xcalloc_array(nv, 1) : NULL;
+         if (nv > 0) {
+            int32_t *q_rd_of = xmalloc_array(nv, sizeof(int32_t));
+            for (unsigned k = 0; k < nv; k++)
+               q_rd_of[k] = vc_net_rd(ctx->r, ctx->vars.items[k].ff_nid);
+            const unsigned nverts = ctx->r->verts.count;
+            uint8_t *vis = xcalloc_array(MAX(1u, nverts), 1);
+            int32_t *vid_to_var = xmalloc_array(MAX(1u, nverts), sizeof(int32_t));
+            for (unsigned vi = 0; vi < nverts; vi++)
+               vid_to_var[vi] = -1;
+            for (unsigned k = 0; k < nv; k++) {
+               if (q_rd_of[k] >= 0 && (unsigned)q_rd_of[k] < nverts)
+                  vid_to_var[q_rd_of[k]] = (int32_t)k;
+            }
+            A(int32_t) wl = AINIT;
+#define VC_PUSH_LIVE(x) do { \
+   const int32_t _x = (x); \
+   if (_x >= 0 && (unsigned)_x < nverts && !vis[_x]) { \
+      vis[_x] = 1; \
+      APUSH(wl, _x); \
+   } \
+} while (0)
+            for (unsigned si = 0; si < ns; si++)
+               if (ctx->sig_written[si])
+                  VC_PUSH_LIVE(ctx->sig_val[si]);
+            for (unsigned si = 0; si < ns; si++)
+               if (rst_wr[si])
+                  VC_PUSH_LIVE(rst_vals[si]);
+            for (unsigned k = 0; k < ctx->pending_memwrs.count; k++) {
+               const vc_memwr_rec_t *mw = &(ctx->pending_memwrs.items[k]);
+               VC_PUSH_LIVE(mw->en_v);
+               VC_PUSH_LIVE(mw->addr_v);
+               VC_PUSH_LIVE(mw->data_v);
+            }
+            for (unsigned k = 0; k < ctx->pending_guards.count; k++)
+               VC_PUSH_LIVE(ctx->pending_guards.items[k]);
+
+            while (wl.count > 0) {
+               const int32_t vid = wl.items[--wl.count];
+               const core_vert_t *ov = &(ctx->r->verts.items[vid]);
+               if (ov->op == CORE_OP_CONST || ov->op == CORE_OP_OPAQUE)
+                  continue;
+               if (ov->op == CORE_OP_NET_RD) {
+                  const int32_t vk = vid_to_var[vid];
+                  if (vk >= 0 && !var_live[vk]) {
+                     var_live[vk] = 1;
+                     VC_PUSH_LIVE(ctx->vars.items[vk].cur_v);
+                     if (var_rst[vk] >= 0)
+                        VC_PUSH_LIVE(var_rst[vk]);
+                  }
+                  continue;
+               }
+               if (ov->op == CORE_OP_MEM_RD) {
+                  VC_PUSH_LIVE(ov->b);
+                  VC_PUSH_LIVE(ov->c);
+                  continue;
+               }
+               VC_PUSH_LIVE(ov->a);
+               VC_PUSH_LIVE(ov->b);
+               VC_PUSH_LIVE(ov->c);
+               if (ov->nargs > 0
+                   && ov->arg_off + ov->nargs <= ctx->r->arg_pool.count) {
+                  for (uint32_t k = 0; k < ov->nargs; k++)
+                     VC_PUSH_LIVE(ctx->r->arg_pool.items[ov->arg_off + k]);
+               }
+            }
+#undef VC_PUSH_LIVE
+            ACLEAR(wl);
+            free(vid_to_var);
+            free(vis);
+            free(q_rd_of);
+         }
+
          // Emit FFs for promoted clocked local variables
          for (unsigned i = 0; i < nv; i++) {
             const vc_var_t *v = &(ctx->vars.items[i]);
             int32_t q_rd = vc_net_rd(ctx->r, v->ff_nid);
             if (v->cur_v == q_rd && (var_rst[i] < 0 || var_rst[i] == q_rd))
                continue;
-            if (v->cur_v != q_rd && !vc_vertex_referenced(ctx->r, q_rd))
-               continue;   // variable is always assigned before any read
-            if (var_rst[i] < 0 || var_rst[i] == q_rd) {
-               bool live = vc_vertex_referenced(ctx->r, v->cur_v);
-               for (unsigned si = 0; !live && si < ns; si++)
-                  if (ctx->sig_written[si] && ctx->sig_val[si] == v->cur_v)
-                     live = true;
-               for (unsigned k = 0; !live && k < ctx->pending_memwrs.count; k++) {
-                  const vc_memwr_rec_t *mw = &(ctx->pending_memwrs.items[k]);
-                  if (mw->en_v == v->cur_v || mw->addr_v == v->cur_v
-                      || mw->data_v == v->cur_v)
-                     live = true;
-               }
-               if (!live) {
-                  // Only skip if every use of q_rd is purely a self-hold MUX arm
-                  // (never read by arithmetic, compare, extract, etc.).
-                  for (unsigned vi = 0; !live && vi < ctx->r->verts.count; vi++) {
-                     const core_vert_t *ov = &(ctx->r->verts.items[vi]);
-                     if (ov->op == CORE_OP_CONST || ov->op == CORE_OP_OPAQUE
-                         || ov->op == CORE_OP_NET_RD)
-                        continue;
-                     if (ov->op == CORE_OP_MEM_RD) {
-                        if (ov->b == q_rd) live = true;
-                        continue;
-                     }
-                     if (ov->op == CORE_OP_MUX_IF) {
-                        if (ov->a == q_rd) live = true;
-                        continue;
-                     }
-                     if (ov->a == q_rd || ov->b == q_rd || ov->c == q_rd)
-                        live = true;
-                     else if (ov->nargs > 0
-                              && ov->arg_off + ov->nargs <= ctx->r->arg_pool.count) {
-                        for (uint32_t k = 0; k < ov->nargs; k++)
-                           if (ctx->r->arg_pool.items[ov->arg_off + k] == q_rd)
-                              { live = true; break; }
-                     }
-                  }
-               }
-               if (!live)
-                  continue;
-            }
+            if (!var_live[i])
+               continue;   // dead temporary / never reaches any output
             ctx->has_local_var_ff = true;
             ctx->n_local_var_ffs++;
             vc_note_unpromotable_block(ctx, ctx->cur_block);
@@ -8742,6 +8872,7 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             APUSH(ctx->r->memwrs, cmw);
          }
          ACLEAR(ctx->pending_memwrs);
+         free(var_live);
          free(var_rst);
 
          for (unsigned i = 0; i < ns; i++) {
@@ -8939,6 +9070,36 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
                free(comb_sentinels);
                return vc_fail_at(ctx, "combinational variable read before write (latch)",
                                  proc);
+            }
+         }
+         for (unsigned gi = 0; gi < ctx->pending_guards.count; gi++) {
+            const int32_t gvid = ctx->pending_guards.items[gi];
+            if (gvid < 0)
+               continue;
+            memset(memo, 0xff, VC_SENT_MEMO_CAP * sizeof(vc_sent_key_t));
+            unsigned budget = 65536;
+            const uint32_t gw = ctx->r->verts.items[gvid].width;
+            if (vc_range_uses_sentinel(ctx->r, gvid, comb_sentinels[vi],
+                                       0, gw, &budget, memo)) {
+               free(memo);
+               free(comb_sentinels);
+               return vc_fail_at(ctx, "combinational variable read before write (latch)",
+                                 proc);
+            }
+         }
+         // Sentinel is proven dead in all outputs & guards: neutralize it to
+         // a zero constant so core-sched never rejects it as a live opaque.
+         core_vert_t *sv = &(ctx->r->verts.items[comb_sentinels[vi]]);
+         if (sv->op == CORE_OP_OPAQUE) {
+            const uint32_t nw = core_nwords(sv->width);
+            sv->op = CORE_OP_CONST;
+            sv->const_off = ctx->r->const_a.count;
+            sv->const_nwords = nw;
+            sv->is_two_state = 1;
+            sv->a = sv->b = sv->c = -1;
+            for (uint32_t w = 0; w < nw; w++) {
+               APUSH(ctx->r->const_a, 0);
+               APUSH(ctx->r->const_b, 0);
             }
          }
       }
@@ -11371,6 +11532,74 @@ static bool vc_flatten_into_region_impl(core_region_t *r, tree_t b_shim,
    }
    ctx.in_port_cutout = false;
 
+   // Mirror Step 3b: lower default initializers for open child PORT_IN ports
+   // and deferred composite / 1-field record signal declarations.
+   for (unsigned di = 0; di < ctx.sig_decls.count; di++) {
+      const vc_decl_entry_t *de = &(ctx.sig_decls.items[di]);
+      if (de->is_mem || !tree_has_value(de->decl))
+         continue;
+      const bool is_open_port_in = (de->owner_block != b_vhdl
+                                    && tree_kind(de->decl) == T_PORT_DECL
+                                    && tree_subkind(de->decl) == PORT_IN);
+      const bool is_comp_sig =
+         (de->n_leaves > 1
+          || (de->n_leaves == 1 && de->type != NULL && type_is_record(de->type)))
+         && !(tree_kind(de->decl) == T_PORT_DECL
+              && tree_subkind(de->decl) == PORT_IN);
+      if (!is_open_port_in && !is_comp_sig)
+         continue;
+      bool is_cutout = false;
+      for (unsigned ci = 0; ci < ctx.port_cutouts.count; ci++) {
+         if (ctx.port_cutouts.items[ci] == de->owner_block) {
+            is_cutout = true;
+            break;
+         }
+      }
+      if (is_cutout)
+         continue;
+      bool any_open = false;
+      for (uint32_t k = 0; k < de->n_leaves; k++) {
+         const core_net_t *net =
+            &(r->nets.items[ctx.sigs.items[de->leaf_start + k].net_id]);
+         if (net->alias_to < 0 && net->driver_v < 0
+             && net->slice_wrs.count == 0 && net->init_v < 0) {
+            any_open = true;
+            break;
+         }
+      }
+      if (!any_open)
+         continue;
+      ctx.cur_block = de->owner_block;
+      vc_load_block_generics(&ctx, de->owner_block);
+      if (de->n_leaves == 1 && (de->type == NULL || !type_is_record(de->type))) {
+         int32_t iv = vc_lower_expr(&ctx, tree_value(de->decl), false);
+         if (iv < 0)
+            goto cleanup;
+         core_net_t *net = &(r->nets.items[ctx.sigs.items[de->leaf_start].net_id]);
+         net->init_v = iv;
+         if (r->verts.items[iv].is_two_state != 0)
+            net->flags &= ~CORE_NET_INIT_STD_U;
+      }
+      else {
+         for (uint32_t k = 0; k < de->n_leaves; k++)
+            ctx.sig_val[de->leaf_start + k] = -1;
+         if (!vc_lower_composite_assign(&ctx, de->leaf_start, de->n_leaves,
+                                        de->type, tree_value(de->decl), false))
+            goto cleanup;
+         for (uint32_t k = 0; k < de->n_leaves; k++) {
+            core_net_t *net =
+               &(r->nets.items[ctx.sigs.items[de->leaf_start + k].net_id]);
+            const int32_t iv = ctx.sig_val[de->leaf_start + k];
+            if (net->alias_to < 0 && net->driver_v < 0
+                && net->slice_wrs.count == 0 && net->init_v < 0 && iv >= 0) {
+               net->init_v = iv;
+               if (r->verts.items[iv].is_two_state != 0)
+                  net->flags &= ~CORE_NET_INIT_STD_U;
+            }
+         }
+      }
+   }
+
    const unsigned n_vhdl_blocks = r->blocks.count;
    unsigned sv_ffs = 0, sv_mems = 0, sv_latches = 0;
    if (!is_probe) {
@@ -11442,6 +11671,7 @@ cleanup:
    ACLEAR(ctx.vars);
    ACLEAR(ctx.var_decls);
    ACLEAR(ctx.port_cutouts);
+   ACLEAR(ctx.unpromotable_blocks);
    ACLEAR(ctx.fused_vlog_children);
    if (ctx.cutout_drv_nids != NULL)
       hset_free(ctx.cutout_drv_nids);
@@ -11536,11 +11766,25 @@ static tree_t vc_find_cutout_ancestor(tree_t start, tree_t root,
    return NULL;
 }
 
+static bool vc_block_under_any(tree_t start, tree_t root, hash_t *block_parent,
+                               const tree_t *cands, unsigned n_cands)
+{
+   tree_t p = start;
+   while (p != NULL && p != root) {
+      for (unsigned i = 0; i < n_cands; i++)
+         if (cands[i] == p)
+            return true;
+      p = (block_parent != NULL) ? hash_get(block_parent, p) : NULL;
+   }
+   return false;
+}
+
 static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs,
                                                  const tree_t *outer_anc,
                                                  int n_outer_anc,
                                                  hset_t *absorbed_blocks,
                                                  hset_t *forced_cutouts,
+                                                 tree_t *forced_list,
                                                  unsigned *forced_count_io,
                                                  bool *retry_out,
                                                  tree_t *fail_block_out,
@@ -11616,6 +11860,7 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
    r->root_block = root;
    r->root_name  = tree_ident(hier);
    r->flags      = CORE_REG_VHDL;
+   bool batch_abort = false;
 
    vc_ctx_t ctx = {
       .r              = r,
@@ -11819,8 +12064,13 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
       tree_visit_only(cb, vc_obs_mat_visit, &omc, T_FCALL);
       tree_visit_only(cb, vc_obs_mat_visit, &omc, T_PCALL);
    }
+   tree_t batch_cands[VC_MAX_SURGICAL_CUTOUTS];
+   unsigned n_batch = 0;
    for (unsigned bi = 0; bi < n_vhdl_blocks; bi++) {
       tree_t b = r->blocks.items[bi];
+      if (n_batch > 0 && vc_block_under_any(b, root, ctx.block_parent,
+                                            batch_cands, n_batch))
+         continue;
       ctx.cur_block = b;
       vc_load_block_generics(&ctx, b);
       const int nstmts = tree_stmts(b);
@@ -11842,15 +12092,67 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
                continue;
             }
             if (!vc_lower_process(&ctx, s)) {
-               hset_free(obs_mat_seen);
-               hset_free(obs_subp_seen);
-               goto cleanup;
+               if (forced_cutouts != NULL && forced_count_io != NULL
+                   && b != root) {
+                  tree_t fblk = (ctx.fail_block != NULL) ? ctx.fail_block : b;
+                  tree_t cand = vc_find_cutout_ancestor(fblk, root,
+                                                        ctx.block_parent,
+                                                        forced_cutouts);
+                  if (cand != NULL) {
+                     bool dup = false;
+                     for (unsigned di = 0; di < n_batch; di++)
+                        if (batch_cands[di] == cand) { dup = true; break; }
+                     if (!dup) {
+                        if (*forced_count_io + n_batch >= VC_MAX_SURGICAL_CUTOUTS) {
+                           batch_abort = true;
+                           break;
+                        }
+                        batch_cands[n_batch++] = cand;
+                     }
+                     ctx.failed = false;
+                     ctx.fail_reason = NULL;
+                     ctx.fail_node = NULL;
+                     ctx.fail_block = NULL;
+                     ctx.fail_hard = false;
+                     ACLEAR(ctx.pending_memwrs);
+                     ACLEAR(ctx.pending_guards);
+                     break;
+                  }
+               }
+               batch_abort = true;
+               break;
             }
          }
       }
+      if (batch_abort)
+         break;
    }
    hset_free(obs_mat_seen);
    hset_free(obs_subp_seen);
+   if (batch_abort)
+      goto cleanup;
+   if (n_batch > 0) {
+      for (unsigned ni = 0; ni < n_batch; ni++) {
+         hset_insert(forced_cutouts, batch_cands[ni]);
+         if (forced_list != NULL)
+            forced_list[*forced_count_io] = batch_cands[ni];
+         if (g_vc_walk_cache != NULL && g_vc_walk_cache->surgical_cutouts != NULL)
+            hset_insert(g_vc_walk_cache->surgical_cutouts, batch_cands[ni]);
+         (*forced_count_io)++;
+         if (vc_dump_enabled(1)) {
+            tree_t ch = tree_decl(batch_cands[ni], 0);
+            printf("VHDL-CORE: surgical cutout (batch fail) %s for %s\n",
+                   (ch != NULL && tree_kind(ch) == T_HIER)
+                   ? istr(tree_ident(ch)) : istr(tree_ident(batch_cands[ni])),
+                   istr(r->root_name));
+         }
+      }
+      *retry_out = true;
+      ctx.failed = true;
+      ctx.fail_reason = "surgical retry (batch fail)";
+      goto cleanup;
+   }
+   ctx.cur_block = root;
    vc_materialise_wave_sigs(&ctx);
 
    // 5. Assemble disjoint slice drivers into canonical driver_v
@@ -11862,30 +12164,10 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
    // variables have no rt_signal_t and make the region stay in Mode B.
    (void)vc_record_vhdl_state_binds(&ctx, 0, 0, 0,
                                     sv_ffs, sv_mems, sv_latches, true);
-
-   // Guard against lower_get_island_leaf_sig() mis-indexing multi-element
-   // array-of-std_logic_vector FF state bindings (idx >= 1) during -e.
-   for (unsigned si = 0; si < r->vhdl_state_binds.count; si++) {
-      const core_vhdl_state_bind_t *sb = &(r->vhdl_state_binds.items[si]);
-      if (sb->kind == CORE_VHDL_STATE_FF
-          && (sb->flags & CORE_VS_ARRAY_ELEM) != 0
-          && (sb->flags & CORE_VS_STD_LOGIC) != 0
-          && sb->width > 1u
-          && sb->bind.decl != NULL
-          && tree_kind(sb->bind.decl) == T_PORT_DECL) {
-         bool idx_gt0 = false;
-         for (uint8_t k = 0; k < sb->bind.path_len; k++)
-            if (sb->bind.field_path[k] < -1) { idx_gt0 = true; break; }
-         if (idx_gt0) {
-            vc_fail(&ctx, "array-of-vector port state bind unsupported");
-            goto cleanup;
-         }
-      }
-   }
+   ctx.cur_block = root;
 
    ctx.fail_allow_cache = false;
-   if (r->cutouts.count > 0 && r->ffs.count == 0 && r->memories.count == 0
-       && r->n_expr_verts == 0) {
+   if (r->cutouts.count > 0 && r->ffs.count == 0 && r->memories.count == 0) {
       vc_fail(&ctx, "cutout-only wrapper region");
       goto cleanup;
    }
@@ -11921,8 +12203,8 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
       if (all_ok && n_new > 0) {
          for (unsigned ni = 0; ni < n_new; ni++) {
             hset_insert(forced_cutouts, new_cands[ni]);
-            if (g_vc_walk_cache != NULL && g_vc_walk_cache->surgical_cutouts != NULL)
-               hset_insert(g_vc_walk_cache->surgical_cutouts, new_cands[ni]);
+            if (forced_list != NULL)
+               forced_list[*forced_count_io] = new_cands[ni];
             (*forced_count_io)++;
             if (vc_dump_enabled(1)) {
                tree_t ch = tree_decl(new_cands[ni], 0);
@@ -11963,11 +12245,14 @@ cleanup:
        && ctx.fail_reason != NULL
        && strcmp(ctx.fail_reason, "unpromotable in auto mode") != 0
        && strcmp(ctx.fail_reason, "too few FFs in auto mode") != 0
-       && strcmp(ctx.fail_reason, "cutout-only wrapper region") != 0) {
+       && strcmp(ctx.fail_reason, "cutout-only wrapper region") != 0
+       && !batch_abort) {
       tree_t cand = vc_find_cutout_ancestor(ctx.fail_block, root,
                                             ctx.block_parent, forced_cutouts);
       if (cand != NULL) {
          hset_insert(forced_cutouts, cand);
+         if (forced_list != NULL)
+            forced_list[*forced_count_io] = cand;
          if (g_vc_walk_cache != NULL && g_vc_walk_cache->surgical_cutouts != NULL)
             hset_insert(g_vc_walk_cache->surgical_cutouts, cand);
          (*forced_count_io)++;
@@ -12062,6 +12347,7 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
                                            hset_t *absorbed_blocks)
 {
    hset_t *forced = hset_new(16);
+   tree_t forced_list[VC_MAX_SURGICAL_CUTOUTS];
    unsigned n_forced = 0;
    core_region_t *res = NULL;
    for (unsigned attempt = 0; attempt <= VC_MAX_SURGICAL_CUTOUTS; attempt++) {
@@ -12069,9 +12355,14 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       tree_t fb = NULL;
       bool fhard = false;
       res = vc_try_lower_subtree_inner(root, min_procs, outer_anc, n_outer_anc,
-                                       absorbed_blocks, forced, &n_forced,
-                                       &retry, &fb, &fhard);
+                                       absorbed_blocks, forced, forced_list,
+                                       &n_forced, &retry, &fb, &fhard);
       if (res != NULL || !retry) {
+         if (res != NULL && g_vc_walk_cache != NULL
+             && g_vc_walk_cache->surgical_cutouts != NULL) {
+            for (unsigned i = 0; i < n_forced; i++)
+               hset_insert(g_vc_walk_cache->surgical_cutouts, forced_list[i]);
+         }
          if (res == NULL && fhard && fb != NULL
              && g_vc_walk_cache != NULL
              && g_vc_walk_cache->lower_fail_blocks != NULL)
@@ -12088,6 +12379,10 @@ static void vc_free_region(core_region_t *r)
    core_region_free(r);
 }
 
+#define VHDL_CORE_AUTO_MIN_FFS 256u
+static unsigned vc_ast_block_max_ffs(tree_t block);
+static bool vc_subtree_has_hard_fail(tree_t block);
+
 static void vc_walk_blocks(tree_t block, unsigned min_procs,
                            core_design_t **design_io, tree_t top,
                            tree_t *anc, int n_anc, hset_t *absorbed_blocks)
@@ -12100,16 +12395,28 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
                          && tree_subkind(hier) == T_VERILOG);
 
    if (!is_vlog && tree_ports(block) > 0) {
-      core_region_t *r = vc_try_lower_subtree(block, min_procs, anc, n_anc,
-                                              absorbed_blocks);
-      if (r != NULL) {
-         if (*design_io == NULL) {
-            *design_io = xcalloc(sizeof(core_design_t));
-            (*design_io)->top = top;
+      bool skip_auto = false;
+      if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
+         bool has_non_vhdl = false, has_fused_vlog = false;
+         (void)vc_count_subtree_procs(block, &has_non_vhdl, &has_fused_vlog);
+         if (!has_fused_vlog) {
+            if (vc_ast_block_max_ffs(block) < VHDL_CORE_AUTO_MIN_FFS
+                || vc_subtree_has_hard_fail(block))
+               skip_auto = true;
          }
-         r->id = (int32_t)(*design_io)->regions.count;
-         APUSH((*design_io)->regions, r);
-         return;
+      }
+      if (!skip_auto) {
+         core_region_t *r = vc_try_lower_subtree(block, min_procs, anc, n_anc,
+                                                 absorbed_blocks);
+         if (r != NULL) {
+            if (*design_io == NULL) {
+               *design_io = xcalloc(sizeof(core_design_t));
+               (*design_io)->top = top;
+            }
+            r->id = (int32_t)(*design_io)->regions.count;
+            APUSH((*design_io)->regions, r);
+            return;
+         }
       }
    }
 
@@ -12125,8 +12432,6 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
                         absorbed_blocks);
    }
 }
-
-#define VHDL_CORE_AUTO_MIN_FFS 256u
 
 static unsigned vc_ast_type_max_leaves(type_t t, unsigned depth)
 {
@@ -12444,9 +12749,11 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
       ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
 
    vc_walk_cache_t wc = {
-      .proc_cache       = hash_new(256),
-      .prescan_cache    = hash_new(256),
-      .surgical_cutouts = hset_new(64),
+      .proc_cache        = hash_new(256),
+      .prescan_cache     = hash_new(256),
+      .ff_bound_cache    = hash_new(256),
+      .lower_fail_blocks = hset_new(64),
+      .surgical_cutouts  = hset_new(64),
    };
    vc_walk_cache_t *prev_wc = g_vc_walk_cache;
    g_vc_walk_cache = &wc;
@@ -12461,6 +12768,8 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
    g_vc_walk_cache = prev_wc;
    hash_free(wc.proc_cache);
    hash_free(wc.prescan_cache);
+   hash_free(wc.ff_bound_cache);
+   hset_free(wc.lower_fail_blocks);
    hset_free(wc.surgical_cutouts);
    if (absorbed_blocks != NULL && *design_io != NULL)
       svcore_remove_absorbed_regions(*design_io, absorbed_blocks);
