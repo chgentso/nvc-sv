@@ -2953,6 +2953,9 @@ static inline bool vhdl_step_pre_check(core_rt_region_t *reg,
 {
    if (unlikely(vhdl_dep_hits_9s_ext(reg, dep_mask))) {
       __atomic_store_n(&reg->vhdl_deopt_pending, 1u, __ATOMIC_RELEASE);
+      if (unlikely(getenv("NVC_VHDL_CORE_DUMP") != NULL))
+         printf("VHDL-DEOPT-WHY %s: 9s_ext overlap (n=%u)\n",
+                desc_str(&reg->d, reg->d.hdr->root_name_str), reg->n_9s_ext_units);
       return true;
    }
    return false;
@@ -2974,11 +2977,17 @@ static inline void vhdl_post_4s_check(core_rt_region_t *reg, uint32_t x_bit,
    }
    if (unlikely((ret & CBC_RET_VHDL_TRAP) != 0)) {
       __atomic_store_n(&reg->vhdl_deopt_pending, 1u, __ATOMIC_RELEASE);
+      if (unlikely(getenv("NVC_VHDL_CORE_DUMP") != NULL))
+         printf("VHDL-DEOPT-WHY %s: vhdl_trap (x_bit=%u)\n",
+                desc_str(&reg->d, reg->d.hdr->root_name_str), x_bit);
    }
    else if (unlikely((ret & CBC_RET_IEEE_WARN) != 0
                      && reg->vhdl_ieee_warn_on
                      && !reg->vhdl_publish_suppressed)) {
       __atomic_store_n(&reg->vhdl_deopt_pending, 1u, __ATOMIC_RELEASE);
+      if (unlikely(getenv("NVC_VHDL_CORE_DUMP") != NULL))
+         printf("VHDL-DEOPT-WHY %s: ieee_warn (x_bit=%u)\n",
+                desc_str(&reg->d, reg->d.hdr->root_name_str), x_bit);
    }
 }
 
@@ -7274,6 +7283,12 @@ static void vhdl_core_pack_state(rt_model_t *m, core_rt_region_t *reg)
                   any_b = true;
             }
             if (cls == 2) {
+               if (unlikely(getenv("NVC_VHDL_CORE_DUMP") != NULL))
+                  printf("VHDL-9S-EXT %s: state[%u] slot=%u width=%u flags=0x%x x_bit=%u b0=%u\n",
+                         desc_str(d, h->root_name_str), i,
+                         ds->slot, ds->width, ds->flags, ds->x_bit,
+                         (sb->sig->shared.flags & SIG_F_PACKED) ? 99u
+                         : (unsigned)sb->sig->shared.data[sb->offset]);
                vhdl_ensure_held_bytes(reg);
                if (!(sb->sig->shared.flags & SIG_F_PACKED))
                   memcpy(reg->vhdl_held_bytes + reg->vhdl_state_boff[i],
@@ -7329,6 +7344,10 @@ static void vhdl_core_pack_state(rt_model_t *m, core_rt_region_t *reg)
          if (tb[w] != 0) any_b = true;
       }
       if (cls == 2) {
+         if (unlikely(getenv("NVC_VHDL_CORE_DUMP") != NULL))
+            printf("VHDL-9S-EXT %s: in[%u] name=%s width=%u flags=0x%x x_bit=%u\n",
+                   desc_str(d, h->root_name_str), i,
+                   desc_str(d, io->name_str), io->width, flags, io->x_bit);
          vhdl_ensure_held_bytes(reg);
          if (!(sb->sig->shared.flags & SIG_F_PACKED))
             memcpy(reg->vhdl_held_bytes + reg->vhdl_in_boff[i],
@@ -9885,6 +9904,8 @@ void rt_svcore_wave_attach(rt_model_t *m, wave_dumper_t *wd)
    for (unsigned r = 0; r < mgr->regions.count; r++) {
       core_rt_region_t *reg = mgr->regions.items[r];
       const core_desc_view_t *d = &(reg->d);
+      if (d->hdr->flags & CORE_REG_VHDL)
+         continue;
 
       for (uint32_t i = 0; i < d->hdr->n_mats; i++) {
          const core_desc_mat_t *dm = &(d->mats[i]);

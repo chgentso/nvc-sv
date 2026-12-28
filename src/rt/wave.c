@@ -932,6 +932,11 @@ static void direct_flush(rt_model_t *m, void *arg)
    wd->direct_q.count = 0;
 }
 
+bool wave_watch_is_dumper(const rt_watch_t *w)
+{
+   return w != NULL && w->fn == fst_event_cb;
+}
+
 static bool direct_watch_is_dump(rt_wakeable_t *w)
 {
    return w->kind == W_WATCH

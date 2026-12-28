@@ -55,7 +55,6 @@ bool vhdl_core_is_enabled(cover_data_t *cover)
       && cover == NULL
       && !opt_get_int(OPT_DEBUG_STMTS)
       && !access_is_full(NULL)
-      && !access_has_wave_specs()
       && !access_has_implied_full();
 }
 
@@ -9515,13 +9514,29 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
    // connected child ports declaring ':=' 'L'/'H'/'Z' are not falsely rejected.
    if (count == 1 && !(is_port && pmode == PORT_IN)
        && tree_has_value(d)) {
+      const bool prev_failed = ctx->failed;
       int32_t iv = vc_lower_expr(ctx, tree_value(d), false);
-      if (iv < 0)
-         return false;
-      core_net_t *net = &(ctx->r->nets.items[ctx->sigs.items[start].net_id]);
-      net->init_v = iv;
-      if (ctx->r->verts.items[iv].is_two_state != 0)
-         net->flags &= ~CORE_NET_INIT_STD_U;
+      if (iv < 0) {
+         if (!prev_failed && ctx->failed
+             && (ctx->r->flags & CORE_REG_VHDL) != 0
+             && ctx->fail_reason != NULL
+             && (strcmp(ctx->fail_reason, "9-state std_logic literal") == 0
+                 || strcmp(ctx->fail_reason, "9-state std_logic enum literal") == 0)) {
+            // Defer Tier-B ('Z','W','L','H','-') initial value to runtime
+            // vhdl_core_pack_state(), which snapshots exact 9-state bytes.
+            ctx->failed = false;
+            ctx->fail_reason = NULL;
+            ctx->fail_node = NULL;
+         }
+         else
+            return false;
+      }
+      else {
+         core_net_t *net = &(ctx->r->nets.items[ctx->sigs.items[start].net_id]);
+         net->init_v = iv;
+         if (ctx->r->verts.items[iv].is_two_state != 0)
+            net->flags &= ~CORE_NET_INIT_STD_U;
+      }
    }
    return true;
 }
@@ -10046,6 +10061,97 @@ static bool vc_connect_shim_to_vhdl(vc_ctx_t *ctx, tree_t b_shim,
    return true;
 }
 
+static void vc_materialise_wave_sigs(vc_ctx_t *ctx)
+{
+   if (!access_has_wave_specs() || !(ctx->r->flags & CORE_REG_VHDL))
+      return;
+   core_region_t *r = ctx->r;
+   hset_t *wseen = hset_new(32);
+   for (unsigned mi = 0; mi < r->mat_nets.count; mi++) {
+      const int32_t mn = core_net_find(r, r->mat_nets.items[mi].raw_nid);
+      hset_insert(wseen, (void *)(intptr_t)(mn + 1));
+   }
+   LOCAL_TEXT_BUF wpath = tb_new();
+   LOCAL_TEXT_BUF wnorm = tb_new();
+   for (unsigned di = 0; di < ctx->sig_decls.count; di++) {
+      const vc_decl_entry_t *de = &(ctx->sig_decls.items[di]);
+      if (de->decl == NULL || de->owner_block == NULL)
+         continue;
+      tree_t bh = tree_decl(de->owner_block, 0);
+      if (bh == NULL || tree_kind(bh) != T_HIER)
+         continue;
+      tb_rewind(wpath);
+      tb_printf(wpath, "%s.%s", istr(tree_ident(bh)), istr(tree_ident(de->decl)));
+      tb_rewind(wnorm);
+      access_normalise(tb_get(wpath), wnorm);
+      if (access_match_path_ex(tb_get(wnorm), true, NULL) == ACCESS_NONE)
+         continue;
+      if (de->owner_block != ctx->root_block)
+         vc_add_cutout_shell_chain(ctx, de->owner_block);
+      if (de->is_mem) {
+         const int32_t nid = core_net_find(r, de->mem_nid);
+         if (hset_contains(wseen, (void *)(intptr_t)(nid + 1)))
+            continue;
+         hset_insert(wseen, (void *)(intptr_t)(nid + 1));
+         r->nets.items[nid].flags |= CORE_NET_MATERIALISED;
+         r->n_materialised++;
+         core_mat_t cm = {
+            .raw_nid   = nid,
+            .nelems    = de->mem_depth,
+            .is_mem    = true,
+            .dump_only = true,
+            .block     = de->owner_block,
+         };
+         core_vhdl_bind_t vb = {
+            .decl        = de->decl,
+            .owner_block = de->owner_block,
+         };
+         while (r->vhdl_mat_binds.count < r->mat_nets.count) {
+            core_vhdl_bind_t z = {0};
+            APUSH(r->vhdl_mat_binds, z);
+         }
+         APUSH(r->mat_nets, cm);
+         APUSH(r->vhdl_mat_binds, vb);
+      }
+      else {
+         for (uint32_t k = 0; k < de->n_leaves; k++) {
+            const vc_sig_t *sg = &(ctx->sigs.items[de->leaf_start + k]);
+            const int32_t nid = core_net_find(r, sg->net_id);
+            if ((r->nets.items[nid].flags & CORE_NET_INPUT) != 0)
+               continue;
+            if (ctx->cutout_drv_nids != NULL
+                && hset_contains(ctx->cutout_drv_nids, (void *)(intptr_t)(nid + 1)))
+               continue;
+            if (hset_contains(wseen, (void *)(intptr_t)(nid + 1)))
+               continue;
+            hset_insert(wseen, (void *)(intptr_t)(nid + 1));
+            r->nets.items[nid].flags |= CORE_NET_MATERIALISED;
+            r->n_materialised++;
+            core_mat_t cm = {
+               .raw_nid   = nid,
+               .nelems    = 1,
+               .dump_only = true,
+               .block     = sg->owner_block,
+            };
+            core_vhdl_bind_t vb = {
+               .decl        = sg->decl,
+               .owner_block = sg->owner_block,
+               .path_len    = sg->path_len,
+            };
+            for (uint8_t pi = 0; pi < sg->path_len; pi++)
+               vb.field_path[pi] = sg->field_path[pi];
+            while (r->vhdl_mat_binds.count < r->mat_nets.count) {
+               core_vhdl_bind_t z = {0};
+               APUSH(r->vhdl_mat_binds, z);
+            }
+            APUSH(r->mat_nets, cm);
+            APUSH(r->vhdl_mat_binds, vb);
+         }
+      }
+   }
+   hset_free(wseen);
+}
+
 static bool vc_flatten_into_region_impl(core_region_t *r, tree_t b_shim,
                                         tree_t b_vhdl,
                                         const int32_t *shim_port_nids,
@@ -10243,6 +10349,7 @@ static bool vc_flatten_into_region_impl(core_region_t *r, tree_t b_shim,
    }
    hset_free(obs_mat_seen);
    hset_free(obs_subp_seen);
+   vc_materialise_wave_sigs(&ctx);
 
    if (!vc_finalize_slice_drivers(&ctx))
       goto cleanup;
@@ -10586,6 +10693,7 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    }
    hset_free(obs_mat_seen);
    hset_free(obs_subp_seen);
+   vc_materialise_wave_sigs(&ctx);
 
    // 5. Assemble disjoint slice drivers into canonical driver_v
    if (!vc_finalize_slice_drivers(&ctx))

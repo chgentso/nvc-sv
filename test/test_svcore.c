@@ -9795,6 +9795,149 @@ START_TEST(test_svcore_vhdl_ops_and_guard)
 }
 END_TEST
 
+START_TEST(test_svcore_vhdl_ux01_and_rets)
+{
+   // Shape 0: VHDL UX01 NOT(slot 0) -> slot 1
+   // Shape 1: VHDL UX01 AND(slot 0, slot 1) -> slot 2
+   // Shape 2: VHDL UX01 OR(slot 0, slot 1) -> slot 2
+   // Shape 3: VHDL UX01 XOR(slot 0, slot 1) -> slot 2
+   // Shape 4: VHDL UX01 RED_AND(slot 0) -> slot 1
+   // Shape 5: VHDL UX01 RED_OR(slot 0) -> slot 1
+   // Shape 6: VHDL IEEE_WARN ADD(slot 0, slot 1) -> slot 2
+   // Shape 7: VHDL DIV(slot 0, slot 1) -> slot 2 (div_zero trap!)
+   // Shape 8: VHDL IEEE_WARN COERCE_2S(slot 0) -> slot 1
+   const core_bc_ins_t ins[] = {
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 4, .a = 0 },
+      { .op = CBC_NOT,         .dst = 1, .width = 4, .a = 0 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 4, .a = 1, .b = 1 },
+
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 4, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 4, .a = 1 },
+      { .op = CBC_AND,         .dst = 2, .width = 4, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 4, .a = 2, .b = 2 },
+
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 4, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 4, .a = 1 },
+      { .op = CBC_OR,          .dst = 2, .width = 4, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 4, .a = 2, .b = 2 },
+
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 4, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 4, .a = 1 },
+      { .op = CBC_XOR,         .dst = 2, .width = 4, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 4, .a = 2, .b = 2 },
+
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 4, .a = 0 },
+      { .op = CBC_RED_AND,     .dst = 1, .width = 1, .a = 0 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 1, .a = 1, .b = 1 },
+
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 4, .a = 0 },
+      { .op = CBC_RED_OR,      .dst = 1, .width = 1, .a = 0 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 1, .a = 1, .b = 1 },
+
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 8, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 8, .a = 1 },
+      { .op = CBC_ADD,         .flags = CBC_F_IEEE_WARN, .dst = 2, .width = 8, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 8, .a = 2, .b = 2 },
+
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 8, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 8, .a = 1 },
+      { .op = CBC_DIV,         .dst = 2, .width = 8, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 8, .a = 2, .b = 2 },
+
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 8, .a = 0 },
+      { .op = CBC_COERCE_2S,   .flags = CBC_F_IEEE_WARN, .dst = 1, .width = 8, .a = 0 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 8, .a = 1, .b = 1 },
+   };
+   const core_bc_shape_t sh[] = {
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 2, .ins_off = 0,  .n_ins = 3 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 3, .ins_off = 3,  .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 3, .ins_off = 7,  .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 3, .ins_off = 11, .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 2, .ins_off = 15, .n_ins = 3 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 2, .ins_off = 18, .n_ins = 3 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 3, .ins_off = 21, .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 3, .ins_off = 25, .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_VHDL, .n_regs = 2, .ins_off = 29, .n_ins = 3 },
+   };
+   const core_bc_view_t view = {
+      .n_shapes = ARRAY_LEN(sh),
+      .n_ins    = ARRAY_LEN(ins),
+      .shapes   = sh,
+      .ins      = ins,
+   };
+
+   // Bits: 0='0'(0,0), 1='1'(1,0), 2='U'(0,1), 3='X'(1,1)
+   const uint64_t a_vec = 0xA, b_vec = 0xC;
+
+   // NOT: '0'->'1', '1'->'0', 'U'->'U', 'X'->'X' => a=0x9, b=0xC
+   {
+      uint64_t sa[2] = { a_vec, 0 }, sb[2] = { b_vec, 0 };
+      uint64_t ea[2] = { a_vec, 0x9 }, eb[2] = { b_vec, 0xC };
+      verify_bc_1u_ops_pair(&view, 0, true, sa, sb, 2, 7 | CBC_RET_OUT_U, ea, eb);
+   }
+
+   // AND: {U,X,1,0} & {1,1,U,X} = {U,X,U,0}
+   {
+      uint64_t sa[3] = { 0x6, 0xD, 0 }, sb[3] = { 0xC, 0x3, 0 };
+      uint64_t ea[3] = { 0x6, 0xD, 0x4 }, eb[3] = { 0xC, 0x3, 0xE };
+      verify_bc_1u_ops_pair(&view, 1, true, sa, sb, 3, 7 | CBC_RET_OUT_U, ea, eb);
+   }
+
+   // OR: {U,X,1,0} | {0,0,U,U} = {U,X,1,U}
+   {
+      uint64_t sa[3] = { 0x6, 0x0, 0 }, sb[3] = { 0xC, 0x3, 0 };
+      uint64_t ea[3] = { 0x6, 0x0, 0x6 }, eb[3] = { 0xC, 0x3, 0xD };
+      verify_bc_1u_ops_pair(&view, 2, true, sa, sb, 3, 7 | CBC_RET_OUT_U, ea, eb);
+   }
+
+   // XOR: {U,X,1,0} ^ {1,1,0,1} = {U,X,1,1}
+   {
+      uint64_t sa[3] = { 0x6, 0xD, 0 }, sb[3] = { 0xC, 0x0, 0 };
+      uint64_t ea[3] = { 0x6, 0xD, 0x7 }, eb[3] = { 0xC, 0x0, 0xC };
+      verify_bc_1u_ops_pair(&view, 3, true, sa, sb, 3, 7 | CBC_RET_OUT_U, ea, eb);
+   }
+
+   // RED_AND: "U111" -> 'U'(0,1), "X111" -> 'X'(1,1)
+   {
+      uint64_t sa[2] = { 0x7, 0 }, sb[2] = { 0x8, 0 };
+      uint64_t ea[2] = { 0x7, 0 }, eb[2] = { 0x8, 1 };
+      verify_bc_1u_ops_pair(&view, 4, true, sa, sb, 2, 7 | CBC_RET_OUT_U, ea, eb);
+      sa[0] = 0xF; sb[0] = 0x8; ea[0] = 0xF; ea[1] = 1; eb[0] = 0x8; eb[1] = 1;
+      verify_bc_1u_ops_pair(&view, 4, true, sa, sb, 2, 7, ea, eb);
+   }
+
+   // RED_OR: "U000" -> 'U'(0,1), "X000" -> 'X'(1,1)
+   {
+      uint64_t sa[2] = { 0x0, 0 }, sb[2] = { 0x8, 0 };
+      uint64_t ea[2] = { 0x0, 0 }, eb[2] = { 0x8, 1 };
+      verify_bc_1u_ops_pair(&view, 5, true, sa, sb, 2, 7 | CBC_RET_OUT_U, ea, eb);
+      sa[0] = 0x8; sb[0] = 0x8; ea[0] = 0x8; ea[1] = 1; eb[0] = 0x8; eb[1] = 1;
+      verify_bc_1u_ops_pair(&view, 5, true, sa, sb, 2, 7, ea, eb);
+   }
+
+   // IEEE_WARN ADD with 'U' operand sets CBC_RET_IEEE_WARN
+   {
+      uint64_t sa[3] = { 0, 1, 0 }, sb[3] = { 1, 0, 0 };
+      uint64_t ea[3] = { 0, 1, 0xFF }, eb[3] = { 1, 0, 0xFF };
+      verify_bc_1u_ops_pair(&view, 6, true, sa, sb, 3, 7 | CBC_RET_IEEE_WARN, ea, eb);
+   }
+
+   // DIV by zero with definite operands sets CBC_RET_VHDL_TRAP
+   {
+      uint64_t sa[3] = { 5, 0, 0 }, sb[3] = { 0, 0, 0 };
+      uint64_t ea[3] = { 5, 0, 0xFF }, eb[3] = { 0, 0, 0xFF };
+      verify_bc_1u_ops_pair(&view, 7, true, sa, sb, 3, 7 | CBC_RET_VHDL_TRAP, ea, eb);
+   }
+
+   // IEEE_WARN COERCE_2S with 'U' operand sets CBC_RET_IEEE_WARN
+   {
+      uint64_t sa[2] = { 0x0F, 0 }, sb[2] = { 0xF0, 0 };
+      uint64_t ea[2] = { 0x0F, 0x0F }, eb[2] = { 0xF0, 0 };
+      verify_bc_1u_ops_pair(&view, 8, true, sa, sb, 2, 2 | CBC_RET_IEEE_WARN, ea, eb);
+   }
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -9865,6 +10008,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_astar_multi_nba_no_comb_prop);
    tcase_add_test(tc, test_svcore_mem_rd_2s_oob_x);
    tcase_add_test(tc, test_svcore_vhdl_ops_and_guard);
+   tcase_add_test(tc, test_svcore_vhdl_ux01_and_rets);
    suite_add_tcase(s, tc);
 
    return s;

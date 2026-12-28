@@ -3050,8 +3050,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       opt_set_int(OPT_SV_ENGINE, meta->sv_core ? SV_ENGINE_CORE
                   : meta->sv_auto ? SV_ENGINE_AUTO : SV_ENGINE_ISLANDS);
    }
-   if (meta->vhdl_engine != 0)
-      opt_set_int(OPT_VHDL_ENGINE, meta->vhdl_engine);
+   opt_set_int(OPT_VHDL_ENGINE, meta->vhdl_engine);
    // --sv-engine=auto: the engines chosen when the design was elaborated
    if (meta->sv_auto && meta->sv_auto_kept)
       svsim_auto_restore(top);
