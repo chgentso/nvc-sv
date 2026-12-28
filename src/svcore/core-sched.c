@@ -225,6 +225,7 @@ static uint32_t est_vert_irs(const core_region_t *r, const core_vert_t *v)
       break;
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_ABS:
    case CORE_OP_RED_AND:
    case CORE_OP_RED_OR:
    case CORE_OP_RED_XOR:
@@ -248,12 +249,18 @@ static uint32_t est_vert_irs(const core_region_t *r, const core_vert_t *v)
       break;
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
       est = 64u * nw;
       break;
    case CORE_OP_SHL:
    case CORE_OP_SHR:
    case CORE_OP_ASHR:
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
       est = nw == 1 ? 24u : 40u * nw * nw;
+      break;
+   case CORE_OP_GUARD:
+      est = 8u;
       break;
    case CORE_OP_EQ:
    case CORE_OP_NEQ:
@@ -356,6 +363,7 @@ static void collect_vert_deps(const core_region_t *r,
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_ABS:
    case CORE_OP_COERCE_2S:
    case CORE_OP_TRI0:
    case CORE_OP_TRI1:
@@ -395,9 +403,12 @@ static void collect_vert_deps(const core_region_t *r,
    case CORE_OP_MUL:
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
    case CORE_OP_SHL:
    case CORE_OP_SHR:
    case CORE_OP_ASHR:
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
    case CORE_OP_EQ:
    case CORE_OP_NEQ:
    case CORE_OP_CEQ:
@@ -412,6 +423,7 @@ static void collect_vert_deps(const core_region_t *r,
    case CORE_OP_DYN_EXTRACT:
    case CORE_OP_PART_INSERT:
    case CORE_OP_LATCH:
+   case CORE_OP_GUARD:
       if (v->a >= 0) APUSH(*out, v->a);
       if (v->b >= 0) APUSH(*out, v->b);
       break;

@@ -121,6 +121,7 @@ typedef struct {
    uint32_t          tbl_seq;
 
    LLVMBasicBlockRef bail_bb;
+   LLVMBasicBlockRef trap_bail_bb[8];
    LLVMValueRef      any_out_b;
    LLVMValueRef      any_chg;
    LLVMValueRef      any_b_chg;
@@ -656,6 +657,21 @@ static void emit_bail_if(lv_ctx_t *c, LLVMValueRef cond)
    LLVMPositionBuilderAtEnd(c->b, cont_bb);
 }
 
+static LLVMValueRef emit_rot_amount(lv_ctx_t *c, const lv_val_t *rv,
+                                    bool b_sgn, uint32_t width, bool is_left);
+
+static void emit_trap_bail_if(lv_ctx_t *c, LLVMValueRef cond, uint8_t reason)
+{
+   if (is_c_false(c, cond))
+      return;
+   const uint32_t ridx = reason & 7u;
+   if (c->trap_bail_bb[ridx] == NULL)
+      c->trap_bail_bb[ridx] = LLVMAppendBasicBlockInContext(c->ctx, c->fn, "tbail");
+   LLVMBasicBlockRef cont_bb = LLVMAppendBasicBlockInContext(c->ctx, c->fn, "tcont");
+   build_cond_br_prof(c, cond, c->trap_bail_bb[ridx], cont_bb, c->md_cold_taken);
+   LLVMPositionBuilderAtEnd(c->b, cont_bb);
+}
+
 static void emit_wdirty_mark(lv_ctx_t *c, LLVMValueRef slot_off, LLVMValueRef diff)
 {
    if (!c->wdirty || is_c_zero(c, diff))
@@ -1095,6 +1111,73 @@ static LLVMValueRef emit_pat_match_loop_4s(lv_ctx_t *c, LLVMValueRef sel_a,
 ////////////////////////////////////////////////////////////////////////////////
 // Single Instruction Emission
 
+static LLVMValueRef emit_rot_amount(lv_ctx_t *c, const lv_val_t *rv,
+                                    bool b_sgn, uint32_t width, bool is_left)
+{
+   const uint32_t bnw = rv->nw;
+   const uint32_t bw = rv->width;
+   LLVMValueRef neg_b = c->c_false;
+   LLVMValueRef *mag = xmalloc_array(bnw, sizeof(LLVMValueRef));
+   if (b_sgn) {
+      const uint32_t mb = (bw - 1u) & 63u;
+      neg_b = u_nz(c, u_and(c, u_lshr_lt64(c, rv->a[bnw - 1u], c_u64(c, mb)), c->c1));
+      LLVMValueRef *zeros = xmalloc_array(bnw, sizeof(LLVMValueRef));
+      LLVMValueRef *nb = xmalloc_array(bnw, sizeof(LLVMValueRef));
+      for (uint32_t i = 0; i < bnw; i++) zeros[i] = c->c0;
+      emit_sub_words(c, zeros, rv->a, bw, bnw, nb);
+      for (uint32_t i = 0; i < bnw; i++) mag[i] = u_sel(c, neg_b, nb[i], rv->a[i]);
+      free(zeros);
+      free(nb);
+   }
+   else {
+      for (uint32_t i = 0; i < bnw; i++) mag[i] = rv->a[i];
+   }
+
+   LLVMValueRef m;
+   if ((width & (width - 1u)) == 0) {
+      m = u_and(c, mag[0], c_u64(c, (uint64_t)(width - 1u)));
+   }
+   else if (bnw == 1u) {
+      m = LLVMBuildURem(c->b, mag[0], c_u64(c, (uint64_t)width), "");
+   }
+   else {
+      LLVMBasicBlockRef pre_bb  = LLVMGetInsertBlock(c->b);
+      LLVMBasicBlockRef loop_bb = LLVMAppendBasicBlockInContext(c->ctx, c->fn, "rot_l");
+      LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(c->ctx, c->fn, "rot_d");
+      LLVMBuildBr(c->b, loop_bb);
+      c->branch_depth++;
+      LLVMPositionBuilderAtEnd(c->b, loop_bb);
+      LLVMValueRef bi  = LLVMBuildPhi(c->b, c->t_i64, "rbi");
+      LLVMValueRef rem = LLVMBuildPhi(c->b, c->t_i64, "rrem");
+      LLVMValueRef bwd = LLVMBuildLShr(c->b, bi, c_u64(c, 6u), "");
+      LLVMValueRef bbt = LLVMBuildAnd(c->b, bi, c_u64(c, 63u), "");
+      LLVMValueRef mw  = c->c0;
+      for (uint32_t i = 0; i < bnw; i++)
+         mw = u_sel(c, u_eq(c, bwd, c_u64(c, i)), mag[i], mw);
+      LLVMValueRef nbit = u_and(c, u_lshr_lt64(c, mw, bbt), c->c1);
+      LLVMValueRef r1 = u_or(c, u_shl_lt64(c, rem, c->c1), nbit);
+      LLVMValueRef wv = c_u64(c, (uint64_t)width);
+      LLVMValueRef ge = LLVMBuildICmp(c->b, LLVMIntUGE, r1, wv, "");
+      LLVMValueRef rn = u_sel(c, ge, u_sub(c, r1, wv), r1);
+      LLVMValueRef cont = u_nz(c, bi);
+      LLVMValueRef nbi = u_sub(c, bi, c->c1);
+      LLVMBuildCondBr(c->b, cont, loop_bb, done_bb);
+      LLVMValueRef bi_v[2] = { c_u64(c, bw - 1u), nbi };
+      LLVMValueRef rm_v[2] = { c->c0, rn };
+      LLVMBasicBlockRef pb[2] = { pre_bb, loop_bb };
+      LLVMAddIncoming(bi, bi_v, pb, 2);
+      LLVMAddIncoming(rem, rm_v, pb, 2);
+      c->branch_depth--;
+      LLVMPositionBuilderAtEnd(c->b, done_bb);
+      m = rn;
+   }
+   free(mag);
+   LLVMValueRef eff_left = is_left ? b_not(c, neg_b) : neg_b;
+   LLVMValueRef m_z = b_not(c, u_nz(c, m));
+   return u_sel(c, m_z, c->c0,
+                u_sel(c, eff_left, m, u_sub(c, c_u64(c, (uint64_t)width), m)));
+}
+
 static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
 {
    lv_val_t *dst = in->dst != CORE_BC_NO_REG ? &c->regs[in->dst] : NULL;
@@ -1159,6 +1242,29 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
          for (uint32_t k = 0; k < in->b; k++)
             any_x = or_is_x(c, any_x, c->regs[list[k]].is_x);
          emit_bail_if(c, any_x);
+      }
+      break;
+
+   case CBC_BAIL_IF:
+      {
+         const lv_val_t *cv = &c->regs[in->a];
+         const bool on_x = (in->flags & CBC_F_GUARD_ON_X) != 0;
+         if (!c->is_4s) {
+            LLVMValueRef is1 = u_nz(c, u_and(c, cv->a[0], c->c1));
+            if (on_x) {
+               emit_trap_bail_if(c, or_is_x(c, cv->is_x, is1), in->subkind);
+            }
+            else {
+               emit_bail_if(c, cv->is_x);
+               emit_trap_bail_if(c, is1, in->subkind);
+            }
+         }
+         else {
+            LLVMValueRef fire = on_x
+               ? u_nz(c, u_and(c, u_or(c, cv->a[0], cv->b[0]), c->c1))
+               : u_nz(c, u_and(c, u_and(c, cv->a[0], u_not(c, cv->b[0])), c->c1));
+            emit_trap_bail_if(c, fire, in->subkind);
+         }
       }
       break;
 
@@ -1687,6 +1793,32 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
       }
       break;
 
+   case CBC_ABS:
+      {
+         const lv_val_t *av = &c->regs[in->a];
+         dst->is_2s = av->is_2s || (in->flags & CBC_F_IS_2S);
+         const uint32_t mb = (width - 1u) & 63u;
+         LLVMValueRef neg = u_nz(c, u_and(c, u_lshr_lt64(c, av->a[nw - 1u], c_u64(c, mb)), c->c1));
+         LLVMValueRef *z = xmalloc_array(nw, sizeof(LLVMValueRef));
+         LLVMValueRef *na = xmalloc_array(nw, sizeof(LLVMValueRef));
+         for (uint32_t w = 0; w < nw; w++) z[w] = c->c0;
+         emit_sub_words(c, z, av->a, width, nw, na);
+         for (uint32_t w = 0; w < nw; w++)
+            dst->a[w] = u_sel(c, neg, na[w], u_mask(c, av->a[w], core_bc_word_mask(width, w)));
+         free(z);
+         free(na);
+         if (!c->is_4s) dst->is_x = av->is_x;
+         else {
+            LLVMValueRef u = u_nz(c, eval_or_b(c, av));
+            for (uint32_t w = 0; w < nw; w++) {
+               LLVMValueRef wm = c_u64(c, core_bc_word_mask(width, w));
+               dst->a[w] = u_sel(c, u, wm, dst->a[w]);
+               dst->b[w] = u_sel(c, u, wm, c->c0);
+            }
+         }
+      }
+      break;
+
    case CBC_ZEXT:
       {
          const lv_val_t *av = &c->regs[in->a];
@@ -1835,11 +1967,13 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
 
    case CBC_DIV:
    case CBC_MOD:
+   case CBC_VMOD:
       {
          // Pitfall #8: sanitize divisor/dividend before udiv/sdiv/urem/srem,
          // and NEVER emit i128 div/rem (no __udivti3 symbol in code->symbols!).
          const lv_val_t *lv = &c->regs[in->a], *rv = &c->regs[in->b];
          const bool is_div = (in->op == CBC_DIV);
+         const bool is_vmod = (in->op == CBC_VMOD);
          const bool is_sgn = (in->flags & CBC_F_SIGNED) != 0;
          LLVMValueRef div_zero = b_not(c, u_nz(c, eval_or_a(c, rv)));
 
@@ -1847,7 +1981,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             if (!c->is_4s) {
                if (!c->two_state_reg) {
                   LLVMValueRef bail = or_is_x(c, or_is_x(c, lv->is_x, rv->is_x), div_zero);
-                  if (is_sgn && width == 64u) {
+                  if (!is_vmod && is_sgn && width == 64u) {
                      LLVMValueRef ovf = b_and(c, u_eq(c, lv->a[0], c_u64(c, (uint64_t)INT64_MIN)),
                                               u_eq(c, rv->a[0], c->call1));
                      bail = or_is_x(c, bail, ovf);
@@ -1873,6 +2007,13 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                LLVMValueRef sl = u_sext_from(c, safe_l, width);
                LLVMValueRef sr = u_sext_from(c, safe_r, width);
                q = is_div ? LLVMBuildSDiv(c->b, sl, sr, "") : LLVMBuildSRem(c->b, sl, sr, "");
+               if (is_vmod) {
+                  LLVMValueRef rem_nz = u_nz(c, q);
+                  LLVMValueRef sl_neg = LLVMBuildICmp(c->b, LLVMIntSLT, sl, c->c0, "");
+                  LLVMValueRef sr_neg = LLVMBuildICmp(c->b, LLVMIntSLT, sr, c->c0, "");
+                  LLVMValueRef adj = b_and(c, rem_nz, LLVMBuildXor(c->b, sl_neg, sr_neg, ""));
+                  q = u_sel(c, adj, u_add(c, q, sr), q);
+               }
                q = u_mask(c, q, core_bc_word_mask(width, 0));
                if (width == 64u)
                   q = u_sel(c, ovf, is_div ? c_u64(c, (uint64_t)INT64_MIN) : c->c0, q);
@@ -1990,6 +2131,15 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             emit_sub_words(c, zeros, raw, width, nw, neg);
             for (uint32_t i = 0; i < nw; i++) raw[i] = u_sel(c, neg_res, neg[i], raw[i]);
             free(neg);
+            if (is_vmod) {
+               LLVMValueRef ror = c->c0;
+               for (uint32_t i = 0; i < nw; i++) ror = u_or(c, ror, raw[i]);
+               LLVMValueRef adj = b_and(c, u_nz(c, ror), LLVMBuildXor(c->b, neg_l, neg_r, ""));
+               LLVMValueRef *radd = xmalloc_array(nw, sizeof(LLVMValueRef));
+               emit_add_words(c, raw, rv->a, width, nw, radd);
+               for (uint32_t i = 0; i < nw; i++) raw[i] = u_sel(c, adj, radd[i], raw[i]);
+               free(radd);
+            }
          }
          for (uint32_t i = 0; i < nw; i++) {
             LLVMValueRef bv = c->two_state_reg ? c->c0 : c_u64(c, core_bc_word_mask(width, i));
@@ -1998,6 +2148,56 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
          }
          free(zeros); free(num_a); free(den_a); free(qp); free(rp);
          free(rcur); free(rsub); free(qn); free(rn); free(raw);
+      }
+      break;
+
+   case CBC_ROL:
+   case CBC_ROR:
+      {
+         const lv_val_t *lv = &c->regs[in->a], *rv = &c->regs[in->b];
+         const bool is_left = (in->op == CBC_ROL);
+         const bool b_sgn = (in->flags & CBC_F_SIGNED) != 0;
+         if (!c->is_4s) dst->is_x = or_is_x(c, lv->is_x, rv->is_x);
+         if (width <= 1u) {
+            for (uint32_t w = 0; w < nw; w++) {
+               const uint64_t wm = core_bc_word_mask(width, w);
+               dst->a[w] = u_mask(c, lv->a[w], wm);
+               if (c->is_4s) dst->b[w] = u_mask(c, lv->b[w], wm);
+            }
+         }
+         else {
+            LLVMValueRef k = emit_rot_amount(c, rv, b_sgn, width, is_left);
+            LLVMValueRef k_nz = u_nz(c, k);
+            LLVMValueRef wk = u_sub(c, c_u64(c, (uint64_t)width), k);
+            LLVMValueRef *lo = xmalloc_array(nw, sizeof(LLVMValueRef));
+            LLVMValueRef *hi = xmalloc_array(nw, sizeof(LLVMValueRef));
+            emit_shift_plane(c, lv->a, width, nw, k, c->c_false, 0, c->c0, lo);
+            emit_shift_plane(c, lv->a, width, nw, wk, c->c_false, 1, c->c0, hi);
+            for (uint32_t w = 0; w < nw; w++) {
+               const uint64_t wm = core_bc_word_mask(width, w);
+               dst->a[w] = u_sel(c, k_nz, u_mask(c, u_or(c, lo[w], hi[w]), wm),
+                                 u_mask(c, lv->a[w], wm));
+            }
+            if (c->is_4s) {
+               emit_shift_plane(c, lv->b, width, nw, k, c->c_false, 0, c->c0, lo);
+               emit_shift_plane(c, lv->b, width, nw, wk, c->c_false, 1, c->c0, hi);
+               for (uint32_t w = 0; w < nw; w++) {
+                  const uint64_t wm = core_bc_word_mask(width, w);
+                  dst->b[w] = u_sel(c, k_nz, u_mask(c, u_or(c, lo[w], hi[w]), wm),
+                                    u_mask(c, lv->b[w], wm));
+               }
+            }
+            free(lo);
+            free(hi);
+         }
+         if (c->is_4s) {
+            LLVMValueRef ru = u_nz(c, eval_or_b(c, rv));
+            for (uint32_t w = 0; w < nw; w++) {
+               LLVMValueRef wm = c_u64(c, core_bc_word_mask(width, w));
+               dst->a[w] = u_sel(c, ru, wm, dst->a[w]);
+               dst->b[w] = u_sel(c, ru, wm, dst->b[w]);
+            }
+         }
       }
       break;
 
@@ -3137,13 +3337,21 @@ static void *emit_unit_to_obj(jit_cache_t *cache,
       }
    }
 
-   // Pitfall #5: Move bail_bb to the very end of the function!
+   // Pitfall #5: Move bail_bb and trap_bail_bb[] to the very end of the function!
    if (c.bail_bb != NULL) {
       LLVMPositionBuilderAtEnd(c.b, c.bail_bb);
       LLVMBuildRet(c.b, c.c1);
       LLVMBasicBlockRef last = LLVMGetLastBasicBlock(c.fn);
       if (last != c.bail_bb)
          LLVMMoveBasicBlockAfter(c.bail_bb, last);
+   }
+   for (uint32_t ridx = 0; ridx < 8u; ridx++) {
+      if (c.trap_bail_bb[ridx] == NULL) continue;
+      LLVMPositionBuilderAtEnd(c.b, c.trap_bail_bb[ridx]);
+      LLVMBuildRet(c.b, c_u64(&c, (uint64_t)(-(int64_t)(1 + (int64_t)ridx))));
+      LLVMBasicBlockRef last = LLVMGetLastBasicBlock(c.fn);
+      if (last != c.trap_bail_bb[ridx])
+         LLVMMoveBasicBlockAfter(c.trap_bail_bb[ridx], last);
    }
 
    free(c.smap_cache);
@@ -3628,6 +3836,14 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
          LLVMMoveBasicBlockAfter(bail_bbs[k], last);
    }
    free(bail_bbs);
+   for (uint32_t ridx = 0; ridx < 8u; ridx++) {
+      if (c.trap_bail_bb[ridx] == NULL) continue;
+      LLVMPositionBuilderAtEnd(c.b, c.trap_bail_bb[ridx]);
+      LLVMBuildRet(c.b, c_u64(&c, (uint64_t)(-(int64_t)(1 + (int64_t)ridx))));
+      LLVMBasicBlockRef last = LLVMGetLastBasicBlock(c.fn);
+      if (last != c.trap_bail_bb[ridx])
+         LLVMMoveBasicBlockAfter(c.trap_bail_bb[ridx], last);
+   }
 
 #ifdef DEBUG
    if (LLVMVerifyModule(c.mod, LLVMPrintMessageAction, NULL))

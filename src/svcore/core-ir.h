@@ -113,6 +113,7 @@ typedef enum {
    CORE_OP_NOT,
    CORE_OP_LNOT,
    CORE_OP_NEG,
+   CORE_OP_ABS,
    CORE_OP_COERCE_2S,
    CORE_OP_TRI0,
    CORE_OP_TRI1,
@@ -135,9 +136,12 @@ typedef enum {
    CORE_OP_MUL,
    CORE_OP_DIV,
    CORE_OP_MOD,
+   CORE_OP_VMOD,
    CORE_OP_SHL,
    CORE_OP_SHR,
    CORE_OP_ASHR,
+   CORE_OP_ROL,
+   CORE_OP_ROR,
    CORE_OP_EQ,
    CORE_OP_NEQ,
    CORE_OP_CEQ,
@@ -171,7 +175,19 @@ typedef enum {
 
    // Unhandled fallback
    CORE_OP_OPAQUE,
+
+   // Transactional guard (subkind = core_guard_reason_t, a = 1b cond, b = passthrough or -1)
+   CORE_OP_GUARD,
 } core_op_t;
+
+typedef enum {
+   CORE_GUARD_DIV_ZERO  = 0,
+   CORE_GUARD_RANGE_OOB = 1,
+   CORE_GUARD_INDEX_OOB = 2,
+   CORE_GUARD_METAVAL   = 3,
+   CORE_GUARD_ASSERT    = 4,
+   CORE_GUARD_COUNT
+} core_guard_reason_t;
 
 typedef struct {
    uint32_t lo;
@@ -339,6 +355,7 @@ typedef enum {
    CORE_VERT_OOB_ZERO       = (1u << 1),
    CORE_VERT_GUARDED_MEM_RD = (1u << 2),
    CORE_VERT_GUARD_INV      = (1u << 3),
+   CORE_VERT_GUARD_ON_X     = (1u << 4),
 } core_vert_flags_t;
 
 typedef enum {

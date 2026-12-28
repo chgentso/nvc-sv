@@ -4624,3 +4624,4 @@ compat0321_m5b mixed
 compat0321_mvec mixed
 compat0321_class1 verilog
 compat0321_stream1 verilog
+vhdl_svcore_ops1 shell

@@ -66,10 +66,12 @@ const char *core_bc_op_name(core_bc_op_t op)
    case CBC_MEM_WR:         return "MEM_WR";
    case CBC_RST_ACTIVE:     return "RST_ACTIVE";
    case CBC_BAIL_ANY_X:     return "BAIL_ANY_X";
+   case CBC_BAIL_IF:        return "BAIL_IF";
    case CBC_LATCH_UPD:      return "LATCH_UPD";
    case CBC_NOT:            return "NOT";
    case CBC_LNOT:           return "LNOT";
    case CBC_NEG:            return "NEG";
+   case CBC_ABS:            return "ABS";
    case CBC_COERCE_2S:      return "COERCE_2S";
    case CBC_TRI0:           return "TRI0";
    case CBC_TRI1:           return "TRI1";
@@ -90,9 +92,12 @@ const char *core_bc_op_name(core_bc_op_t op)
    case CBC_MUL:            return "MUL";
    case CBC_DIV:            return "DIV";
    case CBC_MOD:            return "MOD";
+   case CBC_VMOD:           return "VMOD";
    case CBC_SHL:            return "SHL";
    case CBC_SHR:            return "SHR";
    case CBC_ASHR:           return "ASHR";
+   case CBC_ROL:            return "ROL";
+   case CBC_ROR:            return "ROR";
    case CBC_SHIFT_C:        return "SHIFT_C";
    case CBC_EQ:             return "EQ";
    case CBC_NEQ:            return "NEQ";
@@ -618,6 +623,33 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
             }
             break;
 
+         case CBC_BAIL_IF:
+            {
+               const bc_val_t *cv = &regs[in->a];
+               const bool on_x = (in->flags & CBC_F_GUARD_ON_X) != 0;
+               if (!is_4s) {
+                  if (cv->is_x) {
+                     if (on_x) { ret = -(int64_t)(1 + in->subkind); goto done; }
+                     ret = 1;
+                     goto done;
+                  }
+                  if ((cv->a[0] & 1u) != 0) {
+                     ret = -(int64_t)(1 + in->subkind);
+                     goto done;
+                  }
+               }
+               else {
+                  const bool fire = on_x
+                     ? (((cv->a[0] | cv->b[0]) & 1u) != 0)
+                     : (((cv->a[0] & ~cv->b[0]) & 1u) != 0);
+                  if (fire) {
+                     ret = -(int64_t)(1 + in->subkind);
+                     goto done;
+                  }
+               }
+            }
+            break;
+
          case CBC_STORE_STATE:
             {
                const bc_val_t *sv = &regs[in->b];
@@ -1062,6 +1094,34 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
             }
             break;
 
+         case CBC_ABS:
+            {
+               const bc_val_t *av = &regs[in->a];
+               dst->is_2s = av->is_2s | ((in->flags & CBC_F_IS_2S) ? 1u : 0u);
+               const uint32_t mb = (width - 1u) & 63u;
+               const bool neg = ((av->a[nw - 1u] >> mb) & 1u) != 0;
+               if (neg) {
+                  uint64_t zeros[16] = { 0 };
+                  uint64_t *z = nw <= 16u ? zeros : xcalloc_array(nw, sizeof(uint64_t));
+                  interp_sub(z, av->a, width, nw, dst->a);
+                  if (z != zeros) free(z);
+               }
+               else {
+                  for (uint32_t w = 0; w < nw; w++)
+                     dst->a[w] = av->a[w] & core_bc_word_mask(width, w);
+               }
+               if (!is_4s) dst->is_x = av->is_x;
+               else {
+                  const bool u = interp_or_b(av, true) != 0;
+                  for (uint32_t w = 0; w < nw; w++) {
+                     const uint64_t wm = core_bc_word_mask(width, w);
+                     if (u) { dst->a[w] = wm; dst->b[w] = wm; }
+                     else   { dst->b[w] = 0; }
+                  }
+               }
+            }
+            break;
+
          case CBC_ZEXT:
             {
                const bc_val_t *av = &regs[in->a];
@@ -1212,16 +1272,18 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
 
          case CBC_DIV:
          case CBC_MOD:
+         case CBC_VMOD:
             {
                const bc_val_t *lv = &regs[in->a], *rv = &regs[in->b];
                const bool is_div = (in->op == CBC_DIV);
+               const bool is_vmod = (in->op == CBC_VMOD);
                const bool is_sgn = (in->flags & CBC_F_SIGNED) != 0;
                const bool div_zero = (interp_or_a(rv) == 0);
                if (nw == 1) {
                   if (!is_4s) {
                      if (lv->is_x || rv->is_x) { ret = 1; goto done; }
                      if (!two_state_reg && div_zero) { ret = 1; goto done; }
-                     if (!two_state_reg && is_sgn && width == 64u
+                     if (!two_state_reg && !is_vmod && is_sgn && width == 64u
                          && lv->a[0] == (uint64_t)INT64_MIN && rv->a[0] == UINT64_MAX) {
                         ret = 1; goto done;
                      }
@@ -1232,8 +1294,15 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                         int64_t sr = (int64_t)interp_sext64(rv->a[0], width);
                         if (width == 64u && sl == INT64_MIN && sr == -1)
                            q = is_div ? (uint64_t)INT64_MIN : 0;
-                        else
-                           q = (uint64_t)(is_div ? (sl / sr) : (sl % sr));
+                        else if (is_div)
+                           q = (uint64_t)(sl / sr);
+                        else {
+                           int64_t rem = sl % sr;
+                           if (is_vmod && rem != 0 && ((sl < 0) != (sr < 0)))
+                              q = (uint64_t)(rem + sr);
+                           else
+                              q = (uint64_t)rem;
+                        }
                      }
                      else {
                         q = is_div ? (lv->a[0] / rv->a[0]) : (lv->a[0] % rv->a[0]);
@@ -1254,8 +1323,15 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                            int64_t sr = (int64_t)interp_sext64(rv->a[0], width);
                            if (width == 64u && sl == INT64_MIN && sr == -1)
                               q = is_div ? (uint64_t)INT64_MIN : 0;
-                           else
-                              q = (uint64_t)(is_div ? (sl / sr) : (sl % sr));
+                           else if (is_div)
+                              q = (uint64_t)(sl / sr);
+                           else {
+                              int64_t rem = sl % sr;
+                              if (is_vmod && rem != 0 && ((sl < 0) != (sr < 0)))
+                                 q = (uint64_t)(rem + sr);
+                              else
+                                 q = (uint64_t)rem;
+                           }
                         }
                         else {
                            q = is_div ? (lv->a[0] / rv->a[0]) : (lv->a[0] % rv->a[0]);
@@ -1316,13 +1392,102 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   }
                }
                uint64_t *res_p = is_div ? qv : rv_a;
+               bool rem_nz = false;
+               if (!is_div) {
+                  for (uint32_t i = 0; i < nw; i++)
+                     if (rv_a[i] != 0) { rem_nz = true; break; }
+               }
                if (is_sgn && (is_div ? (neg_l != neg_r) : neg_l))
                   interp_sub(zeros, res_p, width, nw, dst->a);
                else
                   memcpy(dst->a, res_p, nw * sizeof(uint64_t));
+               if (is_sgn && is_vmod && rem_nz && (neg_l != neg_r)) {
+                  interp_add(dst->a, rv->a, width, nw, sub);
+                  memcpy(dst->a, sub, nw * sizeof(uint64_t));
+               }
                if (is_4s)
                   memset(dst->b, 0, nw * sizeof(uint64_t));
                if (dbuf != stk_d) free(dbuf);
+            }
+            break;
+
+         case CBC_ROL:
+         case CBC_ROR:
+            {
+               const bc_val_t *lv = &regs[in->a], *rv = &regs[in->b];
+               const bool is_left = (in->op == CBC_ROL);
+               const bool b_sgn = (in->flags & CBC_F_SIGNED) != 0;
+               if (is_4s && interp_or_b(rv, true) != 0) {
+                  for (uint32_t w = 0; w < nw; w++) {
+                     const uint64_t wm = core_bc_word_mask(width, w);
+                     dst->a[w] = wm;
+                     dst->b[w] = wm;
+                  }
+                  break;
+               }
+               if (!is_4s) dst->is_x = lv->is_x | rv->is_x;
+               if (width <= 1u) {
+                  for (uint32_t w = 0; w < nw; w++) {
+                     const uint64_t wm = core_bc_word_mask(width, w);
+                     dst->a[w] = lv->a[w] & wm;
+                     if (is_4s) dst->b[w] = lv->b[w] & wm;
+                  }
+                  break;
+               }
+               const uint32_t bnw = rv->nw;
+               const uint32_t bw = rv->width;
+               bool neg = false;
+               uint64_t mstk[8], zstk[8] = { 0 };
+               uint64_t *mag = bnw <= 8u ? mstk : xcalloc_array(bnw, sizeof(uint64_t));
+               if (b_sgn) {
+                  const uint32_t mb = (bw - 1u) & 63u;
+                  neg = ((rv->a[bnw - 1u] >> mb) & 1u) != 0;
+               }
+               if (neg) {
+                  uint64_t *zeros = bnw <= 8u ? zstk : xcalloc_array(bnw, sizeof(uint64_t));
+                  interp_sub(zeros, rv->a, bw, bnw, mag);
+                  if (zeros != zstk) free(zeros);
+               }
+               else {
+                  memcpy(mag, rv->a, bnw * sizeof(uint64_t));
+               }
+               uint64_t m = 0;
+               if ((width & (width - 1u)) == 0) {
+                  m = mag[0] & (uint64_t)(width - 1u);
+               }
+               else {
+                  const uint64_t w64 = width;
+                  for (int bi = (int)bw - 1; bi >= 0; bi--) {
+                     m = (m << 1) | ((mag[(uint32_t)bi >> 6] >> ((uint32_t)bi & 63u)) & 1u);
+                     if (m >= w64) m -= w64;
+                  }
+               }
+               if (mag != mstk) free(mag);
+               const bool eff_left = is_left ^ neg;
+               const uint32_t k = m == 0 ? 0u : (eff_left ? (uint32_t)m : (uint32_t)(width - m));
+               if (k == 0u) {
+                  for (uint32_t w = 0; w < nw; w++) {
+                     const uint64_t wm = core_bc_word_mask(width, w);
+                     dst->a[w] = lv->a[w] & wm;
+                     if (is_4s) dst->b[w] = lv->b[w] & wm;
+                  }
+               }
+               else {
+                  uint64_t lbuf[16], hbuf[16];
+                  uint64_t *lo = nw <= 16u ? lbuf : xcalloc_array(nw, sizeof(uint64_t));
+                  uint64_t *hi = nw <= 16u ? hbuf : xcalloc_array(nw, sizeof(uint64_t));
+                  interp_shift_plane(lv->a, width, nw, k, false, 0, 0, lo);
+                  interp_shift_plane(lv->a, width, nw, width - k, false, 1, 0, hi);
+                  for (uint32_t w = 0; w < nw; w++)
+                     dst->a[w] = (lo[w] | hi[w]) & core_bc_word_mask(width, w);
+                  if (is_4s) {
+                     interp_shift_plane(lv->b, width, nw, k, false, 0, 0, lo);
+                     interp_shift_plane(lv->b, width, nw, width - k, false, 1, 0, hi);
+                     for (uint32_t w = 0; w < nw; w++)
+                        dst->b[w] = (lo[w] | hi[w]) & core_bc_word_mask(width, w);
+                  }
+                  if (nw > 16u) { free(lo); free(hi); }
+               }
             }
             break;
 
@@ -2110,6 +2275,7 @@ typedef struct {
    int32_t             *scc_slot_to_out;
    uint32_t             scc_slot_cap;
    bool                 in_scc;
+   bool                 has_guard;
 
    // Guarded slots for current partition
    const uint32_t      *guarded_slots;
@@ -2552,6 +2718,7 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_ABS:
    case CORE_OP_RED_AND:
    case CORE_OP_RED_OR:
    case CORE_OP_RED_XOR:
@@ -2571,6 +2738,7 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
          case CORE_OP_NOT:       bop = CBC_NOT;       out_2s = a2s; break;
          case CORE_OP_LNOT:      bop = CBC_LNOT;      out_2s = a2s; break;
          case CORE_OP_NEG:       bop = CBC_NEG;       out_2s = a2s; break;
+         case CORE_OP_ABS:       bop = CBC_ABS;       out_2s = a2s; break;
          case CORE_OP_RED_AND:   bop = CBC_RED_AND;   out_2s = a2s; break;
          case CORE_OP_RED_OR:    bop = CBC_RED_OR;    out_2s = a2s; break;
          case CORE_OP_RED_XOR:   bop = CBC_RED_XOR;   out_2s = a2s; break;
@@ -2646,6 +2814,39 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
          return dst;
       }
 
+   case CORE_OP_GUARD:
+      {
+         bool c2s = false;
+         const uint32_t cr = bc_get_vert(be, v->a, &c2s);
+         core_bc_ins_t gin = {
+            .op      = CBC_BAIL_IF,
+            .subkind = v->subkind,
+            .flags   = (uint8_t)((c2s ? CBC_F_IS_2S : 0)
+                                 | ((v->flags & CORE_VERT_GUARD_ON_X) ? CBC_F_GUARD_ON_X : 0)),
+            .dst     = CORE_BC_NO_REG,
+            .width   = 1,
+            .a       = cr,
+         };
+         bc_push_ins(&be->tmp, &gin);
+         be->est_irs += 3u;
+         if (v->b >= 0)
+            return bc_get_vert(be, v->b, is_2s_out);
+         const uint32_t dst = bc_alloc_reg(be);
+         const uint32_t c_off = bc_push_u64(&be->tmp, 0);
+         bc_push_u64(&be->tmp, 0);
+         core_bc_ins_t cin = {
+            .op    = CBC_CONST,
+            .flags = CBC_F_IS_2S,
+            .dst   = dst,
+            .width = 1,
+            .a     = c_off,
+            .b     = 1,
+         };
+         bc_push_ins(&be->tmp, &cin);
+         if (is_2s_out) *is_2s_out = true;
+         return dst;
+      }
+
    case CORE_OP_AND:
    case CORE_OP_OR:
    case CORE_OP_XOR:
@@ -2655,6 +2856,9 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
    case CORE_OP_MUL:
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
    case CORE_OP_EQ:
    case CORE_OP_NEQ:
    case CORE_OP_CEQ:
@@ -2681,6 +2885,9 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
          case CORE_OP_MUL:  bop = CBC_MUL;  break;
          case CORE_OP_DIV:  bop = CBC_DIV;  break;
          case CORE_OP_MOD:  bop = CBC_MOD;  break;
+         case CORE_OP_VMOD: bop = CBC_VMOD; break;
+         case CORE_OP_ROL:  bop = CBC_ROL;  break;
+         case CORE_OP_ROR:  bop = CBC_ROR;  break;
          case CORE_OP_EQ:   bop = CBC_EQ;   break;
          case CORE_OP_NEQ:  bop = CBC_NEQ;  break;
          case CORE_OP_CEQ:  bop = CBC_CEQ;  break;
@@ -2700,7 +2907,7 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
             if (be->r->verts.items[rrv].op == CORE_OP_CONST && !r2s) extra |= 2u;
             out_2s = true;
          }
-         else if (v->op == CORE_OP_DIV || v->op == CORE_OP_MOD) {
+         else if (v->op == CORE_OP_DIV || v->op == CORE_OP_MOD || v->op == CORE_OP_VMOD) {
             // Division/modulo by zero produces X in 4-state mode even when
             // both operands are 2-state. Only mark 2-state when proven safe
             // (matching core-opt.c:update_vert_flags).
@@ -2728,10 +2935,12 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
             out_2s = (l2s && r2s) || (v->is_two_state != 0);
          }
          const uint32_t dst = bc_alloc_reg(be);
+         const bool ins_sgn = (v->op == CORE_OP_ROL || v->op == CORE_OP_ROR)
+            ? (v->subkind != 0) : (v->is_signed != 0);
          core_bc_ins_t in = {
             .op    = bop,
             .extra = extra,
-            .flags = (uint8_t)((v->is_signed ? CBC_F_SIGNED : 0)
+            .flags = (uint8_t)((ins_sgn ? CBC_F_SIGNED : 0)
                                | (out_2s ? CBC_F_IS_2S : 0)
                                | (l2s ? CBC_F_LHS_2S : 0)
                                | (r2s ? CBC_F_RHS_2S : 0)),
@@ -2742,7 +2951,7 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
             .c     = be->r->verts.items[v->a].width,
          };
          bc_push_ins(&be->tmp, &in);
-         be->est_irs += (v->op == CORE_OP_DIV || v->op == CORE_OP_MOD)
+         be->est_irs += (v->op == CORE_OP_DIV || v->op == CORE_OP_MOD || v->op == CORE_OP_VMOD)
             ? (nw > 1 ? 40u * nw : 12u)
             : (v->op == CORE_OP_MUL ? 8u * nw * nw : 4u * nw);
          if (is_2s_out) *is_2s_out = out_2s;
@@ -3180,6 +3389,12 @@ static uint32_t bc_finish_shape(bc_emit_t *be, bc_dedup_t *dd,
 {
    if (be->use_smap) flags |= CBC_SHAPE_SMAP;
    if (be->r->two_state_mode) flags |= CBC_SHAPE_TWO_STATE_REG;
+   for (uint32_t i = 0; i < be->tmp.n_ins; i++) {
+      if (be->tmp.ins[i].op == CBC_BAIL_IF) {
+         flags |= CBC_SHAPE_HAS_TRAP | CBC_SHAPE_DEFER_STORES;
+         break;
+      }
+   }
    if (be->wave_dirty) {
       flags |= CBC_SHAPE_HAS_WDIRTY;
       if (be->use_smap) flags |= CBC_SHAPE_WDIRTY_ALL;
@@ -3314,11 +3529,14 @@ static void bc_build_comb(bc_emit_t *be, bc_dedup_t *dd, core_comb_part_t *cp,
       uint8_t n_chg_groups = (uint8_t)cp->n_chg_groups;
       if (n_chg_groups == 0 && s->step_gating_ok)
          sflags |= CBC_SHAPE_STEP_GATED;
-      const bool defer = cp->guarded_slots.count > 0;
+      const bool defer_x = cp->guarded_slots.count > 0;
+      const bool defer = defer_x || be->has_guard;
       if (defer) {
          sflags |= CBC_SHAPE_DEFER_STORES;
-         be->guarded_slots = cp->guarded_slots.items;
-         be->guarded_count = cp->guarded_slots.count;
+         if (defer_x) {
+            be->guarded_slots = cp->guarded_slots.items;
+            be->guarded_count = cp->guarded_slots.count;
+         }
       }
 
       // Part B Rank 4 win #2: Detect aliased vert_slot[drv] == net_slot[nid]
@@ -3514,6 +3732,7 @@ static void bc_build_latch(bc_emit_t *be, bc_dedup_t *dd, core_latch_step_t *ls,
    const core_region_t *r = be->r;
    const core_sched_t *s = be->s;
 
+   A(core_bc_ins_t) defer_ins = AINIT;
    for (unsigned i = 0; i < ls->latch_ids.count; i++) {
       const core_latch_t *lt = &(r->latches.items[ls->latch_ids.items[i]]);
       const core_net_t *net = &(r->nets.items[lt->net_id]);
@@ -3537,9 +3756,15 @@ static void bc_build_latch(bc_emit_t *be, bc_dedup_t *dd, core_latch_step_t *ls,
          .b     = en_r,
          .c     = d_r,
       };
-      bc_push_ins(&be->tmp, &in);
+      if (be->has_guard)
+         APUSH(defer_ins, in);
+      else
+         bc_push_ins(&be->tmp, &in);
       be->est_irs += 6u * nw;
    }
+   for (unsigned i = 0; i < defer_ins.count; i++)
+      bc_push_ins(&be->tmp, &defer_ins.items[i]);
+   ACLEAR(defer_ins);
 
    ls->bc_shape_idx = bc_finish_shape(be, dd, CBC_UNIT_LATCH, 0,
                                       0, 0, &ls->smap_2s,
@@ -3563,6 +3788,7 @@ static void bc_build_ff(bc_emit_t *be, bc_dedup_t *dd, core_ff_bank_t *bk,
       }
    }
 
+   A(core_bc_ins_t) defer_st = AINIT;
    uint32_t next_pos = bk->next_off;
    for (unsigned i = 0; i < bk->ff_ids.count; i++) {
       const core_ff_t *ff = &(r->ffs.items[bk->ff_ids.items[i]]);
@@ -3624,10 +3850,16 @@ static void bc_build_ff(bc_emit_t *be, bc_dedup_t *dd, core_ff_bank_t *bk,
          .b     = cur_r,
          .c     = track_ff_chg ? old_q_r : CORE_BC_NO_REG,
       };
-      bc_push_ins(&be->tmp, &st);
+      if (be->has_guard)
+         APUSH(defer_st, st);
+      else
+         bc_push_ins(&be->tmp, &st);
       be->est_irs += 3u * nw;
       next_pos += nw;
    }
+   for (unsigned i = 0; i < defer_st.count; i++)
+      bc_push_ins(&be->tmp, &defer_st.items[i]);
+   ACLEAR(defer_st);
    assert(next_pos == bk->next_off + bk->nwords);
 
    const uint8_t sflags = track_ff_chg ? 0 : CBC_SHAPE_FF_ALWAYS_CHG;
@@ -3645,6 +3877,7 @@ static void bc_build_mw(bc_emit_t *be, bc_dedup_t *dd, core_memwr_bank_t *mb,
    const core_region_t *r = be->r;
    const core_sched_t *s = be->s;
 
+   A(core_bc_ins_t) defer_mw = AINIT;
    const uint32_t nmw = mb->memwr_ids.count;
    const uint32_t stride = nmw > 0 ? ((nmw + 59u) / 60u) : 1u;
    for (unsigned i = 0; i < nmw; i++) {
@@ -3674,9 +3907,15 @@ static void bc_build_mw(bc_emit_t *be, bc_dedup_t *dd, core_memwr_bank_t *mb,
          .width = mw->bit_width > 0 ? mw->bit_width : 1u,
          .a     = meta,
       };
-      bc_push_ins(&be->tmp, &in);
+      if (be->has_guard)
+         APUSH(defer_mw, in);
+      else
+         bc_push_ins(&be->tmp, &in);
       be->est_irs += 10u * core_bc_nwords(in.width);
    }
+   for (unsigned i = 0; i < defer_mw.count; i++)
+      bc_push_ins(&be->tmp, &defer_mw.items[i]);
+   ACLEAR(defer_mw);
 
    mb->bc_shape_idx = bc_finish_shape(be, dd, CBC_UNIT_MW, 0,
                                       0, stride, &mb->smap_2s,
@@ -3692,6 +3931,8 @@ static void bc_build_arst(bc_emit_t *be, bc_dedup_t *dd, core_arst_bank_t *ab,
    const core_region_t *r = be->r;
    const core_sched_t *s = be->s;
 
+   typedef struct { uint32_t slot, width, reg; bool coerce_2s; } arst_st_t;
+   A(arst_st_t) defer_ar = AINIT;
    for (unsigned i = 0; i < ab->ff_ids.count; i++) {
       const core_ff_t *ff = &(r->ffs.items[ab->ff_ids.items[i]]);
       const core_net_t *net = &(r->nets.items[ff->net_id]);
@@ -3699,9 +3940,17 @@ static void bc_build_arst(bc_emit_t *be, bc_dedup_t *dd, core_arst_bank_t *ab,
       const int32_t val_v = ab->is_xedge ? ff->xedge_d_v : ff->rst_val_v;
       bool r2s = false;
       const uint32_t rv = bc_get_vert(be, val_v, &r2s);
-      bc_emit_store_state(be, slot, net->width, rv,
-                          net->is_two_state && !r2s, false, CORE_BC_CHG_SINK);
+      if (be->has_guard)
+         APUSH(defer_ar, ((arst_st_t){ slot, net->width, rv, net->is_two_state && !r2s }));
+      else
+         bc_emit_store_state(be, slot, net->width, rv,
+                             net->is_two_state && !r2s, false, CORE_BC_CHG_SINK);
    }
+   for (unsigned i = 0; i < defer_ar.count; i++)
+      bc_emit_store_state(be, defer_ar.items[i].slot, defer_ar.items[i].width,
+                          defer_ar.items[i].reg, defer_ar.items[i].coerce_2s,
+                          false, CORE_BC_CHG_SINK);
+   ACLEAR(defer_ar);
 
    ab->bc_shape_idx = bc_finish_shape(be, dd, CBC_UNIT_ARST, 0,
                                       0, 0, &ab->smap_4s,
@@ -3748,6 +3997,11 @@ void svcore_bc_build_region(core_region_t *r, bool share_en,
       }
    }
 
+   bool has_guard = false;
+   for (unsigned i = 0; i < r->verts.count; i++) {
+      if (r->verts.items[i].op == CORE_OP_GUARD) { has_guard = true; break; }
+   }
+
    core_bc_buf_t *out = xcalloc(sizeof(core_bc_buf_t));
    bc_dedup_t dd = { 0 };
    bc_emit_t be = {
@@ -3756,6 +4010,7 @@ void svcore_bc_build_region(core_region_t *r, bool share_en,
       .out         = out,
       .use_smap    = share_en,
       .wave_dirty  = wdirty,
+      .has_guard   = has_guard,
       .slot_is_pub = slot_is_pub,
       .vreg        = xcalloc_array(MAX(1u, r->verts.count), sizeof(uint32_t)),
       .vgen        = xcalloc_array(MAX(1u, r->verts.count), sizeof(uint32_t)),

@@ -316,8 +316,9 @@ static int mw_cmp_signed(const uint64_t *a, const uint64_t *b, uint32_t width,
    return 0;
 }
 
-static void mw_divmod(const uint64_t *a, const uint64_t *b, uint32_t width,
-                      uint32_t nw, bool is_signed, bool is_div, uint64_t *out)
+static void mw_divmod_ex(const uint64_t *a, const uint64_t *b, uint32_t width,
+                         uint32_t nw, bool is_signed, bool is_div, bool is_vmod,
+                         uint64_t *out)
 {
    if (nw == 1) {
       if (is_signed) {
@@ -327,8 +328,15 @@ static void mw_divmod(const uint64_t *a, const uint64_t *b, uint32_t width,
          uint64_t r;
          if (width == 64 && sa == INT64_MIN && sb == -1)
             r = is_div ? (uint64_t)INT64_MIN : 0;
-         else
-            r = (uint64_t)(is_div ? (sa / sb) : (sa % sb));
+         else if (is_div)
+            r = (uint64_t)(sa / sb);
+         else {
+            const int64_t rem = sa % sb;
+            if (is_vmod && rem != 0 && ((sa < 0) != (sb < 0)))
+               r = (uint64_t)(rem + sb);
+            else
+               r = (uint64_t)rem;
+         }
          out[0] = r & word_mask(width, 0);
       }
       else {
@@ -373,16 +381,63 @@ static void mw_divmod(const uint64_t *a, const uint64_t *b, uint32_t width,
    }
 
    uint64_t *raw = is_div ? q : rem;
+   bool rem_nz = false;
+   if (!is_div) {
+      for (uint32_t i = 0; i < nw; i++)
+         if (rem[i] != 0) { rem_nz = true; break; }
+   }
    if (is_signed && (is_div ? (neg_l ^ neg_r) : neg_l))
       mw_sub(zeros, raw, width, nw, out);
    else
       memcpy(out, raw, nw * sizeof(uint64_t));
+   if (is_signed && is_vmod && rem_nz && (neg_l != neg_r))
+      mw_add(out, b, width, nw, out);
 
    free(num);
    free(den);
    free(q);
    free(rem);
    free(zeros);
+}
+
+static uint32_t mw_rot_amount(const uint64_t *b, uint32_t bwidth, bool b_signed,
+                              uint32_t width, bool is_left)
+{
+   if (width <= 1u)
+      return 0;
+   const uint32_t bnw = core_nwords(bwidth);
+   bool neg = false;
+   uint64_t stk[8];
+   uint64_t *mag = bnw <= 8 ? stk : xcalloc_array(bnw, sizeof(uint64_t));
+   if (b_signed) {
+      const uint32_t mb = (bwidth - 1u) & 63u;
+      neg = ((b[bnw - 1] >> mb) & 1u) != 0;
+   }
+   if (neg) {
+      uint64_t zstk[8] = { 0 };
+      uint64_t *zeros = bnw <= 8 ? zstk : xcalloc_array(bnw, sizeof(uint64_t));
+      mw_sub(zeros, b, bwidth, bnw, mag);
+      if (zeros != zstk) free(zeros);
+   }
+   else {
+      memcpy(mag, b, bnw * sizeof(uint64_t));
+   }
+   uint64_t m = 0;
+   if ((width & (width - 1u)) == 0) {
+      m = mag[0] & (uint64_t)(width - 1u);
+   }
+   else {
+      const uint64_t w64 = width;
+      for (int bi = (int)bwidth - 1; bi >= 0; bi--) {
+         m = (m << 1) | ((mag[(uint32_t)bi / 64u] >> ((uint32_t)bi & 63u)) & 1u);
+         if (m >= w64)
+            m -= w64;
+      }
+   }
+   if (mag != stk) free(mag);
+   const bool eff_left = is_left ^ neg;
+   if (m == 0) return 0;
+   return eff_left ? (uint32_t)m : (uint32_t)(width - m);
 }
 
 static void mw_shift_plane(const uint64_t *src, uint32_t width, uint32_t nw,
@@ -986,6 +1041,7 @@ static void opt_collect_deps(const core_region_t *r,
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_ABS:
    case CORE_OP_COERCE_2S:
    case CORE_OP_TRI0:
    case CORE_OP_TRI1:
@@ -1024,9 +1080,12 @@ static void opt_collect_deps(const core_region_t *r,
    case CORE_OP_MUL:
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
    case CORE_OP_SHL:
    case CORE_OP_SHR:
    case CORE_OP_ASHR:
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
    case CORE_OP_EQ:
    case CORE_OP_NEQ:
    case CORE_OP_CEQ:
@@ -1041,6 +1100,7 @@ static void opt_collect_deps(const core_region_t *r,
    case CORE_OP_DYN_EXTRACT:
    case CORE_OP_PART_INSERT:
    case CORE_OP_LATCH:
+   case CORE_OP_GUARD:
       if (v->a >= 0) APUSH(*out, v->a);
       if (v->b >= 0) APUSH(*out, v->b);
       break;
@@ -1535,6 +1595,30 @@ static int32_t fold_unary_const(opt_ctx_t *oc, const core_vert_t *v,
       }
       break;
 
+   case CORE_OP_ABS:
+      if (const_has_xz(r, av)) {
+         for (uint32_t i = 0; i < nw; i++) {
+            const uint64_t wm = word_mask(width, i);
+            ra[i] = wm;
+            rb[i] = wm;
+         }
+      }
+      else {
+         const uint32_t mb = (width - 1u) & 63u;
+         const bool neg = ((aa[nw - 1u] >> mb) & 1u) != 0;
+         if (neg) {
+            uint64_t zbuf[4] = {0};
+            uint64_t *zeros = nw <= 4 ? zbuf : xcalloc_array(nw, sizeof(uint64_t));
+            mw_sub(zeros, aa, width, nw, ra);
+            if (nw > 4) free(zeros);
+         }
+         else {
+            for (uint32_t i = 0; i < nw; i++)
+               ra[i] = aa[i] & word_mask(width, i);
+         }
+      }
+      break;
+
    case CORE_OP_ZEXT:
       {
          const uint32_t copy = MIN(anw, nw);
@@ -1657,6 +1741,7 @@ static int32_t fold_binary_const(opt_ctx_t *oc, const core_vert_t *v,
 
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
       {
          bool r_zero = true;
          for (uint32_t i = 0; i < nw; i++) {
@@ -1669,8 +1754,46 @@ static int32_t fold_binary_const(opt_ctx_t *oc, const core_vert_t *v,
             }
          }
          else {
-            mw_divmod(la, ra, width, nw, v->is_signed != 0,
-                      v->op == CORE_OP_DIV, oa);
+            mw_divmod_ex(la, ra, width, nw, v->is_signed != 0,
+                         v->op == CORE_OP_DIV, v->op == CORE_OP_VMOD, oa);
+         }
+      }
+      break;
+
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
+      if (const_has_xz(r, rv)) {
+         for (uint32_t i = 0; i < nw; i++)
+            oa[i] = ob[i] = word_mask(width, i);
+      }
+      else if (width <= 1u) {
+         for (uint32_t i = 0; i < nw; i++) {
+            oa[i] = la[i] & word_mask(width, i);
+            ob[i] = lb[i] & word_mask(width, i);
+         }
+      }
+      else {
+         const uint32_t k = mw_rot_amount(ra, rv->width, v->subkind != 0,
+                                          width, v->op == CORE_OP_ROL);
+         if (k == 0) {
+            for (uint32_t i = 0; i < nw; i++) {
+               oa[i] = la[i] & word_mask(width, i);
+               ob[i] = lb[i] & word_mask(width, i);
+            }
+         }
+         else {
+            uint64_t lbuf[4], hbuf[4];
+            uint64_t *lo = nw <= 4 ? lbuf : xcalloc_array(nw, sizeof(uint64_t));
+            uint64_t *hi = nw <= 4 ? hbuf : xcalloc_array(nw, sizeof(uint64_t));
+            mw_shift_plane(la, width, nw, k, CORE_OP_SHL, 0, lo);
+            mw_shift_plane(la, width, nw, width - k, CORE_OP_SHR, 0, hi);
+            for (uint32_t i = 0; i < nw; i++)
+               oa[i] = (lo[i] | hi[i]) & word_mask(width, i);
+            mw_shift_plane(lb, width, nw, k, CORE_OP_SHL, 0, lo);
+            mw_shift_plane(lb, width, nw, width - k, CORE_OP_SHR, 0, hi);
+            for (uint32_t i = 0; i < nw; i++)
+               ob[i] = (lo[i] | hi[i]) & word_mask(width, i);
+            if (nw > 4) { free(lo); free(hi); }
          }
       }
       break;
@@ -2149,6 +2272,7 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_ABS:
    case CORE_OP_RED_AND:
    case CORE_OP_RED_OR:
    case CORE_OP_RED_XOR:
@@ -2191,6 +2315,7 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
 
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
       nz = true;
       if (v->a >= 0 && v->b >= 0) {
          const core_vert_t *rv = &(r->verts.items[v->b]);
@@ -2206,10 +2331,23 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
    case CORE_OP_SHL:
    case CORE_OP_SHR:
    case CORE_OP_ASHR:
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
       if (v->a >= 0 && v->b >= 0) {
          k2s = (r->verts.items[v->a].is_two_state
                 && r->verts.items[v->b].is_two_state);
          nz  = (r->verts.items[v->a].flags & CORE_VERT_NO_Z) != 0;
+      }
+      break;
+
+   case CORE_OP_GUARD:
+      if (v->b >= 0) {
+         k2s = (r->verts.items[v->b].is_two_state != 0);
+         nz  = (r->verts.items[v->b].flags & CORE_VERT_NO_Z) != 0;
+      }
+      else {
+         k2s = true;
+         nz  = true;
       }
       break;
 
@@ -2443,6 +2581,7 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_ABS:
    case CORE_OP_COERCE_2S:
    case CORE_OP_TRI0:
    case CORE_OP_TRI1:
@@ -2534,6 +2673,17 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
       return;
 
    // ---- Binary ops ----
+   case CORE_OP_GUARD:
+      {
+         const core_vert_t *av = &(r->verts.items[v->a]);
+         if (av->op == CORE_OP_CONST && const_is_def0(r, av) && v->b >= 0) {
+            opt_redirect(oc, vid, v->b);
+            r->opt.n_alg_simps++;
+            return;
+         }
+      }
+      return;
+
    case CORE_OP_AND:
    case CORE_OP_OR:
    case CORE_OP_XOR:
@@ -2543,9 +2693,12 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
    case CORE_OP_MUL:
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
    case CORE_OP_SHL:
    case CORE_OP_SHR:
    case CORE_OP_ASHR:
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
    case CORE_OP_EQ:
    case CORE_OP_NEQ:
    case CORE_OP_CEQ:
@@ -2734,12 +2887,37 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
 
          case CORE_OP_DIV:
          case CORE_OP_MOD:
+         case CORE_OP_VMOD:
             if ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv))
                 || (b_c && const_is_def0(r, bv))) {
                const uint64_t f = r->two_state_mode ? 0u : UINT64_MAX;
                opt_redirect(oc, vid, opt_make_const_fill(oc, width, f, f));
                r->opt.n_const_folds++;
                return;
+            }
+            break;
+
+         case CORE_OP_ROL:
+         case CORE_OP_ROR:
+            if (b_c) {
+               if (const_has_xz(r, bv)) {
+                  opt_redirect(oc, vid, opt_make_const_fill(oc, width, UINT64_MAX, UINT64_MAX));
+                  r->opt.n_const_folds++;
+                  return;
+               }
+               if (width <= 1u) {
+                  opt_redirect(oc, vid, a);
+                  r->opt.n_alg_simps++;
+                  return;
+               }
+               const uint32_t k = mw_rot_amount(const_a_ptr(r, bv), bv->width,
+                                                v->subkind != 0, width,
+                                                op == CORE_OP_ROL);
+               if (k == 0) {
+                  opt_redirect(oc, vid, a);
+                  r->opt.n_alg_simps++;
+                  return;
+               }
             }
             break;
 
@@ -4244,11 +4422,24 @@ static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
 
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
    case CORE_OP_LT:
    case CORE_OP_LE:
    case CORE_OP_GT:
    case CORE_OP_GE:
       h = hash_mix64(h, v->is_signed);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      return hash_mix64(h, (uint64_t)(uint32_t)v->b);
+
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
+      h = hash_mix64(h, v->subkind);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      return hash_mix64(h, (uint64_t)(uint32_t)v->b);
+
+   case CORE_OP_GUARD:
+      h = hash_mix64(h, (uint64_t)v->subkind
+                        | ((uint64_t)(v->flags & CORE_VERT_GUARD_ON_X) << 8));
       h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
       return hash_mix64(h, (uint64_t)(uint32_t)v->b);
 
@@ -4336,11 +4527,21 @@ static bool cse_verts_equal(const core_region_t *r, const core_vert_t *x,
 
    case CORE_OP_DIV:
    case CORE_OP_MOD:
+   case CORE_OP_VMOD:
    case CORE_OP_LT:
    case CORE_OP_LE:
    case CORE_OP_GT:
    case CORE_OP_GE:
       return x->is_signed == y->is_signed && x->a == y->a && x->b == y->b;
+
+   case CORE_OP_ROL:
+   case CORE_OP_ROR:
+      return x->subkind == y->subkind && x->a == y->a && x->b == y->b;
+
+   case CORE_OP_GUARD:
+      return x->subkind == y->subkind
+         && (x->flags & CORE_VERT_GUARD_ON_X) == (y->flags & CORE_VERT_GUARD_ON_X)
+         && x->a == y->a && x->b == y->b;
 
    case CORE_OP_CASE_MATCH:
       return x->subkind == y->subkind && x->a == y->a && x->b == y->b;

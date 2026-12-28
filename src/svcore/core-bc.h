@@ -28,7 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SVCORE_DIRECT_ABI_VERSION 3u
+#define SVCORE_DIRECT_ABI_VERSION 4u
 #define CORE_BC_SCC_MAX_ITERS     16u
 #define CORE_BC_MAX_CHG_GROUPS    32u
 #define CORE_BC_NO_REG            UINT32_MAX
@@ -117,6 +117,7 @@ typedef enum {
    CBC_SHAPE_WDIRTY_ALL    = (1u << 4),  // wdirty marks all stored slots
    CBC_SHAPE_TWO_STATE_REG = (1u << 5),  // region->two_state_mode
    CBC_SHAPE_HAS_WDIRTY    = (1u << 6),  // region had wave_dirty enabled at emit
+   CBC_SHAPE_HAS_TRAP      = (1u << 7),  // shape contains CBC_BAIL_IF
 } core_bc_shape_flags_t;
 
 typedef enum {
@@ -149,6 +150,7 @@ enum {
    CBC_F_BAIL_NONX      = CBC_F_GUARDED,
    CBC_F_LATCH_STORE    = CBC_F_MEM_INV,
    CBC_F_CONST_2S       = CBC_F_IS_2S,
+   CBC_F_GUARD_ON_X     = CBC_F_SIGNED,
 };
 
 typedef enum {
@@ -168,12 +170,14 @@ typedef enum {
    CBC_MEM_WR,
    CBC_RST_ACTIVE,
    CBC_BAIL_ANY_X,      // transactional _2s bail if any listed reg is_x
+   CBC_BAIL_IF,         // transactional trap bail (ret = -(1 + subkind))
    CBC_LATCH_UPD,       // conditional latch update into state
 
    // Unary
    CBC_NOT,
    CBC_LNOT,
    CBC_NEG,
+   CBC_ABS,
    CBC_COERCE_2S,
    CBC_TRI0,
    CBC_TRI1,
@@ -196,9 +200,12 @@ typedef enum {
    CBC_MUL,
    CBC_DIV,
    CBC_MOD,
+   CBC_VMOD,
    CBC_SHL,
    CBC_SHR,
    CBC_ASHR,
+   CBC_ROL,
+   CBC_ROR,
    CBC_SHIFT_C,         // subkind: 0=SHL, 1=SHR, 2=ASHR; b=sh_lo, c=sh_hi_nz
    CBC_EQ,
    CBC_NEQ,

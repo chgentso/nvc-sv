@@ -102,7 +102,7 @@ static inline void svll_cond_timedwait_ms(svll_cond_t *c, svll_mutex_t *m, uint3
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  29u
+#define CORE_DESC_VERSION  30u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -2456,6 +2456,8 @@ struct _core_rt_region {
    uint64_t          vhdl_demotions;
    bool              vhdl_publish_suppressed;
    bool              vhdl_ext_observed;
+   bool              vhdl_trap_pending;
+   uint8_t           vhdl_guard_reason;
    A(rt_signal_t *)  vhdl_interior_sigs;
 
    // Stats
@@ -3224,6 +3226,14 @@ static __attribute__((noinline)) int64_t core_dispatch_slow(
                          (uint64_t *const *)reg->mem_b,
                          (uint64_t *const *)reg->mem_clean,
                          reg->wdirty_bmap, reg->wdirty_list, jf->smap);
+}
+
+static void core_record_trap(core_rt_region_t *reg, int64_t ret)
+{
+   if (!reg->vhdl_trap_pending) {
+      reg->vhdl_trap_pending = true;
+      reg->vhdl_guard_reason = (uint8_t)(-ret - 1);
+   }
 }
 
 static inline int64_t call_unit_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
@@ -4583,6 +4593,10 @@ static __attribute__((noinline)) uint32_t eval_one_step(core_rt_region_t *reg,
       bool changed = false;
       if (!f4 && unit_can_run_2s(reg, ls->dep_mask, ls->rd_off, ls->rd_count, bs)) {
          const int64_t ret = call_unit_2s_at(reg, &(reg->latch_2s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_latch_2s++;
@@ -4602,6 +4616,10 @@ static __attribute__((noinline)) uint32_t eval_one_step(core_rt_region_t *reg,
       }
       if (!ran_2s) {
          const int64_t ret = call_unit_4s_at(reg, &(reg->latch_4s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          reg->st_latch_4s++;
          reg_unit_xbit_put(reg, reg->latch_has_x, st->idx, ls->x_bit, (ret & 1) != 0);
          if (unlikely((ret & 4) != 0))
@@ -4624,6 +4642,10 @@ static __attribute__((noinline)) uint32_t eval_one_step(core_rt_region_t *reg,
       }
       else if (!f4 && unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
          const int64_t ret = call_unit_2s_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_comb_2s++;
@@ -4645,6 +4667,10 @@ static __attribute__((noinline)) uint32_t eval_one_step(core_rt_region_t *reg,
       }
       if (!ran_2s) {
          const int64_t ret = call_unit_4s_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          reg->st_comb_4s++;
          reg->comb_4s_cnt[st->idx]++;
          reg_unit_xbit_put(reg, reg->comb_has_x, st->idx, cp->x_bit, (ret & 1) != 0);
@@ -4682,6 +4708,10 @@ static __attribute__((noinline)) uint32_t eval_one_step_wd(core_rt_region_t *reg
       bool changed = false;
       if (!f4 && unit_can_run_2s(reg, ls->dep_mask, ls->rd_off, ls->rd_count, bs)) {
          const int64_t ret = call_unit_2s_wd_at(reg, &(reg->latch_2s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_latch_2s++;
@@ -4701,6 +4731,10 @@ static __attribute__((noinline)) uint32_t eval_one_step_wd(core_rt_region_t *reg
       }
       if (!ran_2s) {
          const int64_t ret = call_unit_4s_wd_at(reg, &(reg->latch_4s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          reg->st_latch_4s++;
          reg_unit_xbit_put(reg, reg->latch_has_x, st->idx, ls->x_bit, (ret & 1) != 0);
          if (unlikely((ret & 4) != 0))
@@ -4718,6 +4752,10 @@ static __attribute__((noinline)) uint32_t eval_one_step_wd(core_rt_region_t *reg
       uint32_t cmask = 0;
       if (!f4 && unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
          const int64_t ret = call_unit_2s_wd_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_comb_2s++;
@@ -4739,6 +4777,10 @@ static __attribute__((noinline)) uint32_t eval_one_step_wd(core_rt_region_t *reg
       }
       if (!ran_2s) {
          const int64_t ret = call_unit_4s_wd_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          reg->st_comb_4s++;
          reg->comb_4s_cnt[st->idx]++;
          reg_unit_xbit_put(reg, reg->comb_has_x, st->idx, cp->x_bit, (ret & 1) != 0);
@@ -4841,6 +4883,8 @@ static void tier2_try_build(core_rt_region_t *reg)
             break;
          const core_desc_comb_t *cp = &(d->comb_parts[st->idx]);
          if (cp->is_scc || cp->bc_shape_idx >= d->bc.n_shapes)
+            break;
+         if ((d->bc.shapes[cp->bc_shape_idx].flags & CBC_SHAPE_HAS_TRAP) != 0)
             break;
          if (!reg->two_state_mode && reg->comb_4s_cnt[st->idx] > max_4s)
             break;
@@ -5070,6 +5114,10 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         reg->ff_dirty_mask[3] = fd3;
                         const int64_t t2r = call_tier2_sb(
                            reg, sb, todo, reg->ff_dirty_mask, &mwd, args, tlab);
+                        if (unlikely(t2r < 0)) {
+                           core_record_trap(reg, t2r);
+                           break;
+                        }
                         fd0 = reg->ff_dirty_mask[0];
                         fd1 = reg->ff_dirty_mask[1];
                         fd2 = reg->ff_dirty_mask[2];
@@ -5204,6 +5252,10 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                            todo[w] |= (UINT64_C(1) << bit);
                            const int64_t t2r = call_tier2_sb(
                               reg, sb, todo, fd, &mwd, args, tlab);
+                           if (unlikely(t2r < 0)) {
+                              core_record_trap(reg, t2r);
+                              break;
+                           }
                            const uint32_t sb_ran = (uint32_t)((uint64_t)t2r >> 16);
                            ran_cnt += sb_ran;
                            reg->st_comb_2s += sb_ran;
@@ -5706,6 +5758,14 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
    if (!f4 && !has_dirty_x
        && unit_can_run_2s(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
       ret_2s = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+      if (unlikely(ret_2s < 0)) {
+         core_record_trap(reg, ret_2s);
+         if (reg->vhdl_mode == VHDL_MODE_CORE) {
+            reg->n_pending_commits++;
+            mgr_enqueue_commit(reg);
+         }
+         return;
+      }
       if (likely((ret_2s & 1) == 0)) {
          bail_on_ok(bs);
          reg->st_ff_2s++;
@@ -5726,6 +5786,14 @@ static inline void sample_one_ff_bank(core_rt_region_t *reg, uint32_t bkid, bool
    }
    if (!ran_2s) {
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
+      if (unlikely(hx < 0)) {
+         core_record_trap(reg, hx);
+         if (reg->vhdl_mode == VHDL_MODE_CORE) {
+            reg->n_pending_commits++;
+            mgr_enqueue_commit(reg);
+         }
+         return;
+      }
       reg->st_ff_4s++;
       reg->ff_4s_cnt[bkid]++;
       reg->ff_bank_4s[bkid] = 1;
@@ -5749,6 +5817,14 @@ static inline void sample_one_mw_bank(core_rt_region_t *reg, uint32_t mbid, bool
    uint64_t en_mask = 0;
    if (!f4 && unit_can_run_2s(reg, mb->dep_mask, mb->rd_off, mb->rd_count, bs)) {
       const int64_t ret = call_ff_2s_at(reg, &(reg->mw_2s[mbid]), args, tlab);
+      if (unlikely(ret < 0)) {
+         core_record_trap(reg, ret);
+         if (reg->vhdl_mode == VHDL_MODE_CORE) {
+            reg->n_pending_commits++;
+            mgr_enqueue_commit(reg);
+         }
+         return;
+      }
       if (likely((ret & 1) == 0)) {
          bail_on_ok(bs);
          reg->st_mw_2s++;
@@ -5763,6 +5839,14 @@ static inline void sample_one_mw_bank(core_rt_region_t *reg, uint32_t mbid, bool
    }
    if (!ran_2s) {
       const int64_t ret = call_ff_4s_at(reg, &(reg->mw_4s[mbid]), args, tlab);
+      if (unlikely(ret < 0)) {
+         core_record_trap(reg, ret);
+         if (reg->vhdl_mode == VHDL_MODE_CORE) {
+            reg->n_pending_commits++;
+            mgr_enqueue_commit(reg);
+         }
+         return;
+      }
       reg->st_mw_4s++;
       reg->mw_4s_cnt[mbid]++;
       reg->mw_bank_4s[mbid] = 1;
@@ -6830,7 +6914,8 @@ static bool vhdl_core_promote(rt_model_t *m, core_rt_region_t *reg)
       reg->tier2_sbs[k].clean_epoch = 0;
       reg->tier2_sbs[k].clean_gen = 0;
    }
-   if (vhdl_core_has_x_taint(reg)) {
+   if (reg->vhdl_trap_pending || vhdl_core_has_x_taint(reg)) {
+      reg->vhdl_trap_pending = false;
       vhdl_core_clear_queues(reg);
       reg->out_pub_dirty = false;
       return false;
@@ -7136,7 +7221,8 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
    const bool have_pending =
       reg->pending_ff_banks.count > 0 || reg->pending_mw_banks.count > 0
       || reg->pending_arsts.count > 0 || reg->pending_arst_xp.count > 0;
-   const bool apply_pending = have_pending && !pending_taint;
+   const bool apply_pending = !reg->vhdl_trap_pending && have_pending && !pending_taint;
+   reg->vhdl_trap_pending = false;
    bool same_delta_in_taint = false;
    if (!have_pending && !pending_taint && reg->triggered_clks.count == 0
        && h->n_inputs > 0) {
@@ -11276,6 +11362,11 @@ static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg
             (void)check_unfired_astars(reg, NULL, 0);
          }
          eval_region_steps(reg, !reg->two_state_mode, true);
+         if ((h->flags & CORE_REG_VHDL) != 0 && reg->vhdl_mode == VHDL_MODE_CORE
+             && reg->vhdl_trap_pending) {
+            vhdl_core_demote(m, reg);
+            continue;
+         }
          while (unlikely(reg->dirty_astars.count > 0)
                 && check_unfired_astars(reg, NULL, 0))
             eval_region_steps(reg, !reg->two_state_mode, !h->step_gating_ok);
@@ -11835,7 +11926,7 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             }
             if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
                 && reg->vhdl_mode == VHDL_MODE_CORE
-                && vhdl_core_has_x_taint(reg)) {
+                && (reg->vhdl_trap_pending || vhdl_core_has_x_taint(reg))) {
                vhdl_core_demote(m, reg);
             }
             if (reg->vhdl_mode == VHDL_MODE_CORE
@@ -12414,7 +12505,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       }
       if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
           && reg->vhdl_mode == VHDL_MODE_CORE
-          && (vhdl_core_has_x_taint(reg) || vhdl_core_pending_x_taint(reg))) {
+          && (reg->vhdl_trap_pending || vhdl_core_has_x_taint(reg)
+              || vhdl_core_pending_x_taint(reg))) {
          vhdl_core_demote(m, reg);
          continue;
       }
@@ -12575,16 +12667,26 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          for (uint32_t k = 0; k < ad->mw_bank_count; k++) {
             const uint32_t mb_i = d->u32_pool[ad->mw_bank_off + k];
             const int64_t ret = call_ff_4s(reg, &(reg->mw_4s[mb_i]));
+            if (unlikely(ret < 0)) {
+               core_record_trap(reg, ret);
+               break;
+            }
             reg->st_mw_4s++;
             reg->mw_bank_en_mask[mb_i] = (uint64_t)ret >> 1;
          }
+         if (unlikely(reg->vhdl_trap_pending))
+            break;
          // 3b. Apply reset-branch FF writes
          for (uint32_t k = 0; k < ad->bank_count; k++) {
             const uint32_t ab_i = d->u32_pool[ad->bank_off + k];
             const core_desc_arst_bank_t *ab = &(d->arst_banks[ab_i]);
-            (void)(reg->wdirty_bmap != NULL
+            const int64_t ar_ret = (reg->wdirty_bmap != NULL
                    ? call_unit_4s_wd(reg, &(reg->arst_4s[ab_i]))
                    : call_unit_4s(reg, &(reg->arst_4s[ab_i])));
+            if (unlikely(ar_ret < 0)) {
+               core_record_trap(reg, ar_ret);
+               break;
+            }
             reg->st_arst_calls++;
             if (unlikely(reg->wdirty_list != NULL && reg->wdirty_list[0] != 0))
                reg->out_pub_dirty = true;
@@ -12641,9 +12743,13 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          for (uint32_t k = 0; k < ad->xedge_p_count; k++) {
             const uint32_t ab_i = d->u32_pool[ad->xedge_p_off + k];
             const core_desc_arst_bank_t *ab = &(d->arst_banks[ab_i]);
-            (void)(reg->wdirty_bmap != NULL
+            const int64_t ar_ret = (reg->wdirty_bmap != NULL
                    ? call_unit_4s_wd(reg, &(reg->arst_4s[ab_i]))
                    : call_unit_4s(reg, &(reg->arst_4s[ab_i])));
+            if (unlikely(ar_ret < 0)) {
+               core_record_trap(reg, ar_ret);
+               break;
+            }
             reg->st_arst_calls++;
             if (unlikely(reg->wdirty_list != NULL && reg->wdirty_list[0] != 0))
                reg->out_pub_dirty = true;
@@ -12743,7 +12849,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 
          if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
              && reg->vhdl_mode == VHDL_MODE_CORE
-             && vhdl_core_has_x_taint(reg)) {
+             && (reg->vhdl_trap_pending || vhdl_core_has_x_taint(reg))) {
             vhdl_core_demote(m, reg);
          }
          else if (reg->vhdl_mode == VHDL_MODE_CORE
@@ -13458,6 +13564,10 @@ uint32_t svcore_rt_mt_eval_step(core_rt_region_t *reg, svcore_mt_reg_t *mt,
          const int64_t ret = wdirty
             ? call_unit_2s_wd_mt(reg, w, &(reg->latch_2s[st->idx]), args, tlab)
             : call_unit_2s_at(reg, &(reg->latch_2s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             w->st_latch_2s++;
@@ -13483,6 +13593,10 @@ uint32_t svcore_rt_mt_eval_step(core_rt_region_t *reg, svcore_mt_reg_t *mt,
          const int64_t ret = wdirty
             ? call_unit_4s_wd_mt(reg, w, &(reg->latch_4s[st->idx]), args, tlab)
             : call_unit_4s_at(reg, &(reg->latch_4s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          w->st_latch_4s++;
          reg_unit_xbit_put_mt(reg, reg->latch_has_x, st->idx,
                               ls->x_bit, (ret & 1) != 0);
@@ -13501,6 +13615,10 @@ uint32_t svcore_rt_mt_eval_step(core_rt_region_t *reg, svcore_mt_reg_t *mt,
          const int64_t ret = wdirty
             ? call_unit_2s_wd_mt(reg, w, &(reg->comb_2s[st->idx]), args, tlab)
             : call_unit_2s_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             w->st_comb_2s++;
@@ -13528,6 +13646,10 @@ uint32_t svcore_rt_mt_eval_step(core_rt_region_t *reg, svcore_mt_reg_t *mt,
          const int64_t ret = wdirty
             ? call_unit_4s_wd_mt(reg, w, &(reg->comb_4s[st->idx]), args, tlab)
             : call_unit_4s_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
+         if (unlikely(ret < 0)) {
+            core_record_trap(reg, ret);
+            return 0u;
+         }
          w->st_comb_4s++;
          reg->comb_4s_cnt[st->idx]++;
          reg_unit_xbit_put_mt(reg, reg->comb_has_x, st->idx,
@@ -13642,6 +13764,10 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    }
    if (!ran_2s) {
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
+      if (unlikely(hx < 0)) {
+         core_record_trap(reg, hx);
+         return;
+      }
       w->st_ff_4s++;
       reg->ff_4s_cnt[bkid]++;
       mt->presample_4s[bkid] = 1;
@@ -13662,6 +13788,10 @@ void svcore_rt_mt_sample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
       const int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+      if (unlikely(ret < 0)) {
+         core_record_trap(reg, ret);
+         return;
+      }
       if (likely((ret & 1) == 0)) {
          bail_on_ok(bs);
          w->st_ff_2s++;
@@ -13678,6 +13808,10 @@ void svcore_rt_mt_sample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    }
    if (!ran_2s) {
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
+      if (unlikely(hx < 0)) {
+         core_record_trap(reg, hx);
+         return;
+      }
       w->st_ff_4s++;
       reg->ff_4s_cnt[bkid]++;
       reg->ff_bank_4s[bkid] = 1;

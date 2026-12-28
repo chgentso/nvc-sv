@@ -9539,6 +9539,262 @@ START_TEST(test_svcore_mem_rd_2s_oob_x)
 }
 END_TEST
 
+static void verify_bc_1u_ops_pair(const core_bc_view_t *view, uint32_t si,
+                                  bool is_4s, uint64_t *sa, uint64_t *sb,
+                                  uint32_t nw_tot, int64_t exp_ret,
+                                  const uint64_t *exp_a, const uint64_t *exp_b)
+{
+   uint64_t ia[16] = { 0 }, ib[16] = { 0 };
+   memcpy(ia, sa, nw_tot * sizeof(uint64_t));
+   if (sb) memcpy(ib, sb, nw_tot * sizeof(uint64_t));
+   const int64_t r_i = core_bc_interp(view, si, is_4s, false, ia, is_4s ? ib : NULL,
+                                      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+   ck_assert_int_eq(r_i, exp_ret);
+   for (uint32_t w = 0; w < nw_tot; w++) {
+      ck_assert_uint_eq(ia[w], exp_a[w]);
+      if (is_4s && exp_b != NULL)
+         ck_assert_uint_eq(ib[w], exp_b[w]);
+   }
+
+#ifdef ENABLE_LLVM
+   code_cache_t *cc = code_cache_new();
+   void *fn = svcore_llvm_compile_unit(cc, NULL, view, si, is_4s, false, true, NULL);
+   ck_assert_ptr_nonnull(fn);
+   uint64_t la[16] = { 0 }, lb[16] = { 0 };
+   memcpy(la, sa, nw_tot * sizeof(uint64_t));
+   if (sb) memcpy(lb, sb, nw_tot * sizeof(uint64_t));
+   const int64_t r_l = is_4s
+      ? ((svcore_step_4s_fn_t)fn)(la, lb, NULL, NULL, NULL)
+      : ((svcore_step_2s_fn_t)fn)(la, NULL, NULL, NULL, NULL);
+   ck_assert_int_eq(r_l, exp_ret);
+   for (uint32_t w = 0; w < nw_tot; w++) {
+      ck_assert_uint_eq(la[w], exp_a[w]);
+      if (is_4s && exp_b != NULL)
+         ck_assert_uint_eq(lb[w], exp_b[w]);
+   }
+   code_cache_free(cc);
+#endif
+}
+
+START_TEST(test_svcore_vhdl_ops_and_guard)
+{
+   // Shape 0: ABS 64-bit
+   // Shape 1: ABS 100-bit (2 words)
+   // Shape 2: VMOD 64-bit signed
+   // Shape 3: VMOD 100-bit signed (2 words)
+   // Shape 4: ROL 12-bit with 64-bit signed shift count
+   // Shape 5: ROR 100-bit with 64-bit signed shift count
+   // Shape 6: CBC_BAIL_IF (DIV_ZERO, on_x=0) before STORE_STATE
+   // Shape 7: CBC_BAIL_IF (RANGE_OOB, on_x=1) before STORE_STATE
+   // Shape 8: ROL 12-bit with 100-bit signed shift count (wide b loop)
+   const core_bc_ins_t ins[] = {
+      // Shape 0 (off 0, n 3): dst = ABS(slot 0) -> slot 1
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 64, .a = 0 },
+      { .op = CBC_ABS,         .dst = 1, .width = 64, .a = 0 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 64, .a = 1, .b = 1 },
+      // Shape 1 (off 3, n 3): 100-bit ABS
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 100, .a = 0 },
+      { .op = CBC_ABS,         .dst = 1, .width = 100, .a = 0 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 100, .a = 2, .b = 1 },
+      // Shape 2 (off 6, n 4): 64-bit signed VMOD
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 64, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 64, .a = 1 },
+      { .op = CBC_VMOD,        .flags = CBC_F_SIGNED, .dst = 2, .width = 64, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 64, .a = 2, .b = 2 },
+      // Shape 3 (off 10, n 4): 100-bit signed VMOD
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 100, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 100, .a = 2 },
+      { .op = CBC_VMOD,        .flags = CBC_F_SIGNED, .dst = 2, .width = 100, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 100, .a = 4, .b = 2 },
+      // Shape 4 (off 14, n 4): 12-bit ROL by 64-bit signed count
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 12, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 64, .a = 1 },
+      { .op = CBC_ROL,         .flags = CBC_F_SIGNED, .dst = 2, .width = 12, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 12, .a = 2, .b = 2 },
+      // Shape 5 (off 18, n 4): 100-bit ROR by 64-bit signed count
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 100, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 64, .a = 2 },
+      { .op = CBC_ROR,         .flags = CBC_F_SIGNED, .dst = 2, .width = 100, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 100, .a = 3, .b = 2 },
+      // Shape 6 (off 22, n 4): BAIL_IF(DIV_ZERO, on_x=0) then STORE_STATE
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 1, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 64, .a = 1 },
+      { .op = CBC_BAIL_IF,     .subkind = CORE_GUARD_DIV_ZERO, .dst = CORE_BC_NO_REG, .width = 1, .a = 0 },
+      { .op = CBC_STORE_STATE, .flags = CBC_F_STORE_DEFER, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 64, .a = 2, .b = 1 },
+      // Shape 7 (off 26, n 4): BAIL_IF(RANGE_OOB, on_x=1) then STORE_STATE
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 1, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 64, .a = 1 },
+      { .op = CBC_BAIL_IF,     .subkind = CORE_GUARD_RANGE_OOB, .flags = CBC_F_GUARD_ON_X, .dst = CORE_BC_NO_REG, .width = 1, .a = 0 },
+      { .op = CBC_STORE_STATE, .flags = CBC_F_STORE_DEFER, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 64, .a = 2, .b = 1 },
+      // Shape 8 (off 30, n 4): 12-bit ROL by 100-bit signed count
+      { .op = CBC_LOAD_STATE,  .dst = 0, .width = 12, .a = 0 },
+      { .op = CBC_LOAD_STATE,  .dst = 1, .width = 100, .a = 1 },
+      { .op = CBC_ROL,         .flags = CBC_F_SIGNED, .dst = 2, .width = 12, .a = 0, .b = 1 },
+      { .op = CBC_STORE_STATE, .subkind = CORE_BC_CHG_SCALAR, .dst = CORE_BC_NO_REG, .width = 12, .a = 3, .b = 2 },
+   };
+   const core_bc_shape_t sh[] = {
+      { .kind = CBC_UNIT_COMB, .n_regs = 2, .ins_off = 0,  .n_ins = 3 },
+      { .kind = CBC_UNIT_COMB, .n_regs = 2, .ins_off = 3,  .n_ins = 3 },
+      { .kind = CBC_UNIT_COMB, .n_regs = 3, .ins_off = 6,  .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .n_regs = 3, .ins_off = 10, .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .n_regs = 3, .ins_off = 14, .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .n_regs = 3, .ins_off = 18, .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_DEFER_STORES | CBC_SHAPE_HAS_TRAP, .n_regs = 2, .ins_off = 22, .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .flags = CBC_SHAPE_DEFER_STORES | CBC_SHAPE_HAS_TRAP, .n_regs = 2, .ins_off = 26, .n_ins = 4 },
+      { .kind = CBC_UNIT_COMB, .n_regs = 3, .ins_off = 30, .n_ins = 4 },
+   };
+   const core_bc_view_t view = {
+      .n_shapes = ARRAY_LEN(sh),
+      .n_ins    = ARRAY_LEN(ins),
+      .shapes   = sh,
+      .ins      = ins,
+   };
+
+   // 1. ABS 64-bit: -42 -> 42, INT64_MIN -> INT64_MIN, X -> all-X
+   {
+      uint64_t sa[2] = { (uint64_t)-42, 0 }, sb[2] = { 0, 0 };
+      uint64_t ea[2] = { (uint64_t)-42, 42 }, eb[2] = { 0, 0 };
+      verify_bc_1u_ops_pair(&view, 0, false, sa, NULL, 2, 2, ea, NULL);
+      verify_bc_1u_ops_pair(&view, 0, true,  sa, sb,   2, 2, ea, eb);
+
+      sa[0] = (uint64_t)INT64_MIN; ea[0] = (uint64_t)INT64_MIN; ea[1] = (uint64_t)INT64_MIN;
+      verify_bc_1u_ops_pair(&view, 0, false, sa, NULL, 2, 2, ea, NULL);
+      verify_bc_1u_ops_pair(&view, 0, true,  sa, sb,   2, 2, ea, eb);
+
+      sa[0] = 0x1; sb[0] = 0x1; ea[0] = 0x1; ea[1] = UINT64_MAX; eb[0] = 0x1; eb[1] = UINT64_MAX;
+      verify_bc_1u_ops_pair(&view, 0, true, sa, sb, 2, 7, ea, eb);
+   }
+
+   // 2. ABS 100-bit: -(2^64 + 5) -> (2^64 + 5)
+   {
+      const uint64_t hi_m = (UINT64_C(1) << 36) - 1u;
+      uint64_t sa[4] = { UINT64_C(0) - 5u, (UINT64_C(0) - 2u) & hi_m, 0, 0 };
+      uint64_t ea[4] = { sa[0], sa[1], 5u, 1u };
+      verify_bc_1u_ops_pair(&view, 1, false, sa, NULL, 4, 2, ea, NULL);
+      uint64_t sb[4] = { 0, 0, 0, 0 }, eb[4] = { 0, 0, 0, 0 };
+      verify_bc_1u_ops_pair(&view, 1, true,  sa, sb,   4, 2, ea, eb);
+   }
+
+   // 3. VMOD 64-bit signed: all 4 sign combos + INT64_MIN mod -1 = 0
+   {
+      const struct { int64_t a, b, exp; } vcases[] = {
+         { -7,  4,  1 },
+         {  7, -4, -1 },
+         { -7, -4, -3 },
+         {  7,  4,  3 },
+         { -8,  4,  0 },
+         {  8, -4,  0 },
+         { INT64_MIN, -1, 0 },
+      };
+      for (size_t i = 0; i < ARRAY_LEN(vcases); i++) {
+         uint64_t sa[3] = { (uint64_t)vcases[i].a, (uint64_t)vcases[i].b, 0 };
+         uint64_t sb[3] = { 0, 0, 0 };
+         uint64_t ea[3] = { sa[0], sa[1], (uint64_t)vcases[i].exp };
+         uint64_t eb[3] = { 0, 0, 0 };
+         const int64_t ret = (vcases[i].exp != 0) ? 2 : 0;
+         verify_bc_1u_ops_pair(&view, 2, false, sa, NULL, 3, ret, ea, NULL);
+         verify_bc_1u_ops_pair(&view, 2, true,  sa, sb,   3, ret, ea, eb);
+      }
+   }
+
+   // 4. VMOD 100-bit signed: -7 mod 4 = 1, 7 mod -4 = -1, -7 mod -4 = -3, INT100_MIN mod -1 = 0
+   {
+      const uint64_t hi_m = (UINT64_C(1) << 36) - 1u;
+      uint64_t sa[6] = { (uint64_t)-7, hi_m, 4, 0, 0, 0 };
+      uint64_t sb[6] = { 0 };
+      uint64_t ea[6] = { (uint64_t)-7, hi_m, 4, 0, 1, 0 };
+      uint64_t eb[6] = { 0 };
+      verify_bc_1u_ops_pair(&view, 3, false, sa, NULL, 6, 2, ea, NULL);
+      verify_bc_1u_ops_pair(&view, 3, true,  sa, sb,   6, 2, ea, eb);
+
+      // 7 mod -4 = -1
+      sa[0] = 7; sa[1] = 0; sa[2] = (uint64_t)-4; sa[3] = hi_m;
+      ea[0] = 7; ea[1] = 0; ea[2] = (uint64_t)-4; ea[3] = hi_m; ea[4] = UINT64_MAX; ea[5] = hi_m;
+      verify_bc_1u_ops_pair(&view, 3, false, sa, NULL, 6, 2, ea, NULL);
+      verify_bc_1u_ops_pair(&view, 3, true,  sa, sb,   6, 2, ea, eb);
+
+      // INT100_MIN mod -1 = 0
+      sa[0] = 0; sa[1] = UINT64_C(1) << 35; sa[2] = UINT64_MAX; sa[3] = hi_m; sa[4] = 99; sa[5] = 0;
+      ea[0] = 0; ea[1] = UINT64_C(1) << 35; ea[2] = UINT64_MAX; ea[3] = hi_m; ea[4] = 0;  ea[5] = 0;
+      verify_bc_1u_ops_pair(&view, 3, false, sa, NULL, 6, 2, ea, NULL);
+      verify_bc_1u_ops_pair(&view, 3, true,  sa, sb,   6, 2, ea, eb);
+   }
+
+   // 5. ROL 12-bit (non-pow2): +1, -1, +13 (mod 12 = 1), INT64_MIN (2^63 mod 12 = 8 -> ror 8 = rol 4), X in count
+   {
+      const struct { int64_t sh; uint64_t exp; } rcases[] = {
+         { 0,          0xabc },
+         { 1,          0x579 },
+         { -1,         0x55e },
+         { 13,         0x579 },
+         { INT64_MIN,  0xbca }, // |-2^63| mod 12 = 8; ror 8 on 12b = rol 4: 0xabc -> 0xbca
+      };
+      for (size_t i = 0; i < ARRAY_LEN(rcases); i++) {
+         uint64_t sa[3] = { 0xabc, (uint64_t)rcases[i].sh, 0 };
+         uint64_t sb[3] = { 0, 0, 0 };
+         uint64_t ea[3] = { 0xabc, (uint64_t)rcases[i].sh, rcases[i].exp };
+         uint64_t eb[3] = { 0, 0, 0 };
+         verify_bc_1u_ops_pair(&view, 4, false, sa, NULL, 3, 2, ea, NULL);
+         verify_bc_1u_ops_pair(&view, 4, true,  sa, sb,   3, 2, ea, eb);
+      }
+      // 4s: X in count -> all-X output
+      uint64_t sa[3] = { 0xabc, 0, 0 }, sb[3] = { 0, 1, 0 };
+      uint64_t ea[3] = { 0xabc, 0, 0xfff }, eb[3] = { 0, 1, 0xfff };
+      verify_bc_1u_ops_pair(&view, 4, true, sa, sb, 3, 7, ea, eb);
+      // 4s: X in data rotates with data
+      sa[0] = 0x801; sa[1] = 1; sb[0] = 0x800; sb[1] = 0;
+      ea[0] = 0x801; ea[1] = 1; ea[2] = 0x003; eb[0] = 0x800; eb[1] = 0; eb[2] = 0x001;
+      verify_bc_1u_ops_pair(&view, 4, true, sa, sb, 3, 7, ea, eb);
+   }
+
+   // 6. ROR 100-bit: +4 and -4
+   {
+      const uint64_t hi_m = (UINT64_C(1) << 36) - 1u;
+      uint64_t sa[5] = { 0x10, 0x0, 4, 0, 0 };
+      uint64_t ea[5] = { 0x10, 0x0, 4, 1, 0 };
+      verify_bc_1u_ops_pair(&view, 5, false, sa, NULL, 5, 2, ea, NULL);
+
+      // ROR 100b by -4 = ROL 100b by 4: bit 0 moves to bit 4, bit 99 moves to bit 3
+      sa[0] = 0x1; sa[1] = UINT64_C(1) << 35; sa[2] = (uint64_t)-4;
+      ea[0] = 0x1; ea[1] = UINT64_C(1) << 35; ea[2] = (uint64_t)-4; ea[3] = 0x18; ea[4] = 0;
+      verify_bc_1u_ops_pair(&view, 5, false, sa, NULL, 5, 2, ea, NULL);
+      (void)hi_m;
+   }
+
+   // 7. Wide signed shift count on non-pow2 ROL 12-bit: 100b count = 13 -> rol 1
+   {
+      uint64_t sa[4] = { 0xabc, 13, 0, 0 };
+      uint64_t ea[4] = { 0xabc, 13, 0, 0x579 };
+      verify_bc_1u_ops_pair(&view, 8, false, sa, NULL, 4, 2, ea, NULL);
+      uint64_t sb[4] = { 0 }, eb[4] = { 0 };
+      verify_bc_1u_ops_pair(&view, 8, true, sa, sb, 4, 2, ea, eb);
+   }
+
+   // 8. CBC_BAIL_IF: triggered -> returns -(1 + reason) with ZERO state mutation!
+   {
+      uint64_t sa[3] = { 1, 0xdeadbeef, 0x12345678 };
+      uint64_t sb[3] = { 0, 0, 0x55 };
+      // Shape 6: DIV_ZERO (reason 0 -> ret -1), slot 2 unchanged
+      verify_bc_1u_ops_pair(&view, 6, false, sa, NULL, 3, -1, sa, NULL);
+      verify_bc_1u_ops_pair(&view, 6, true,  sa, sb,   3, -1, sa, sb);
+      // Shape 6 with cond = 0: commits store
+      uint64_t s0[3] = { 0, 0xdeadbeef, 0x12345678 };
+      uint64_t e0[3] = { 0, 0xdeadbeef, 0xdeadbeef };
+      uint64_t b0[3] = { 0, 0, 0 };
+      verify_bc_1u_ops_pair(&view, 6, false, s0, NULL, 3, 2, e0, NULL);
+      verify_bc_1u_ops_pair(&view, 6, true,  s0, sb,   3, 2, e0, b0);
+      // Shape 7: RANGE_OOB (reason 1 -> ret -2), on_x=1 triggers on X (a=1, b=1)
+      uint64_t sx[3] = { 1, 0xdeadbeef, 0x12345678 };
+      uint64_t bx[3] = { 1, 0, 0x55 };
+      verify_bc_1u_ops_pair(&view, 7, true, sx, bx, 3, -2, sx, bx);
+      // Shape 6: on_x=0 does NOT trigger on X (a=1, b=1) -> commits store
+      uint64_t ex[3] = { 1, 0xdeadbeef, 0xdeadbeef };
+      uint64_t ebx[3] = { 1, 0, 0 };
+      verify_bc_1u_ops_pair(&view, 6, true, sx, bx, 3, 2, ex, ebx);
+   }
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -9608,6 +9864,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_static_block_local_wave);
    tcase_add_test(tc, test_svcore_astar_multi_nba_no_comb_prop);
    tcase_add_test(tc, test_svcore_mem_rd_2s_oob_x);
+   tcase_add_test(tc, test_svcore_vhdl_ops_and_guard);
    suite_add_tcase(s, tc);
 
    return s;

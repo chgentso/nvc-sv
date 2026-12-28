@@ -59,6 +59,7 @@ const char *core_op_name(core_op_t op)
       [CORE_OP_NOT]         = "NOT",
       [CORE_OP_LNOT]        = "LNOT",
       [CORE_OP_NEG]         = "NEG",
+      [CORE_OP_ABS]         = "ABS",
       [CORE_OP_COERCE_2S]   = "COERCE_2S",
       [CORE_OP_TRI0]        = "TRI0",
       [CORE_OP_TRI1]        = "TRI1",
@@ -79,9 +80,12 @@ const char *core_op_name(core_op_t op)
       [CORE_OP_MUL]         = "MUL",
       [CORE_OP_DIV]         = "DIV",
       [CORE_OP_MOD]         = "MOD",
+      [CORE_OP_VMOD]        = "VMOD",
       [CORE_OP_SHL]         = "SHL",
       [CORE_OP_SHR]         = "SHR",
       [CORE_OP_ASHR]        = "ASHR",
+      [CORE_OP_ROL]         = "ROL",
+      [CORE_OP_ROR]         = "ROR",
       [CORE_OP_EQ]          = "EQ",
       [CORE_OP_NEQ]         = "NEQ",
       [CORE_OP_CEQ]         = "CEQ",
@@ -107,6 +111,7 @@ const char *core_op_name(core_op_t op)
       [CORE_OP_LATCH]       = "LATCH",
       [CORE_OP_MEM_WR]      = "MEM_WR",
       [CORE_OP_OPAQUE]      = "OPAQUE",
+      [CORE_OP_GUARD]       = "GUARD",
    };
    return (unsigned)op < ARRAY_LEN(names) ? names[op] : "?";
 }
