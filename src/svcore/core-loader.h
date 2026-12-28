@@ -22,6 +22,7 @@
 
 typedef struct core_loader core_loader_t;
 
+void core_loader_init_target(void);
 core_loader_t *core_loader_new(void);
 void *core_loader_load_obj(core_loader_t *ld, const char *name,
                            const void *obj_data, size_t obj_sz);

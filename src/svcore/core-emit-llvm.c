@@ -25,8 +25,6 @@
 #include "svcore/core-bc.h"
 #include "thread.h"
 
-extern void jit_llvm_native_setup(void);
-
 #ifdef HAVE_GIT_SHA
 #include "gitsha.h"
 #endif
@@ -45,7 +43,7 @@ extern void jit_llvm_native_setup(void);
 #include <llvm-c/Transforms/PassBuilder.h>
 #endif
 
-#if defined ARCH_X86_64 || defined ARCH_ARM64
+#if (defined ARCH_X86_64 || defined ARCH_ARM64) && !defined _WIN32
 #define SVCORE_CODE_MODEL LLVMCodeModelSmall
 #else
 #define SVCORE_CODE_MODEL LLVMCodeModelLarge
@@ -223,7 +221,7 @@ static void svcore_get_target_info(jit_cache_t *cache,
    static char *s_cpu = NULL;
    static char *s_features = NULL;
    INIT_ONCE({
-      jit_llvm_native_setup();
+      core_loader_init_target();
       char *t = LLVMGetDefaultTargetTriple();
       char *c = LLVMGetHostCPUName();
       char *f = LLVMGetHostCPUFeatures();
@@ -3048,7 +3046,7 @@ static const void *emit_mod_to_obj(jit_cache_t *cache, LLVMModuleRef mod,
                                      size_t *obj_sz_out,
                                      LLVMMemoryBufferRef *buf_out)
 {
-   jit_llvm_native_setup();
+   core_loader_init_target();
    const char *triple = NULL, *cpu = NULL, *features = NULL;
    svcore_get_target_info(cache, &triple, &cpu, &features);
    char *err = NULL;

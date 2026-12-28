@@ -12744,18 +12744,18 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
 
    if (jit != NULL && mgr->jit == NULL)
       mgr->jit = jit;
+#ifdef ENABLE_LLVM
    if (mgr->loader == NULL && jit != NULL) {
       mgr->loader    = core_loader_new();
-#ifdef ENABLE_LLVM
       extern jit_cache_t *jit_get_jit_cache(jit_t *j);
       mgr->jit_cache = jit_get_jit_cache(jit);
-#endif
       const char *ve = getenv("NVC_SVCORE_VERIFY_LLVM");
       mgr->verify_llvm = (ve != NULL && *ve != '\0' && atoi(ve) > 0);
       const char *se = getenv("NVC_SVCORE_SYNC_LLVM");
       mgr->sync_llvm = mgr->verify_llvm
          || (se != NULL && *se != '\0' && atoi(se) > 0);
    }
+#endif
 
    for (uint32_t i = 0; i < h->n_comb_parts; i++) {
       bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->comb_parts[i].bc_shape_idx,

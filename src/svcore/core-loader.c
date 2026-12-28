@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -36,12 +37,12 @@
 #include <llvm-c/Error.h>
 #include <llvm-c/LLJIT.h>
 #include <llvm-c/Orc.h>
+#include <llvm-c/Support.h>
 #include <llvm-c/Target.h>
 
 struct core_loader {
    LLVMOrcLLJITRef                 lljit;
    LLVMOrcExecutionSessionRef      es;
-   LLVMOrcJITDylibRef              main_jd;
    LLVMOrcSymbolStringPoolEntryRef entry_sym;
    unsigned long long              seq;
    char                            global_prefix;
@@ -61,10 +62,15 @@ static BOOL CALLBACK core_loader_init_target_cb(PINIT_ONCE once, PVOID param,
    (void)once; (void)param; (void)ctx;
    LLVMInitializeNativeTarget();
    LLVMInitializeNativeAsmPrinter();
+   LLVMLoadLibraryPermanently(NULL);
+#if defined(__MINGW32__) && defined(__x86_64__)
+   extern void ___chkstk_ms(void);
+   LLVMAddSymbol("___chkstk_ms", (void *)(uintptr_t)&___chkstk_ms);
+#endif
    return TRUE;
 }
 
-static void core_loader_init_target(void)
+void core_loader_init_target(void)
 {
    InitOnceExecuteOnce(&g_llvm_init_once, core_loader_init_target_cb,
                        NULL, NULL);
@@ -96,9 +102,14 @@ static void core_loader_init_target_cb(void)
 {
    LLVMInitializeNativeTarget();
    LLVMInitializeNativeAsmPrinter();
+   LLVMLoadLibraryPermanently(NULL);
+#if defined(__MINGW32__) && defined(__x86_64__)
+   extern void ___chkstk_ms(void);
+   LLVMAddSymbol("___chkstk_ms", (void *)(uintptr_t)&___chkstk_ms);
+#endif
 }
 
-static void core_loader_init_target(void)
+void core_loader_init_target(void)
 {
    pthread_once(&g_llvm_init_once, core_loader_init_target_cb);
 }
@@ -155,28 +166,65 @@ core_loader_t *core_loader_new(void)
    }
 
    ld->es = LLVMOrcLLJITGetExecutionSession(ld->lljit);
-   ld->main_jd = LLVMOrcLLJITGetMainJITDylib(ld->lljit);
    ld->global_prefix = LLVMOrcLLJITGetGlobalPrefix(ld->lljit);
 
    LLVMOrcExecutionSessionSetErrorReporter(ld->es, core_loader_report_error,
                                            NULL);
 
-   LLVMOrcDefinitionGeneratorRef gen = NULL;
-   err = LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
-      &gen, ld->global_prefix, NULL, NULL);
-   if (err != NULL) {
-      core_loader_log_error("process search generator", err);
-      LLVMErrorRef derr = LLVMOrcDisposeLLJIT(ld->lljit);
-      if (derr != NULL)
-         core_loader_log_error("LLVMOrcDisposeLLJIT", derr);
-      free(ld);
-      return NULL;
-   }
-   LLVMOrcJITDylibAddGenerator(ld->main_jd, gen);
-
    ld->entry_sym = LLVMOrcLLJITMangleAndIntern(ld->lljit, "__nvc_entry");
    core_loader_lock_init(ld);
    return ld;
+}
+
+static LLVMErrorRef core_loader_sym_gen(
+   LLVMOrcDefinitionGeneratorRef gen_obj, void *ctx,
+   LLVMOrcLookupStateRef *lookup_state, LLVMOrcLookupKind kind,
+   LLVMOrcJITDylibRef jd, LLVMOrcJITDylibLookupFlags jd_lookup_flags,
+   LLVMOrcCLookupSet lookup_set, size_t lookup_set_size)
+{
+   (void)gen_obj; (void)lookup_state; (void)kind; (void)jd_lookup_flags;
+   if (lookup_set == NULL || lookup_set_size == 0)
+      return LLVMErrorSuccess;
+
+   core_loader_t *ld = (core_loader_t *)ctx;
+   LLVMOrcCSymbolMapPairs pairs = calloc(lookup_set_size, sizeof(*pairs));
+   if (pairs == NULL)
+      return LLVMErrorSuccess;
+
+   size_t n = 0;
+   for (size_t i = 0; i < lookup_set_size; i++) {
+      LLVMOrcSymbolStringPoolEntryRef sym = lookup_set[i].Name;
+      if (sym == NULL)
+         continue;
+      const char *name = LLVMOrcSymbolStringPoolEntryStr(sym);
+      if (name == NULL)
+         continue;
+      const char *unmangled = name;
+      if (ld->global_prefix != '\0' && unmangled[0] == ld->global_prefix)
+         unmangled++;
+
+      void *addr = LLVMSearchForAddressOfSymbol(unmangled);
+      if (addr == NULL)
+         continue;
+
+      LLVMOrcRetainSymbolStringPoolEntry(sym);
+      pairs[n].Name = sym;
+      pairs[n].Sym.Address = (LLVMOrcExecutorAddress)(uintptr_t)addr;
+      pairs[n].Sym.Flags.GenericFlags = LLVMJITSymbolGenericFlagsExported;
+      pairs[n].Sym.Flags.TargetFlags = 0;
+      n++;
+   }
+
+   LLVMErrorRef err = LLVMErrorSuccess;
+   if (n > 0) {
+      // LLVMOrcAbsoluteSymbols consumes the retained Name entries.
+      LLVMOrcMaterializationUnitRef mu = LLVMOrcAbsoluteSymbols(pairs, n);
+      err = LLVMOrcJITDylibDefine(jd, mu);
+      if (err != NULL)
+         LLVMOrcDisposeMaterializationUnit(mu);
+   }
+   free(pairs);
+   return err;
 }
 
 typedef struct {
@@ -212,23 +260,17 @@ void *core_loader_load_obj(core_loader_t *ld, const char *name,
    LLVMOrcJITDylibRef jd =
       LLVMOrcExecutionSessionCreateBareJITDylib(ld->es, jd_name);
 
-   // Attach a process symbol generator directly to this JITDylib so JITLink
-   // resolves unresolved external intrinsics (memcpy, memset, __udivti3, ...)
-   // during relocation inside jd. The C API does not expose AddToLinkOrder.
-   LLVMOrcDefinitionGeneratorRef gen = NULL;
-   LLVMErrorRef err = LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
-      &gen, ld->global_prefix, NULL, NULL);
-   if (err != NULL) {
-      core_loader_log_error("per-object process generator", err);
-      core_loader_unlock(ld);
-      return NULL;
-   }
-   LLVMOrcJITDylibAddGenerator(jd, gen);
+   // Attach a lightweight custom symbol generator backed by the process table
+   // initialized once in core_loader_init_target_cb (no per-object dlopen).
+   LLVMOrcDefinitionGeneratorRef gen =
+      LLVMOrcCreateCustomCAPIDefinitionGenerator(core_loader_sym_gen, ld, NULL);
+   if (gen != NULL)
+      LLVMOrcJITDylibAddGenerator(jd, gen);
 
    LLVMMemoryBufferRef membuf = LLVMCreateMemoryBufferWithMemoryRangeCopy(
       (const char *)obj_data, obj_sz, name != NULL ? name : "svcore_obj");
    // LLVMOrcLLJITAddObjectFile takes ownership of membuf on all paths.
-   err = LLVMOrcLLJITAddObjectFile(ld->lljit, jd, membuf);
+   LLVMErrorRef err = LLVMOrcLLJITAddObjectFile(ld->lljit, jd, membuf);
    if (err != NULL) {
       core_loader_log_error("LLVMOrcLLJITAddObjectFile", err);
       core_loader_unlock(ld);
@@ -280,6 +322,10 @@ void core_loader_free(core_loader_t *ld)
 }
 
 #else
+
+void core_loader_init_target(void)
+{
+}
 
 core_loader_t *core_loader_new(void)
 {
