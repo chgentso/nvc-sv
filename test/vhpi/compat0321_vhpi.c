@@ -53,7 +53,7 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
       .bufSize   = sizeof(short_vec),
       .value.str = short_vec,
    };
-   VHPI_CHECK(vhpi_put_value(sig_v, &vshort, vhpiDeposit));
+   VHPI_CHECK(vhpi_put_value(sig_v, &vshort, vhpiDepositPropagate));
 
    vhpiCharT badbuf[4] = "abc";
    vhpiValueT bad = {

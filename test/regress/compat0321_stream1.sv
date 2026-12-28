@@ -61,7 +61,7 @@ module compat0321_stream1;
     if (v32 !== 32'h0000000b) $fatal(1, "queue slice short %h", v32);
     q = '{11, 22, 33};
     v32 = {>>{q[0:3]}};
-    if (v32 !== 32'h00000021) $fatal(1, "queue slice full %h", v32);
+    if (v32 !== 32'h0000000b) $fatal(1, "queue slice full %h", v32);
     v32 = {>>{q[2:5]}};
     if (v32 !== 32'h00000021) $fatal(1, "queue slice offset %h", v32);
 

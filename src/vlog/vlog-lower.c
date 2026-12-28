@@ -2468,8 +2468,8 @@ static mir_value_t vlog_unpacked_slice_index(vlog_gen_t *g, vlog_node_t v,
 
    mir_value_t rv = vlog_lower_rvalue(g, vlog_right(v));
    mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_value_t lo = mir_build_cast(g->mu, t_offset, lv, MIR_NULL_STAMP);
-   mir_value_t ro = mir_build_cast(g->mu, t_offset, rv, MIR_NULL_STAMP);
+   mir_value_t lo = mir_build_cast(g->mu, t_offset, lv);
+   mir_value_t ro = mir_build_cast(g->mu, t_offset, rv);
    mir_value_t cmp = mir_build_cmp(
       g->mu, vlog_is_up(dim) ? MIR_CMP_LT : MIR_CMP_GT, lo, ro);
    return mir_build_select(g->mu, t_offset, cmp, lo, ro);
@@ -5785,25 +5785,26 @@ static mir_value_t vlog_bitstream_pack_elem(vlog_gen_t *g, mir_value_t ptr,
 }
 
 static mir_value_t vlog_bitstream_pack_ast(vlog_gen_t *g, mir_value_t ptr,
-                                           vlog_node_t t,
+                                           mir_type_t ft, vlog_node_t t,
                                            uint64_t count_override)
 {
-   mir_type_t ft = mir_get_elem(g->mu, mir_get_type(g->mu, ptr));
    const mir_class_t cls = mir_get_class(g->mu, ft);
    mir_type_t t_offset = mir_offset_type(g->mu);
 
    if (cls == MIR_TYPE_CARRAY) {
       const uint64_t n = mir_get_size(g->mu, ft);
-      const int eb = vlog_stream_ast_level_bits(
-         g, mir_get_elem(g->mu, ft), t, 0);
+      mir_type_t et = mir_get_elem(g->mu, ft);
+      const int eb = vlog_stream_ast_level_bits(g, et, t, 0);
       if (n == 0 || eb <= 0 || n > INT_MAX / (uint64_t)eb)
          return vlog_lower_x(g, mir_vec4_type(g->mu, 1, false));
       const int total = (int)(n * eb);
       mir_value_t result = vlog_lower_x(g, mir_vec4_type(g->mu, total, false));
+      mir_value_t data = mir_build_array_ref(g->mu, ptr,
+                                             mir_const(g->mu, t_offset, 0));
       for (uint64_t i = 0; i < n; i++) {
          mir_value_t ep = mir_build_array_ref(
-            g->mu, ptr, mir_const(g->mu, t_offset, i));
-         mir_value_t part = vlog_bitstream_pack_ast(g, ep, t, 0);
+            g->mu, data, mir_const(g->mu, t_offset, i));
+         mir_value_t part = vlog_bitstream_pack_ast(g, ep, et, t, 0);
          result = mir_build_insert(g->mu, part, result,
                                    mir_const(g->mu, t_offset, i * eb));
       }
@@ -5819,8 +5820,8 @@ static mir_value_t vlog_bitstream_pack_ast(vlog_gen_t *g, mir_value_t ptr,
       vlog_node_t next_t = (count_override == 0 && t != NULL
          && vlog_kind(t) == V_DATA_TYPE
          && vlog_subkind(t) == DT_DYNARRAY) ? vlog_type(t) : t;
-      const int eb = vlog_stream_ast_level_bits(
-         g, mir_get_elem(g->mu, ft), next_t, 0);
+      mir_type_t et = mir_get_elem(g->mu, ft);
+      const int eb = vlog_stream_ast_level_bits(g, et, next_t, 0);
       if (n == 0 || eb <= 0 || n > INT_MAX / (uint64_t)eb)
          return vlog_lower_x(g, mir_vec4_type(g->mu, 1, false));
       const int total = (int)(n * eb);
@@ -5829,7 +5830,7 @@ static mir_value_t vlog_bitstream_pack_ast(vlog_gen_t *g, mir_value_t ptr,
       for (uint64_t i = 0; i < n; i++) {
          mir_value_t ep = mir_build_array_ref(
             g->mu, data, mir_const(g->mu, t_offset, i));
-         mir_value_t part = vlog_bitstream_pack_ast(g, ep, next_t, 0);
+         mir_value_t part = vlog_bitstream_pack_ast(g, ep, et, next_t, 0);
          result = mir_build_insert(g->mu, part, result,
                                    mir_const(g->mu, t_offset, i * eb));
       }
@@ -5840,13 +5841,14 @@ static mir_value_t vlog_bitstream_pack_ast(vlog_gen_t *g, mir_value_t ptr,
 }
 
 static mir_value_t vlog_bitstream_pack_decl(vlog_gen_t *g, mir_value_t ptr,
-                                            vlog_node_t decl)
+                                            mir_type_t ft, vlog_node_t decl)
 {
    uint64_t count = 1;
    for (int i = 0; i < vlog_ranges(decl); i++)
       count *= vlog_size(vlog_range(decl, i));
    vlog_node_t t = vlog_has_type(decl) ? vlog_type(decl) : decl;
-   return vlog_bitstream_pack_ast(g, ptr, t, vlog_ranges(decl) > 0 ? count : 0);
+   return vlog_bitstream_pack_ast(g, ptr, ft, t,
+                                  vlog_ranges(decl) > 0 ? count : 0);
 }
 
 static mir_value_t vlog_bitstream_pack(vlog_gen_t *g, mir_value_t value)
@@ -5867,13 +5869,17 @@ static mir_value_t vlog_bitstream_pack(vlog_gen_t *g, mir_value_t value)
    mir_value_t rec = mir_build_all(g->mu, value);
    mir_value_t result = vlog_lower_x(g, t_vec);
 
+   size_t nfields;
+   const mir_type_t *fields =
+      mir_get_fields(g->mu, mir_get_elem(g->mu, type), &nfields);
+
    vlog_node_t ast = vlog_stream_ast_for_record(g, type);
    if (ast != NULL) {
       const int ndecls = vlog_decls(ast);
       for (int i = 0, pos = 0; i < ndecls; i++) {
          vlog_node_t decl = vlog_decl(ast, i);
          mir_value_t part = vlog_bitstream_pack_decl(
-            g, mir_build_record_ref(g->mu, rec, i), decl);
+            g, mir_build_record_ref(g->mu, rec, i), fields[i], decl);
          result = mir_build_insert(g->mu, part, result,
                                    mir_const(g->mu, t_offset, pos));
          pos += vlog_stream_ast_decl_bits(g, decl);
@@ -5881,9 +5887,6 @@ static mir_value_t vlog_bitstream_pack(vlog_gen_t *g, mir_value_t value)
       return result;
    }
 
-   size_t nfields;
-   const mir_type_t *fields =
-      mir_get_fields(g->mu, mir_get_elem(g->mu, type), &nfields);
    for (size_t i = 0, pos = 0; i < nfields; i++) {
       mir_value_t part = vlog_bitstream_pack_mem(
          g, mir_build_record_ref(g->mu, rec, i), fields[i]);
@@ -5945,25 +5948,27 @@ static void vlog_bitstream_unpack_elem(vlog_gen_t *g, mir_value_t ptr,
 }
 
 static void vlog_bitstream_unpack_ast(vlog_gen_t *g, mir_value_t ptr,
-                                      vlog_node_t t, uint64_t count_override,
+                                      mir_type_t ft, vlog_node_t t,
+                                      uint64_t count_override,
                                       mir_value_t bits, mir_value_t pos)
 {
-   mir_type_t ft = mir_get_elem(g->mu, mir_get_type(g->mu, ptr));
    const mir_class_t cls = mir_get_class(g->mu, ft);
    mir_type_t t_offset = mir_offset_type(g->mu);
 
    if (cls == MIR_TYPE_CARRAY) {
       const uint64_t n = mir_get_size(g->mu, ft);
-      const int eb = vlog_stream_ast_level_bits(
-         g, mir_get_elem(g->mu, ft), t, 0);
+      mir_type_t et = mir_get_elem(g->mu, ft);
+      const int eb = vlog_stream_ast_level_bits(g, et, t, 0);
       if (n == 0 || eb <= 0)
          return;
+      mir_value_t data = mir_build_array_ref(g->mu, ptr,
+                                             mir_const(g->mu, t_offset, 0));
       for (uint64_t i = 0; i < n; i++) {
          mir_value_t ep = mir_build_array_ref(
-            g->mu, ptr, mir_const(g->mu, t_offset, i));
+            g->mu, data, mir_const(g->mu, t_offset, i));
          mir_value_t at = mir_build_add(
             g->mu, t_offset, pos, mir_const(g->mu, t_offset, i * eb));
-         vlog_bitstream_unpack_ast(g, ep, t, 0, bits, at);
+         vlog_bitstream_unpack_ast(g, ep, et, t, 0, bits, at);
       }
       return;
    }
@@ -5977,18 +5982,18 @@ static void vlog_bitstream_unpack_ast(vlog_gen_t *g, mir_value_t ptr,
       vlog_node_t next_t = (count_override == 0 && t != NULL
          && vlog_kind(t) == V_DATA_TYPE
          && vlog_subkind(t) == DT_DYNARRAY) ? vlog_type(t) : t;
-      const int eb = vlog_stream_ast_level_bits(
-         g, mir_get_elem(g->mu, ft), next_t, 0);
+      mir_type_t et = mir_get_elem(g->mu, ft);
+      const int eb = vlog_stream_ast_level_bits(g, et, next_t, 0);
       if (n == 0 || eb <= 0)
          return;
       mir_value_t nv = mir_const(g->mu, t_offset, n);
-      mir_value_t out = vlog_alloc_array(g, mir_get_elem(g->mu, ft), nv);
+      mir_value_t out = vlog_alloc_array(g, et, nv);
       for (uint64_t i = 0; i < n; i++) {
          mir_value_t ep = mir_build_array_ref(
             g->mu, out, mir_const(g->mu, t_offset, i));
          mir_value_t at = mir_build_add(
             g->mu, t_offset, pos, mir_const(g->mu, t_offset, i * eb));
-         vlog_bitstream_unpack_ast(g, ep, next_t, 0, bits, at);
+         vlog_bitstream_unpack_ast(g, ep, et, next_t, 0, bits, at);
       }
       mir_build_store(g->mu, ptr, vlog_wrap_array(g, out, nv));
       return;
@@ -5998,14 +6003,14 @@ static void vlog_bitstream_unpack_ast(vlog_gen_t *g, mir_value_t ptr,
 }
 
 static void vlog_bitstream_unpack_decl(vlog_gen_t *g, mir_value_t ptr,
-                                       vlog_node_t decl, mir_value_t bits,
-                                       mir_value_t pos)
+                                       mir_type_t ft, vlog_node_t decl,
+                                       mir_value_t bits, mir_value_t pos)
 {
    uint64_t count = 1;
    for (int i = 0; i < vlog_ranges(decl); i++)
       count *= vlog_size(vlog_range(decl, i));
    vlog_node_t t = vlog_has_type(decl) ? vlog_type(decl) : decl;
-   vlog_bitstream_unpack_ast(g, ptr, t, vlog_ranges(decl) > 0 ? count : 0,
+   vlog_bitstream_unpack_ast(g, ptr, ft, t, vlog_ranges(decl) > 0 ? count : 0,
                              bits, pos);
 }
 
@@ -6031,6 +6036,9 @@ static mir_value_t vlog_bitstream_unpack(vlog_gen_t *g, mir_type_t type,
                                    MIR_NULL_VALUE);
    mir_value_t rec = mir_build_all(g->mu, acc);
 
+   size_t nfields;
+   const mir_type_t *fields = mir_get_fields(g->mu, t_rec, &nfields);
+
    vlog_node_t ast = vlog_stream_ast_for_record(g, type);
    if (ast != NULL) {
       const int ndecls = vlog_decls(ast);
@@ -6039,14 +6047,12 @@ static mir_value_t vlog_bitstream_unpack(vlog_gen_t *g, mir_type_t type,
          mir_value_t at = mir_build_add(g->mu, t_offset, pos,
                                         mir_const(g->mu, t_offset, off));
          vlog_bitstream_unpack_decl(g, mir_build_record_ref(g->mu, rec, i),
-                                    decl, bits, at);
+                                    fields[i], decl, bits, at);
          off += vlog_stream_ast_decl_bits(g, decl);
       }
       return acc;
    }
 
-   size_t nfields;
-   const mir_type_t *fields = mir_get_fields(g->mu, t_rec, &nfields);
    for (size_t i = 0, off = 0; i < nfields; i++) {
       mir_value_t at = mir_build_add(g->mu, t_offset, pos,
                                      mir_const(g->mu, t_offset, off));
@@ -6193,37 +6199,74 @@ static void vlog_stream_store_mem(vlog_gen_t *g, mir_value_t ptr,
    vlog_loop_end(g, &l);
 }
 
-static void vlog_stream_store_decl(vlog_gen_t *g, mir_value_t ptr,
-                                   vlog_node_t decl, mir_value_t out,
-                                   mir_value_t base, const loc_t *loc)
+static void vlog_stream_store_ast(vlog_gen_t *g, mir_value_t ptr,
+                                  mir_type_t ft, vlog_node_t t,
+                                  uint64_t count_override,
+                                  mir_value_t out, mir_value_t base,
+                                  const loc_t *loc)
 {
-   vlog_node_t elem = NULL;
-   const uint64_t count = vlog_stream_ast_decl_count(g, decl, &elem);
-   const int eb = vlog_stream_ast_type_bits(g, elem);
-   if (eb <= 0)
-      return;
-
+   const mir_class_t cls = mir_get_class(g->mu, ft);
    mir_type_t t_offset = mir_offset_type(g->mu);
-   if (count > 1) {
-      mir_value_t data = ptr;
-      if (vlog_stream_decl_is_uarray(g, decl, elem)) {
-         mir_value_t ua = mir_build_load(g->mu, ptr);
-         data = mir_build_unwrap(g->mu, ua);
-      }
 
+   if (cls == MIR_TYPE_CARRAY) {
+      const uint64_t n = mir_get_size(g->mu, ft);
+      mir_type_t et = mir_get_elem(g->mu, ft);
+      const int eb = vlog_stream_ast_level_bits(g, et, t, 0);
+      if (n == 0 || eb <= 0)
+         return;
       mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t step = mir_const(g->mu, t_offset, eb / g->stream_ubits);
+      mir_value_t data = mir_build_array_ref(g->mu, ptr, zero);
       vlog_loop_t l;
-      vlog_loop_begin(g, &l, zero, mir_const(g->mu, t_offset, count));
+      vlog_loop_begin(g, &l, zero, mir_const(g->mu, t_offset, n));
       mir_value_t ep = mir_build_array_ref(g->mu, data, l.i);
       mir_value_t at = mir_build_add(
-         g->mu, t_offset, base,
-         mir_build_mul(g->mu, t_offset, l.i,
-                       mir_const(g->mu, t_offset, eb / g->stream_ubits)));
-      vlog_stream_store_value(g, mir_build_load(g->mu, ep), out, at, loc);
+         g->mu, t_offset, base, mir_build_mul(g->mu, t_offset, l.i, step));
+      vlog_stream_store_ast(g, ep, et, t, 0, out, at, loc);
       vlog_loop_end(g, &l);
+      return;
    }
-   else
-      vlog_stream_store_value(g, mir_build_load(g->mu, ptr), out, base, loc);
+
+   if (cls == MIR_TYPE_UARRAY) {
+      t = vlog_stream_ast_resolve(t);
+      const uint64_t n = count_override > 0 ? count_override
+         : (t != NULL && vlog_kind(t) == V_DATA_TYPE
+            && vlog_subkind(t) == DT_DYNARRAY && vlog_ranges(t) > 0)
+            ? vlog_size(t) : 0;
+      vlog_node_t next_t = (count_override == 0 && t != NULL
+         && vlog_kind(t) == V_DATA_TYPE
+         && vlog_subkind(t) == DT_DYNARRAY) ? vlog_type(t) : t;
+      mir_type_t et = mir_get_elem(g->mu, ft);
+      const int eb = vlog_stream_ast_level_bits(g, et, next_t, 0);
+      if (n == 0 || eb <= 0)
+         return;
+      mir_value_t data = mir_build_unwrap(g->mu, mir_build_load(g->mu, ptr));
+      mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t step = mir_const(g->mu, t_offset, eb / g->stream_ubits);
+      vlog_loop_t l;
+      vlog_loop_begin(g, &l, zero, mir_const(g->mu, t_offset, n));
+      mir_value_t ep = mir_build_array_ref(g->mu, data, l.i);
+      mir_value_t at = mir_build_add(
+         g->mu, t_offset, base, mir_build_mul(g->mu, t_offset, l.i, step));
+      vlog_stream_store_ast(g, ep, et, next_t, 0, out, at, loc);
+      vlog_loop_end(g, &l);
+      return;
+   }
+
+   vlog_stream_store_value(g, mir_build_load(g->mu, ptr), out, base, loc);
+}
+
+static void vlog_stream_store_decl(vlog_gen_t *g, mir_value_t ptr,
+                                   mir_type_t ft, vlog_node_t decl,
+                                   mir_value_t out, mir_value_t base,
+                                   const loc_t *loc)
+{
+   uint64_t count = 1;
+   for (int i = 0; i < vlog_ranges(decl); i++)
+      count *= vlog_size(vlog_range(decl, i));
+   vlog_node_t t = vlog_has_type(decl) ? vlog_type(decl) : decl;
+   vlog_stream_store_ast(g, ptr, ft, t, vlog_ranges(decl) > 0 ? count : 0,
+                         out, base, loc);
 }
 
 static void vlog_stream_store_value(vlog_gen_t *g, mir_value_t val,
@@ -6241,13 +6284,18 @@ static void vlog_stream_store_value(vlog_gen_t *g, mir_value_t val,
       mir_type_t t_offset = mir_offset_type(g->mu);
       mir_value_t rec = mir_build_all(g->mu, val);
 
+      mir_type_t t_rec = mir_get_elem(g->mu, type);
+      size_t nfields;
+      const mir_type_t *fields = mir_get_fields(g->mu, t_rec, &nfields);
+
       vlog_node_t ast = vlog_stream_ast_for_record(g, type);
       if (ast != NULL) {
          const int ndecls = vlog_decls(ast);
          for (int i = 0; i < ndecls; i++) {
             vlog_node_t decl = vlog_decl(ast, i);
             vlog_stream_store_decl(
-               g, mir_build_record_ref(g->mu, rec, i), decl, out, base, loc);
+               g, mir_build_record_ref(g->mu, rec, i), fields[i], decl, out,
+               base, loc);
             const int fb = vlog_stream_ast_decl_bits(g, decl);
             base = mir_build_add(
                g->mu, t_offset, base,
@@ -6256,9 +6304,6 @@ static void vlog_stream_store_value(vlog_gen_t *g, mir_value_t val,
          return;
       }
 
-      mir_type_t t_rec = mir_get_elem(g->mu, type);
-      size_t nfields;
-      const mir_type_t *fields = mir_get_fields(g->mu, t_rec, &nfields);
       for (size_t i = 0; i < nfields; i++) {
          vlog_stream_store_mem(g, mir_build_record_ref(g->mu, rec, i),
                                fields[i], out, base, loc);
@@ -6501,26 +6546,28 @@ static void vlog_stream_load_elem(vlog_gen_t *g, mir_value_t ptr,
 }
 
 static void vlog_stream_load_ast(vlog_gen_t *g, mir_value_t ptr,
-                                 vlog_node_t t, uint64_t count_override,
+                                 mir_type_t ft, vlog_node_t t,
+                                 uint64_t count_override,
                                  mir_value_t data, mir_value_t base)
 {
-   mir_type_t ft = mir_get_elem(g->mu, mir_get_type(g->mu, ptr));
    const mir_class_t cls = mir_get_class(g->mu, ft);
    mir_type_t t_offset = mir_offset_type(g->mu);
 
    if (cls == MIR_TYPE_CARRAY) {
       const uint64_t n = mir_get_size(g->mu, ft);
-      const int eb = vlog_stream_ast_level_bits(
-         g, mir_get_elem(g->mu, ft), t, 0);
+      mir_type_t et = mir_get_elem(g->mu, ft);
+      const int eb = vlog_stream_ast_level_bits(g, et, t, 0);
       if (n == 0 || eb <= 0)
          return;
+      mir_value_t elems = mir_build_array_ref(g->mu, ptr,
+                                              mir_const(g->mu, t_offset, 0));
       for (uint64_t i = 0; i < n; i++) {
          mir_value_t ep = mir_build_array_ref(
-            g->mu, ptr, mir_const(g->mu, t_offset, i));
+            g->mu, elems, mir_const(g->mu, t_offset, i));
          mir_value_t at = mir_build_add(
             g->mu, t_offset, base,
             mir_const(g->mu, t_offset, i * eb / g->stream_ubits));
-         vlog_stream_load_ast(g, ep, t, 0, data, at);
+         vlog_stream_load_ast(g, ep, et, t, 0, data, at);
       }
       return;
    }
@@ -6534,19 +6581,19 @@ static void vlog_stream_load_ast(vlog_gen_t *g, mir_value_t ptr,
       vlog_node_t next_t = (count_override == 0 && t != NULL
          && vlog_kind(t) == V_DATA_TYPE
          && vlog_subkind(t) == DT_DYNARRAY) ? vlog_type(t) : t;
-      const int eb = vlog_stream_ast_level_bits(
-         g, mir_get_elem(g->mu, ft), next_t, 0);
+      mir_type_t et = mir_get_elem(g->mu, ft);
+      const int eb = vlog_stream_ast_level_bits(g, et, next_t, 0);
       if (n == 0 || eb <= 0)
          return;
       mir_value_t nv = mir_const(g->mu, t_offset, n);
-      mir_value_t out = vlog_alloc_array(g, mir_get_elem(g->mu, ft), nv);
+      mir_value_t out = vlog_alloc_array(g, et, nv);
       for (uint64_t i = 0; i < n; i++) {
          mir_value_t ep = mir_build_array_ref(
             g->mu, out, mir_const(g->mu, t_offset, i));
          mir_value_t at = mir_build_add(
             g->mu, t_offset, base,
             mir_const(g->mu, t_offset, i * eb / g->stream_ubits));
-         vlog_stream_load_ast(g, ep, next_t, 0, data, at);
+         vlog_stream_load_ast(g, ep, et, next_t, 0, data, at);
       }
       mir_build_store(g->mu, ptr, vlog_wrap_array(g, out, nv));
       return;
@@ -6556,14 +6603,14 @@ static void vlog_stream_load_ast(vlog_gen_t *g, mir_value_t ptr,
 }
 
 static void vlog_stream_load_decl(vlog_gen_t *g, mir_value_t ptr,
-                                  vlog_node_t decl, mir_value_t data,
-                                  mir_value_t base)
+                                  mir_type_t ft, vlog_node_t decl,
+                                  mir_value_t data, mir_value_t base)
 {
    uint64_t count = 1;
    for (int i = 0; i < vlog_ranges(decl); i++)
       count *= vlog_size(vlog_range(decl, i));
    vlog_node_t t = vlog_has_type(decl) ? vlog_type(decl) : decl;
-   vlog_stream_load_ast(g, ptr, t, vlog_ranges(decl) > 0 ? count : 0,
+   vlog_stream_load_ast(g, ptr, ft, t, vlog_ranges(decl) > 0 ? count : 0,
                         data, base);
 }
 
@@ -6578,13 +6625,16 @@ static mir_value_t vlog_stream_load_value(vlog_gen_t *g, mir_type_t type,
                                       MIR_NULL_VALUE);
       mir_value_t rec = mir_build_all(g->mu, acc);
 
+      size_t nfields;
+      const mir_type_t *fields = mir_get_fields(g->mu, t_rec, &nfields);
+
       vlog_node_t ast = vlog_stream_ast_for_record(g, type);
       if (ast != NULL) {
          const int ndecls = vlog_decls(ast);
          for (int i = 0; i < ndecls; i++) {
             vlog_node_t decl = vlog_decl(ast, i);
             vlog_stream_load_decl(g, mir_build_record_ref(g->mu, rec, i),
-                                  decl, data, base);
+                                  fields[i], decl, data, base);
             const int fb = vlog_stream_ast_decl_bits(g, decl);
             base = mir_build_add(
                g->mu, t_offset, base,
@@ -6593,8 +6643,6 @@ static mir_value_t vlog_stream_load_value(vlog_gen_t *g, mir_type_t type,
          return acc;
       }
 
-      size_t nfields;
-      const mir_type_t *fields = mir_get_fields(g->mu, t_rec, &nfields);
       for (size_t i = 0; i < nfields; i++) {
          vlog_stream_load_mem(g, mir_build_record_ref(g->mu, rec, i),
                               fields[i], data, base);

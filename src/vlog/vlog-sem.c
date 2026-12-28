@@ -9506,8 +9506,12 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
       {
          if (vlog_has_value(v)) {
             vlog_node_t val = vlog_value(v);
-            if (vlog_kind(val) == V_DATA_TYPE || vlog_kind(val) == V_TYPE_DECL)
-               vlog_check_type(val);
+            if (vlog_kind(val) == V_DATA_TYPE)
+               vlog_check_data_type(val);
+            else if (vlog_kind(val) == V_TYPE_DECL) {
+               if (vlog_has_type(val))
+                  vlog_check_type(val);
+            }
             else
                vlog_check_expr(val);
          }
