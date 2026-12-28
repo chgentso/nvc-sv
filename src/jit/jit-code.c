@@ -291,7 +291,9 @@ static prof_kind_t classify_jit_name(const char *name, jit_func_t *f,
       return PROF_KIND_SVCORE;
 
    if (name != NULL) {
-      if (strstr(name, ".$svsim_core_") != NULL)
+      if (strstr(name, ".$svsim_core_") != NULL
+          || strstr(name, ".$svcore_") != NULL
+          || strncmp(name, "$svcore_", 8) == 0)
          return PROF_KIND_SVCORE;
       if (strstr(name, ".$svsim_") != NULL)
          return PROF_KIND_SVSIM;

@@ -5310,14 +5310,17 @@ void model_reset(rt_model_t *m)
 
    tlab_reset(thread->tlab);   // No allocations can be live past here
 
-   rt_island_reset_all(m->islands);
-   if (unlikely(m->svcore != NULL))
-      rt_svcore_reset(m, m->svcore);
-   if (unlikely(m->svsim != NULL))
-      rt_svsim_reset(m, m->svsim);
-
    if (m->islands != NULL || m->svsim != NULL || m->svcore != NULL) {
+      // Keep in_reset set while islands/svcore/svsim publish initial values so
+      // update_driving_outputs propagates across multi-hop component ports even
+      // though m->iteration is -1 (which truncates delta_cycle_t event_delta).
       m->in_reset = true;
+      rt_island_reset_all(m->islands);
+      if (unlikely(m->svcore != NULL))
+         rt_svcore_reset(m, m->svcore);
+      if (unlikely(m->svsim != NULL))
+         rt_svsim_reset(m, m->svsim);
+
       for (unsigned pass = 0; pass < 16; pass++) {
          bool progress = false;
          if (m->islands != NULL
@@ -7511,13 +7514,30 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
    }
 
    if (unlikely(m->svcore != NULL && rt_svcore_has_update_dirty(m->svcore))) {
+      // Evaluating combinational svcore regions replaces kernel continuous
+      // assignments: keep blocking_update clear so converted VHDL outputs
+      // woken via deposit_signal run on reschedq in this delta cycle.
+      const bool prev_blocking = m->blocking_update;
+      m->blocking_update = false;
+      m->procq_is_current = !finishing;
       for (unsigned pass = 0; pass < 16; pass++) {
          if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_UPDATE)) {
+            m->blocking_update = prev_blocking;
+            m->procq_is_current = false;
             m->force_stop = true;
             return false;
          }
-         if (m->reschedq.count > 0)
+         while (m->reschedq.count > 0) {
             run_resched_procs(m);
+            while (heap_size(m->driving_heap) > 0) {
+               rt_nexus_t *n = heap_extract_min(m->driving_heap);
+               update_driving(m, n, true);
+            }
+            while (heap_size(m->effective_heap) > 0) {
+               rt_nexus_t *n = heap_extract_min(m->effective_heap);
+               update_effective(m, n);
+            }
+         }
          if (m->svsim != NULL && rt_svsim_has_dirty(m->svsim)) {
             rt_svsim_set_update_loop(m->svsim, true);
             const bool ok = finishing
@@ -7525,6 +7545,8 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
                : rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE);
             rt_svsim_set_update_loop(m->svsim, false);
             if (!ok) {
+               m->blocking_update = prev_blocking;
+               m->procq_is_current = false;
                m->force_stop = true;
                return false;
             }
@@ -7534,6 +7556,8 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
          if (!rt_svcore_has_update_dirty(m->svcore))
             break;
       }
+      m->blocking_update = prev_blocking;
+      m->procq_is_current = false;
    }
 
    return true;

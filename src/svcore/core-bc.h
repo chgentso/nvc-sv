@@ -452,11 +452,13 @@ void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
 
 void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
                                            jit_cache_t *cache,
-                                           const core_bc_t2_desc_t *desc);
+                                           const core_bc_t2_desc_t *desc,
+                                           const char *region_name);
 
 void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
                                    const core_bc_view_t *view,
                                    const core_bc_t2_desc_t *desc,
+                                   const char *region_name,
                                    bool *was_hit_out);
 
 bool svcore_llvm_was_hot(jit_cache_t *cache, const core_bc_shape_t *sh,
@@ -523,9 +525,10 @@ static inline void *svcore_llvm_try_load_cached_tier(code_cache_t *code,
 }
 
 static inline void *svcore_llvm_try_load_cached_tier2_sb(
-   code_cache_t *code, jit_cache_t *cache, const core_bc_t2_desc_t *desc)
+   code_cache_t *code, jit_cache_t *cache, const core_bc_t2_desc_t *desc,
+   const char *region_name)
 {
-   (void)code; (void)cache; (void)desc;
+   (void)code; (void)cache; (void)desc; (void)region_name;
    return NULL;
 }
 
@@ -533,9 +536,10 @@ static inline void *svcore_llvm_compile_tier2_sb(code_cache_t *code,
                                                  jit_cache_t *cache,
                                                  const core_bc_view_t *view,
                                                  const core_bc_t2_desc_t *desc,
+                                                 const char *region_name,
                                                  bool *was_hit_out)
 {
-   (void)code; (void)cache; (void)view; (void)desc;
+   (void)code; (void)cache; (void)view; (void)desc; (void)region_name;
    if (was_hit_out != NULL) *was_hit_out = false;
    return NULL;
 }

@@ -8371,25 +8371,54 @@ static bool vc_vlog_block_is_cutout_candidate(tree_t block)
       && vc_block_is_port_cutout_candidate_ex(block, true);
 }
 
-static unsigned vc_count_subtree_procs(tree_t block, bool *has_non_vhdl)
+typedef struct {
+   hash_t *proc_cache;
+   hash_t *prescan_cache;
+} vc_walk_cache_t;
+
+static vc_walk_cache_t *g_vc_walk_cache = NULL;
+
+static unsigned vc_count_subtree_procs(tree_t block, bool *has_non_vhdl,
+                                       bool *has_fused_vlog)
 {
-   if (vc_block_is_vlog_cutout(block)) {
-      if (svcore_can_fuse_into_vhdl(block)
-          || vc_block_is_port_cutout_candidate_ex(block, true))
-         return 0;
-      *has_non_vhdl = true;
-      return 0;
+   if (g_vc_walk_cache != NULL && g_vc_walk_cache->proc_cache != NULL) {
+      uintptr_t cached = (uintptr_t)hash_get(g_vc_walk_cache->proc_cache, block);
+      if (cached != 0) {
+         if ((cached & 2u) && has_non_vhdl != NULL)
+            *has_non_vhdl = true;
+         if ((cached & 4u) && has_fused_vlog != NULL)
+            *has_fused_vlog = true;
+         return (unsigned)(cached >> 3);
+      }
    }
+   bool loc_non = false, loc_fused = false;
    unsigned cnt = 0;
-   const int nstmts = tree_stmts(block);
-   for (int i = 0; i < nstmts; i++) {
-      tree_t s = tree_stmt(block, i);
-      if (tree_kind(s) == T_PROCESS)
-         cnt++;
-      else if (tree_kind(s) == T_PSL_DIRECT)
-         *has_non_vhdl = true;
-      else if (tree_kind(s) == T_BLOCK)
-         cnt += vc_count_subtree_procs(s, has_non_vhdl);
+   if (vc_block_is_vlog_cutout(block)) {
+      if (svcore_can_fuse_into_vhdl(block))
+         loc_fused = true;
+      else if (!vc_block_is_port_cutout_candidate_ex(block, true))
+         loc_non = true;
+   }
+   else {
+      const int nstmts = tree_stmts(block);
+      for (int i = 0; i < nstmts; i++) {
+         tree_t s = tree_stmt(block, i);
+         if (tree_kind(s) == T_PROCESS)
+            cnt++;
+         else if (tree_kind(s) == T_PSL_DIRECT)
+            loc_non = true;
+         else if (tree_kind(s) == T_BLOCK)
+            cnt += vc_count_subtree_procs(s, &loc_non, &loc_fused);
+      }
+   }
+   if (loc_non && has_non_vhdl != NULL)
+      *has_non_vhdl = true;
+   if (loc_fused && has_fused_vlog != NULL)
+      *has_fused_vlog = true;
+   if (g_vc_walk_cache != NULL && g_vc_walk_cache->proc_cache != NULL) {
+      uintptr_t val = ((uintptr_t)cnt << 3) | (loc_fused ? 4u : 0u)
+         | (loc_non ? 2u : 0u) | 1u;
+      hash_put(g_vc_walk_cache->proc_cache, block, (void *)val);
    }
    return cnt;
 }
@@ -9674,8 +9703,36 @@ static void vc_prescan_proc_cb(tree_t t, void *arg)
    }
 }
 
+static bool vc_prescan_block_impl(tree_t block, bool is_root,
+                                  const char **reason_out);
+
 static bool vc_prescan_block(tree_t block, bool is_root,
                              const char **reason_out)
+{
+   if (g_vc_walk_cache != NULL && g_vc_walk_cache->prescan_cache != NULL) {
+      void *c = hash_get(g_vc_walk_cache->prescan_cache, block);
+      if (c != NULL) {
+         if (c == (void *)(uintptr_t)1)
+            return true;
+         if (reason_out != NULL)
+            *reason_out = (const char *)c;
+         return false;
+      }
+   }
+   const char *loc_reason = NULL;
+   const bool ok = vc_prescan_block_impl(block, is_root, &loc_reason);
+   if (g_vc_walk_cache != NULL && g_vc_walk_cache->prescan_cache != NULL) {
+      hash_put(g_vc_walk_cache->prescan_cache, block,
+               ok ? (void *)(uintptr_t)1
+                  : (void *)(loc_reason ?: "unknown"));
+   }
+   if (!ok && reason_out != NULL)
+      *reason_out = loc_reason;
+   return ok;
+}
+
+static bool vc_prescan_block_impl(tree_t block, bool is_root,
+                                  const char **reason_out)
 {
    const int nports = tree_ports(block);
    for (int i = 0; i < nports; i++) {
@@ -10510,8 +10567,11 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       return NULL;
 
    bool has_non_vhdl = false;
-   const unsigned n_procs = vc_count_subtree_procs(root, &has_non_vhdl);
-   if (has_non_vhdl || n_procs < min_procs || n_procs == 0)
+   bool has_fused_vlog = false;
+   const unsigned n_procs = vc_count_subtree_procs(root, &has_non_vhdl,
+                                                   &has_fused_vlog);
+   const unsigned eff_min = has_fused_vlog ? 1u : min_procs;
+   if (has_non_vhdl || n_procs < eff_min || n_procs == 0)
       return NULL;
 
    tree_t hier = tree_decl(root, 0);
@@ -10770,8 +10830,11 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
       if (!(r->flags & CORE_REG_VHDL_PROMOTABLE))
          vc_fail(&ctx, "unpromotable in auto mode");
-      else if (r->ffs.count < 64u && r->memories.count == 0)
-         vc_fail(&ctx, "too few FFs in auto mode");
+      else if (!(r->flags & CORE_REG_MIXED_FUSED)) {
+         const uint32_t n_io = r->inputs.count + r->outputs.count;
+         if (r->ffs.count < 256u || r->ffs.count < 4u * n_io)
+            vc_fail(&ctx, "too few FFs in auto mode");
+      }
    }
 
 cleanup:
@@ -10896,8 +10959,11 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
    if (!is_vlog && !vc_block_is_readonly_cutout(block)
        && tree_ports(block) > 0 && hier != NULL && tree_kind(hier) == T_HIER) {
       bool has_non_vhdl = false;
-      const unsigned n_procs = vc_count_subtree_procs(block, &has_non_vhdl);
-      if (!has_non_vhdl && n_procs >= min_procs && n_procs > 0) {
+      bool has_fused_vlog = false;
+      const unsigned n_procs = vc_count_subtree_procs(block, &has_non_vhdl,
+                                                      &has_fused_vlog);
+      const unsigned eff_min = has_fused_vlog ? 1u : min_procs;
+      if (!has_non_vhdl && n_procs >= eff_min && n_procs > 0) {
          const char *flt = getenv("NVC_VHDL_CORE_FILTER");
          if (flt == NULL || flt[0] == '\0'
              || strstr(istr(tree_ident(hier)), flt) != NULL) {
@@ -10940,15 +11006,28 @@ bool vhdl_core_has_eligible_subtree(tree_t top)
    const unsigned min_procs = (eng == VHDL_ENGINE_CORE)
       ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
 
+   vc_walk_cache_t wc = {
+      .proc_cache    = hash_new(256),
+      .prescan_cache = hash_new(256),
+   };
+   vc_walk_cache_t *prev_wc = g_vc_walk_cache;
+   g_vc_walk_cache = &wc;
+
+   bool found = false;
    tree_t anc[64];
    const int ntops = tree_stmts(top);
    for (int i = 0; i < ntops; i++) {
       tree_t s = tree_stmt(top, i);
       if (tree_kind(s) == T_BLOCK
-          && vc_block_has_eligible(s, min_procs, anc, 0))
-         return true;
+          && vc_block_has_eligible(s, min_procs, anc, 0)) {
+         found = true;
+         break;
+      }
    }
-   return false;
+   g_vc_walk_cache = prev_wc;
+   hash_free(wc.proc_cache);
+   hash_free(wc.prescan_cache);
+   return found;
 }
 
 void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
@@ -10960,6 +11039,13 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
    const unsigned min_procs = (eng == VHDL_ENGINE_CORE)
       ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
 
+   vc_walk_cache_t wc = {
+      .proc_cache    = hash_new(256),
+      .prescan_cache = hash_new(256),
+   };
+   vc_walk_cache_t *prev_wc = g_vc_walk_cache;
+   g_vc_walk_cache = &wc;
+
    tree_t anc[64];
    const int ntops = tree_stmts(top);
    for (int i = 0; i < ntops; i++) {
@@ -10967,6 +11053,9 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
       if (tree_kind(s) == T_BLOCK)
          vc_walk_blocks(s, min_procs, design_io, top, anc, 0, absorbed_blocks);
    }
+   g_vc_walk_cache = prev_wc;
+   hash_free(wc.proc_cache);
+   hash_free(wc.prescan_cache);
    if (absorbed_blocks != NULL && *design_io != NULL)
       svcore_remove_absorbed_regions(*design_io, absorbed_blocks);
 }

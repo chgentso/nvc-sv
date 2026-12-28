@@ -17756,7 +17756,8 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    // A Verilog root is flattened by reheat_lower_at_elab after the temporary
    // elaboration context and arena are released; a VHDL root with Verilog
    // components still needs the design here for a later reheat run
-   if (!reheat_skip_elab_lower() && !want_vhdl_core && !has_vlog_root)
+   if (!reheat_skip_elab_lower() && !want_vhdl_core && !has_vlog_root
+       && stats.vlog_scopes > 0)
       svcore_prepare_design(e, mc, cover, true);
 
    if (elab_sparse != NULL && !sparse_owned_by_mc) {

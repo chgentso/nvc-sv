@@ -2431,6 +2431,23 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    meta.sv_core = meta.rtl_islands == RTL_ISLANDS_HIER
       && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE;
    meta.vhdl_engine = (uint8_t)opt_get_int(OPT_VHDL_ENGINE);
+   if (meta.vhdl_engine == VHDL_ENGINE_AUTO
+       && !elab_vhdl_top_uses_core()
+       && !elab_vhdl_top_has_vlog()) {
+      bool vlog_root = false;
+      for (int i = 0; i < tree_stmts(e); i++) {
+         tree_t s = tree_stmt(e, i);
+         if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0) {
+            tree_t d0 = tree_decl(s, 0);
+            if (tree_kind(d0) == T_HIER && tree_subkind(d0) == T_VERILOG) {
+               vlog_root = true;
+               break;
+            }
+         }
+      }
+      if (!vlog_root)
+         meta.vhdl_engine = VHDL_ENGINE_ISLANDS;
+   }
    if (meta.sv_auto) {
       // Chosen at the end of elab() from the analyses the elaboration
       // made, and kept in the design so that a run does not choose again

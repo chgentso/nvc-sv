@@ -3424,12 +3424,24 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    if (s == NULL) {
       source = fst_port_source(wd, scope, block, v, &soff, &swidth, &ssig);
       if (source == NULL && ssig == NULL) {
+         bool is_vhdl_port = false;
+         const int nbp = tree_ports(block);
+         if (nbp > 0) {
+            ident_t vid = ident_downcase(vlog_ident(v));
+            for (int pi = 0; pi < nbp; pi++) {
+               if (ident_downcase(tree_ident(tree_port(block, pi))) == vid) {
+                  is_vhdl_port = true;
+                  break;
+               }
+            }
+         }
          soff = 0;
          swidth = 0;
          rt_signal_t *csig = NULL;
          int32_t coff = 0;
-         if (rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
-                                        &csig, &coff)) {
+         if (!is_vhdl_port
+             && rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
+                                           &csig, &coff)) {
             const unsigned dw = vlog_has_type(v) ? vlog_size(vlog_type(v)) : 0;
             if (coff == 0 && (dw == 0 || signal_width(csig) == dw))
                s = csig;

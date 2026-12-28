@@ -1319,15 +1319,23 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
       if (mute) {
          isl->vhdl_pre_edge_synced = 0;
          island_clear_dirty(isl);
-         isl->in_dirty_list = false;
          isl->has_dirty_inputs = false;
          isl->dirty_in_mask = 0;
          if (isl->dirty_in_words != NULL)
             memset(isl->dirty_in_words, 0,
                    isl->dirty_in_nwords * sizeof(uint64_t));
-         isl->in_defer_dirty = false;
-         isl->in_defer_direct = false;
-         isl->in_cl_dirty_in = false;
+         if (isl->in_cl_dirty_in && isl->cluster != NULL) {
+            rt_super_island_t *cl = isl->cluster;
+            for (uint32_t j = 0; j < cl->n_dirty_in; j++) {
+               if (cl->dirty_in_list[j] == isl) {
+                  cl->dirty_in_list[j] = cl->dirty_in_list[--cl->n_dirty_in];
+                  break;
+               }
+            }
+            if (cl->n_dirty_in == 0)
+               cl->has_dirty_inputs = false;
+            isl->in_cl_dirty_in = false;
+         }
          isl->need_sync_out = false;
          isl->ff_pending_head = NULL;
          isl->ff_pending_tail = NULL;
@@ -2261,6 +2269,8 @@ void rt_island_promote_deferred(rt_island_mgr_t *mgr)
       for (unsigned i = 0; i < nd; i++) {
          rt_island_t *isl = mgr->defer_direct_q.items[i];
          isl->in_defer_direct = false;
+         if (island_vhdl_muted(isl))
+            continue;
          island_apply_direct_outs(isl);
       }
       mgr->defer_direct_q.count = 0;
@@ -2274,6 +2284,8 @@ void rt_island_promote_deferred(rt_island_mgr_t *mgr)
          rt_island_sig_t *s = mgr->defer_in_q.items[i];
          s->in_defer_in = false;
          rt_island_t *isl = s->isl;
+         if (island_vhdl_muted(isl))
+            continue;
          // The value now, before the processes of this delta cycle run
          if (likely(isl->in_descs != NULL))
             island_sync_in_desc(isl, &(isl->in_descs[s->in_idx]), isl->act_on);
@@ -2303,6 +2315,8 @@ void rt_island_promote_deferred(rt_island_mgr_t *mgr)
    for (unsigned i = 0; i < n; i++) {
       rt_island_t *isl = mgr->defer_dirty_q.items[i];
       isl->in_defer_dirty = false;
+      if (island_vhdl_muted(isl))
+         continue;
       island_mark_dirty(isl);
    }
    mgr->defer_dirty_q.count = 0;

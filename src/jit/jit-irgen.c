@@ -3750,7 +3750,10 @@ static void irgen_op_closure(jit_irgen_t *g, mir_value_t n)
       for (int j = 0; j < slots; j++) {
          jit_value_t slot_ptr =
             jit_addr_from_value(ptr, offsetof(ffi_closure_t, args[pos++]));
-         j_store(g, JIT_SZ_64, irgen_get_slot(g, arg, j), slot_ptr);
+         jit_value_t val = (slots > 1)
+            ? irgen_get_slot(g, arg, j)
+            : irgen_get_value(g, arg);
+         j_store(g, JIT_SZ_64, val, slot_ptr);
       }
    }
 }

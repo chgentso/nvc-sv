@@ -3190,14 +3190,17 @@ static void mgr_llvm_run_job(rt_svcore_mgr_t *mgr, const core_llvm_job_t *job)
       return;
    }
    if (job->is_t2) {
+      const char *rname = job->bc_reg != NULL
+         ? desc_str(&(job->bc_reg->d), job->bc_reg->d.hdr->root_name_str)
+         : NULL;
       void *fn = svcore_llvm_try_load_cached_tier2_sb(
-         mgr->code_cache, mgr->jit_cache, job->t2_desc);
+         mgr->code_cache, mgr->jit_cache, job->t2_desc, rname);
       if (fn == NULL) {
          bool hit = false;
          const core_bc_view_t *view = job->bc_reg
             ? svcore_ensure_bc(job->bc_reg) : job->view;
          fn = svcore_llvm_compile_tier2_sb(
-            mgr->code_cache, mgr->jit_cache, view, job->t2_desc, &hit);
+            mgr->code_cache, mgr->jit_cache, view, job->t2_desc, rname, &hit);
       }
       if (fn != NULL && job->t2_fn_out != NULL && !load_acquire(&mgr->llvm_stop))
          store_release(job->t2_fn_out, fn);
@@ -11382,6 +11385,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       compile_region_units(jit, reg);
       const bool direct_2s_fused = two_state
          && (h->flags & CORE_REG_VHDL) != 0
+         && (h->flags & CORE_REG_MIXED_FUSED) != 0
          && (h->flags & CORE_REG_VHDL_PROMOTABLE) != 0
          && (h->flags & CORE_REG_VHDL_DEF_9S_INIT) == 0
          && !reg->vhdl_ext_observed
@@ -11659,10 +11663,18 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
                                    &(reg->watch_ctxs[i]), WATCH_EVENT, 1);
          watch_set_inline_svcore(w, true);
          const bool packed = (sig->shared.flags & SIG_F_PACKED) != 0;
-         model_set_event_cb(m, sig, packed ? 0 : reg->in_sigs[i].offset,
-                            packed ? (int)sig->bit_width
-                                   : (int)d->inputs[i].width,
-                            w);
+         const uint32_t sw = signal_width(sig);
+         int w_off = packed ? 0 : reg->in_sigs[i].offset;
+         int w_cnt = packed ? (int)sw : (int)d->inputs[i].width;
+         if (!packed && sw > 0) {
+            if (w_off < 0 || (uint32_t)w_off >= sw) {
+               w_off = 0;
+               w_cnt = (int)sw;
+            }
+            else if ((uint32_t)(w_off + w_cnt) > sw)
+               w_cnt = (int)(sw - (uint32_t)w_off);
+         }
+         model_set_event_cb(m, sig, w_off, w_cnt, w);
          reg->in_watches[i] = w;
       }
 
@@ -12560,6 +12572,8 @@ void rt_svcore_check_violations(rt_model_t *m, rt_svcore_mgr_t *mgr)
    mgr->any_viol_pending = false;
 }
 
+static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg);
+
 static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 {
    const svcore_slot_t slot = (svcore_slot_t)(uintptr_t)arg;
@@ -12763,6 +12777,26 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 
    mgr->any_dirty = (mgr->dirty_regs.count > 0);
    mgr->any_trigs = (mgr->trig_regs.count > 0);
+
+   // VHDL clocked signal assignments (after 0 ns) update in the next delta
+   // cycle rather than waiting for the SystemVerilog NBA region.
+   if (slot == SVCORE_SLOT_PROCESS && mgr->commit_regs.count > 0) {
+      bool any_vhdl_commit = false;
+      for (unsigned ci = 0; ci < mgr->commit_regs.count; ci++) {
+         const core_rt_region_t *r = mgr->commit_regs.items[ci];
+         if ((r->d.hdr->flags & CORE_REG_VHDL) != 0
+             && (r->d.hdr->flags & CORE_REG_MIXED_FUSED) == 0
+             && r->vhdl_mode == VHDL_MODE_CORE
+             && r->n_pending_commits > 0) {
+            any_vhdl_commit = true;
+            break;
+         }
+      }
+      if (any_vhdl_commit) {
+         if (!core_commit_inner(m, mgr, (void *)(uintptr_t)1))
+            return false;
+      }
+   }
    return true;
 }
 
@@ -13335,7 +13369,7 @@ static __attribute__((noinline)) bool commit_pending_ff_banks_wd(
 
 static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 {
-   (void)arg;
+   const bool vhdl_only = (arg != NULL);
    const unsigned n = mgr->commit_regs.count;
    if (n == 0) {
       mgr->any_commits = false;
@@ -13350,12 +13384,25 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 
    for (unsigned bi = 0; bi < n; bi++) {
       if (unlikely(core_trap_hit)) {
+         if (vhdl_only) {
+            for (unsigned ri = bi; ri < n; ri++) {
+               batch[ri]->in_commit_q = true;
+               APUSH(mgr->commit_regs, batch[ri]);
+            }
+         }
          if (batch != sbuf)
             free(batch);
          mgr->any_commits = (mgr->commit_regs.count > 0);
          return false;
       }
       core_rt_region_t *reg = batch[bi];
+      if (vhdl_only
+          && !((reg->d.hdr->flags & CORE_REG_VHDL) != 0
+               && (reg->d.hdr->flags & CORE_REG_MIXED_FUSED) == 0
+               && reg->vhdl_mode == VHDL_MODE_CORE)) {
+         APUSH(mgr->commit_regs, reg);
+         continue;
+      }
       reg->in_commit_q = false;
       if (reg->n_pending_commits == 0)
          continue;

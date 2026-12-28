@@ -1633,7 +1633,10 @@ static bool blk_is_vhdl_component_wrapper(const blk_node_t *bn)
    if (bn == NULL || bn->block == NULL || tree_decls(bn->block) == 0)
       return false;
    tree_t h = tree_decl(bn->block, 0);
-   return tree_kind(h) == T_HIER && tree_subkind(h) == T_COMPONENT;
+   if (tree_kind(h) != T_HIER)
+      return false;
+   return tree_subkind(h) == T_COMPONENT
+      || find_vhdl_shim_entity(bn->block) != NULL;
 }
 
 static ident_t strip_vhdl_ext_ident(ident_t id)

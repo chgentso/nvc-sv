@@ -3664,7 +3664,8 @@ static void t2_make_cache_key(jit_cache_t *cache, const core_bc_t2_desc_t *desc,
 
 void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
                                            jit_cache_t *cache,
-                                           const core_bc_t2_desc_t *desc)
+                                           const core_bc_t2_desc_t *desc,
+                                           const char *region_name)
 {
    if (code == NULL || cache == NULL || !jit_cache_enabled(cache)
        || desc == NULL || desc->n_steps == 0)
@@ -3675,9 +3676,13 @@ void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
    void *data = NULL;
    size_t size = 0;
    if (jit_cache_lookup(cache, &key, &data, &size)) {
-      ident_t sb_name = ident_sprintf("$svcore_t2sb_%u_%u",
-                                      desc->steps[0].si,
-                                      desc->steps[desc->n_steps - 1u].si + 1u);
+      ident_t sb_name = (region_name != NULL && region_name[0] != '\0')
+         ? ident_sprintf("%s.$svcore_t2sb_%u_%u", region_name,
+                         desc->steps[0].si,
+                         desc->steps[desc->n_steps - 1u].si + 1u)
+         : ident_sprintf("$svcore_t2sb_%u_%u",
+                         desc->steps[0].si,
+                         desc->steps[desc->n_steps - 1u].si + 1u);
       void *entry = load_obj_into_code_cache_named(code, sb_name, data, size);
       free(data);
       if (opt_get_int(OPT_JIT_LOG))
@@ -3690,6 +3695,7 @@ void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
 void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
                                    const core_bc_view_t *view,
                                    const core_bc_t2_desc_t *desc,
+                                   const char *region_name,
                                    bool *was_hit_out)
 {
    if (was_hit_out != NULL) *was_hit_out = false;
@@ -3703,9 +3709,13 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
 
    jit_cache_key_t key;
    bool claimed = false;
-   ident_t sb_name = ident_sprintf("$svcore_t2sb_%u_%u",
-                                   desc->steps[0].si,
-                                   desc->steps[desc->n_steps - 1u].si + 1u);
+   ident_t sb_name = (region_name != NULL && region_name[0] != '\0')
+      ? ident_sprintf("%s.$svcore_t2sb_%u_%u", region_name,
+                      desc->steps[0].si,
+                      desc->steps[desc->n_steps - 1u].si + 1u)
+      : ident_sprintf("$svcore_t2sb_%u_%u",
+                      desc->steps[0].si,
+                      desc->steps[desc->n_steps - 1u].si + 1u);
    if (cache_on) {
       t2_make_cache_key(cache, desc, &key, &pipe_key);
       void *data = NULL;
