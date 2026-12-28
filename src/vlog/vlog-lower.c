@@ -7051,21 +7051,20 @@ static void vlog_assign_stream_dyn_inner(vlog_gen_t *g, vlog_node_t target,
       }
    }
 
-   mir_value_t raw_bytes = vlog_stream_value_bytes(g, value, vlog_loc(target));
+   mir_value_t bytes = vlog_stream_reverse(
+      g, target, vlog_stream_value_bytes(g, value, vlog_loc(target)));
    if (!vlog_stream_is_dynamic(target)) {
       const int tbits = vlog_stream_bits(target);
       if (tbits > 0) {
          const int tunits = (tbits + g->stream_ubits - 1) / g->stream_ubits;
-         mir_value_t raw_n = mir_build_uarray_len(g->mu, raw_bytes, 0);
+         mir_value_t raw_n = mir_build_uarray_len(g->mu, bytes, 0);
          mir_value_t tconst = mir_const(g->mu, t_offset, tunits);
          mir_value_t take = mir_build_select(
             g->mu, t_offset, mir_build_cmp(g->mu, MIR_CMP_LT, raw_n, tconst),
             raw_n, tconst);
-         raw_bytes = vlog_wrap_array(g, mir_build_unwrap(g->mu, raw_bytes),
-                                     take);
+         bytes = vlog_wrap_array(g, mir_build_unwrap(g->mu, bytes), take);
       }
    }
-   mir_value_t bytes = vlog_stream_reverse(g, target, raw_bytes);
    mir_value_t data = mir_build_unwrap(g->mu, bytes);
    mir_value_t n = mir_build_uarray_len(g->mu, bytes, 0);
 
@@ -7258,10 +7257,6 @@ static void vlog_assign_stream(vlog_gen_t *g, vlog_node_t target,
 
    mir_value_t packed = mir_build_cast(
       g->mu, mir_vec4_type(g->mu, width, false), value);
-   if (width > total)
-      packed = mir_build_extract(
-         g->mu, mir_vec4_type(g->mu, total, false), packed,
-         mir_const(g->mu, t_offset, 0));
    mir_value_t reordered = vlog_stream_reorder(g, target, packed);
 
    for (int i = 0, pos = 0; i < nparams; i++) {

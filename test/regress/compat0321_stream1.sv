@@ -153,6 +153,23 @@ module compat0321_stream1;
         || bitq[7] !== 1'b1)
       $fatal(1, "bit queue");
 
+    // Left-streaming unpack from a wider source reorders before consuming MSBs
+    begin
+      logic [3:0] dst;
+      {<<1{dst}} = 5'b00001;
+      if (dst !== 4'b1000) $fatal(1, "wider <<1 %b", dst);
+      {<<2{dst}} = 5'b00001;
+      if (dst !== 4'b0100) $fatal(1, "wider <<2 %b", dst);
+      {<<3{dst}} = 5'b00001;
+      if (dst !== 4'b0010) $fatal(1, "wider <<3 %b", dst);
+      {<<4{dst}} = 5'b00001;
+      if (dst !== 4'b0001) $fatal(1, "wider <<4 %b", dst);
+      {<<5{dst}} = 5'b01101;
+      if (dst !== 4'b0110) $fatal(1, "wider <<5 %b", dst);
+      {>>{dst}} = 5'b01101;
+      if (dst !== 4'b0110) $fatal(1, "wider >> %b", dst);
+    end
+
     $display("PASSED");
     $finish;
   end
