@@ -3862,11 +3862,15 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
       c.scc_outs      = view->scc_outs + sh->scc_out_off;
       c.use_smap      = (sh->flags & CBC_SHAPE_SMAP) != 0;
       c.two_state_reg = (sh->flags & CBC_SHAPE_TWO_STATE_REG) != 0;
+      c.is_vhdl       = (sh->flags & CBC_SHAPE_VHDL) != 0;
       c.n_smap        = sh->n_smap;
       c.smap_cache    = NULL;
       c.bail_bb       = NULL;
       c.any_chg       = c.c0;
       c.any_out_b     = c.c0;
+      c.any_out_u     = c.c0;
+      c.any_ieee_warn = c.c0;
+      c.any_vhdl_trap = c.c0;
       c.any_b_chg     = c.c0;
       c.mw_en_mask    = c.c0;
       for (uint32_t g = 0; g < CORE_BC_MAX_CHG_GROUPS; g++) c.chg_grp[g] = c.c0;
@@ -3906,7 +3910,13 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
       bail_bbs[k] = c.bail_bb;
 
       LLVMValueRef fl_ok = LLVMBuildLoad2(c.b, c.t_i64, v_flags, "");
-      LLVMBuildStore(c.b, u_add(&c, fl_ok, c_u64(&c, UINT64_C(1) << 16)), v_flags);
+      LLVMValueRef fl_add = c_u64(&c, UINT64_C(1) << 16);
+      if (c.is_vhdl) {
+         LLVMValueRef iw = u_sel(&c, u_nz(&c, c.any_ieee_warn),
+                                 c_u64(&c, (uint64_t)CBC_RET_IEEE_WARN), c.c0);
+         fl_ok = u_or(&c, fl_ok, iw);
+      }
+      LLVMBuildStore(c.b, u_add(&c, fl_ok, fl_add), v_flags);
 
       if (ts->chg_count > 0) {
          const bool multi_grp = (ts->step_gated && sh->n_chg_groups > 0);

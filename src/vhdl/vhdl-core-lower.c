@@ -835,6 +835,7 @@ typedef struct {
 } vc_ctx_t;
 
 static int vc_suppress_dump = 0;
+static int vc_suppress_names = 0;
 
 static void vc_put_decl_in_block(vc_ctx_t *ctx, tree_t block, tree_t decl,
                                  uintptr_t didx)
@@ -8951,11 +8952,13 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             int32_t rst_rd = vc_net_rd(ctx->r, rsg->net_id);
             if (rsg->ti.width > 1u)
                rst_rd = vc_extract(ctx->r, rst_rd, rst_bit, 1u);
-            if (!ctx->r->verts.items[rst_rd].is_two_state)
-               rst_rd = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, rst_rd);
-            int32_t not_rst_v = (rst_edge == CORE_EDGE_POS)
-               ? vc_unary(ctx->r, CORE_OP_NOT, 1, false, true, rst_rd)
-               : rst_rd;
+            int32_t act_lvl = vc_const_u64(
+               ctx->r, 1, false, true,
+               rst_edge == CORE_EDGE_POS ? 1u : 0u, 0);
+            int32_t r_act = vc_binary(ctx->r, CORE_OP_CEQ, 1, false, true,
+                                      rst_rd, act_lvl);
+            int32_t not_rst_v = vc_unary(ctx->r, CORE_OP_NOT, 1, false, true,
+                                         r_act);
             cur_pc = (cur_pc >= 0)
                ? vc_binary(ctx->r, CORE_OP_AND, 1, false, true, cur_pc, not_rst_v)
                : not_rst_v;
@@ -9212,7 +9215,7 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
                                             | (sg->ti.elem_kind == VISIG_STD_LOGIC
                                                ? CORE_NET_INIT_STD_U : 0u),
                                             sg->owner_block,
-                                            (vc_suppress_dump > 0
+                                            (vc_suppress_names > 0
                                              || ctx->r->nets.items[target_nid].hier_name == NULL)
                                             ? NULL
                                             : ident_sprintf("%s$sl%u_%u",
@@ -9485,14 +9488,31 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
    if (ctx->pending_guards.count > 0) {
       // Attach comb assert/report guards to a dedicated un-DCEable synthetic
       // comb root so dead sig[0] or zero-write processes never drop guards.
+      // Seed its base value with a 1-bit XOR reduction over guard trigger
+      // inputs so multi-partition scheduling keeps sensitivity deps attached.
+      int32_t seed_v = -1;
+      for (unsigned gi = 0; gi < ctx->pending_guards.count; gi++) {
+         const int32_t gv_id = ctx->pending_guards.items[gi];
+         const int32_t tv = ctx->r->verts.items[gv_id].a;
+         if (tv < 0)
+            continue;
+         int32_t b = tv;
+         if (ctx->r->verts.items[b].width > 1u)
+            b = vc_extract(ctx->r, b, 0, 1u);
+         if (!ctx->r->verts.items[b].is_two_state)
+            b = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, b);
+         seed_v = (seed_v < 0)
+            ? b : vc_binary(ctx->r, CORE_OP_XOR, 1, false, true, seed_v, b);
+      }
+      if (seed_v < 0)
+         seed_v = vc_const_u64(ctx->r, 1, false, true, 0, 0);
       ident_t gn = ident_sprintf("%s.%s$grd", istr(ctx->root_name),
                                  istr(tree_ident(proc)));
       int32_t gnid = vc_add_net(ctx->r, 1, false, true,
                                 CORE_NET_WRITABLE | CORE_NET_PROC_COMB
                                 | CORE_NET_GUARD_ROOT,
                                 ctx->cur_block, gn);
-      int32_t gv = vc_wrap_pending_guards(
-         ctx, vc_const_u64(ctx->r, 1, false, true, 0, 0));
+      int32_t gv = vc_wrap_pending_guards(ctx, seed_v);
       ctx->r->nets.items[gnid].driver_v = gv;
    }
    return true;
@@ -10372,7 +10392,7 @@ static bool vc_expand_sig_leaves_ex(vc_ctx_t *ctx, tree_t block, ident_t bname,
       for (int i = 0; i < nf; i++) {
          tree_t f = type_field(base, i);
          path[path_len] = i;
-         ident_t fn = (name_pfx != NULL && vc_suppress_dump == 0)
+         ident_t fn = (name_pfx != NULL && vc_suppress_names == 0)
             ? ident_prefix(name_pfx, tree_ident(f), '.') : NULL;
          if (!vc_expand_sig_leaves_ex(ctx, block, bname, decl, tree_type(f),
                                       is_port, is_root, is_cutout_port, pmode,
@@ -10406,7 +10426,7 @@ static bool vc_expand_sig_leaves_ex(vc_ctx_t *ctx, tree_t block, ident_t bname,
       type_t elem = type_elem(t);
       for (int64_t e = 0; e < total; e++) {
          path[path_len] = -(int)(e + 1);
-         ident_t en = (name_pfx != NULL && vc_suppress_dump == 0)
+         ident_t en = (name_pfx != NULL && vc_suppress_names == 0)
             ? ident_sprintf("%s(%d)", istr(name_pfx), (int)e) : NULL;
          if (!vc_expand_sig_leaves_ex(ctx, block, bname, decl, elem,
                                       is_port, is_root, is_cutout_port, pmode,
@@ -10464,7 +10484,7 @@ static bool vc_register_cutout_ports_ex(vc_ctx_t *ctx, tree_t block,
             continue;
       }
       type_t dt = tree_type(p);
-      ident_t hname = (vc_suppress_dump > 0)
+      ident_t hname = (vc_suppress_names > 0)
          ? NULL : ident_prefix(bname, tree_ident(p), '.');
       const uint32_t start = ctx->sigs.count;
       int path[CORE_VHDL_BIND_MAX_DEPTH] = { 0 };
@@ -10956,7 +10976,7 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
       return vc_fail(ctx, "inout port");
 
    type_t dt = tree_type(d);
-   ident_t hname = (vc_suppress_dump > 0)
+   ident_t hname = (vc_suppress_names > 0)
       ? NULL : ident_prefix(bname, tree_ident(d), '.');
 
    // Check for inferred 1D/multi-dim RAM/ROM memory (non-port signal:
@@ -12122,8 +12142,10 @@ bool vhdl_core_can_fuse_into_sv(tree_t b_vhdl)
    probe->flags      = CORE_REG_VHDL;
 
    vc_suppress_dump++;
+   vc_suppress_names++;
    const bool ok = vc_flatten_into_region_impl(probe, NULL, b_vhdl, NULL, 0,
                                                NULL, true);
+   vc_suppress_names--;
    vc_suppress_dump--;
    core_region_free(probe);
    return ok;
@@ -13021,6 +13043,10 @@ static void vc_ast_proc_scan_cb(tree_t t, void *arg)
          }
       }
       break;
+   case T_FCALL:
+      if (!st->has_edge && vc_ast_is_edge_cond(t))
+         st->has_edge = true;
+      break;
    case T_FOR:
    case T_WHILE:
    case T_PCALL:
@@ -13252,6 +13278,7 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
 }
 
 static tree_t g_last_wc_top = NULL;
+static int g_last_wc_eng = -1;
 static vc_walk_cache_t g_last_wc = { 0 };
 static bool g_last_wc_valid = false;
 
@@ -13281,6 +13308,7 @@ void vhdl_core_reset_cache(void)
       vc_walk_cache_free(&g_last_wc);
       g_last_wc_valid = false;
       g_last_wc_top = NULL;
+      g_last_wc_eng = -1;
    }
 }
 
@@ -13325,6 +13353,7 @@ bool vhdl_core_has_eligible_subtree(tree_t top)
    if (found) {
       g_last_wc = wc;
       g_last_wc_top = top;
+      g_last_wc_eng = eng;
       g_last_wc_valid = true;
    }
    else {
@@ -13343,11 +13372,12 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
       ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
 
    vc_walk_cache_t wc;
-   if (g_last_wc_valid && g_last_wc_top == top) {
+   if (g_last_wc_valid && g_last_wc_top == top && g_last_wc_eng == eng) {
       wc = g_last_wc;
       memset(&g_last_wc, 0, sizeof(g_last_wc));
       g_last_wc_valid = false;
       g_last_wc_top = NULL;
+      g_last_wc_eng = -1;
    }
    else {
       if (g_last_wc_valid) {

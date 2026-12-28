@@ -28,7 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SVCORE_DIRECT_ABI_VERSION 10u
+#define SVCORE_DIRECT_ABI_VERSION 11u
 #define CORE_BC_SCC_MAX_ITERS     16u
 #define CORE_BC_MAX_CHG_GROUPS    32u
 #define CORE_BC_NO_REG            UINT32_MAX

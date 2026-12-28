@@ -1144,6 +1144,7 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
                rt_signal_t *sig = container_of(ss, rt_signal_t, shared);
                if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
                   rt_svcore_bridge_teardown(m, sig);
+               ss->flags |= SIG_F_EXT_NONCORE;
                if (unlikely(ss->flags & SIG_F_ISLAND))
                   rt_island_on_observer_attached(m, sig);
                if (unlikely(ss->flags & SIG_F_VHDL_CORE))

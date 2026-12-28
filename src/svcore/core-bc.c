@@ -561,6 +561,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
 
    for (uint32_t iter = 0; iter < max_iters; iter++) {
       any_out_b = 0;
+      any_out_u = 0;
       any_ieee_warn = 0;
       any_vhdl_trap = 0;
       any_chg = 0;

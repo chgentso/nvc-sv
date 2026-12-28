@@ -19460,18 +19460,20 @@ static bool rt_island_put_bytes_impl(rt_model_t *m, rt_signal_t *sig,
       const bool hold = island_hold_save(s->isl, s, &hsv, is_force);
 
       const size_t step = (s->flags & RT_ISIG_STD_LOGIC9) ? s->elem_size : 1u;
+      const int slice_mode = (act_mode == 3) ? 1 : act_mode;
       island_write_bits_slice_mode(s->isl, s, r_start - s_start, r_end - r_start,
                                    bytes != NULL ? bytes + (size_t)(r_start - offset) * step : NULL,
-                                   NULL, NULL, false, 0, is_force, act_mode);
+                                   NULL, NULL, false, 0, is_force, slice_mode);
       if (hold && is_force)
          island_hold_force(s->isl, s, r_start - s_start, r_end - r_start,
                            &hsv);
       else if (hold)
          island_hold_take(s->isl, s, r_start - s_start, r_end - r_start,
                           &hsv);
-      if (act_mode != 2)
+      if (act_mode < 2) {
          island_note_put(s->isl, s, before_p);
-      island_flush_out_slice(m, s->isl, s, r_start - s_start, r_end - r_start);
+         island_flush_out_slice(m, s->isl, s, r_start - s_start, r_end - r_start);
+      }
 
       if (saved != NULL)
          island_defer_sig_state(s->isl, s, saved);
@@ -19482,6 +19484,17 @@ static bool rt_island_put_bytes_impl(rt_model_t *m, rt_signal_t *sig,
             rt_island_request_delta(m);
          }
       }
+   }
+
+   if (act_mode >= 2 && bytes != NULL && !(sig->shared.flags & SIG_F_PACKED)) {
+      const size_t step = (sig->nexus.size > 0) ? sig->nexus.size : 1u;
+      const size_t boff = (size_t)offset * step;
+      const size_t nbytes = (size_t)count * step;
+      if (boff + nbytes <= sig->shared.size) {
+         memcpy(sig->shared.data + boff, bytes, nbytes);
+         memcpy(sig->shared.data + sig->shared.size + boff, bytes, nbytes);
+      }
+      return true;
    }
 
    if (!any_hit)
@@ -19536,6 +19549,13 @@ bool rt_island_put_bytes_silent(rt_model_t *m, rt_signal_t *sig,
                                 uint32_t count)
 {
    return rt_island_put_bytes_impl(m, sig, bytes, offset, count, false, 2);
+}
+
+bool rt_island_put_bytes_exact_silent_kernel(rt_model_t *m, rt_signal_t *sig,
+                                             const uint8_t *bytes,
+                                             uint32_t offset, uint32_t count)
+{
+   return rt_island_put_bytes_impl(m, sig, bytes, offset, count, false, 3);
 }
 
 bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
