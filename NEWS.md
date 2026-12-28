@@ -20,6 +20,12 @@ upstream releases up to 1.23.1.
   - Consume SDF braced condition closing braces once and reject non-finite or out-of-range delay values before `llround` (`compat0321_sdf1`).
   - Remove duplicate `strtok` advance and stop line processing after invalid commands in coverage exclude files (`compat0321_cover1`).
   - Validate `value_p` before dereferencing `format`, bound `vhpi_from_string` copies with `strnlen`, guard against NUL bytes in logic-vector mapping, and NUL-terminate integer strings before parsing (`compat0321_vhpi`).
+- VHDL / mixed-language `svcore` (Drop 1):
+  - Add VHDL `core-ir` operations (`ABS`, `ROL`, `ROR`, `VMOD`) and transactional `CORE_OP_GUARD` / `CBC_BAIL_IF`, and bump `SVCORE_DIRECT_ABI_VERSION` to `7` with aligned `core_bc_interp()` and LLVM `is_vhdl` gating (`vhdl_svcore_ops1`).
+  - Expand VHDL `svcore` AST and memory coverage: initialized, scalar, wide, record, and multi-dimensional memories, wait-on-clock processes, composite functions, procedure calls, loops, assert guards, IEEE packages, and dynamic enum `'val`/`'pos`.
+  - Enable bidirectional mixed-language cutouts and fuse eligible mixed VHDL↔SV hierarchies into a single `svcore` region for zero-copy cross-language evaluation (`4.2×–8.2×` speedups; `vhdl_svcore_mixed_fuse1`).
+  - Add per-region `has_9s[]` UX01 `_4s` routing with lazy Tier-B `held` 9-state promotion and a `--2state` `t=0` fast path (`vhdl_svcore_has9s1`).
+  - Enable VHDL `--wave` and external-name observer parity, fix remote gate clusters, `W_TRIGGER` stranding, pure-VHDL delta commits, closure stores, and unmute queues, and eliminate pure-VHDL `auto` elaboration probe overhead and double prepare while keeping pure-SV/netlist performance regression-free.
 
 ## nvc-sv 0.32.0 - 2026-12-28
 - JIT cache:
