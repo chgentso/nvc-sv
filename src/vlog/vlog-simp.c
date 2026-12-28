@@ -571,8 +571,69 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          break;   // Data type and array query functions do not read arguments
       // Fall-through
    case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            build_sensitivity(ctrl, vlog_param(v, i), set, is_comb, sv_std);
+      }
+      break;
+   case V_THIS:
+      break;
    case V_METHOD_CALL:
       {
+         bool mutating = false;
+         if (vlog_has_ident(v)) {
+            const char *mname = istr(vlog_ident(v));
+            mutating = strcmp(mname, "push_back") == 0
+               || strcmp(mname, "push_front") == 0
+               || strcmp(mname, "pop_back") == 0
+               || strcmp(mname, "pop_front") == 0
+               || strcmp(mname, "insert") == 0
+               || strcmp(mname, "delete") == 0
+               || strcmp(mname, "sort") == 0
+               || strcmp(mname, "rsort") == 0
+               || strcmp(mname, "reverse") == 0
+               || strcmp(mname, "shuffle") == 0;
+         }
+         if (vlog_has_value(v)) {
+            vlog_node_t recv = vlog_value(v);
+            bool skip_recv = false;
+            if (vlog_kind(recv) == V_REF && vlog_has_ref(recv)) {
+               vlog_node_t d = vlog_ref(recv);
+               switch (vlog_kind(d)) {
+               case V_CLASS_DECL:
+               case V_FUNC_DECL:
+               case V_TASK_DECL:
+                  skip_recv = true;
+                  break;
+               case V_VAR_DECL:
+                  {
+                     const char *name = istr(vlog_ident(d));
+                     const size_t n = strlen(name);
+                     if (n >= 4 && name[0] == '$' && name[1] == 'd'
+                         && strcmp(name + n - 2, "$q") == 0)
+                        skip_recv = true;
+                  }
+                  break;
+               default:
+                  break;
+               }
+            }
+            if (!skip_recv && mutating) {
+               vlog_node_t root = recv;
+               while (vlog_kind(root) == V_BIT_SELECT
+                      || vlog_kind(root) == V_PART_SELECT
+                      || vlog_kind(root) == V_MEMBER_REF)
+                  root = vlog_value(root);
+               if (root != recv)
+                  build_target_sensitivity(ctrl, recv, set, is_comb, sv_std);
+               if (is_comb && vlog_kind(root) == V_REF && vlog_has_ref(root))
+                  hset_insert(set, vlog_ref(root));
+               skip_recv = true;
+            }
+            if (!skip_recv)
+               build_sensitivity(ctrl, recv, set, is_comb, sv_std);
+         }
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
             build_sensitivity(ctrl, vlog_param(v, i), set, is_comb, sv_std);
