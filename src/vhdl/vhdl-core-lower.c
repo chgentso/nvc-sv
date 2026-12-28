@@ -771,6 +771,32 @@ typedef struct {
 } vc_ff_bind_t;
 
 typedef struct {
+   int32_t  sidx;
+   int32_t  val;
+   uint32_t lo;
+   uint32_t hi;
+   uint8_t  written;
+   uint8_t  whole;
+} vc_sig_undo_t;
+
+typedef struct {
+   int32_t  sidx;
+   uint32_t lo;
+   uint32_t hi;
+   uint8_t  whole;
+} vc_sig_wr_t;
+
+typedef struct {
+   int32_t  sidx;
+   int32_t  val;
+   uint32_t lo;
+   uint32_t hi;
+   uint8_t  whole;
+} vc_sig_delta_t;
+
+typedef A(vc_sig_delta_t) vc_sig_delta_list_t;
+
+typedef struct {
    core_region_t *r;
    tree_t         root_block;
    ident_t        root_name;
@@ -816,6 +842,11 @@ typedef struct {
    uint32_t      *sig_wr_lo;     // [sigs.count] lowest bit written in this proc
    uint32_t      *sig_wr_hi;     // [sigs.count] highest bit+1 written in this proc
    uint8_t       *sig_wr_whole;  // [sigs.count] 1 if whole signal written
+   A(vc_sig_undo_t) sig_undo;
+   A(vc_sig_wr_t)   sig_wr_log;
+   unsigned         sig_undo_depth;
+   uint32_t        *sig_touch_gen;
+   uint32_t         sig_touch_cur;
    unsigned       call_depth;
    vc_call_frame_t *cur_frame;
    bool           failed;
@@ -4886,6 +4917,106 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
 ////////////////////////////////////////////////////////////////////////////////
 // VHDL Statement Lowering (Combinational, Clocked Body, & Pure Functions)
 
+static inline void vc_sig_undo_save(vc_ctx_t *ctx, int32_t sidx)
+{
+   if (ctx->sig_undo_depth > 0 && ctx->cur_frame == NULL && sidx >= 0) {
+      vc_sig_undo_t u = {
+         .sidx    = sidx,
+         .val     = ctx->sig_val[sidx],
+         .lo      = ctx->sig_wr_lo[sidx],
+         .hi      = ctx->sig_wr_hi[sidx],
+         .written = ctx->sig_written[sidx],
+         .whole   = ctx->sig_wr_whole[sidx],
+      };
+      APUSH(ctx->sig_undo, u);
+   }
+}
+
+static void vc_sig_undo_rollback(vc_ctx_t *ctx, unsigned u_lo)
+{
+   for (unsigned k = ctx->sig_undo.count; k > u_lo; k--) {
+      const vc_sig_undo_t *u = &(ctx->sig_undo.items[k - 1u]);
+      ctx->sig_val[u->sidx]      = u->val;
+      ctx->sig_wr_lo[u->sidx]    = u->lo;
+      ctx->sig_wr_hi[u->sidx]    = u->hi;
+      ctx->sig_written[u->sidx]  = u->written;
+      ctx->sig_wr_whole[u->sidx] = u->whole;
+   }
+   ctx->sig_undo.count = u_lo;
+}
+
+static inline void vc_sig_touch_ensure(vc_ctx_t *ctx)
+{
+   if (unlikely(ctx->sig_touch_gen == NULL))
+      ctx->sig_touch_gen = xcalloc_array(MAX(1u, ctx->sigs.count),
+                                         sizeof(uint32_t));
+}
+
+static void vc_sig_collect_branch(vc_ctx_t *ctx, unsigned u_lo, unsigned w_lo,
+                                  vc_sig_delta_list_t *out,
+                                  int32_t **touched_io, unsigned *ntouched_io,
+                                  unsigned *ctouched_io, uint32_t touch_epoch)
+{
+   const unsigned w_hi = ctx->sig_wr_log.count;
+   if (w_hi == w_lo) {
+      vc_sig_undo_rollback(ctx, u_lo);
+      return;
+   }
+   vc_sig_touch_ensure(ctx);
+   for (unsigned k = w_lo; k < w_hi; k++) {
+      const vc_sig_wr_t *wr = &(ctx->sig_wr_log.items[k]);
+      const int32_t sidx = wr->sidx;
+      bool found = false;
+      for (unsigned j = 0; j < out->count; j++) {
+         if (out->items[j].sidx == sidx) {
+            vc_sig_delta_t *d = &(out->items[j]);
+            if (wr->whole) {
+               d->whole = 1;
+               d->lo = 0;
+               d->hi = ctx->sigs.items[sidx].ti.width;
+            }
+            else if (!d->whole) {
+               if (wr->lo < d->lo) d->lo = wr->lo;
+               if (wr->hi > d->hi) d->hi = wr->hi;
+            }
+            found = true;
+            break;
+         }
+      }
+      if (!found) {
+         vc_sig_delta_t d = {
+            .sidx  = sidx,
+            .val   = ctx->sig_val[sidx],
+            .lo    = wr->whole ? 0u : wr->lo,
+            .hi    = wr->whole ? ctx->sigs.items[sidx].ti.width : wr->hi,
+            .whole = wr->whole,
+         };
+         APUSH(*out, d);
+         if (ctx->sig_touch_gen[sidx] != touch_epoch) {
+            ctx->sig_touch_gen[sidx] = touch_epoch;
+            if (*ntouched_io == *ctouched_io) {
+               *ctouched_io = *ctouched_io ? (*ctouched_io * 2u) : 16u;
+               *touched_io = xrealloc_array(*touched_io, *ctouched_io,
+                                            sizeof(int32_t));
+            }
+            (*touched_io)[(*ntouched_io)++] = sidx;
+         }
+      }
+   }
+   ctx->sig_wr_log.count = w_lo;
+   vc_sig_undo_rollback(ctx, u_lo);
+}
+
+static inline const vc_sig_delta_t *vc_find_sig_delta(
+   const vc_sig_delta_list_t *list, int32_t sidx)
+{
+   for (unsigned j = 0; j < list->count; j++) {
+      if (list->items[j].sidx == sidx)
+         return &(list->items[j]);
+   }
+   return NULL;
+}
+
 static void vc_note_sig_write_range(vc_ctx_t *ctx, int32_t sidx,
                                     uint32_t lo, uint32_t hi, bool is_whole)
 {
@@ -4903,6 +5034,15 @@ static void vc_note_sig_write_range(vc_ctx_t *ctx, int32_t sidx,
       if (hi > ctx->sig_wr_hi[sidx]) ctx->sig_wr_hi[sidx] = hi;
    }
    ctx->sig_written[sidx] = 1;
+   if (ctx->sig_undo_depth > 0 && ctx->cur_frame == NULL && sidx >= 0) {
+      vc_sig_wr_t w = {
+         .sidx  = sidx,
+         .lo    = lo,
+         .hi    = hi,
+         .whole = is_whole ? 1 : 0,
+      };
+      APUSH(ctx->sig_wr_log, w);
+   }
 }
 
 static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
@@ -4921,6 +5061,7 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
       }
       else {
          const vc_sig_t *sg = &(ctx->sigs.items[dst_start]);
+         vc_sig_undo_save(ctx, (int32_t)dst_start);
          ctx->sig_val[dst_start] = vc_resize(ctx->r, v, sg->ti.width, sg->ti.is_signed);
          vc_note_sig_write_range(ctx, (int32_t)dst_start, 0, sg->ti.width, true);
       }
@@ -4942,6 +5083,7 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
          }
          else {
             const vc_sig_t *sg = &(ctx->sigs.items[dst_start + k]);
+            vc_sig_undo_save(ctx, (int32_t)(dst_start + k));
             ctx->sig_val[dst_start + k] = vc_resize(ctx->r, rv, sg->ti.width, sg->ti.is_signed);
             vc_note_sig_write_range(ctx, (int32_t)(dst_start + k), 0, sg->ti.width, true);
          }
@@ -4961,6 +5103,7 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
          }
          else {
             const vc_sig_t *sg = &(ctx->sigs.items[dst_start + k]);
+            vc_sig_undo_save(ctx, (int32_t)(dst_start + k));
             ctx->sig_val[dst_start + k] = vc_resize(ctx->r, rv, sg->ti.width, sg->ti.is_signed);
             vc_note_sig_write_range(ctx, (int32_t)(dst_start + k), 0, sg->ti.width, true);
          }
@@ -5306,8 +5449,10 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
             has_else = true;
          }
          if (!is_var) {
-            for (uint32_t k = 0; k < dst_cnt; k++)
+            for (uint32_t k = 0; k < dst_cnt; k++) {
+               vc_sig_undo_save(ctx, (int32_t)(dst_start + k));
                ctx->sig_val[dst_start + k] = -1;
+            }
          }
          if (!vc_lower_composite_assign_ex(ctx, dst_start, dst_cnt, dst_type,
                                            tree_result(ce), is_var, use_ssa)) {
@@ -5353,6 +5498,7 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
                ctx->vars.items[dst_start + k].is_const_int = false;
             }
             else {
+               vc_sig_undo_save(ctx, (int32_t)(dst_start + k));
                ctx->sig_val[dst_start + k] = cur;
                vc_note_sig_write_range(ctx, (int32_t)(dst_start + k), 0, dti->width, true);
             }
@@ -5385,6 +5531,7 @@ static bool vc_lower_composite_assign_ex(vc_ctx_t *ctx, uint32_t dst_start,
             }
             else {
                const vc_sig_t *sg = &(ctx->sigs.items[dst_start + k]);
+               vc_sig_undo_save(ctx, (int32_t)(dst_start + k));
                ctx->sig_val[dst_start + k] = vc_resize(ctx->r, leaves[k],
                                                        sg->ti.width, sg->ti.is_signed);
                vc_note_sig_write_range(ctx, (int32_t)(dst_start + k), 0, sg->ti.width, true);
@@ -5430,6 +5577,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
       if (vc_resolve_sig_leaf_range(ctx, ctx->cur_block, target,
                                     &lstart, &lcnt, NULL) && lcnt == 1) {
          const vc_sig_t *sg = &(ctx->sigs.items[lstart]);
+         vc_sig_undo_save(ctx, (int32_t)lstart);
          ctx->sig_val[lstart] = vc_resize(ctx->r, rhs, sg->ti.width, sg->ti.is_signed);
          vc_note_sig_write_range(ctx, (int32_t)lstart, 0, sg->ti.width, true);
          return true;
@@ -5452,6 +5600,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
       if (sidx < 0)
          return vc_fail_soft(ctx, "unknown signal target");
       const vc_sig_t *s = &(ctx->sigs.items[sidx]);
+      vc_sig_undo_save(ctx, sidx);
       ctx->sig_val[sidx] = vc_resize(ctx->r, rhs, s->ti.width, s->ti.is_signed);
       vc_note_sig_write_range(ctx, sidx, 0, s->ti.width, true);
       return true;
@@ -5560,6 +5709,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
                                            esg->ti.is_signed);
                   const bool ets = (ctx->r->verts.items[ecur].is_two_state != 0)
                      && (ctx->r->verts.items[erhs].is_two_state != 0);
+                  vc_sig_undo_save(ctx, esidx);
                   ctx->sig_val[esidx] = vc_mux(ctx->r, eq, erhs, ecur,
                                                esg->ti.width, esg->ti.is_signed,
                                                ets);
@@ -5620,6 +5770,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
          var->is_const_int = false;
       }
       else {
+         vc_sig_undo_save(ctx, sidx);
          ctx->sig_val[sidx] = updated;
          if (is_const_bit)
             vc_note_sig_write_range(ctx, sidx, cbit, cbit + 1u, false);
@@ -5707,6 +5858,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
             var->is_const_int = false;
          }
          else {
+            vc_sig_undo_save(ctx, sidx);
             ctx->sig_val[sidx] = updated;
             vc_note_sig_write_range(ctx, sidx, (uint32_t)lo,
                                     (uint32_t)(lo + len),
@@ -5760,6 +5912,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
          var->is_const_int = false;
       }
       else {
+         vc_sig_undo_save(ctx, sidx);
          ctx->sig_val[sidx] = updated;
          vc_note_sig_write_range(ctx, sidx, 0, bti->width, true);
       }
@@ -6230,6 +6383,7 @@ pcall_done:
             for (uint32_t k = 0; k < arg_nleaves[i]; k++) {
                const uint32_t sidx = arg_tgt_start[i] + k;
                const vc_sig_t *sg = &(ctx->sigs.items[sidx]);
+               vc_sig_undo_save(ctx, (int32_t)sidx);
                ctx->sig_val[sidx] = vc_resize(ctx->r, arg_leaves[i][k],
                                               sg->ti.width, sg->ti.is_signed);
                vc_note_sig_write_range(ctx, (int32_t)sidx, 0, sg->ti.width, true);
@@ -6424,6 +6578,7 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                            ? prev_s[i] : vc_net_rd(ctx->r, sg->net_id);
                         const bool ts = (ctx->r->verts.items[ctx->sig_val[i]].is_two_state != 0)
                            && (ctx->r->verts.items[pv].is_two_state != 0);
+                        vc_sig_undo_save(ctx, (int32_t)i);
                         ctx->sig_val[i] = vc_mux(ctx->r, active, ctx->sig_val[i], pv,
                                                  sg->ti.width, sg->ti.is_signed, ts);
                      }
@@ -6628,6 +6783,7 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                            ? prev_s[i] : vc_net_rd(ctx->r, sg->net_id);
                         const bool ts = (ctx->r->verts.items[ctx->sig_val[i]].is_two_state != 0)
                            && (ctx->r->verts.items[pv].is_two_state != 0);
+                        vc_sig_undo_save(ctx, (int32_t)i);
                         ctx->sig_val[i] = vc_mux(ctx->r, active, ctx->sig_val[i], pv,
                                                  sg->ti.width, sg->ti.is_signed, ts);
                      }
@@ -6868,26 +7024,13 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
 
    case T_IF:
       {
-         const unsigned ns = ctx->sigs.count;
          const unsigned nv = ctx->vars.count;
          const int nconds = tree_conds(s);
          const bool in_fn = (ctx->cur_frame != NULL);
 
-         int32_t *base_s = in_fn ? NULL : xmalloc_array(MAX(1u, ns), sizeof(int32_t));
-         uint8_t *base_w = in_fn ? NULL : xmalloc_array(MAX(1u, ns), 1);
-         uint32_t *base_lo = in_fn ? NULL : xmalloc_array(MAX(1u, ns), sizeof(uint32_t));
-         uint32_t *base_hi = in_fn ? NULL : xmalloc_array(MAX(1u, ns), sizeof(uint32_t));
-         uint8_t *base_wh = in_fn ? NULL : xmalloc_array(MAX(1u, ns), 1);
          int32_t *base_v = xmalloc_array(MAX(1u, nv), sizeof(int32_t));
          bool *base_is_ci = xcalloc_array(MAX(1u, nv), sizeof(bool));
          int64_t *base_ci = xcalloc_array(MAX(1u, nv), sizeof(int64_t));
-         if (!in_fn) {
-            memcpy(base_s, ctx->sig_val, ns * sizeof(int32_t));
-            memcpy(base_w, ctx->sig_written, ns);
-            memcpy(base_lo, ctx->sig_wr_lo, ns * sizeof(uint32_t));
-            memcpy(base_hi, ctx->sig_wr_hi, ns * sizeof(uint32_t));
-            memcpy(base_wh, ctx->sig_wr_whole, ns);
-         }
          for (unsigned i = 0; i < nv; i++) {
             base_v[i] = ctx->vars.items[i].cur_v;
             base_is_ci[i] = ctx->vars.items[i].is_const_int;
@@ -6905,11 +7048,15 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          }
 
          int32_t *conds = xmalloc_array(nconds, sizeof(int32_t));
-         int32_t **br_s = in_fn ? NULL : xcalloc_array(nconds, sizeof(int32_t *));
-         uint8_t **br_w = in_fn ? NULL : xcalloc_array(nconds, sizeof(uint8_t *));
-         uint32_t **br_lo = in_fn ? NULL : xcalloc_array(nconds, sizeof(uint32_t *));
-         uint32_t **br_hi = in_fn ? NULL : xcalloc_array(nconds, sizeof(uint32_t *));
-         uint8_t **br_wh = in_fn ? NULL : xcalloc_array(nconds, sizeof(uint8_t *));
+         vc_sig_delta_list_t *br_deltas = in_fn ? NULL
+            : xcalloc_array(nconds, sizeof(vc_sig_delta_list_t));
+         int32_t *touched_sigs = NULL;
+         unsigned n_touched = 0, c_touched = 0;
+         const uint32_t if_touch_epoch = in_fn ? 0u : ++ctx->sig_touch_cur;
+         const unsigned sig_u_base = ctx->sig_undo.count;
+         const unsigned sig_w_base = ctx->sig_wr_log.count;
+         if (!in_fn)
+            ctx->sig_undo_depth++;
          int32_t **br_v = xcalloc_array(nconds, sizeof(int32_t *));
          int32_t *br_ret = in_fn ? xmalloc_array(nconds, sizeof(int32_t)) : NULL;
          int32_t **br_ret_l = (in_fn && ctx->cur_frame->ret_nleaves > 0)
@@ -6965,12 +7112,9 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                conds[eff_n] = -1;
                has_else = true;
             }
-            if (!in_fn) {
-               memcpy(ctx->sig_val, base_s, ns * sizeof(int32_t));
-               memset(ctx->sig_written, 0, ns);
-               memset(ctx->sig_wr_whole, 0, ns);
-            }
-            else {
+            const unsigned br_u_lo = ctx->sig_undo.count;
+            const unsigned br_w_lo = ctx->sig_wr_log.count;
+            if (in_fn) {
                ctx->cur_frame->has_ret = base_has_ret;
                ctx->cur_frame->ret_v = base_ret_v;
                ctx->cur_frame->ret_guard = base_ret_g;
@@ -7036,16 +7180,9 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
             }
 
             if (!in_fn) {
-               br_s[eff_n] = xmalloc_array(MAX(1u, ns), sizeof(int32_t));
-               br_w[eff_n] = xmalloc_array(MAX(1u, ns), 1);
-               br_lo[eff_n] = xmalloc_array(MAX(1u, ns), sizeof(uint32_t));
-               br_hi[eff_n] = xmalloc_array(MAX(1u, ns), sizeof(uint32_t));
-               br_wh[eff_n] = xmalloc_array(MAX(1u, ns), 1);
-               memcpy(br_s[eff_n], ctx->sig_val, ns * sizeof(int32_t));
-               memcpy(br_w[eff_n], ctx->sig_written, ns);
-               memcpy(br_lo[eff_n], ctx->sig_wr_lo, ns * sizeof(uint32_t));
-               memcpy(br_hi[eff_n], ctx->sig_wr_hi, ns * sizeof(uint32_t));
-               memcpy(br_wh[eff_n], ctx->sig_wr_whole, ns);
+               vc_sig_collect_branch(ctx, br_u_lo, br_w_lo, &br_deltas[eff_n],
+                                     &touched_sigs, &n_touched, &c_touched,
+                                     if_touch_epoch);
             }
             else {
                br_ret[eff_n] = ctx->cur_frame->ret_v;
@@ -7066,15 +7203,11 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                break;
          }
 
+         if (!in_fn)
+            ctx->sig_undo_depth--;
+
          if (eff_n == 0) {
-            if (!in_fn) {
-               memcpy(ctx->sig_val, base_s, ns * sizeof(int32_t));
-               memcpy(ctx->sig_written, base_w, ns);
-               memcpy(ctx->sig_wr_lo, base_lo, ns * sizeof(uint32_t));
-               memcpy(ctx->sig_wr_hi, base_hi, ns * sizeof(uint32_t));
-               memcpy(ctx->sig_wr_whole, base_wh, ns);
-            }
-            else {
+            if (in_fn) {
                ctx->cur_frame->has_ret = base_has_ret;
                ctx->cur_frame->ret_v = base_ret_v;
                ctx->cur_frame->ret_guard = base_ret_g;
@@ -7096,26 +7229,20 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          }
 
          if (!in_fn) {
-            for (unsigned i = 0; i < ns; i++) {
-               bool any_w = false;
-               for (int c = 0; c < eff_n; c++)
-                  if (br_w[c][i]) { any_w = true; break; }
-               if (!any_w) {
-                  ctx->sig_val[i] = base_s[i];
-                  ctx->sig_written[i] = base_w[i];
-                  ctx->sig_wr_lo[i] = base_lo[i];
-                  ctx->sig_wr_hi[i] = base_hi[i];
-                  ctx->sig_wr_whole[i] = base_wh[i];
-                  continue;
-               }
-               int32_t cur = has_else ? br_s[eff_n - 1][i] : base_s[i];
-               if (cur < 0)
-                  cur = vc_net_rd(ctx->r, ctx->sigs.items[i].net_id);
+            for (unsigned ti = 0; ti < n_touched; ti++) {
+               const int32_t i = touched_sigs[ti];
                const vc_sig_t *sg = &(ctx->sigs.items[i]);
+               const int32_t bv = ctx->sig_val[i];
+               const vc_sig_delta_t *ed = has_else
+                  ? vc_find_sig_delta(&br_deltas[eff_n - 1], i) : NULL;
+               int32_t cur = has_else ? (ed ? ed->val : bv) : bv;
+               if (cur < 0)
+                  cur = vc_net_rd(ctx->r, sg->net_id);
                for (int c = (has_else ? eff_n - 2 : eff_n - 1); c >= 0; c--) {
-                  int32_t tv = br_s[c][i];
+                  const vc_sig_delta_t *cd = vc_find_sig_delta(&br_deltas[c], i);
+                  int32_t tv = cd ? cd->val : bv;
                   if (tv < 0)
-                     tv = (base_s[i] >= 0) ? base_s[i] : vc_net_rd(ctx->r, sg->net_id);
+                     tv = (bv >= 0) ? bv : vc_net_rd(ctx->r, sg->net_id);
                   if (tv != cur) {
                      const bool ts = (ctx->r->verts.items[tv].is_two_state != 0)
                         && (ctx->r->verts.items[cur].is_two_state != 0);
@@ -7123,18 +7250,19 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                                   sg->ti.is_signed, ts);
                   }
                }
-               ctx->sig_val[i] = cur;
-               ctx->sig_written[i] = 1;
-               ctx->sig_wr_whole[i] = base_wh[i];
-               ctx->sig_wr_lo[i] = base_w[i] ? base_lo[i] : sg->ti.width;
-               ctx->sig_wr_hi[i] = base_w[i] ? base_hi[i] : 0;
+               uint32_t m_lo = sg->ti.width, m_hi = 0;
+               bool m_wh = false;
                for (int c = 0; c < eff_n; c++) {
-                  if (br_w[c][i]) {
-                     if (br_wh[c][i]) ctx->sig_wr_whole[i] = 1;
-                     if (br_lo[c][i] < ctx->sig_wr_lo[i]) ctx->sig_wr_lo[i] = br_lo[c][i];
-                     if (br_hi[c][i] > ctx->sig_wr_hi[i]) ctx->sig_wr_hi[i] = br_hi[c][i];
+                  const vc_sig_delta_t *cd = vc_find_sig_delta(&br_deltas[c], i);
+                  if (cd != NULL) {
+                     if (cd->whole) m_wh = true;
+                     if (cd->lo < m_lo) m_lo = cd->lo;
+                     if (cd->hi > m_hi) m_hi = cd->hi;
                   }
                }
+               vc_sig_undo_save(ctx, i);
+               ctx->sig_val[i] = cur;
+               vc_note_sig_write_range(ctx, i, m_lo, m_hi, m_wh);
             }
          }
          else if (br_ret_l != NULL) {
@@ -7302,36 +7430,37 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          free(mw_lo); free(mw_hi);
 
          for (int c = 0; c < eff_n; c++) {
-            if (!in_fn) {
-               free(br_s[c]); free(br_w[c]); free(br_lo[c]); free(br_hi[c]); free(br_wh[c]);
-            }
+            if (!in_fn)
+               ACLEAR(br_deltas[c]);
             else if (br_ret_l != NULL)
                free(br_ret_l[c]);
             free(br_v[c]);
          }
-         free(conds); free(br_s); free(br_w); free(br_lo); free(br_hi); free(br_wh);
+         free(conds); free(br_deltas); free(touched_sigs);
          free(br_v); free(br_ret); free(br_ret_l); free(br_has_ret); free(br_ret_g);
          free(base_ret_l); free(br_exit);
          free(br_lexit); free(br_lnext);
-         free(base_s); free(base_w); free(base_lo); free(base_hi); free(base_wh);
          free(base_v); free(base_is_ci); free(base_ci);
          return true;
 
       if_fail:
+         if (!in_fn) {
+            ctx->sig_undo_depth--;
+            ctx->sig_wr_log.count = sig_w_base;
+            vc_sig_undo_rollback(ctx, sig_u_base);
+         }
          free(mw_lo); free(mw_hi);
          for (int c = 0; c < nconds; c++) {
-            if (!in_fn) {
-               free(br_s[c]); free(br_w[c]); free(br_lo[c]); free(br_hi[c]); free(br_wh[c]);
-            }
+            if (!in_fn)
+               ACLEAR(br_deltas[c]);
             else if (br_ret_l != NULL)
                free(br_ret_l[c]);
             free(br_v[c]);
          }
-         free(conds); free(br_s); free(br_w); free(br_lo); free(br_hi); free(br_wh);
+         free(conds); free(br_deltas); free(touched_sigs);
          free(br_v); free(br_ret); free(br_ret_l); free(br_has_ret); free(br_ret_g);
          free(base_ret_l); free(br_exit);
          free(br_lexit); free(br_lnext);
-         free(base_s); free(base_w); free(base_lo); free(base_hi); free(base_wh);
          free(base_v); free(base_is_ci); free(base_ci);
          return false;
       }
@@ -7344,26 +7473,13 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          if (sel < 0)
             return false;
          const uint32_t sel_w = ctx->r->verts.items[sel].width;
-         const unsigned ns = ctx->sigs.count;
          const unsigned nv = ctx->vars.count;
          const int nalts = tree_stmts(s);
          const bool in_fn = (ctx->cur_frame != NULL);
 
-         int32_t *base_s = in_fn ? NULL : xmalloc_array(MAX(1u, ns), sizeof(int32_t));
-         uint8_t *base_w = in_fn ? NULL : xmalloc_array(MAX(1u, ns), 1);
-         uint32_t *base_lo = in_fn ? NULL : xmalloc_array(MAX(1u, ns), sizeof(uint32_t));
-         uint32_t *base_hi = in_fn ? NULL : xmalloc_array(MAX(1u, ns), sizeof(uint32_t));
-         uint8_t *base_wh = in_fn ? NULL : xmalloc_array(MAX(1u, ns), 1);
          int32_t *base_v = xmalloc_array(MAX(1u, nv), sizeof(int32_t));
          bool *base_is_ci = xcalloc_array(MAX(1u, nv), sizeof(bool));
          int64_t *base_ci = xcalloc_array(MAX(1u, nv), sizeof(int64_t));
-         if (!in_fn) {
-            memcpy(base_s, ctx->sig_val, ns * sizeof(int32_t));
-            memcpy(base_w, ctx->sig_written, ns);
-            memcpy(base_lo, ctx->sig_wr_lo, ns * sizeof(uint32_t));
-            memcpy(base_hi, ctx->sig_wr_hi, ns * sizeof(uint32_t));
-            memcpy(base_wh, ctx->sig_wr_whole, ns);
-         }
          for (unsigned i = 0; i < nv; i++) {
             base_v[i] = ctx->vars.items[i].cur_v;
             base_is_ci[i] = ctx->vars.items[i].is_const_int;
@@ -7398,11 +7514,15 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          unsigned *mw_hi = xcalloc_array(MAX(1, nalts), sizeof(unsigned));
 
          int32_t *alt_cond = xmalloc_array(nalts, sizeof(int32_t));
-         int32_t **br_s = in_fn ? NULL : xcalloc_array(nalts, sizeof(int32_t *));
-         uint8_t **br_w = in_fn ? NULL : xcalloc_array(nalts, sizeof(uint8_t *));
-         uint32_t **br_lo = in_fn ? NULL : xcalloc_array(nalts, sizeof(uint32_t *));
-         uint32_t **br_hi = in_fn ? NULL : xcalloc_array(nalts, sizeof(uint32_t *));
-         uint8_t **br_wh = in_fn ? NULL : xcalloc_array(nalts, sizeof(uint8_t *));
+         vc_sig_delta_list_t *br_deltas = in_fn ? NULL
+            : xcalloc_array(MAX(1, nalts), sizeof(vc_sig_delta_list_t));
+         int32_t *touched_sigs = NULL;
+         unsigned n_touched = 0, c_touched = 0;
+         const uint32_t case_touch_epoch = in_fn ? 0u : ++ctx->sig_touch_cur;
+         const unsigned sig_u_base = ctx->sig_undo.count;
+         const unsigned sig_w_base = ctx->sig_wr_log.count;
+         if (!in_fn)
+            ctx->sig_undo_depth++;
          int32_t **br_v = xcalloc_array(nalts, sizeof(int32_t *));
          int32_t *br_ret = in_fn ? xmalloc_array(nalts, sizeof(int32_t)) : NULL;
          int32_t **br_ret_l = (in_fn && ctx->cur_frame->ret_nleaves > 0)
@@ -7524,12 +7644,9 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                others_idx = a;
             alt_cond[a] = is_others ? -1 : cond;
 
-            if (!in_fn) {
-               memcpy(ctx->sig_val, base_s, ns * sizeof(int32_t));
-               memset(ctx->sig_written, 0, ns);
-               memset(ctx->sig_wr_whole, 0, ns);
-            }
-            else {
+            const unsigned br_u_lo = ctx->sig_undo.count;
+            const unsigned br_w_lo = ctx->sig_wr_log.count;
+            if (in_fn) {
                ctx->cur_frame->has_ret = base_has_ret;
                ctx->cur_frame->ret_v = base_ret_v;
                ctx->cur_frame->ret_guard = base_ret_g;
@@ -7573,16 +7690,9 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
             }
 
             if (!in_fn) {
-               br_s[a] = xmalloc_array(MAX(1u, ns), sizeof(int32_t));
-               br_w[a] = xmalloc_array(MAX(1u, ns), 1);
-               br_lo[a] = xmalloc_array(MAX(1u, ns), sizeof(uint32_t));
-               br_hi[a] = xmalloc_array(MAX(1u, ns), sizeof(uint32_t));
-               br_wh[a] = xmalloc_array(MAX(1u, ns), 1);
-               memcpy(br_s[a], ctx->sig_val, ns * sizeof(int32_t));
-               memcpy(br_w[a], ctx->sig_written, ns);
-               memcpy(br_lo[a], ctx->sig_wr_lo, ns * sizeof(uint32_t));
-               memcpy(br_hi[a], ctx->sig_wr_hi, ns * sizeof(uint32_t));
-               memcpy(br_wh[a], ctx->sig_wr_whole, ns);
+               vc_sig_collect_branch(ctx, br_u_lo, br_w_lo, &br_deltas[a],
+                                     &touched_sigs, &n_touched, &c_touched,
+                                     case_touch_epoch);
             }
             else {
                br_ret[a] = ctx->cur_frame->ret_v;
@@ -7598,6 +7708,9 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
             for (unsigned i = 0; i < nv; i++)
                br_v[a][i] = ctx->vars.items[i].cur_v;
          }
+
+         if (!in_fn)
+            ctx->sig_undo_depth--;
 
          if (others_idx < 0 && track_exh && exh_span > 0 && nalts > 0) {
             bool all_cov = true;
@@ -7616,28 +7729,22 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          }
 
          if (!in_fn) {
-            for (unsigned i = 0; i < ns; i++) {
-               bool any_w = false;
-               for (int a = 0; a < nalts; a++)
-                  if (br_w[a][i]) { any_w = true; break; }
-               if (!any_w) {
-                  ctx->sig_val[i] = base_s[i];
-                  ctx->sig_written[i] = base_w[i];
-                  ctx->sig_wr_lo[i] = base_lo[i];
-                  ctx->sig_wr_hi[i] = base_hi[i];
-                  ctx->sig_wr_whole[i] = base_wh[i];
-                  continue;
-               }
+            for (unsigned ti = 0; ti < n_touched; ti++) {
+               const int32_t i = touched_sigs[ti];
                const vc_sig_t *sg = &(ctx->sigs.items[i]);
-               int32_t cur = (others_idx >= 0) ? br_s[others_idx][i] : base_s[i];
+               const int32_t bv = ctx->sig_val[i];
+               const vc_sig_delta_t *od = (others_idx >= 0)
+                  ? vc_find_sig_delta(&br_deltas[others_idx], i) : NULL;
+               int32_t cur = od ? od->val : bv;
                if (cur < 0)
                   cur = vc_net_rd(ctx->r, sg->net_id);
                for (int a = nalts - 1; a >= 0; a--) {
                   if (a == others_idx || alt_cond[a] < 0)
                      continue;
-                  int32_t tv = br_s[a][i];
+                  const vc_sig_delta_t *ad = vc_find_sig_delta(&br_deltas[a], i);
+                  int32_t tv = ad ? ad->val : bv;
                   if (tv < 0)
-                     tv = (base_s[i] >= 0) ? base_s[i] : vc_net_rd(ctx->r, sg->net_id);
+                     tv = (bv >= 0) ? bv : vc_net_rd(ctx->r, sg->net_id);
                   if (tv != cur) {
                      const bool ts = (ctx->r->verts.items[tv].is_two_state != 0)
                         && (ctx->r->verts.items[cur].is_two_state != 0);
@@ -7645,18 +7752,19 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                                   sg->ti.is_signed, ts);
                   }
                }
-               ctx->sig_val[i] = cur;
-               ctx->sig_written[i] = 1;
-               ctx->sig_wr_whole[i] = base_wh[i];
-               ctx->sig_wr_lo[i] = base_w[i] ? base_lo[i] : sg->ti.width;
-               ctx->sig_wr_hi[i] = base_w[i] ? base_hi[i] : 0;
+               uint32_t m_lo = sg->ti.width, m_hi = 0;
+               bool m_wh = false;
                for (int a = 0; a < nalts; a++) {
-                  if (br_w[a][i]) {
-                     if (br_wh[a][i]) ctx->sig_wr_whole[i] = 1;
-                     if (br_lo[a][i] < ctx->sig_wr_lo[i]) ctx->sig_wr_lo[i] = br_lo[a][i];
-                     if (br_hi[a][i] > ctx->sig_wr_hi[i]) ctx->sig_wr_hi[i] = br_hi[a][i];
+                  const vc_sig_delta_t *ad = vc_find_sig_delta(&br_deltas[a], i);
+                  if (ad != NULL) {
+                     if (ad->whole) m_wh = true;
+                     if (ad->lo < m_lo) m_lo = ad->lo;
+                     if (ad->hi > m_hi) m_hi = ad->hi;
                   }
                }
+               vc_sig_undo_save(ctx, i);
+               ctx->sig_val[i] = cur;
+               vc_note_sig_write_range(ctx, i, m_lo, m_hi, m_wh);
             }
          }
          else if (br_ret_l != NULL) {
@@ -7828,33 +7936,34 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          }
 
          for (int a = 0; a < nalts; a++) {
-            if (!in_fn) {
-               free(br_s[a]); free(br_w[a]); free(br_lo[a]); free(br_hi[a]); free(br_wh[a]);
-            }
+            if (!in_fn)
+               ACLEAR(br_deltas[a]);
             else if (br_ret_l != NULL)
                free(br_ret_l[a]);
             free(br_v[a]);
          }
-         free(alt_cond); free(br_s); free(br_w); free(br_lo); free(br_hi); free(br_wh);
+         free(alt_cond); free(br_deltas); free(touched_sigs);
          free(br_v); free(br_ret); free(br_ret_l); free(br_has_ret); free(br_ret_g);
          free(base_ret_l); free(br_lexit); free(br_lnext); free(mw_lo); free(mw_hi);
-         free(base_s); free(base_w); free(base_lo); free(base_hi); free(base_wh);
          free(base_v); free(base_is_ci); free(base_ci);
          return true;
 
       case_fail:
+         if (!in_fn) {
+            ctx->sig_undo_depth--;
+            ctx->sig_wr_log.count = sig_w_base;
+            vc_sig_undo_rollback(ctx, sig_u_base);
+         }
          for (int a = 0; a < nalts; a++) {
-            if (!in_fn) {
-               free(br_s[a]); free(br_w[a]); free(br_lo[a]); free(br_hi[a]); free(br_wh[a]);
-            }
+            if (!in_fn)
+               ACLEAR(br_deltas[a]);
             else if (br_ret_l != NULL)
                free(br_ret_l[a]);
             free(br_v[a]);
          }
-         free(alt_cond); free(br_s); free(br_w); free(br_lo); free(br_hi); free(br_wh);
+         free(alt_cond); free(br_deltas); free(touched_sigs);
          free(br_v); free(br_ret); free(br_ret_l); free(br_has_ret); free(br_ret_g);
          free(base_ret_l); free(br_lexit); free(br_lnext); free(mw_lo); free(mw_hi);
-         free(base_s); free(base_w); free(base_lo); free(base_hi); free(base_wh);
          free(base_v); free(base_is_ci); free(base_ci);
          return vc_fail(ctx, "unsupported case statement");
       }
@@ -7943,6 +8052,7 @@ static bool vc_lower_stmt_list(vc_ctx_t *ctx, tree_t container,
                      ? prev_s[k] : vc_net_rd(ctx->r, sg->net_id);
                   const bool ts = (ctx->r->verts.items[ctx->sig_val[k]].is_two_state != 0)
                      && (ctx->r->verts.items[pv].is_two_state != 0);
+                  vc_sig_undo_save(ctx, (int32_t)k);
                   ctx->sig_val[k] = vc_mux(ctx->r, run_v, ctx->sig_val[k], pv,
                                            sg->ti.width, sg->ti.is_signed, ts);
                }
@@ -8692,12 +8802,18 @@ static bool vc_sent_memo_mark(vc_sent_key_t *memo, int32_t vid,
 static bool vc_range_uses_sentinel(const core_region_t *r, int32_t vid,
                                    int32_t sent_vid, uint32_t qlo,
                                    uint32_t qhi, unsigned *budget,
-                                   vc_sent_key_t *memo)
+                                   vc_sent_key_t *memo,
+                                   const uint64_t *sent_bloom,
+                                   unsigned sent_base, uint64_t sent_bit)
 {
    if (vid < 0 || qlo >= qhi)
       return false;
    if (vid == sent_vid)
       return true;
+   if (sent_bloom != NULL
+       && (vid < (int32_t)sent_base
+           || (sent_bloom[vid - sent_base] & sent_bit) == 0))
+      return false;
    if (memo != NULL && vc_sent_memo_mark(memo, vid, qlo, qhi))
       return false;
    if (*budget == 0)
@@ -8717,46 +8833,56 @@ static bool vc_range_uses_sentinel(const core_region_t *r, int32_t vid,
       const uint32_t ohi = MIN(qhi, ihi);
       if (olo < ohi
           && vc_range_uses_sentinel(r, v->b, sent_vid, olo - ilo, ohi - ilo,
-                                    budget, memo))
+                                    budget, memo, sent_bloom, sent_base,
+                                    sent_bit))
          return true;
       // Check base only on uncovered portions below and above the insert
       if (qlo < ilo
           && vc_range_uses_sentinel(r, v->a, sent_vid, qlo, MIN(qhi, ilo),
-                                    budget, memo))
+                                    budget, memo, sent_bloom, sent_base,
+                                    sent_bit))
          return true;
       if (qhi > ihi
           && vc_range_uses_sentinel(r, v->a, sent_vid, MAX(qlo, ihi), qhi,
-                                    budget, memo))
+                                    budget, memo, sent_bloom, sent_base,
+                                    sent_bit))
          return true;
       return false;
    }
    case CORE_OP_EXTRACT: {
       const uint32_t elo = v->bit_lo;
       return vc_range_uses_sentinel(r, v->a, sent_vid, elo + qlo, elo + qhi,
-                                    budget, memo);
+                                    budget, memo, sent_bloom, sent_base,
+                                    sent_bit);
    }
    case CORE_OP_MUX_IF: {
       const uint32_t cw = (v->a >= 0) ? r->verts.items[v->a].width : 0;
-      if (vc_range_uses_sentinel(r, v->a, sent_vid, 0, cw, budget, memo))
+      if (vc_range_uses_sentinel(r, v->a, sent_vid, 0, cw, budget, memo,
+                                 sent_bloom, sent_base, sent_bit))
          return true;
-      if (vc_range_uses_sentinel(r, v->b, sent_vid, qlo, qhi, budget, memo))
+      if (vc_range_uses_sentinel(r, v->b, sent_vid, qlo, qhi, budget, memo,
+                                 sent_bloom, sent_base, sent_bit))
          return true;
-      if (vc_range_uses_sentinel(r, v->c, sent_vid, qlo, qhi, budget, memo))
+      if (vc_range_uses_sentinel(r, v->c, sent_vid, qlo, qhi, budget, memo,
+                                 sent_bloom, sent_base, sent_bit))
          return true;
       return false;
    }
    default:
       if (v->a >= 0
           && vc_range_uses_sentinel(r, v->a, sent_vid, 0,
-                                    r->verts.items[v->a].width, budget, memo))
+                                    r->verts.items[v->a].width, budget, memo,
+                                    sent_bloom, sent_base, sent_bit))
          return true;
       if (v->b >= 0
           && vc_range_uses_sentinel(r, v->b, sent_vid, 0,
-                                    r->verts.items[v->b].width, budget, memo))
+                                    r->verts.items[v->b].width, budget, memo,
+                                    sent_bloom, sent_base, sent_bit))
          return true;
       if (v->c >= 0
           && vc_range_uses_sentinel(r, v->c, sent_vid, 0,
-                                    r->verts.items[v->c].width, budget, memo))
+                                    r->verts.items[v->c].width, budget, memo,
+                                    sent_bloom, sent_base, sent_bit))
          return true;
       if (v->nargs > 0 && v->arg_off + v->nargs <= r->arg_pool.count) {
          for (uint32_t k = 0; k < v->nargs; k++) {
@@ -8764,7 +8890,8 @@ static bool vc_range_uses_sentinel(const core_region_t *r, int32_t vid,
             if (av >= 0
                 && vc_range_uses_sentinel(r, av, sent_vid, 0,
                                           r->verts.items[av].width, budget,
-                                          memo))
+                                          memo, sent_bloom, sent_base,
+                                          sent_bit))
                return true;
          }
       }
@@ -9366,33 +9493,79 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
 
    if (comb_sentinels != NULL && sent_end > sent_base) {
       const unsigned nsent = sent_end - sent_base;
+      const unsigned nverts = ctx->r->verts.count;
       uint8_t *sent_ref = xcalloc_array(nsent, 1);
+      uint64_t *sent_bloom = xcalloc_array(MAX(1u, nverts - sent_base),
+                                           sizeof(uint64_t));
+      bool bloom_ok = true;
+      for (unsigned vi = 0; vi < nv; vi++) {
+         const int32_t svid = comb_sentinels[vi];
+         if (svid >= (int32_t)sent_base && svid < (int32_t)sent_end)
+            sent_bloom[svid - sent_base] |= (1ULL << (vi & 63u));
+      }
       // Single pass over only vertices created in this process
-      for (unsigned i = sent_end; i < ctx->r->verts.count; i++) {
+      for (unsigned i = sent_end; i < nverts; i++) {
          const core_vert_t *ov = &(ctx->r->verts.items[i]);
          if (ov->op == CORE_OP_CONST || ov->op == CORE_OP_OPAQUE
              || ov->op == CORE_OP_NET_RD)
             continue;
+         uint64_t bm = 0;
          if (ov->op == CORE_OP_MEM_RD) {
-            if (ov->b >= (int32_t)sent_base && ov->b < (int32_t)sent_end)
-               sent_ref[ov->b - sent_base] = 1;
-            if (ov->c >= (int32_t)sent_base && ov->c < (int32_t)sent_end)
-               sent_ref[ov->c - sent_base] = 1;
+            if (ov->b >= 0) {
+               if ((unsigned)ov->b >= i) bloom_ok = false;
+               else if (ov->b >= (int32_t)sent_base) {
+                  if (ov->b < (int32_t)sent_end) sent_ref[ov->b - sent_base] = 1;
+                  bm |= sent_bloom[ov->b - sent_base];
+               }
+            }
+            if (ov->c >= 0) {
+               if ((unsigned)ov->c >= i) bloom_ok = false;
+               else if (ov->c >= (int32_t)sent_base) {
+                  if (ov->c < (int32_t)sent_end) sent_ref[ov->c - sent_base] = 1;
+                  bm |= sent_bloom[ov->c - sent_base];
+               }
+            }
+            sent_bloom[i - sent_base] = bm;
             continue;
          }
-         if (ov->a >= (int32_t)sent_base && ov->a < (int32_t)sent_end)
-            sent_ref[ov->a - sent_base] = 1;
-         if (ov->b >= (int32_t)sent_base && ov->b < (int32_t)sent_end)
-            sent_ref[ov->b - sent_base] = 1;
-         if (ov->c >= (int32_t)sent_base && ov->c < (int32_t)sent_end)
-            sent_ref[ov->c - sent_base] = 1;
+         if (ov->a >= 0) {
+            if ((unsigned)ov->a >= i) bloom_ok = false;
+            else if (ov->a >= (int32_t)sent_base) {
+               if (ov->a < (int32_t)sent_end) sent_ref[ov->a - sent_base] = 1;
+               bm |= sent_bloom[ov->a - sent_base];
+            }
+         }
+         if (ov->b >= 0) {
+            if ((unsigned)ov->b >= i) bloom_ok = false;
+            else if (ov->b >= (int32_t)sent_base) {
+               if (ov->b < (int32_t)sent_end) sent_ref[ov->b - sent_base] = 1;
+               bm |= sent_bloom[ov->b - sent_base];
+            }
+         }
+         if (ov->c >= 0) {
+            if ((unsigned)ov->c >= i) bloom_ok = false;
+            else if (ov->c >= (int32_t)sent_base) {
+               if (ov->c < (int32_t)sent_end) sent_ref[ov->c - sent_base] = 1;
+               bm |= sent_bloom[ov->c - sent_base];
+            }
+         }
          if (ov->nargs > 0 && ov->arg_off + ov->nargs <= ctx->r->arg_pool.count) {
             for (uint32_t k = 0; k < ov->nargs; k++) {
                const int32_t av = ctx->r->arg_pool.items[ov->arg_off + k];
-               if (av >= (int32_t)sent_base && av < (int32_t)sent_end)
-                  sent_ref[av - sent_base] = 1;
+               if (av >= 0) {
+                  if ((unsigned)av >= i) bloom_ok = false;
+                  else if (av >= (int32_t)sent_base) {
+                     if (av < (int32_t)sent_end) sent_ref[av - sent_base] = 1;
+                     bm |= sent_bloom[av - sent_base];
+                  }
+               }
             }
          }
+         sent_bloom[i - sent_base] = bm;
+      }
+      if (!bloom_ok) {
+         free(sent_bloom);
+         sent_bloom = NULL;
       }
       A(int32_t) wr_sigs = AINIT;
       for (unsigned si = 0; si < ns; si++) {
@@ -9408,17 +9581,24 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
          const int32_t svid = comb_sentinels[vi];
          if (svid < 0 || !sent_ref[svid - sent_base])
             continue;
-         if (memo == NULL)
-            memo = xmalloc_array(VC_SENT_MEMO_CAP, sizeof(vc_sent_key_t));
+         const uint64_t sbit = 1ULL << (vi & 63u);
          for (unsigned wi = 0; wi < wr_sigs.count; wi++) {
             const int32_t root_v = wr_sigs.items[wi];
+            if (sent_bloom != NULL
+                && (root_v < (int32_t)sent_base
+                    || (sent_bloom[root_v - sent_base] & sbit) == 0))
+               continue;
+            if (memo == NULL)
+               memo = xmalloc_array(VC_SENT_MEMO_CAP, sizeof(vc_sent_key_t));
             memset(memo, 0xff, VC_SENT_MEMO_CAP * sizeof(vc_sent_key_t));
             unsigned budget = 65536;
             const uint32_t sw = ctx->r->verts.items[root_v].width;
             if (vc_range_uses_sentinel(ctx->r, root_v, svid, 0, sw,
-                                       &budget, memo)) {
+                                       &budget, memo, sent_bloom,
+                                       sent_base, sbit)) {
                ACLEAR(wr_sigs);
                free(sent_ref);
+               free(sent_bloom);
                free(memo);
                free(comb_sentinels);
                return vc_fail_at(ctx, "combinational variable read before write (latch)",
@@ -9429,13 +9609,21 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             const int32_t gvid = ctx->pending_guards.items[gi];
             if (gvid < 0)
                continue;
+            if (sent_bloom != NULL
+                && (gvid < (int32_t)sent_base
+                    || (sent_bloom[gvid - sent_base] & sbit) == 0))
+               continue;
+            if (memo == NULL)
+               memo = xmalloc_array(VC_SENT_MEMO_CAP, sizeof(vc_sent_key_t));
             memset(memo, 0xff, VC_SENT_MEMO_CAP * sizeof(vc_sent_key_t));
             unsigned budget = 65536;
             const uint32_t gw = ctx->r->verts.items[gvid].width;
             if (vc_range_uses_sentinel(ctx->r, gvid, svid, 0, gw,
-                                       &budget, memo)) {
+                                       &budget, memo, sent_bloom,
+                                       sent_base, sbit)) {
                ACLEAR(wr_sigs);
                free(sent_ref);
+               free(sent_bloom);
                free(memo);
                free(comb_sentinels);
                return vc_fail_at(ctx, "combinational variable read before write (latch)",
@@ -9460,6 +9648,7 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
       }
       ACLEAR(wr_sigs);
       free(sent_ref);
+      free(sent_bloom);
       free(memo);
       free(comb_sentinels);
    }
@@ -12076,6 +12265,9 @@ cleanup:
    free(ctx.sig_wr_lo);
    free(ctx.sig_wr_hi);
    free(ctx.sig_wr_whole);
+   ACLEAR(ctx.sig_undo);
+   ACLEAR(ctx.sig_wr_log);
+   free(ctx.sig_touch_gen);
    ACLEAR(ctx.sigs);
    ACLEAR(ctx.sig_decls);
    ACLEAR(ctx.pending_memwrs);
@@ -12759,6 +12951,9 @@ cleanup:
    free(ctx.sig_wr_lo);
    free(ctx.sig_wr_hi);
    free(ctx.sig_wr_whole);
+   ACLEAR(ctx.sig_undo);
+   ACLEAR(ctx.sig_wr_log);
+   free(ctx.sig_touch_gen);
    ACLEAR(ctx.sigs);
    ACLEAR(ctx.sig_decls);
    ACLEAR(ctx.pending_memwrs);
