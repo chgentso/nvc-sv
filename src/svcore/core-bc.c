@@ -1145,6 +1145,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                if (!is_4s) dst->is_x = av->is_x;
                else {
                   const bool u = interp_or_b(av, true) != 0;
+                  if (u && (in->flags & CBC_F_IEEE_WARN))
+                     any_ieee_warn = 1;
                   for (uint32_t w = 0; w < nw; w++) {
                      const uint64_t wm = core_bc_word_mask(width, w);
                      if (u) { dst->a[w] = wm; dst->b[w] = wm; }
@@ -1173,6 +1175,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                if (!is_4s) dst->is_x = av->is_x;
                else {
                   const bool u = interp_or_b(av, true) != 0;
+                  if (u && (in->flags & CBC_F_IEEE_WARN))
+                     any_ieee_warn = 1;
                   for (uint32_t w = 0; w < nw; w++) {
                      const uint64_t wm = core_bc_word_mask(width, w);
                      if (u) { dst->a[w] = wm; dst->b[w] = wm; }
@@ -2861,7 +2865,9 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
          core_bc_ins_t in = {
             .op    = bop,
             .flags = (uint8_t)((out_2s ? CBC_F_IS_2S : 0)
-                               | ((v->op == CORE_OP_COERCE_2S
+                               | (((v->op == CORE_OP_COERCE_2S
+                                    || v->op == CORE_OP_NEG
+                                    || v->op == CORE_OP_ABS)
                                    && (v->flags & CORE_VERT_IEEE_WARN))
                                   ? CBC_F_IEEE_WARN : 0)
                                | (((v->op == CORE_OP_NOT || v->op == CORE_OP_LNOT

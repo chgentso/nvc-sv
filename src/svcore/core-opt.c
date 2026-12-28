@@ -3040,7 +3040,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
                r->opt.n_alg_simps++;
                return;
             }
-            if ((op == CORE_OP_EQ || op == CORE_OP_NEQ) && av->width == 1) {
+            if ((op == CORE_OP_EQ || op == CORE_OP_NEQ) && av->width == 1
+                && !(v->flags & CORE_VERT_IEEE_WARN)) {
                if (b_c) {
                   const bool is1 = const_is_all1(r, bv);
                   const bool is0 = const_is_def0(r, bv);

@@ -1855,6 +1855,8 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
          if (!c->is_4s) dst->is_x = av->is_x;
          else {
             LLVMValueRef u = u_nz(c, eval_or_b(c, av));
+            if (in->flags & CBC_F_IEEE_WARN)
+               c->any_ieee_warn = u_or(c, c->any_ieee_warn, bool_to_u64(c, u));
             for (uint32_t w = 0; w < nw; w++) {
                LLVMValueRef wm = c_u64(c, core_bc_word_mask(width, w));
                dst->a[w] = u_sel(c, u, wm, dst->a[w]);
@@ -1881,6 +1883,8 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
          if (!c->is_4s) dst->is_x = av->is_x;
          else {
             LLVMValueRef u = u_nz(c, eval_or_b(c, av));
+            if (in->flags & CBC_F_IEEE_WARN)
+               c->any_ieee_warn = u_or(c, c->any_ieee_warn, bool_to_u64(c, u));
             for (uint32_t w = 0; w < nw; w++) {
                LLVMValueRef wm = c_u64(c, core_bc_word_mask(width, w));
                dst->a[w] = u_sel(c, u, wm, dst->a[w]);

@@ -2988,10 +2988,82 @@ static bool vc_fn_is_numeric_pkg(tree_t fn)
       return false;
    const char *fn_full = istr(tree_ident2(fn));
    return strncmp(fn_full, "IEEE.NUMERIC_STD.", 17) == 0
+      || strncmp(fn_full, "IEEE.NUMERIC_BIT.", 17) == 0
       || strncmp(fn_full, "IEEE.NUMERIC_STD_UNSIGNED.", 26) == 0
+      || strncmp(fn_full, "IEEE.NUMERIC_BIT_UNSIGNED.", 26) == 0
       || strncmp(fn_full, "IEEE.STD_LOGIC_ARITH.", 21) == 0
       || strncmp(fn_full, "IEEE.STD_LOGIC_UNSIGNED.", 24) == 0
       || strncmp(fn_full, "IEEE.STD_LOGIC_SIGNED.", 22) == 0;
+}
+
+static bool vc_fn_is_std_logic_arith_pkg(tree_t fn)
+{
+   if (fn == NULL || !tree_has_ident2(fn))
+      return false;
+   const char *fn_full = istr(tree_ident2(fn));
+   return strncmp(fn_full, "IEEE.STD_LOGIC_ARITH.", 21) == 0
+      || strncmp(fn_full, "IEEE.STD_LOGIC_UNSIGNED.", 24) == 0
+      || strncmp(fn_full, "IEEE.STD_LOGIC_SIGNED.", 22) == 0;
+}
+
+static int32_t vc_const_all_x(core_region_t *r, uint32_t width, bool is_signed)
+{
+   const uint32_t nw = core_nwords(width);
+   uint64_t buf[8];
+   uint64_t *w = nw <= 8u ? buf : xmalloc_array(nw, sizeof(uint64_t));
+   for (uint32_t i = 0; i < nw; i++)
+      w[i] = UINT64_MAX;
+   int32_t vid = vc_const_words(r, width, is_signed, false, w, w, nw);
+   if (w != buf)
+      free(w);
+   return vid;
+}
+
+static int32_t vc_has_meta(vc_ctx_t *ctx, int32_t v)
+{
+   if (v < 0 || ctx->r->verts.items[v].is_two_state)
+      return -1;
+   const uint32_t vw = ctx->r->verts.items[v].width;
+   int32_t c2 = vc_unary(ctx->r, CORE_OP_COERCE_2S, vw, false, true, v);
+   return vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, v, c2);
+}
+
+// Emit a path_cond-gated CBC_RET_IEEE_WARN check that does not alter pass_v
+// and does not demote when --ieee-warnings=off.
+static int32_t vc_emit_ieee_warn_if(vc_ctx_t *ctx, int32_t cond_v,
+                                    int32_t pass_v)
+{
+   if (cond_v < 0 || pass_v < 0)
+      return pass_v;
+   int32_t c = vc_coerce_bool1(ctx, cond_v);
+   if (!ctx->r->verts.items[c].is_two_state)
+      c = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, c);
+   if (ctx->path_cond >= 0) {
+      int32_t pc = ctx->path_cond;
+      if (!ctx->r->verts.items[pc].is_two_state)
+         pc = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, pc);
+      c = vc_binary(ctx->r, CORE_OP_AND, 1, false, true, pc, c);
+   }
+   int32_t x1 = vc_const_u64(ctx->r, 1, false, false, 1, 1);
+   int32_t z1 = vc_const_u64(ctx->r, 1, false, true, 0, 0);
+   int32_t m = vc_mux(ctx->r, c, x1, z1, 1, false, false);
+   int32_t w = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, m);
+   ctx->r->verts.items[w].flags |= CORE_VERT_IEEE_WARN;
+   const core_vert_t *pv = &(ctx->r->verts.items[pass_v]);
+   int32_t wext = (pv->width > 1u) ? vc_resize(ctx->r, w, pv->width, false) : w;
+   return vc_binary(ctx->r, CORE_OP_OR, pv->width, pv->is_signed != 0,
+                    pv->is_two_state != 0, pass_v, wext);
+}
+
+static int32_t vc_emit_any_meta_warn(vc_ctx_t *ctx, int32_t a, int32_t b,
+                                     int32_t pass_v)
+{
+   int32_t ma = vc_has_meta(ctx, a);
+   int32_t mb = vc_has_meta(ctx, b);
+   int32_t m = (ma >= 0 && mb >= 0)
+      ? vc_binary(ctx->r, CORE_OP_OR, 1, false, true, ma, mb)
+      : (ma >= 0 ? ma : mb);
+   return vc_emit_ieee_warn_if(ctx, m, pass_v);
 }
 
 static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
@@ -3036,6 +3108,34 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
    }
 
    // Conversions & numeric_std / std_logic_arith helpers
+   if (nparams == 2 && strcasecmp(fname, "TO_01") == 0
+       && tree_kind(tree_value(tree_param(expr, 1))) != T_OPEN) {
+      tree_t p0 = tree_value(tree_param(expr, 0));
+      tree_t p1 = tree_value(tree_param(expr, 1));
+      int64_t xord = -1;
+      if (!vc_eval_const_int(ctx, p1, &xord) || (xord != 2 && xord != 3)) {
+         vc_fail(ctx, "non-constant TO_01 xmap");
+         return -1;
+      }
+      int32_t a = vc_lower_expr(ctx, p0, use_ssa);
+      if (a < 0)
+         return -1;
+      vc_type_info_t rti;
+      const bool have_r = vc_classify_type_ctx(ctx, tree_type(expr), &rti);
+      const uint32_t rw = have_r ? rti.width : ctx->r->verts.items[a].width;
+      const bool rsgn = have_r ? rti.is_signed : (ctx->r->verts.items[a].is_signed != 0);
+      int32_t r = vc_resize(ctx->r, a, rw, rsgn);
+      if (!ctx->r->verts.items[r].is_two_state) {
+         int32_t c2 = vc_unary(ctx->r, CORE_OP_COERCE_2S, rw, rsgn, true, r);
+         int32_t has_meta = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, r, c2);
+         int32_t fill_v = vc_const_u64(ctx->r, rw, rsgn, true, 0, 0);
+         if (xord == 3)
+            fill_v = vc_unary(ctx->r, CORE_OP_NOT, rw, rsgn, true, fill_v);
+         r = vc_mux(ctx->r, has_meta, fill_v, c2, rw, rsgn, true);
+      }
+      return r;
+   }
+
    if ((nparams == 1 || (nparams == 2
                          && tree_kind(tree_value(tree_param(expr, 1))) == T_OPEN))
        && (strcasecmp(fname, "TO_INTEGER") == 0
@@ -3059,24 +3159,105 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
       const bool is_sl_sgn = (strncmp(fn_full, "IEEE.STD_LOGIC_SIGNED.", 22) == 0);
       const bool src_sgn = (strcasecmp(fname, "CONV_INTEGER") == 0 && is_sl_sgn)
          || (vc_expr_type_info(ctx, p0, &ati) && ati.is_signed);
-      const uint32_t rw = have_r ? rti.width : ctx->r->verts.items[a].width;
+      const uint32_t aw = ctx->r->verts.items[a].width;
+      const uint32_t rw = have_r ? rti.width : aw;
       const bool r2s = have_r ? rti.is_two_state : false;
       const bool rsgn = have_r ? rti.is_signed : src_sgn;
-      int32_t r = vc_resize(ctx->r, a, rw, src_sgn);
-      if (r2s && !ctx->r->verts.items[r].is_two_state) {
-         const bool is_num_conv = (strcasecmp(fname, "TO_INTEGER") == 0
-                                   || strcasecmp(fname, "CONV_INTEGER") == 0
-                                   || strcasecmp(fname, "TO_01") == 0);
-         int32_t c2 = vc_unary(ctx->r, CORE_OP_COERCE_2S, rw, rsgn, true, r);
-         if (is_num_conv) {
-            ctx->r->verts.items[c2].flags |= CORE_VERT_IEEE_WARN;
+      const bool is_to_01 = (strcasecmp(fname, "TO_01") == 0);
+      const bool is_to_x01 = (strcasecmp(fname, "TO_X01") == 0);
+      const bool is_to_int = (strcasecmp(fname, "TO_INTEGER") == 0
+                              || strcasecmp(fname, "CONV_INTEGER") == 0);
+      if (is_to_x01) {
+         int32_t r = vc_resize(ctx->r, a, rw, src_sgn);
+         if (ctx->r->verts.items[r].is_two_state)
+            return r;
+         if (rw > 256u) {
+            vc_fail(ctx, "TO_X01 width > 256");
+            return -1;
+         }
+         int32_t x1 = vc_const_u64(ctx->r, 1, false, false, 1, 1);
+         if (rw == 1u) {
+            int32_t b2 = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, r);
+            int32_t bm = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, r, b2);
+            return vc_mux(ctx->r, bm, x1, b2, 1, rsgn, false);
+         }
+         int32_t cv = vc_add_vert(ctx->r, CORE_OP_CONCAT, rw, rsgn, false);
+         ctx->r->verts.items[cv].arg_off = ctx->r->arg_pool.count;
+         ctx->r->verts.items[cv].nargs = rw;
+         int32_t bits[256];
+         for (uint32_t k = 0; k < rw; k++) {
+            const uint32_t bit = rw - 1u - k;
+            int32_t bk = vc_extract(ctx->r, r, bit, 1);
+            int32_t b2 = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, bk);
+            int32_t bm = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, bk, b2);
+            bits[k] = vc_mux(ctx->r, bm, x1, b2, 1, false, false);
+         }
+         ctx->r->verts.items[cv].arg_off = ctx->r->arg_pool.count;
+         for (uint32_t k = 0; k < rw; k++)
+            APUSH(ctx->r->arg_pool, bits[k]);
+         return cv;
+      }
+      if (is_to_01) {
+         int32_t r = vc_resize(ctx->r, a, rw, src_sgn);
+         if (!ctx->r->verts.items[r].is_two_state) {
+            int32_t c2 = vc_unary(ctx->r, CORE_OP_COERCE_2S, rw, rsgn, true, r);
             int32_t has_meta = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, r, c2);
             int32_t zero_v = vc_const_u64(ctx->r, rw, rsgn, true, 0, 0);
             r = vc_mux(ctx->r, has_meta, zero_v, c2, rw, rsgn, true);
          }
-         else {
-            r = c2;
+         return r;
+      }
+      int32_t a_2s = a;
+      int32_t a_meta = -1;
+      if (is_to_int && !ctx->r->verts.items[a].is_two_state) {
+         a_2s = vc_unary(ctx->r, CORE_OP_COERCE_2S, aw, src_sgn, true, a);
+         a_meta = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, a, a_2s);
+      }
+      int32_t r = vc_resize(ctx->r, a, rw, src_sgn);
+      if (r2s && !ctx->r->verts.items[r].is_two_state) {
+         if (is_to_int) {
+            int32_t c2 = vc_unary(ctx->r, CORE_OP_COERCE_2S, rw, rsgn, true, r);
+            int32_t has_meta = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, r, c2);
+            int32_t zero_v = vc_const_u64(ctx->r, rw, rsgn, true, 0, 0);
+            r = vc_mux(ctx->r, has_meta, zero_v, c2, rw, rsgn, true);
+            if (ctx->path_cond < 0)
+               ctx->r->verts.items[c2].flags |= CORE_VERT_IEEE_WARN;
+            else
+               r = vc_emit_ieee_warn_if(ctx, (a_meta >= 0 ? a_meta : has_meta), r);
          }
+         else {
+            r = vc_unary(ctx->r, CORE_OP_COERCE_2S, rw, rsgn, true, r);
+         }
+      }
+      if (is_to_int && ((!src_sgn && aw >= 32u) || (src_sgn && aw > 32u))) {
+         int32_t ovf = -1;
+         if (!src_sgn) {
+            int32_t hi = vc_extract(ctx->r, a_2s, 31u, aw - 31u);
+            int32_t z = vc_const_u64(ctx->r, aw - 31u, false, true, 0, 0);
+            ovf = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, hi, z);
+         }
+         else {
+            int32_t t32 = vc_resize(ctx->r, a_2s, 32u, true);
+            int32_t re = vc_resize(ctx->r, t32, aw, true);
+            ovf = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, re, a_2s);
+         }
+         if (a_meta >= 0) {
+            int32_t not_m = vc_unary(ctx->r, CORE_OP_NOT, 1, false, true, a_meta);
+            ovf = vc_binary(ctx->r, CORE_OP_AND, 1, false, true, not_m, ovf);
+         }
+         if (ctx->path_cond >= 0) {
+            int32_t pc = ctx->path_cond;
+            if (!ctx->r->verts.items[pc].is_two_state)
+               pc = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, pc);
+            ovf = vc_binary(ctx->r, CORE_OP_AND, 1, false, true, pc, ovf);
+         }
+         const core_vert_t *rv = &(ctx->r->verts.items[r]);
+         int32_t g = vc_add_vert(ctx->r, CORE_OP_GUARD, rv->width,
+                                 rv->is_signed != 0, rv->is_two_state != 0);
+         ctx->r->verts.items[g].subkind = CORE_GUARD_RANGE_OOB;
+         ctx->r->verts.items[g].a = ovf;
+         ctx->r->verts.items[g].b = r;
+         r = g;
       }
       return r;
    }
@@ -3098,11 +3279,51 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          return -1;
       }
       vc_type_info_t ati;
+      const bool have_a = vc_expr_type_info(ctx, p0, &ati);
       const bool src_sgn = (strcasecmp(fname, "TO_SIGNED") == 0
                             || strcasecmp(fname, "CONV_SIGNED") == 0
                             || strcasecmp(fname, "SXT") == 0)
-         || (vc_expr_type_info(ctx, p0, &ati) && ati.is_signed);
-      return vc_resize(ctx->r, a, (uint32_t)dst_w, src_sgn);
+         || (have_a && ati.is_signed);
+      const bool is_to_uns = (strcasecmp(fname, "TO_UNSIGNED") == 0);
+      const bool is_to_sgn = (strcasecmp(fname, "TO_SIGNED") == 0);
+      const bool is_sla_conv = vc_fn_is_std_logic_arith_pkg(fn)
+         && (strcasecmp(fname, "CONV_STD_LOGIC_VECTOR") == 0
+             || strcasecmp(fname, "CONV_UNSIGNED") == 0
+             || strcasecmp(fname, "CONV_SIGNED") == 0
+             || strcasecmp(fname, "SXT") == 0
+             || strcasecmp(fname, "EXT") == 0);
+      const uint32_t aw = ctx->r->verts.items[a].width;
+      const uint32_t dw = (uint32_t)dst_w;
+      int32_t res = vc_resize(ctx->r, a, dw, src_sgn);
+      if (is_sla_conv && !ctx->r->verts.items[a].is_two_state) {
+         int32_t has_meta = vc_has_meta(ctx, a);
+         int32_t all_x = vc_const_all_x(ctx->r, dw, src_sgn);
+         res = vc_mux(ctx->r, has_meta, all_x, res, dw, src_sgn, false);
+         res = vc_emit_ieee_warn_if(ctx, has_meta, res);
+      }
+      else if ((is_to_uns || is_to_sgn)
+               && (have_a && ati.is_scalar_int)) {
+         int32_t trunc_v = -1;
+         if (is_to_uns) {
+            int32_t a_sgn_v = vc_resize(ctx->r, a, aw, true);
+            int32_t z = vc_const_u64(ctx->r, aw, true, true, 0, 0);
+            trunc_v = vc_binary(ctx->r, CORE_OP_LT, 1, true,
+                                ctx->r->verts.items[a].is_two_state != 0,
+                                a_sgn_v, z);
+            if (aw > dw) {
+               int32_t re = vc_resize(ctx->r, res, aw, false);
+               int32_t ne = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, re, a);
+               trunc_v = vc_binary(ctx->r, CORE_OP_OR, 1, false, true, trunc_v, ne);
+            }
+         }
+         else if (aw > dw) {
+            int32_t re = vc_resize(ctx->r, res, aw, true);
+            trunc_v = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, re, a);
+         }
+         if (trunc_v >= 0)
+            res = vc_emit_ieee_warn_if(ctx, trunc_v, res);
+      }
+      return res;
    }
 
    if (nparams == 2 && (strcasecmp(fname, "SHIFT_LEFT") == 0
@@ -3130,7 +3351,10 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
       core_op_t op = is_left ? CORE_OP_SHL : (rsgn ? CORE_OP_ASHR : CORE_OP_SHR);
       const bool ts = (ctx->r->verts.items[a].is_two_state != 0)
          && (ctx->r->verts.items[sh].is_two_state != 0);
-      return vc_binary(ctx->r, op, rw, rsgn, ts, a, sh);
+      int32_t res = vc_binary(ctx->r, op, rw, rsgn, ts, a, sh);
+      if (!ts && vc_fn_is_std_logic_arith_pkg(fn))
+         res = vc_emit_any_meta_warn(ctx, a, sh, res);
+      return res;
    }
 
    if (nparams == 2 && (strcasecmp(fname, "MINIMUM") == 0
@@ -3176,7 +3400,19 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
       const uint32_t rw = have_r ? rti.width : MAX(aw, bw);
       const bool rsgn = have_r ? rti.is_signed : cmp_sgn;
       int32_t mux_v = vc_mux(ctx->r, cmp, ac, bc, cw, cmp_sgn, ts);
-      return (cw != rw) ? vc_resize(ctx->r, mux_v, rw, rsgn) : mux_v;
+      int32_t res = (cw != rw) ? vc_resize(ctx->r, mux_v, rw, rsgn) : mux_v;
+      if (!ts) {
+         int32_t ma = vc_has_meta(ctx, ac);
+         int32_t mb = vc_has_meta(ctx, bc);
+         int32_t has_meta = (ma >= 0 && mb >= 0)
+            ? vc_binary(ctx->r, CORE_OP_OR, 1, false, true, ma, mb)
+            : (ma >= 0 ? ma : mb);
+         int32_t all_x = vc_const_all_x(ctx->r, rw, rsgn);
+         res = vc_mux(ctx->r, has_meta, all_x, res, rw, rsgn, false);
+         if (vc_fn_is_std_logic_arith_pkg(fn))
+            res = vc_emit_ieee_warn_if(ctx, has_meta, res);
+      }
+      return res;
    }
 
    if (nparams == 2 && (strcasecmp(fname, "FIND_LEFTMOST") == 0
@@ -3303,12 +3539,20 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
       const bool a2s = ctx->r->verts.items[a].is_two_state != 0;
       if (strcmp(fname, "\"not\"") == 0)
          return vc_unary(ctx->r, CORE_OP_NOT, aw, asgn, a2s, a);
-      if (strcmp(fname, "\"-\"") == 0)
-         return vc_unary(ctx->r, CORE_OP_NEG, aw, true, a2s, a);
       if (strcmp(fname, "\"+\"") == 0)
          return a;
-      if (strcmp(fname, "\"abs\"") == 0)
-         return vc_unary(ctx->r, CORE_OP_ABS, aw, true, a2s, a);
+      if (strcmp(fname, "\"-\"") == 0 || strcmp(fname, "\"abs\"") == 0) {
+         const bool is_neg = (fname[1] == '-');
+         int32_t res = vc_unary(ctx->r, is_neg ? CORE_OP_NEG : CORE_OP_ABS,
+                                aw, true, a2s, a);
+         if (!a2s && vc_fn_is_std_logic_arith_pkg(fn)) {
+            if (ctx->path_cond < 0)
+               ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
+            else
+               res = vc_emit_ieee_warn_if(ctx, vc_has_meta(ctx, a), res);
+         }
+         return res;
+      }
       if (strcmp(fname, "\"and\"") == 0)
          return vc_unary(ctx->r, CORE_OP_RED_AND, 1, false, a2s, a);
       if (strcmp(fname, "\"or\"") == 0)
@@ -3642,11 +3886,19 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          int32_t res = vc_binary(ctx->r, op, 1, sgn,
                                  (num_pkg && !ts) ? false : true, a, b);
          if (num_pkg && !ts) {
-            ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
-            res = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, res);
-            ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
-            if (strcmp(fname, "\"/=\"") == 0)
-               res = vc_unary(ctx->r, CORE_OP_NOT, 1, false, true, res);
+            if (ctx->path_cond < 0) {
+               ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
+               res = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, res);
+               ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
+               if (strcmp(fname, "\"/=\"") == 0)
+                  res = vc_unary(ctx->r, CORE_OP_NOT, 1, false, true, res);
+            }
+            else {
+               res = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, res);
+               if (strcmp(fname, "\"/=\"") == 0)
+                  res = vc_unary(ctx->r, CORE_OP_NOT, 1, false, true, res);
+               res = vc_emit_any_meta_warn(ctx, a, b, res);
+            }
          }
          else if (op != CORE_OP_CEQ && op != CORE_OP_CNEQ && !ts) {
             res = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, res);
@@ -3719,7 +3971,8 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          else if (strcmp(fname, "\"mod\"") == 0) op = CORE_OP_VMOD;
          else                                    op = CORE_OP_MOD;
          int32_t res = vc_binary(ctx->r, op, cw, sgn, ts && r2s, a, b);
-         if (!ts && vc_fn_is_numeric_pkg(fn))
+         const bool warn_num = !ts && vc_fn_is_numeric_pkg(fn);
+         if (warn_num && ctx->path_cond < 0)
             ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
          if (is_divmod) {
             const core_vert_t *bv = &(ctx->r->verts.items[b]);
@@ -3751,9 +4004,23 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
                ctx->r->verts.items[g].b = res;
                res = g;
             }
-            if (cw != rw)
+            const int32_t full_res = res;
+            if (cw != rw) {
                res = vc_resize(ctx->r, res, rw, sgn);
+               if (((have_a && ati.is_scalar_int) || (have_b && bti.is_scalar_int))
+                   && vc_fn_is_numeric_pkg(fn)) {
+                  int32_t f2 = ctx->r->verts.items[full_res].is_two_state
+                     ? full_res
+                     : vc_unary(ctx->r, CORE_OP_COERCE_2S, cw, sgn, true, full_res);
+                  int32_t r2 = vc_resize(ctx->r, f2, rw, sgn);
+                  int32_t re = vc_resize(ctx->r, r2, cw, sgn);
+                  int32_t is_tr = vc_binary(ctx->r, CORE_OP_CNEQ, 1, false, true, re, f2);
+                  res = vc_emit_ieee_warn_if(ctx, is_tr, res);
+               }
+            }
          }
+         if (warn_num && ctx->path_cond >= 0)
+            res = vc_emit_any_meta_warn(ctx, a, b, res);
          if (!rsgn && r_is_vec) {
             if (!a_is_vec && a_sgn)
                res = vc_guard_nonneg(ctx, a_raw, res);
