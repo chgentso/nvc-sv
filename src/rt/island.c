@@ -1568,6 +1568,69 @@ void rt_island_vhdl_mute_ex(rt_model_t *m, uint8_t *flag, bool mute,
    mgr->n_vhdl_muted = n_muted;
 }
 
+static inline bool island_mute_allowed(const uint8_t *f,
+                                       const uint8_t *src_mute,
+                                       const uint8_t *const *dst_mutes,
+                                       unsigned n_dsts)
+{
+   if (f == NULL)
+      return false;
+   if (src_mute != NULL && f == src_mute)
+      return true;
+   for (unsigned i = 0; i < n_dsts; i++) {
+      if (dst_mutes[i] != NULL && f == dst_mutes[i])
+         return true;
+   }
+   return false;
+}
+
+static void island_input_watch_cb(uint64_t now, rt_signal_t *signal,
+                                  rt_watch_t *watch, void *user);
+static void island_clk_watch_cb(uint64_t now, rt_signal_t *signal,
+                                rt_watch_t *watch, void *user);
+static void island_rst_watch_cb(uint64_t now, rt_signal_t *signal,
+                                rt_watch_t *watch, void *user);
+static void island_super_clk_watch_cb(uint64_t now, rt_signal_t *signal,
+                                      rt_watch_t *watch, void *user);
+static void island_super_rst_watch_cb(uint64_t now, rt_signal_t *signal,
+                                      rt_watch_t *watch, void *user);
+
+bool rt_vhdl_island_watch_owned_by_mutes(const rt_watch_t *w,
+                                         const uint8_t *src_mute,
+                                         const uint8_t *const *dst_mutes,
+                                         unsigned n_dsts)
+{
+   if (w == NULL || w->user_data == NULL)
+      return false;
+   if (w->fn == island_input_watch_cb) {
+      const rt_island_sig_t *s = w->user_data;
+      return s->isl != NULL
+         && island_mute_allowed(s->isl->vhdl_core_mute, src_mute,
+                                dst_mutes, n_dsts);
+   }
+   if (w->fn == island_clk_watch_cb || w->fn == island_rst_watch_cb) {
+      const rt_island_domain_t *dom = w->user_data;
+      return dom->isl != NULL
+         && island_mute_allowed(dom->isl->vhdl_core_mute, src_mute,
+                                dst_mutes, n_dsts);
+   }
+   if (w->fn == island_super_clk_watch_cb
+       || w->fn == island_super_rst_watch_cb) {
+      const rt_super_domain_t *sd = w->user_data;
+      if (sd->n_doms == 0)
+         return false;
+      for (uint32_t d = 0; d < sd->n_doms; d++) {
+         const rt_island_t *isl = sd->doms[d]->isl;
+         if (isl == NULL
+             || !island_mute_allowed(isl->vhdl_core_mute, src_mute,
+                                     dst_mutes, n_dsts))
+            return false;
+      }
+      return true;
+   }
+   return false;
+}
+
 static inline bool island_vhdl_clk_match(uint8_t old_v, uint8_t new_v,
                                          uint8_t edge_flags, bool is_std)
 {

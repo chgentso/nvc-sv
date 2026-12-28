@@ -4633,3 +4633,4 @@ vhdl_svcore_mixed_fuse2 shell
 vhdl_svcore_has9s1 shell
 vhdl_svcore_drop2a1 shell
 vhdl_svcore_lrm_numstd1 shell
+vhdl_svcore_lrm_delta1 shell

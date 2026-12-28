@@ -10951,6 +10951,230 @@ bool rt_model_sig_only_sv_inline_watchers(const rt_signal_t *s)
    return true;
 }
 
+static bool vhdl_bridge_mute_allowed(const uint8_t *f,
+                                     const uint8_t *src_mute,
+                                     const uint8_t *const *dst_mutes,
+                                     unsigned n_dsts)
+{
+   if (f == NULL)
+      return false;
+   if (src_mute != NULL && f == src_mute)
+      return true;
+   for (unsigned i = 0; i < n_dsts; i++) {
+      if (dst_mutes[i] != NULL && f == dst_mutes[i])
+         return true;
+   }
+   return false;
+}
+
+static bool vhdl_bridge_check_wakeable(const rt_wakeable_t *obj,
+                                       const uint8_t *src_mute,
+                                       const uint8_t *const *dst_mutes,
+                                       unsigned n_dsts,
+                                       uint32_t *n_inline)
+{
+   if (obj->zombie)
+      return true;
+   if (obj->kind == W_WATCH) {
+      const rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
+      if (w->inline_svcore_input) {
+         (*n_inline)++;
+         return true;
+      }
+      return rt_vhdl_island_watch_owned_by_mutes(w, src_mute, dst_mutes,
+                                                 n_dsts);
+   }
+   if (obj->kind == W_PROC) {
+      const rt_proc_t *p = container_of(obj, rt_proc_t, wakeable);
+      return vhdl_bridge_mute_allowed(p->vhdl_core_mute, src_mute, dst_mutes,
+                                      n_dsts);
+   }
+   return false;
+}
+
+bool rt_model_sig_vhdl_bridge_safe(const rt_signal_t *s,
+                                   const uint8_t *src_mute,
+                                   const uint8_t *const *dst_mutes,
+                                   unsigned n_dsts,
+                                   uint32_t expected_inline_inputs)
+{
+   if (s == NULL || s->n_nexus != 1)
+      return false;
+   // Note: SIG_F_OBSERVED is set on SIG_F_ISLAND signals whenever an
+   // inline_svcore_input watch attaches; we verify every real source, output,
+   // and pending watcher below instead of rejecting SIG_F_OBSERVED blindly.
+   const uint32_t bad = SIG_F_WDIRECT | SIG_F_VPI_HELD | SIG_F_VPI_PUT
+      | SIG_F_POLL_WATCHED | SIG_F_NB_DEFERQ
+      | SIG_F_CORE_BRIDGE | SIG_F_PACKED_DRIVEN | SIG_F_CACHE_EVENT
+      | SIG_F_EXT_NONCORE | SIG_F_SVSIM;
+   if (s->shared.flags & bad)
+      return false;
+   const rt_nexus_t *n = &(s->nexus);
+   if (n->outputs != NULL
+       || (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_INOUT
+                       | NET_F_CACHE_EVENT)))
+      return false;
+   if (src_mute == NULL) {
+      if (n->n_sources != 0)
+         return false;
+   }
+   else {
+      const rt_source_t *src = &(n->sources);
+      for (unsigned i = 0; i < n->n_sources; i++, src = src->chain_input) {
+         if (src == NULL || src->tag != SOURCE_DRIVER
+             || src->u.driver.proc == NULL
+             || src->u.driver.proc->vhdl_core_mute != src_mute)
+            return false;
+      }
+   }
+   uint32_t n_inline = 0;
+   if (n->pending != NULL) {
+      if (pointer_tag(n->pending) == 1) {
+         const rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+         if (!vhdl_bridge_check_wakeable(obj, src_mute, dst_mutes, n_dsts,
+                                         &n_inline))
+            return false;
+      }
+      else {
+         const rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
+         for (int i = 0; i < p->count; i++) {
+            if (p->wake[i] == NULL)
+               continue;
+            const rt_wakeable_t *obj = untag_pointer(p->wake[i], rt_wakeable_t);
+            if (!vhdl_bridge_check_wakeable(obj, src_mute, dst_mutes, n_dsts,
+                                            &n_inline))
+               return false;
+         }
+      }
+   }
+   return n_inline == expected_inline_inputs;
+}
+
+static bool vhdl_bridge_check_pending_all(const rt_nexus_t *n,
+                                          const uint8_t *src_mute,
+                                          const uint8_t *const *dst_mutes,
+                                          unsigned n_dsts,
+                                          uint32_t *n_inline)
+{
+   if (n->pending == NULL)
+      return true;
+   if (pointer_tag(n->pending) == 1) {
+      const rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+      return vhdl_bridge_check_wakeable(obj, src_mute, dst_mutes, n_dsts,
+                                        n_inline);
+   }
+   const rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
+   for (int i = 0; i < p->count; i++) {
+      if (p->wake[i] == NULL)
+         continue;
+      const rt_wakeable_t *obj = untag_pointer(p->wake[i], rt_wakeable_t);
+      if (!vhdl_bridge_check_wakeable(obj, src_mute, dst_mutes, n_dsts,
+                                      n_inline))
+         return false;
+   }
+   return true;
+}
+
+static bool vhdl_bridge_sig_flags_ok(const rt_signal_t *s)
+{
+   if (s == NULL || s->n_nexus != 1)
+      return false;
+   const uint32_t bad = SIG_F_WDIRECT | SIG_F_VPI_HELD | SIG_F_VPI_PUT
+      | SIG_F_POLL_WATCHED | SIG_F_NB_DEFERQ
+      | SIG_F_CORE_BRIDGE | SIG_F_PACKED_DRIVEN | SIG_F_CACHE_EVENT
+      | SIG_F_EXT_NONCORE | SIG_F_SVSIM;
+   if (s->shared.flags & bad)
+      return false;
+   const rt_nexus_t *n = &(s->nexus);
+   if (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_INOUT
+                   | NET_F_CACHE_EVENT))
+      return false;
+   return true;
+}
+
+rt_signal_t *rt_model_sig_port_next_out(const rt_signal_t *s)
+{
+   if (!vhdl_bridge_sig_flags_ok(s))
+      return NULL;
+   const rt_nexus_t *n = &(s->nexus);
+   const rt_source_t *o = n->outputs;
+   if (o == NULL || o->chain_output != NULL || o->tag != SOURCE_PORT
+       || o->disconnected || o->u.port.output == NULL)
+      return NULL;
+   rt_nexus_t *dn = o->u.port.output;
+   rt_signal_t *ds = dn->signal;
+   if (ds == NULL || ds == s || !vhdl_bridge_sig_flags_ok(ds))
+      return NULL;
+   if (dn->width != n->width || dn->size != n->size
+       || ds->shared.size != s->shared.size)
+      return NULL;
+   if (dn->n_sources != 1 || dn->sources.tag != SOURCE_PORT
+       || dn->sources.disconnected || dn->sources.u.port.input != n)
+      return NULL;
+   return ds;
+}
+
+bool rt_model_sig_vhdl_port_bridge_safe(rt_signal_t *const *chain,
+                                        unsigned n_chain,
+                                        const uint8_t *src_mute,
+                                        const uint8_t *const *dst_mutes,
+                                        unsigned n_dsts,
+                                        uint32_t expected_inline_inputs)
+{
+   if (n_chain == 0)
+      return false;
+   if (n_chain == 1)
+      return rt_model_sig_vhdl_bridge_safe(chain[0], src_mute, dst_mutes,
+                                           n_dsts, expected_inline_inputs);
+   for (unsigned i = 0; i < n_chain; i++) {
+      if (!vhdl_bridge_sig_flags_ok(chain[i]))
+         return false;
+      const rt_nexus_t *n = &(chain[i]->nexus);
+      if (i == 0) {
+         if (src_mute == NULL) {
+            if (n->n_sources != 0)
+               return false;
+         }
+         else {
+            const rt_source_t *src = &(n->sources);
+            for (unsigned s = 0; s < n->n_sources; s++, src = src->chain_input) {
+               if (src == NULL || src->tag != SOURCE_DRIVER
+                   || src->u.driver.proc == NULL
+                   || src->u.driver.proc->vhdl_core_mute != src_mute)
+                  return false;
+            }
+         }
+      }
+      else {
+         const rt_nexus_t *pn = &(chain[i - 1]->nexus);
+         if (n->n_sources != 1 || n->sources.tag != SOURCE_PORT
+             || n->sources.disconnected || n->sources.u.port.input != pn)
+            return false;
+      }
+      if (i + 1u < n_chain) {
+         const rt_source_t *o = n->outputs;
+         const rt_nexus_t *dn = &(chain[i + 1]->nexus);
+         if (o == NULL || o->chain_output != NULL || o->tag != SOURCE_PORT
+             || o->disconnected || o->u.port.output != dn)
+            return false;
+         uint32_t ni = 0;
+         if (!vhdl_bridge_check_pending_all(n, src_mute, dst_mutes, n_dsts, &ni)
+             || ni != 0)
+            return false;
+      }
+      else {
+         if (n->outputs != NULL)
+            return false;
+         uint32_t n_inline = 0;
+         if (!vhdl_bridge_check_pending_all(n, src_mute, dst_mutes, n_dsts,
+                                            &n_inline)
+             || n_inline != expected_inline_inputs)
+            return false;
+      }
+   }
+   return true;
+}
+
 bool rt_model_sig_has_svsim_watch(const rt_signal_t *s)
 {
    if (s == NULL || s->n_nexus != 1)
