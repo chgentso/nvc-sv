@@ -96,6 +96,8 @@ blit_t blast_unique(blast_t *b, const crv_node_t *nodes, unsigned count);
 // True when variable v lies in [lo, hi] (mathematical value) or equals val
 blit_t blast_var_range(blast_t *b, int v, __int128 lo, __int128 hi);
 blit_t blast_var_eq(blast_t *b, int v, uint64_t val);
+blit_t blast_var_eq_words(blast_t *b, int v, const uint64_t *words,
+                          unsigned nwords);
 
 // A limit on the number of gates: once reached no more are made, the
 // literals that follow are meaningless and blast_overflow says so

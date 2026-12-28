@@ -321,12 +321,16 @@ typedef struct {
    uint32_t n, left;
    uint64_t nused, cap;
    uint64_t *used;
+   uint8_t  *occ;
+   unsigned  width, nwords;
+   uint64_t *wvals;
+   uint64_t  wcap;
    uint32_t vals[];
 } randc_t;
 
 static inline uint64_t randc_key(uint64_t x, unsigned width)
 {
-   return (width < 64 ? x & ((UINT64_C(1) << width) - 1) : x) + 1;
+   return width < 64 ? x & ((UINT64_C(1) << width) - 1) : x;
 }
 
 static inline uint64_t randc_hash(uint64_t k)
@@ -339,50 +343,96 @@ static inline uint64_t randc_hash(uint64_t k)
 
 static bool randc_used(const randc_t *rc, uint64_t key)
 {
-   if (rc->cap == 0 || key == 0)
+   if (rc->cap == 0)
       return false;
 
    const uint64_t mask = rc->cap - 1;
    for (uint64_t i = randc_hash(key) & mask;; i = (i + 1) & mask) {
+      if (!rc->occ[i])
+         return false;
       if (rc->used[i] == key)
          return true;
-      else if (rc->used[i] == 0)
-         return false;
    }
 }
 
 static void randc_clear(randc_t *rc)
 {
-   if (rc->cap > 0)
+   if (rc->cap > 0) {
       memset(rc->used, 0, rc->cap * sizeof(uint64_t));
+      memset(rc->occ, 0, rc->cap);
+   }
    rc->nused = 0;
 }
 
 static void randc_insert(randc_t *rc, uint64_t key)
 {
-   if (key == 0 || randc_used(rc, key))
+   if (randc_used(rc, key))
       return;
 
    if (rc->nused * 2 >= rc->cap) {
       uint64_t *old = rc->used, ocap = rc->cap;
+      uint8_t *old_occ = rc->occ;
       rc->cap = ocap ? ocap * 2 : 64;
       rc->used = xcalloc(rc->cap * sizeof(uint64_t));
+      rc->occ = xcalloc(rc->cap);
       for (uint64_t i = 0; i < ocap; i++) {
-         if (old[i] != 0) {
+         if (old_occ[i]) {
             uint64_t j = randc_hash(old[i]) & (rc->cap - 1);
-            while (rc->used[j] != 0)
+            while (rc->occ[j])
                j = (j + 1) & (rc->cap - 1);
             rc->used[j] = old[i];
+            rc->occ[j] = 1;
          }
       }
       free(old);
+      free(old_occ);
    }
 
    uint64_t i = randc_hash(key) & (rc->cap - 1);
-   while (rc->used[i] != 0)
+   while (rc->occ[i])
       i = (i + 1) & (rc->cap - 1);
    rc->used[i] = key;
+   rc->occ[i] = 1;
    rc->nused++;
+}
+
+static bool randc_used_wide(const randc_t *rc, const uint64_t *words)
+{
+   for (uint64_t i = 0; i < rc->nused; i++) {
+      if (memcmp(rc->wvals + i * rc->nwords, words,
+                 rc->nwords * sizeof(uint64_t)) == 0)
+         return true;
+   }
+   return false;
+}
+
+static void randc_insert_wide(randc_t *rc, const uint64_t *words)
+{
+   if (randc_used_wide(rc, words))
+      return;
+   if (rc->nused == rc->wcap) {
+      rc->wcap = rc->wcap ? rc->wcap * 2 : 64;
+      rc->wvals = xrealloc_array(rc->wvals, rc->wcap * rc->nwords,
+                                 sizeof(uint64_t));
+   }
+   memcpy(rc->wvals + rc->nused * rc->nwords, words,
+          rc->nwords * sizeof(uint64_t));
+   rc->nused++;
+}
+
+static bool randc_used_value(const randc_t *rc, i128 v, unsigned width)
+{
+   if (width <= 64)
+      return randc_used(rc, randc_key((uint64_t)v, width));
+
+   uint64_t *words = xcalloc_array(wide_words(width), sizeof(uint64_t));
+   words[0] = (uint64_t)v;
+   if (wide_words(width) > 1)
+      words[1] = (uint64_t)((uint64_t)(v >> 64));
+   wide_norm(words, width);
+   const bool used = randc_used_wide(rc, words);
+   free(words);
+   return used;
 }
 
 crv_t *crv_new(void)
@@ -509,8 +559,9 @@ void crv_free_randc(void)
    SCOPED_LOCK(randc_lock);
    for (unsigned i = 0; i < randc_all.count; i++) {
       randc_t *rc = randc_all.items[i];
-      if (rc->n == 0)
-         free(rc->used);   // Only a wide variable has the hash table
+      free(rc->used);
+      free(rc->occ);
+      free(rc->wvals);
       free(rc);
    }
    ACLEAR(randc_all);
@@ -523,15 +574,19 @@ void crv_var_randc(crv_t *c, crv_var_t v, uint64_t *state)
       return;
 
    if (cv->width > 16) {
-      if (*state == 0)
-         *state = (uint64_t)(uintptr_t)randc_register(xcalloc(sizeof(randc_t)));
+      if (*state == 0) {
+         randc_t *rc = xcalloc(sizeof(randc_t));
+         rc->width = cv->width;
+         rc->nwords = cv->width > 64 ? wide_words(cv->width) : 0;
+         *state = (uint64_t)(uintptr_t)randc_register(rc);
+      }
       cv->rc = state;
       return;
    }
 
    const uint32_t n = UINT32_C(1) << cv->width;
    if (*state == 0) {
-      randc_t *rc = xmalloc(sizeof(randc_t) + 2 * n * sizeof(uint32_t));
+      randc_t *rc = xcalloc(sizeof(randc_t) + 2 * n * sizeof(uint32_t));
       rc->n = rc->left = n;
       for (uint32_t i = 0; i < n; i++)
          rc->vals[i] = rc->vals[n + i] = i;
@@ -5454,7 +5509,7 @@ static i128 pick_randc(prob_t *P, const pvar_t *pv)
          P->work += (int)total / 8 + 1;
          for (int i = 0; i < (int)total; i++) {
             const i128 v = dom_nth(d, d->lo, d->hi, i);
-            if (!randc_used(rc, randc_key((uint64_t)v, pv->width)))
+            if (!randc_used_value(rc, v, pv->width))
                unused[nunused++] = v;
          }
          i128 result;
@@ -5471,7 +5526,7 @@ static i128 pick_randc(prob_t *P, const pvar_t *pv)
       i128 v = 0;
       for (int tries = 0; tries < 32; tries++) {
          v = dom_nth(d, d->lo, d->hi, rnd_i128(total));
-         if (!randc_used(rc, randc_key((uint64_t)v, pv->width)))
+         if (!randc_used_value(rc, v, pv->width))
             break;
       }
       return v;
@@ -8401,10 +8456,19 @@ static sres_t sat_comp(prob_t *P, int comp, bool *answered)
                   }
                }
                else if (rc->nused > 0 && rc->nused <= 4096) {
-                  for (uint64_t j = 0; j < rc->cap && !blast_overflow(b); j++) {
-                     if (rc->used[j] != 0)
+                  if (pv->width > 64) {
+                     for (uint64_t j = 0; j < rc->nused && !blast_overflow(b); j++)
                         VEC_PUSH(roots, nroots, croots,
-                                 blast_not(blast_var_eq(b, v, rc->used[j] - 1)));
+                                 blast_not(blast_var_eq_words(
+                                    b, v, rc->wvals + j * rc->nwords,
+                                    rc->nwords)));
+                  }
+                  else {
+                     for (uint64_t j = 0; j < rc->cap && !blast_overflow(b); j++) {
+                        if (rc->occ[j])
+                           VEC_PUSH(roots, nroots, croots,
+                                    blast_not(blast_var_eq(b, v, rc->used[j])));
+                     }
                   }
                }
             }
@@ -9020,9 +9084,13 @@ static void randc_consume(const cvar_t *cv)
 {
    randc_t *rc = (randc_t *)(uintptr_t)*cv->rc;
    if (rc->n == 0) {
-      randc_insert(rc, randc_key((uint64_t)cv->cur, cv->width));
-      if (cv->width < 64 && rc->nused >= UINT64_C(1) << cv->width)
-         randc_clear(rc);
+      if (cv->width > 64)
+         randc_insert_wide(rc, cv->wcur);
+      else {
+         randc_insert(rc, randc_key((uint64_t)cv->cur, cv->width));
+         if (cv->width < 64 && rc->nused >= UINT64_C(1) << cv->width)
+            randc_clear(rc);
+      }
       return;
    }
 

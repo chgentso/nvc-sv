@@ -1591,6 +1591,20 @@ blit_t blast_var_eq(blast_t *b, int v, uint64_t val)
    return r;
 }
 
+blit_t blast_var_eq_words(blast_t *b, int v, const uint64_t *words,
+                          unsigned nwords)
+{
+   bv_t x, kv;
+   bv_init(&x);
+   bv_init(&kv);
+   input_vec(b, v, &x);
+   bv_const_wide(&kv, words, nwords, x.n);
+   const blit_t r = bv_eq(b, &x, &kv);
+   bv_free(&x);
+   bv_free(&kv);
+   return r;
+}
+
 void blast_set_limit(blast_t *b, unsigned gates)
 {
    b->limit = gates;

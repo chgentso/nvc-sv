@@ -36169,6 +36169,33 @@ static mir_value_t vlog_crv_bool(vlog_gen_t *g, vlog_node_t v)
                zero, vlog_crv_flags(g, 1, false));
 }
 
+static int64_t vlog_crv_dollar_lo(unsigned width, bool is_signed)
+{
+   if (!is_signed)
+      return 0;
+   if (width >= 64)
+      return INT64_MIN;
+   if (width == 0)
+      return 0;
+   return INT64_MIN >> (64 - width);
+}
+
+static int64_t vlog_crv_dollar_hi(unsigned width, bool is_signed)
+{
+   if (!is_signed) {
+      if (width == 0)
+         return 0;
+      if (width >= 64)
+         return -1;
+      return (int64_t)((UINT64_C(1) << width) - 1);
+   }
+   if (width >= 64)
+      return INT64_MAX;
+   if (width == 0)
+      return 0;
+   return INT64_MAX >> (64 - width);
+}
+
 static mir_value_t vlog_crv_set_item(vlog_gen_t *g, mir_value_t set,
                                      vlog_node_t item, unsigned width,
                                      bool is_signed)
@@ -36177,12 +36204,13 @@ static mir_value_t vlog_crv_set_item(vlog_gen_t *g, mir_value_t set,
       mir_value_t flags = vlog_crv_flags(g, width, is_signed);
       mir_value_t lo, hi;
       if (vlog_kind(vlog_left(item)) == V_DOLLAR)
-         lo = CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(
-                      g, is_signed ? INT64_MIN >> (64 - width) : 0), flags);
+         lo = CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                   vlog_crv_int(g, vlog_crv_dollar_lo(width, is_signed)), flags);
       else
          lo = vlog_crv_expr(g, vlog_left(item), width, is_signed);
       if (vlog_kind(vlog_right(item)) == V_DOLLAR)
-         hi = CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, -1), flags);
+         hi = CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                   vlog_crv_int(g, vlog_crv_dollar_hi(width, is_signed)), flags);
       else
          hi = vlog_crv_expr(g, vlog_right(item), width, is_signed);
       return CRV4(g, CRV_OP_SET_RANGE, g->crv_ctx, set, lo, hi);
@@ -36370,8 +36398,7 @@ static mir_value_t vlog_crv_dist_as_inside(vlog_gen_t *g, vlog_node_t v)
       mir_value_t lo;
       if (vlog_kind(vlog_left(item)) == V_DOLLAR)
          lo = CRV3(g, CRV_OP_CONST, g->crv_ctx,
-                   vlog_crv_int(g, is_signed ? INT64_MIN >> (64 - width) : 0),
-                   flags);
+                   vlog_crv_int(g, vlog_crv_dollar_lo(width, is_signed)), flags);
       else
          lo = vlog_crv_expr(g, vlog_left(item), width, is_signed);
 
@@ -36381,9 +36408,8 @@ static mir_value_t vlog_crv_dist_as_inside(vlog_gen_t *g, vlog_node_t v)
          mir_value_t hi;
          if (vlog_kind(vlog_right(item)) == V_DOLLAR)
             hi = CRV3(g, CRV_OP_CONST, g->crv_ctx,
-                      vlog_crv_int(g, is_signed ? INT64_MAX >> (64 - width)
-                                   : width >= 63 ? INT64_MAX
-                                   : (INT64_C(1) << width) - 1), flags);
+                      vlog_crv_int(g, vlog_crv_dollar_hi(width, is_signed)),
+                      flags);
          else
             hi = vlog_crv_expr(g, vlog_right(item), width, is_signed);
          CRV4(g, CRV_OP_SET_RANGE, g->crv_ctx, set, lo, hi);
@@ -36511,16 +36537,13 @@ static mir_value_t vlog_crv_dist(vlog_gen_t *g, vlog_node_t v)
       // A $ in a range is the smallest or largest value of the variable
       mir_value_t lo;
       if (vlog_kind(vlog_left(item)) == V_DOLLAR)
-         lo = vlog_crv_int(g, is_signed ? INT64_MIN >> (64 - MIN(width, 64))
-                           : 0);
+         lo = vlog_crv_int(g, vlog_crv_dollar_lo(width, is_signed));
       else
          lo = vlog_crv_dist_bound(g, vlog_left(item), width, is_signed);
 
       mir_value_t hi = lo;
       if (vlog_has_right(item) && vlog_kind(vlog_right(item)) == V_DOLLAR)
-         hi = vlog_crv_int(g, is_signed ? INT64_MAX >> (64 - MIN(width, 64))
-                           : width >= 63 ? INT64_MAX
-                           : (INT64_C(1) << width) - 1);
+         hi = vlog_crv_int(g, vlog_crv_dollar_hi(width, is_signed));
       else if (vlog_has_right(item))
          hi = vlog_crv_dist_bound(g, vlog_right(item), width,
                                    is_signed);
