@@ -8644,6 +8644,8 @@ static void vc_add_cutout_shell_chain(vc_ctx_t *ctx, tree_t blk)
    }
 }
 
+static inline bool vc_dump_enabled(int min_level);
+
 static void vc_obs_mat_visit(tree_t t, void *arg)
 {
    vc_obs_mat_ctx_t *mc = arg;
@@ -8661,21 +8663,33 @@ static void vc_obs_mat_visit(tree_t t, void *arg)
             return;
          hset_insert(mc->seen_subps, fn);
          const int nstmts = tree_stmts(fn);
-         for (int i = 0; i < nstmts; i++) {
-            tree_visit_only(tree_stmt(fn, i), vc_obs_mat_visit, mc, T_REF);
-            tree_visit_only(tree_stmt(fn, i), vc_obs_mat_visit, mc, T_FCALL);
-            tree_visit_only(tree_stmt(fn, i), vc_obs_mat_visit, mc, T_PCALL);
-         }
+         for (int i = 0; i < nstmts; i++)
+            tree_visit(tree_stmt(fn, i), vc_obs_mat_visit, mc);
          return;
       }
       if (fk == T_FUNC_DECL || fk == T_PROC_DECL) {
          const char *fn_full = tree_has_ident2(fn)
             ? istr(tree_ident2(fn)) : istr(tree_ident(fn));
-         if (strncmp(fn_full, "STD.", 4) != 0
-             && strncmp(fn_full, "IEEE.", 5) != 0
-             && strncmp(fn_full, "NVC.", 4) != 0) {
-            mc->ctx->obs_unsafe = true;
-            vc_note_unpromotable_block(mc->ctx, mc->block);
+         const bool is_std_pkg = strncmp(fn_full, "STD.", 4) == 0
+            || strncmp(fn_full, "IEEE.", 5) == 0
+            || strncmp(fn_full, "NVC.", 4) == 0;
+         if (!is_std_pkg) {
+            tree_t cont = tree_container(fn);
+            const bool is_pure_pkg_fn = (fk == T_FUNC_DECL)
+               && !(tree_flags(fn) & (TREE_F_IMPURE | TREE_F_IMPURE_FILE
+                                      | TREE_F_IMPURE_SHARED))
+               && cont != NULL
+               && (tree_kind(cont) == T_PACKAGE
+                   || tree_kind(cont) == T_PACK_BODY);
+            if (!is_pure_pkg_fn) {
+               if (vc_dump_enabled(1))
+                  printf("VHDL-CORE: obs_unsafe fn=%s fk=%d impure=%d cont=%d\n",
+                         fn_full, (int)fk,
+                         !!(tree_flags(fn) & TREE_F_IMPURE),
+                         cont ? (int)tree_kind(cont) : -1);
+               mc->ctx->obs_unsafe = true;
+               vc_note_unpromotable_block(mc->ctx, mc->block);
+            }
          }
       }
       return;
@@ -9250,6 +9264,10 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             ctx->has_local_var_ff = true;
             ctx->n_local_var_ffs++;
             vc_note_unpromotable_block(ctx, ctx->cur_block);
+            if (vc_dump_enabled(1))
+               printf("VHDL-CORE: lvff in %s var=%s\n",
+                      ctx->cur_block ? istr(tree_ident(ctx->cur_block)) : "?",
+                      v->decl ? istr(tree_ident(v->decl)) : "?");
             int32_t rv = (rst_branch != NULL && var_rst[i] >= 0 && var_rst[i] != q_rd)
                ? var_rst[i] : -1;
             if (ctx->pending_guards.count > 0)
@@ -9987,8 +10005,12 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
                   ctx->r, ctx->sigs.items[target_sidx].net_id);
                hset_insert(ctx->cutout_drv_nids, (void *)(intptr_t)(an + 1));
             }
-            else
+            else {
+               if (vc_dump_enabled(1))
+                  printf("VHDL-CORE: cutout_partial_drv child=%s actual_sidx=%d\n",
+                         child ? istr(tree_ident(child)) : "?", target_sidx);
                ctx->cutout_partial_drv = true;
+            }
          }
       }
       else
@@ -12239,9 +12261,7 @@ static bool vc_flatten_into_region_impl(core_region_t *r, tree_t b_shim,
                   .seen_nids  = obs_mat_seen,
                   .seen_subps = obs_subp_seen,
                };
-               tree_visit_only(s, vc_obs_mat_visit, &omc, T_REF);
-               tree_visit_only(s, vc_obs_mat_visit, &omc, T_FCALL);
-               tree_visit_only(s, vc_obs_mat_visit, &omc, T_PCALL);
+               tree_visit(s, vc_obs_mat_visit, &omc);
                continue;
             }
             if (!vc_lower_process(&ctx, s)) {
@@ -12777,9 +12797,7 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
                   .seen_nids  = obs_mat_seen,
                   .seen_subps = obs_subp_seen,
                };
-               tree_visit_only(s, vc_obs_mat_visit, &omc, T_REF);
-               tree_visit_only(s, vc_obs_mat_visit, &omc, T_FCALL);
-               tree_visit_only(s, vc_obs_mat_visit, &omc, T_PCALL);
+               tree_visit(s, vc_obs_mat_visit, &omc);
                continue;
             }
             if (!vc_lower_process(&ctx, s)) {

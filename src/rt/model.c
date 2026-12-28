@@ -2289,11 +2289,14 @@ static void proc_clk_visit_cb(tree_t t, void *ctx)
          *is_clk = true;
       break;
    case T_FCALL: {
+      if (!tree_has_ref(t))
+         break;
       tree_t ref = tree_ref(t);
       if (ref != NULL) {
          ident_t id = tree_ident(ref);
          const char *s = istr(id);
-         if (strcmp(s, "RISING_EDGE") == 0 || strcmp(s, "FALLING_EDGE") == 0)
+         if (strcasecmp(s, "RISING_EDGE") == 0
+             || strcasecmp(s, "FALLING_EDGE") == 0)
             *is_clk = true;
       }
       break;
@@ -2303,13 +2306,17 @@ static void proc_clk_visit_cb(tree_t t, void *ctx)
    }
 }
 
-static bool proc_is_vhdl_clocked(tree_t where)
+static inline bool proc_is_vhdl_clocked(rt_proc_t *p)
 {
-   if (where == NULL || tree_kind(where) != T_PROCESS)
+   if (p->where == NULL || tree_kind(p->where) != T_PROCESS)
       return false;
-   bool is_clk = false;
-   tree_visit(where, proc_clk_visit_cb, &is_clk);
-   return is_clk;
+   if (unlikely(!p->vhdl_clk_known)) {
+      bool is_clk = false;
+      tree_visit(p->where, proc_clk_visit_cb, &is_clk);
+      p->vhdl_is_clk = is_clk ? 1 : 0;
+      p->vhdl_clk_known = 1;
+   }
+   return p->vhdl_is_clk != 0;
 }
 
 static inline bool proc_is_vhdl_port_conv(tree_t where)
@@ -8231,7 +8238,7 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
             rt_proc_t *sp = m->vhdl_skipped_procs.items[si];
             if (sp->vhdl_core_mute != NULL && *sp->vhdl_core_mute != 0
                 && sp->where != NULL && tree_kind(sp->where) == T_PROCESS
-                && proc_is_vhdl_clocked(sp->where))
+                && proc_is_vhdl_clocked(sp))
                sp->vhdl_skip_queued = 0;
             else
                m->vhdl_skipped_procs.items[keep++] = sp;

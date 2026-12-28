@@ -92,6 +92,8 @@ typedef struct _rt_proc {
    uint32_t       scope_idx;   // Index in scope->procs of a forked process
    unsigned       poll_wake : 1;   // Queued by the poll at the end of a cycle
    unsigned       vhdl_skip_queued : 1; // In the model's muted-skip list
+   unsigned       vhdl_clk_known : 1;   // vhdl_is_clk cached
+   unsigned       vhdl_is_clk : 1;      // Clocked VHDL T_PROCESS
    unsigned       verilog : 1;
    unsigned       comb : 1;    // always_comb or always_latch
    unsigned       ended : 1;   // Returned without waiting for anything

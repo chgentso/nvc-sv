@@ -2589,6 +2589,14 @@ struct _core_rt_region {
    bool              obs_steps_built;
 };
 
+#define CORE_VHDL_WCACHE_SIZE 1024u
+typedef struct {
+   rt_signal_t *sig;
+   uint32_t     gen;
+   uint8_t      has_driven;
+   uint8_t      pad[3];
+} core_vhdl_wcache_ent_t;
+
 struct _rt_svcore_mgr {
    rt_model_t           *model;
    A(core_rt_region_t *) regions;
@@ -2630,6 +2638,8 @@ struct _rt_svcore_mgr {
    svcore_mt_pool_t     *mt_pool;
    uint64_t              vhdl_tick;
    hash_t               *vhdl_sig_reg_map; // rt_signal_t * -> core_vhdl_sig_link_t *
+   core_vhdl_wcache_ent_t *vhdl_wcache;
+   uint32_t              vhdl_wcache_gen;
    uint32_t              any_vhdl_core_active;
    uint32_t              any_vhdl_core_tick;
    bool                  has_vhdl_regs;
@@ -4712,6 +4722,42 @@ static bool vhdl_sig_raw_tier_b(rt_model_t *m, const rt_signal_t *sig,
    return vhdl_classify_sig(m, sig, off, width, flags) == 2;
 }
 
+static uint8_t read_and_classify_vhdl_std_bytes(const uint8_t *src,
+                                                uint32_t width, uint32_t nwords,
+                                                bool two_state,
+                                                uint64_t *dst_a, uint64_t *dst_b)
+{
+   static const uint8_t std_map_vhdl[9] = { 2, 3, 0, 1, 3, 3, 0, 1, 3 };
+   memset(dst_a, 0, (size_t)nwords * sizeof(uint64_t));
+   memset(dst_b, 0, (size_t)nwords * sizeof(uint64_t));
+   uint8_t cls = 0;
+   for (uint32_t i = 0; i < width; i++) {
+      const uint8_t raw = src[i];
+      if (likely(raw == 2u || raw == 3u)) {
+         const uint32_t dbit = width - 1u - i;
+         dst_a[dbit >> 6] |= (uint64_t)(raw & 1u) << (dbit & 63u);
+         continue;
+      }
+      if (raw == 0u || raw == 1u)
+         cls = 1;
+      else
+         return 2;
+      uint8_t v = std_map_vhdl[raw];
+      uint64_t av = v & 1u;
+      uint64_t bv = (v >> 1) & 1u;
+      if (two_state) {
+         av &= ~bv;
+         bv = 0;
+      }
+      const uint32_t dbit = width - 1u - i;
+      const uint32_t dw = dbit >> 6;
+      const uint32_t sh = dbit & 63u;
+      dst_a[dw] |= av << sh;
+      dst_b[dw] |= bv << sh;
+   }
+   return cls;
+}
+
 static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
 {
    const core_desc_io_t *io = &(reg->d.inputs[idx]);
@@ -4722,15 +4768,34 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
    if (sb->sig == NULL)
       return false;
 
+   const bool ts = reg->two_state_mode || (io->flags & CORE_IO_TWO_STATE) != 0;
+   const uint32_t nw = io->nwords;
+   uint64_t ta_buf[4], tb_buf[4], *ta = ta_buf, *tb = tb_buf, *heap = NULL;
+   bool have_ab = false;
+
    const bool is_vhdl_in = unlikely(reg->is_vhdl)
       && (io->flags & CORE_IO_SV_SIG) == 0
       && (io->flags & (CORE_IO_SCALAR_INT | CORE_IO_TWO_STATE)) == 0;
    bool was_held = false;
    if (is_vhdl_in && reg->vhdl_mode == VHDL_MODE_CORE && !reg->two_state_mode) {
-      const uint32_t vflags = CORE_VS_STD_LOGIC;
-      const uint8_t cls = vhdl_classify_sig(reg->mgr->model, sb->sig,
-                                            sb->offset, io->width, vflags);
+      uint8_t cls;
+      if (likely((sb->sig->shared.flags & SIG_F_PACKED) == 0)) {
+         vhdl_sync_sig(reg->mgr->model, sb->sig);
+         if (nw > 4) {
+            heap = xmalloc_array(nw * 2u, sizeof(uint64_t));
+            ta = heap;
+            tb = heap + nw;
+         }
+         cls = read_and_classify_vhdl_std_bytes(
+            sb->sig->shared.data + sb->offset, io->width, nw, ts, ta, tb);
+         have_ab = (cls != 2);
+      }
+      else {
+         cls = vhdl_classify_sig(reg->mgr->model, sb->sig,
+                                 sb->offset, io->width, CORE_VS_STD_LOGIC);
+      }
       if (cls == 2) {
+         free(heap);
          vhdl_mark_delta_chg_in(reg, idx);
          if ((io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0) {
             vhdl_core_demote(reg->mgr->model, reg);
@@ -4786,14 +4851,14 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
       }
    }
 
-   const bool ts = reg->two_state_mode || (io->flags & CORE_IO_TWO_STATE) != 0;
    uint64_t *sa = reg->state_a + io->slot;
    uint64_t *sb_p = reg->state_b + io->slot;
    bool changed = was_held;
    bool b_changed = was_held;
 
    // Fast path for 1-bit byte-per-bit Verilog signals (clocks, resets, enables)
-   if (likely(io->width == 1
+   if (likely(!have_ab
+              && io->width == 1
               && (reg->d.hdr->flags & CORE_REG_VHDL) == 0
               && !(sb->sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC)))) {
       const uint8_t v = sb->sig->shared.data[sb->offset] & 3u;
@@ -4834,19 +4899,19 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          wdirty_mark_slot(reg, io->slot);
    }
    else {
-      const uint32_t nw = io->nwords;
-      uint64_t ta_buf[4], tb_buf[4], *ta = ta_buf, *tb = tb_buf, *heap = NULL;
-      if (nw > 4) {
-         heap = xmalloc_array(nw * 2u, sizeof(uint64_t));
-         ta = heap;
-         tb = heap + nw;
-      }
+      if (!have_ab) {
+         if (nw > 4) {
+            heap = xmalloc_array(nw * 2u, sizeof(uint64_t));
+            ta = heap;
+            tb = heap + nw;
+         }
 
-      const bool is_vhdl = unlikely(reg->is_vhdl)
-         && (io->flags & CORE_IO_SV_SIG) == 0;
-      const bool is_sint = (io->flags & CORE_IO_SCALAR_INT) != 0;
-      read_signal_to_ab_ex(sb->sig, sb->offset, io->width, nw, ts,
-                           is_vhdl, is_sint, ta, tb);
+         const bool is_vhdl = unlikely(reg->is_vhdl)
+            && (io->flags & CORE_IO_SV_SIG) == 0;
+         const bool is_sint = (io->flags & CORE_IO_SCALAR_INT) != 0;
+         read_signal_to_ab_ex(sb->sig, sb->offset, io->width, nw, ts,
+                              is_vhdl, is_sint, ta, tb);
+      }
 
       uint64_t any_b = 0;
       for (uint32_t w = 0; w < nw; w++) {
@@ -5639,7 +5704,10 @@ static void tier2_try_build(core_rt_region_t *reg)
       reg->tier2_sb_at[i] = -1;
 
    for (uint32_t k = 0; k < nsbs; k++) {
-      reg->tier2_sb_at[reg->tier2_sbs[k].start_si] = (int16_t)k;
+      const uint32_t s0 = reg->tier2_sbs[k].start_si;
+      const uint32_t s1 = reg->tier2_sbs[k].end_si;
+      for (uint32_t si = s0; si + 1u < s1; si++)
+         reg->tier2_sb_at[si] = (int16_t)k;
       mgr_llvm_enqueue_job(mgr, (core_llvm_job_t){
          .bc_reg = reg,
          .view = &d->bc,
@@ -8631,8 +8699,13 @@ static void vhdl_reg_map_sig(rt_svcore_mgr_t *mgr, rt_signal_t *sig,
    if (sig == NULL)
       return;
    sig->shared.flags |= SIG_F_VHDL_CORE;
-   if (mgr->vhdl_sig_reg_map == NULL)
+   if (mgr->vhdl_sig_reg_map == NULL) {
       mgr->vhdl_sig_reg_map = hash_new(256);
+      mgr->vhdl_wcache = xcalloc_array(CORE_VHDL_WCACHE_SIZE,
+                                       sizeof(core_vhdl_wcache_ent_t));
+      mgr->vhdl_wcache_gen = 1;
+   }
+   mgr->vhdl_wcache_gen++;
    core_vhdl_sig_link_t *head = hash_get(mgr->vhdl_sig_reg_map, sig);
    for (core_vhdl_sig_link_t *p = head; p != NULL; p = p->next) {
       if (p->reg == reg) {
@@ -8656,6 +8729,7 @@ static void vhdl_reg_mark_input_only(rt_svcore_mgr_t *mgr, rt_signal_t *sig,
 {
    if (sig == NULL || mgr->vhdl_sig_reg_map == NULL)
       return;
+   mgr->vhdl_wcache_gen++;
    for (core_vhdl_sig_link_t *p = hash_get(mgr->vhdl_sig_reg_map, sig);
         p != NULL; p = p->next) {
       if (p->reg == reg) {
@@ -8851,13 +8925,30 @@ void rt_svcore_vhdl_on_sig_write(rt_model_t *m, rt_signal_t *sig)
    if (mgr == NULL || mgr->any_vhdl_core_active == 0
        || mgr->vhdl_sig_reg_map == NULL)
       return;
+   const uint32_t wi =
+      (uint32_t)(((uintptr_t)sig >> 6) & (CORE_VHDL_WCACHE_SIZE - 1u));
+   core_vhdl_wcache_ent_t *we = mgr->vhdl_wcache != NULL
+      ? &mgr->vhdl_wcache[wi] : NULL;
+   if (likely(we != NULL && we->sig == sig
+              && we->gen == mgr->vhdl_wcache_gen)) {
+      if (likely(!we->has_driven))
+         return;
+   }
+   bool any_driven = false;
    for (core_vhdl_sig_link_t *p = hash_get(mgr->vhdl_sig_reg_map, sig);
         p != NULL; p = p->next) {
-      if (p->reg->vhdl_mode == VHDL_MODE_CORE
-          && !p->reg->vhdl_publish_suppressed
-          && !p->reg->vhdl_self_pub
-          && p->is_driven_or_interior)
-         vhdl_core_demote(m, p->reg);
+      if (p->is_driven_or_interior) {
+         any_driven = true;
+         if (p->reg->vhdl_mode == VHDL_MODE_CORE
+             && !p->reg->vhdl_publish_suppressed
+             && !p->reg->vhdl_self_pub)
+            vhdl_core_demote(m, p->reg);
+      }
+   }
+   if (we != NULL) {
+      we->sig = sig;
+      we->gen = mgr->vhdl_wcache_gen;
+      we->has_driven = any_driven ? 1u : 0u;
    }
 }
 
@@ -8940,7 +9031,7 @@ static bool vhdl_tick_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             printf("VHDL-PROMO-FAIL %s: attempt=%u progress=%" PRIu64 " can=%d\n",
                    desc_str(d, h->root_name_str), reg->vhdl_promote_attempts,
                    progress, (int)can);
-         const uint32_t shift = MIN((uint32_t)reg->vhdl_promote_attempts, 10u);
+         const uint32_t shift = MIN((uint32_t)reg->vhdl_promote_attempts, 16u);
          reg->vhdl_promote_attempts++;
          reg->vhdl_next_try = progress + (UINT64_C(2) << shift);
       }
@@ -17385,6 +17476,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          }
       }
       hash_free(mgr->vhdl_sig_reg_map);
+   free(mgr->vhdl_wcache);
    }
    if (!abandoned)
       free(mgr);

@@ -391,7 +391,7 @@ typedef int64_t (*svcore_tier2_sb_fn_t)(uint64_t *state_a,
                                         uint64_t *mwd,
                                         const uint32_t *const *smaps);
 
-#define CORE_BC_TIER2_MAX_STEPS 64u
+#define CORE_BC_TIER2_MAX_STEPS 256u
 
 typedef struct {
    uint32_t shape_idx;
