@@ -4619,3 +4619,4 @@ compat0321_cover1 shell
 compat0321_crv1 verilog
 compat0321_sens1 verilog
 compat0321_iface1 verilog
+compat0321_vhpi normal,vhpi

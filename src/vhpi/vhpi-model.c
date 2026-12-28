@@ -4556,14 +4556,24 @@ int vhpi_get_value(vhpiHandleT expr, vhpiValueT *value_p)
 }
 
 static void *vhpi_from_string(c_typeDecl *td, const vhpiValueT *value_p,
-                              int *num_elems)
+                              int *num_elems, vhpiIntT max_elems)
 {
+   if (value_p == NULL || value_p->value.str == NULL
+       || value_p->bufSize == 0) {
+      vhpi_error(vhpiError, NULL, "invalid string value");
+      return NULL;
+   }
+
+   const size_t max_chars = value_p->bufSize - 1;
+   const size_t len = (max_elems < 0 || max_chars <= (size_t)max_elems)
+      ? max_chars : strnlen((const char *)value_p->value.str, max_chars);
+
    switch (td->format) {
    case vhpiStrVal:
       {
-         *num_elems = value_p->bufSize - 1;
-         vhpiCharT *mem = xmalloc(*num_elems);
-         for (int i = 0; i < *num_elems; i++)
+         *num_elems = (int)len;
+         vhpiCharT *mem = xmalloc(len ? len : 1);
+         for (size_t i = 0; i < len; i++)
             mem[i] = value_p->value.str[i];
          return mem;
       }
@@ -4571,13 +4581,15 @@ static void *vhpi_from_string(c_typeDecl *td, const vhpiValueT *value_p,
    case vhpiLogicVal:
    case vhpiLogicVecVal:
       {
-         *num_elems = value_p->bufSize - 1;
-         vhpiCharT *mem = xmalloc(*num_elems);
-         for (int i = 0; i < *num_elems; i++) {
-            const char *p = strchr(td->map_str, value_p->value.str[i]);
+         const size_t nlen = strnlen((const char *)value_p->value.str,
+                                     max_chars);
+         *num_elems = (int)nlen;
+         vhpiCharT *mem = xmalloc(nlen ? nlen : 1);
+         for (size_t i = 0; i < nlen; i++) {
+            const char ch = (char)value_p->value.str[i];
+            const char *p = ch != '\0' ? strchr(td->map_str, ch) : NULL;
             if (p == NULL) {
-               vhpi_error(vhpiError, NULL, "invalid logic value '%c'",
-                          value_p->value.str[i]);
+               vhpi_error(vhpiError, NULL, "invalid logic value '%c'", ch);
                free(mem);
                return NULL;
             }
@@ -4590,16 +4602,23 @@ static void *vhpi_from_string(c_typeDecl *td, const vhpiValueT *value_p,
    case vhpiIntVal:
    case vhpiLongIntVal:
       {
+         const size_t nlen = strnlen((const char *)value_p->value.str,
+                                     max_chars);
+         char *buf = xmalloc(nlen + 1);
+         memcpy(buf, value_p->value.str, nlen);
+         buf[nlen] = '\0';
+
          *num_elems = 1;
          vhpiLongIntT *mem = xmalloc(sizeof(vhpiLongIntT));
          char *eptr = NULL;
-         *mem = strtoll((char *)value_p->value.str, &eptr, 0);
-         if (*eptr != '\0') {
-            vhpi_error(vhpiError, NULL, "invalid integer '%s'",
-                       value_p->value.str);
+         *mem = strtoll(buf, &eptr, 0);
+         if (*eptr != '\0' || eptr == buf) {
+            vhpi_error(vhpiError, NULL, "invalid integer '%s'", buf);
+            free(buf);
             free(mem);
             return NULL;
          }
+         free(buf);
          return mem;
       }
 
@@ -4705,6 +4724,14 @@ int vhpi_put_value(vhpiHandleT handle,
       return 0;
    }
 
+   if (value_p == NULL) {
+      vhpi_error(vhpiError, obj_loc(obj),
+                 "NULL value pointer in vhpi_put_value");
+      return 1;
+   }
+
+   const vhpiIntT target_size = vhpi_get_size(obj);
+
    switch (value_p->format) {
    case vhpiLogicVal:
       num_elems = 1;
@@ -4804,7 +4831,8 @@ int vhpi_put_value(vhpiHandleT handle,
       }
 
    case vhpiStrVal:
-      if ((ext = src = vhpi_from_string(td, value_p, &num_elems)) == NULL)
+      if ((ext = src = vhpi_from_string(td, value_p, &num_elems,
+                                        target_size)) == NULL)
          return 1;
       break;
 

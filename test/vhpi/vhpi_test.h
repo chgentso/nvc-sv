@@ -105,5 +105,6 @@ void vhpi42_startup(void);
 void vhpi43_startup(void);
 void issue1616_startup(void);
 void issue1621_startup(void);
+void compat0321_vhpi_startup(void);
 
 #endif  // _VHPI_TEST_H
