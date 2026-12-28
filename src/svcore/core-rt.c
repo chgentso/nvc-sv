@@ -2585,6 +2585,8 @@ struct _core_rt_region {
    bool              vhdl_has_def_steps;
    A(uint32_t)       vhdl_post_ff_banks;
    A(uint32_t)       vhdl_post_mw_banks;
+   uint64_t         *obs_steps_mask;
+   bool              obs_steps_built;
 };
 
 struct _rt_svcore_mgr {
@@ -7300,6 +7302,129 @@ static void vhdl_read_words(rt_model_t *m, const rt_signal_t *sig, int32_t off,
                         (flags & CORE_VS_SCALAR_INT) != 0, a, b);
 }
 
+static inline bool smask_overlaps(const uint64_t *a, const uint64_t *b,
+                                  uint32_t smw)
+{
+   for (uint32_t w = 0; w < smw; w++) {
+      if ((a[w] & b[w]) != 0)
+         return true;
+   }
+   return false;
+}
+
+static bool bc_shape_has_bail_if(const core_rt_region_t *reg, uint32_t sh_i)
+{
+   const core_desc_view_t *d = &(reg->d);
+   if (sh_i >= d->bc.n_shapes)
+      return false;
+   const core_bc_shape_t *sh = &(d->bc.shapes[sh_i]);
+   if (sh->flags & CBC_SHAPE_HAS_TRAP)
+      return true;
+   if (d->bc.ins == NULL)
+      return reg->vhdl_ieee_warn_on;
+   const core_bc_ins_t *ins = d->bc.ins + sh->ins_off;
+   for (uint32_t i = 0; i < sh->n_ins; i++) {
+      if (ins[i].op == CBC_BAIL_IF)
+         return true;
+   }
+   return false;
+}
+
+static void vhdl_build_obs_steps_mask(core_rt_region_t *reg)
+{
+   free(reg->obs_steps_mask);
+   reg->obs_steps_mask = NULL;
+   reg->obs_steps_built = true;
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+   if (!reg->is_vhdl || !h->step_gating_ok || h->n_steps == 0 || reg->smw == 0)
+      return;
+
+   const uint32_t S = h->n_steps;
+   const uint32_t smw = reg->smw;
+   uint64_t *obs = xcalloc_array(smw, sizeof(uint64_t));
+
+   // 1. Direct outputs produced by a step
+   for (uint32_t i = 0; i < h->n_outputs; i++) {
+      const core_desc_io_t *io = &(d->outputs[i]);
+      if (io->slot != CORE_NO_SLOT && reg->out_sigs[i].sig != NULL
+          && io->prod_kind == CORE_PROD_STEP && io->prod_idx < S)
+         core_smask_set(obs, io->prod_idx, smw);
+   }
+   // 2. Materialised signals that are bridged or externally observed
+   for (uint32_t i = 0; i < h->n_mats; i++) {
+      const core_desc_mat_t *dm = &(d->mats[i]);
+      if (dm->slot == CORE_NO_SLOT || reg->mat_sigs[i].sig == NULL
+          || dm->prod_kind != CORE_PROD_STEP || dm->prod_idx >= S)
+         continue;
+      const uint32_t sf = reg->mat_sigs[i].sig->shared.flags;
+      const bool bridged = (reg->mat_bridge != NULL && reg->mat_bridge[i] != NULL);
+      if (bridged || (sf & (SIG_F_EXT_READ | SIG_F_EXT_NONCORE)) != 0)
+         core_smask_set(obs, dm->prod_idx, smw);
+   }
+   // 3. Latches, comb steps with guards/traps, and astar-feeding steps
+   for (uint32_t si = 0; si < S; si++) {
+      const core_desc_step_t *st = &(d->steps[si]);
+      if (st->kind == CORE_STEP_LATCH) {
+         core_smask_set(obs, si, smw);
+      }
+      else if (bc_shape_has_bail_if(reg, d->comb_parts[st->idx].bc_shape_idx)) {
+         core_smask_set(obs, si, smw);
+      }
+      if (reg->n_unfired_astars > 0 && reg->step_astar_off != NULL
+          && reg->step_astar_off[si] < reg->step_astar_off[si + 1]) {
+         core_smask_set(obs, si, smw);
+      }
+      if (reg->deriv_clk_doms.count > 0 || reg->deriv_arst_doms.count > 0) {
+         const uint32_t wr_off = (st->kind == CORE_STEP_LATCH)
+            ? d->latch_steps[st->idx].wr_off : d->comb_parts[st->idx].wr_off;
+         const uint32_t wr_count = (st->kind == CORE_STEP_LATCH)
+            ? d->latch_steps[st->idx].wr_count : d->comb_parts[st->idx].wr_count;
+         bool feeds_deriv = false;
+         for (uint32_t r = 0; r < wr_count && !feeds_deriv; r++) {
+            const core_slot_range_t *sr = &(d->slot_ranges[wr_off + r]);
+            const uint32_t lo = sr->slot, hi = sr->slot + sr->nwords;
+            for (unsigned k = 0; k < reg->deriv_clk_doms.count; k++) {
+               const core_desc_clk_dom_t *cd = &(d->clk_domains[reg->deriv_clk_doms.items[k]]);
+               const uint32_t cw = cd->clk_slot + (cd->clk_bit >> 6);
+               if (cw >= lo && cw < hi) { feeds_deriv = true; break; }
+            }
+            for (unsigned k = 0; !feeds_deriv && k < reg->deriv_arst_doms.count; k++) {
+               const core_desc_arst_dom_t *ad = &(d->arst_domains[reg->deriv_arst_doms.items[k]]);
+               const uint32_t rw = ad->rst_slot + (ad->rst_bit >> 6);
+               if (rw >= lo && rw < hi) { feeds_deriv = true; break; }
+            }
+         }
+         if (feeds_deriv)
+            core_smask_set(obs, si, smw);
+      }
+   }
+   // 4. Transitive backward closure along step->step edges
+   for (uint32_t rev = S; rev > 0; rev--) {
+      const uint32_t si = rev - 1u;
+      if (core_smask_test(obs, si, smw))
+         continue;
+      const core_desc_step_t *st = &(d->steps[si]);
+      for (uint32_t g = 0; g < st->chg_count; g++) {
+         const core_desc_chg_grp_t *cg = &(d->chg_grps[st->chg_off + g]);
+         const uint64_t *src = d->u64_pool + cg->succ.off;
+         bool hit = false;
+         for (uint32_t k = 0; k < cg->succ.n_w; k++) {
+            const uint32_t wi = (uint32_t)cg->succ.lo_w + k;
+            if (wi < smw && (src[k] & obs[wi]) != 0) {
+               hit = true;
+               break;
+            }
+         }
+         if (hit) {
+            core_smask_set(obs, si, smw);
+            break;
+         }
+      }
+   }
+   reg->obs_steps_mask = obs;
+}
+
 static void vhdl_core_clear_queues(core_rt_region_t *reg)
 {
    clear_prim_dom_queues(reg);
@@ -8219,10 +8344,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                       && (size_t)elem_off + ds->width <= sb->sig->shared.size
                       && memcmp(sb->sig->shared.data + elem_off, hb, ds->width) != 0)
                      mem_chg = true;
-                  if (st_dirty_delta)
-                     rt_island_put_bytes_exact(m, sb->sig, hb, elem_off, ds->width);
-                  else
-                     rt_island_put_bytes_silent(m, sb->sig, hb, elem_off, ds->width);
+                  rt_island_put_bytes_exact(m, sb->sig, hb, elem_off, ds->width);
                }
                continue;
             }
@@ -8236,9 +8358,14 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                ta[w] = (ma[w] ^ xm) & wm;
                tb[w] = (mb[w] ^ xm) & wm;
             }
-            mem_chg |= vhdl_core_unpack_signal_ex(m, sb->sig, elem_off,
-                                                  ta, tb, ds->width, ds->nwords,
-                                                  ds->flags, !st_dirty_delta);
+            // Mark internal Mode-B island fanout of changed FFs/mems so
+            // combinational nets reading them (e.g. XOR trees) recompute on
+            // resume; only push to chg_wake_sigs for current-delta changes.
+            if (vhdl_core_unpack_signal_ex(m, sb->sig, elem_off,
+                                           ta, tb, ds->width, ds->nwords,
+                                           ds->flags, false)
+                && st_dirty_delta)
+               mem_chg = true;
          }
          if (mem_chg)
             APUSH(chg_wake_sigs, sb->sig);
@@ -8256,18 +8383,17 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                    && (size_t)sb->offset + ds->width <= sb->sig->shared.size
                    && memcmp(sb->sig->shared.data + sb->offset, hb, ds->width) != 0)
                   st_chg = true;
-               if (st_dirty_delta)
-                  rt_island_put_bytes_exact(m, sb->sig, hb, sb->offset, ds->width);
-               else
-                  rt_island_put_bytes_silent(m, sb->sig, hb, sb->offset, ds->width);
+               rt_island_put_bytes_exact(m, sb->sig, hb, sb->offset, ds->width);
             }
          }
          else {
-            st_chg = vhdl_core_unpack_signal_ex(m, sb->sig, sb->offset,
-                                                reg->state_a + ds->slot,
-                                                reg->state_b + ds->slot,
-                                                ds->width, ds->nwords,
-                                                ds->flags, !st_dirty_delta);
+            if (vhdl_core_unpack_signal_ex(m, sb->sig, sb->offset,
+                                           reg->state_a + ds->slot,
+                                           reg->state_b + ds->slot,
+                                           ds->width, ds->nwords,
+                                           ds->flags, false)
+                && st_dirty_delta)
+               st_chg = true;
          }
          if (st_chg)
             APUSH(chg_wake_sigs, sb->sig);
@@ -12521,6 +12647,9 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       reg->vhdl_demotions = 0;
       reg->vhdl_publish_suppressed = false;
       reg->vhdl_ieee_warn_on = (opt_get_int(OPT_IEEE_WARNINGS) != IEEE_WARNINGS_OFF);
+      reg->obs_steps_built = false;
+      free(reg->obs_steps_mask);
+      reg->obs_steps_mask = NULL;
       vhdl_9s_ext_reset(reg);
       if (direct_2s_fused) {
          mgr->any_vhdl_core_active++;
@@ -15144,12 +15273,38 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                  || reg->dirty_astars.count > 0
                  || reg->deriv_clk_ff_chg
                  || reg->deriv_arst_ff_chg)) {
-            reg->vhdl_post_ff_dirty = true;
-            for (unsigned pi = 0; pi < vhdl_comm_ff.count; pi++)
-               APUSH(reg->vhdl_post_ff_banks, vhdl_comm_ff.items[pi]);
-            for (unsigned pi = 0; pi < vhdl_comm_mw.count; pi++)
-               APUSH(reg->vhdl_post_mw_banks, vhdl_comm_mw.items[pi]);
-            mgr_enqueue_dirty(reg);
+            if (unlikely(!reg->obs_steps_built))
+               vhdl_build_obs_steps_mask(reg);
+            const bool need_obs_delta = reg->obs_steps_mask == NULL
+               || reg->mgr->wave_attached
+               || reg->has_always_out
+               || reg->has_comb_viols
+               || reg->has_sva_dis
+               || reg->dirty_astars.count > 0
+               || reg->deriv_clk_ff_chg
+               || reg->deriv_arst_ff_chg
+               || smask_overlaps(reg->dirty_steps, reg->obs_steps_mask, reg->smw)
+               || (reg->vhdl_has_def_steps && reg->vhdl_deferred_steps != NULL
+                   && smask_overlaps(reg->vhdl_deferred_steps,
+                                     reg->obs_steps_mask, reg->smw));
+            if (need_obs_delta) {
+               reg->vhdl_post_ff_dirty = true;
+               for (unsigned pi = 0; pi < vhdl_comm_ff.count; pi++)
+                  APUSH(reg->vhdl_post_ff_banks, vhdl_comm_ff.items[pi]);
+               for (unsigned pi = 0; pi < vhdl_comm_mw.count; pi++)
+                  APUSH(reg->vhdl_post_mw_banks, vhdl_comm_mw.items[pi]);
+               mgr_enqueue_dirty(reg);
+            }
+            else if (!reg->vhdl_has_def_steps) {
+               // Only internal FF->comb->FF.d steps are dirty (zero external
+               // observers at t+1d). Settle them inline to avoid an extra
+               // kernel delta round-trip while keeping FF.d exact.
+               (void)eval_region_steps(reg, false, false);
+               if (unlikely(reg->vhdl_trap_pending
+                            || __atomic_load_n(&reg->vhdl_deopt_pending,
+                                               __ATOMIC_ACQUIRE)))
+                  vhdl_core_demote(m, reg);
+            }
          }
          ACLEAR(vhdl_comm_ff);
          ACLEAR(vhdl_comm_mw);
@@ -17076,6 +17231,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->vhdl_deferred_steps);
       ACLEAR(reg->vhdl_post_ff_banks);
       ACLEAR(reg->vhdl_post_mw_banks);
+      free(reg->obs_steps_mask);
       svcore_mt_reg_free(reg->mt);
       if (!abandoned)
          free(reg);

@@ -9805,12 +9805,24 @@ static bool vc_vlog_block_is_cutout_candidate(tree_t block)
       && vc_block_is_port_cutout_candidate_ex(block, true);
 }
 
+#define VHDL_CORE_AUTO_MIN_FFS 256u
+
+typedef A(tree_t) vc_tree_list_t;
+
+typedef struct {
+   core_region_t *r;
+   vc_tree_list_t absorbed;
+} vc_saved_reg_t;
+
 typedef struct {
    hash_t *proc_cache;
    hash_t *prescan_cache;
    hash_t *ff_bound_cache;
    hset_t *lower_fail_blocks;
    hset_t *surgical_cutouts;
+   hset_t *auto_reject_blocks;
+   hash_t *auto_saved_regions;
+   A(vc_saved_reg_t *) auto_saved_list;
 } vc_walk_cache_t;
 
 static vc_walk_cache_t *g_vc_walk_cache = NULL;
@@ -12164,6 +12176,7 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
                                                  const tree_t *outer_anc,
                                                  int n_outer_anc,
                                                  hset_t *absorbed_blocks,
+                                                 vc_tree_list_t *out_absorbed,
                                                  hset_t *forced_cutouts,
                                                  tree_t *forced_list,
                                                  unsigned *forced_count_io,
@@ -12791,24 +12804,40 @@ cleanup:
       for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++)
          hset_insert(absorbed_blocks, ctx.fused_vlog_children.items[fi]);
    }
+   if (out_absorbed != NULL) {
+      for (unsigned bi = 0; bi < r->blocks.count; bi++)
+         APUSH(*out_absorbed, r->blocks.items[bi]);
+      for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++)
+         APUSH(*out_absorbed, ctx.fused_vlog_children.items[fi]);
+   }
    return r;
 }
 
-static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
-                                           const tree_t *outer_anc,
-                                           int n_outer_anc,
-                                           hset_t *absorbed_blocks)
+static unsigned vc_ast_block_max_ffs_ex(tree_t block, hset_t *skip_cutouts);
+
+static core_region_t *vc_try_lower_subtree_ex(tree_t root, unsigned min_procs,
+                                              const tree_t *outer_anc,
+                                              int n_outer_anc,
+                                              hset_t *absorbed_blocks,
+                                              vc_tree_list_t *out_absorbed)
 {
    hset_t *forced = hset_new(16);
    tree_t forced_list[VC_MAX_SURGICAL_CUTOUTS];
    unsigned n_forced = 0;
    core_region_t *res = NULL;
+   const bool is_auto = (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO);
+   bool has_non_vhdl = false, has_fused_vlog = false;
+   if (is_auto)
+      (void)vc_count_subtree_procs(root, &has_non_vhdl, &has_fused_vlog);
    for (unsigned attempt = 0; attempt <= VC_MAX_SURGICAL_CUTOUTS; attempt++) {
       bool retry = false;
       tree_t fb = NULL;
       bool fhard = false;
+      if (out_absorbed != NULL)
+         out_absorbed->count = 0;
       res = vc_try_lower_subtree_inner(root, min_procs, outer_anc, n_outer_anc,
-                                       absorbed_blocks, forced, forced_list,
+                                       absorbed_blocks, out_absorbed,
+                                       forced, forced_list,
                                        &n_forced, &retry, &fb, &fhard);
       if (res != NULL || !retry) {
          if (res != NULL && g_vc_walk_cache != NULL
@@ -12822,9 +12851,21 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
             hset_insert(g_vc_walk_cache->lower_fail_blocks, fb);
          break;
       }
+      if (is_auto && !has_fused_vlog
+          && vc_ast_block_max_ffs_ex(root, forced) < VHDL_CORE_AUTO_MIN_FFS)
+         break;
    }
    hset_free(forced);
    return res;
+}
+
+static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
+                                           const tree_t *outer_anc,
+                                           int n_outer_anc,
+                                           hset_t *absorbed_blocks)
+{
+   return vc_try_lower_subtree_ex(root, min_procs, outer_anc, n_outer_anc,
+                                  absorbed_blocks, NULL);
 }
 
 static void vc_free_region(core_region_t *r)
@@ -12850,12 +12891,36 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
    if (!is_vlog && tree_ports(block) > 0) {
       bool skip_auto = false;
       if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
-         bool has_non_vhdl = false, has_fused_vlog = false;
-         (void)vc_count_subtree_procs(block, &has_non_vhdl, &has_fused_vlog);
-         if (!has_fused_vlog) {
-            if (vc_ast_block_max_ffs(block) < VHDL_CORE_AUTO_MIN_FFS
-                || vc_subtree_has_hard_fail(block))
-               skip_auto = true;
+         if (g_vc_walk_cache != NULL && g_vc_walk_cache->auto_saved_regions != NULL) {
+            vc_saved_reg_t *sv = hash_get(g_vc_walk_cache->auto_saved_regions, block);
+            if (sv != NULL && sv->r != NULL) {
+               core_region_t *r = sv->r;
+               sv->r = NULL;
+               if (absorbed_blocks != NULL) {
+                  for (unsigned ai = 0; ai < sv->absorbed.count; ai++)
+                     hset_insert(absorbed_blocks, sv->absorbed.items[ai]);
+               }
+               if (*design_io == NULL) {
+                  *design_io = xcalloc(sizeof(core_design_t));
+                  (*design_io)->top = top;
+               }
+               r->id = (int32_t)(*design_io)->regions.count;
+               APUSH((*design_io)->regions, r);
+               return;
+            }
+         }
+         if (g_vc_walk_cache != NULL && g_vc_walk_cache->auto_reject_blocks != NULL
+             && hset_contains(g_vc_walk_cache->auto_reject_blocks, block)) {
+            skip_auto = true;
+         }
+         else {
+            bool has_non_vhdl = false, has_fused_vlog = false;
+            (void)vc_count_subtree_procs(block, &has_non_vhdl, &has_fused_vlog);
+            if (!has_fused_vlog) {
+               if (vc_ast_block_max_ffs(block) < VHDL_CORE_AUTO_MIN_FFS
+                   || vc_subtree_has_hard_fail(block))
+                  skip_auto = true;
+            }
          }
       }
       if (!skip_auto) {
@@ -13017,9 +13082,11 @@ static void vc_ast_count_ff_assigns_cb(tree_t t, void *arg)
       *sum = VHDL_CORE_AUTO_MIN_FFS;
 }
 
-static unsigned vc_ast_block_max_ffs(tree_t block)
+static unsigned vc_ast_block_max_ffs_ex(tree_t block, hset_t *skip_cutouts)
 {
-   if (g_vc_walk_cache != NULL && g_vc_walk_cache->ff_bound_cache != NULL) {
+   const bool use_cache = (skip_cutouts == NULL);
+   if (use_cache && g_vc_walk_cache != NULL
+       && g_vc_walk_cache->ff_bound_cache != NULL) {
       uintptr_t cached =
          (uintptr_t)hash_get(g_vc_walk_cache->ff_bound_cache, block);
       if (cached != 0)
@@ -13032,17 +13099,24 @@ static unsigned vc_ast_block_max_ffs(tree_t block)
       tree_t s = tree_stmt(block, i);
       const tree_kind_t sk = tree_kind(s);
       if (sk == T_BLOCK) {
+         if (skip_cutouts != NULL && hset_contains(skip_cutouts, s))
+            continue;
+         if (g_vc_walk_cache != NULL && g_vc_walk_cache->surgical_cutouts != NULL
+             && hset_contains(g_vc_walk_cache->surgical_cutouts, s))
+            continue;
          if (vc_block_is_vlog_cutout(s) || vc_block_is_readonly_cutout(s)
              || vc_block_is_dirty_state_cutout(s, NULL))
             continue;
-         sum += vc_ast_block_max_ffs(s);
+         sum += vc_ast_block_max_ffs_ex(s, skip_cutouts);
       }
       else if (sk == T_PROCESS) {
          if (vc_proc_is_readonly_observer(s))
             continue;
          vc_ast_proc_scan_t st = { 0 };
          tree_visit(s, vc_ast_proc_scan_cb, &st);
-         if (!st.has_edge && !st.has_non_trail_wait && !st.has_loop_or_pcall)
+         // Pure combinational processes never create FFs even if they loop
+         // or call pure helper procedures.
+         if (!st.has_edge && !st.has_non_trail_wait)
             continue;
          if (st.has_loop_or_pcall) {
             sum = VHDL_CORE_AUTO_MIN_FFS;
@@ -13054,10 +13128,16 @@ static unsigned vc_ast_block_max_ffs(tree_t block)
    if (sum > VHDL_CORE_AUTO_MIN_FFS)
       sum = VHDL_CORE_AUTO_MIN_FFS;
 
-   if (g_vc_walk_cache != NULL && g_vc_walk_cache->ff_bound_cache != NULL)
+   if (use_cache && g_vc_walk_cache != NULL
+       && g_vc_walk_cache->ff_bound_cache != NULL)
       hash_put(g_vc_walk_cache->ff_bound_cache, block,
                (void *)(uintptr_t)(sum + 1u));
    return sum;
+}
+
+static unsigned vc_ast_block_max_ffs(tree_t block)
+{
+   return vc_ast_block_max_ffs_ex(block, NULL);
 }
 
 static bool vc_subtree_has_hard_fail(tree_t block)
@@ -13139,14 +13219,31 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
             }
             const char *reason = NULL;
             if (vc_prescan_block(block, true, &reason)) {
+               vc_saved_reg_t *sv = xcalloc(sizeof(vc_saved_reg_t));
                vc_suppress_dump++;
                core_region_t *probe =
-                  vc_try_lower_subtree(block, min_procs, anc, n_anc, NULL);
+                  vc_try_lower_subtree_ex(block, min_procs, anc, n_anc, NULL,
+                                          &sv->absorbed);
                vc_suppress_dump--;
                if (probe != NULL) {
-                  vc_free_region(probe);
+                  if (g_vc_walk_cache != NULL
+                      && g_vc_walk_cache->auto_saved_regions != NULL) {
+                     sv->r = probe;
+                     hash_put(g_vc_walk_cache->auto_saved_regions, block, sv);
+                     APUSH(g_vc_walk_cache->auto_saved_list, sv);
+                  }
+                  else {
+                     ACLEAR(sv->absorbed);
+                     free(sv);
+                     vc_free_region(probe);
+                  }
                   return true;
                }
+               ACLEAR(sv->absorbed);
+               free(sv);
+               if (g_vc_walk_cache != NULL
+                   && g_vc_walk_cache->auto_reject_blocks != NULL)
+                  hset_insert(g_vc_walk_cache->auto_reject_blocks, block);
             }
          }
       }
@@ -13165,6 +13262,16 @@ static void vc_walk_cache_free(vc_walk_cache_t *wc)
    if (wc->ff_bound_cache != NULL) hash_free(wc->ff_bound_cache);
    if (wc->lower_fail_blocks != NULL) hset_free(wc->lower_fail_blocks);
    if (wc->surgical_cutouts != NULL) hset_free(wc->surgical_cutouts);
+   if (wc->auto_reject_blocks != NULL) hset_free(wc->auto_reject_blocks);
+   if (wc->auto_saved_regions != NULL) hash_free(wc->auto_saved_regions);
+   for (unsigned i = 0; i < wc->auto_saved_list.count; i++) {
+      vc_saved_reg_t *sv = wc->auto_saved_list.items[i];
+      if (sv->r != NULL)
+         vc_free_region(sv->r);
+      ACLEAR(sv->absorbed);
+      free(sv);
+   }
+   ACLEAR(wc->auto_saved_list);
    memset(wc, 0, sizeof(*wc));
 }
 
@@ -13192,11 +13299,13 @@ bool vhdl_core_has_eligible_subtree(tree_t top)
       ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
 
    vc_walk_cache_t wc = {
-      .proc_cache        = hash_new(256),
-      .prescan_cache     = hash_new(256),
-      .ff_bound_cache    = hash_new(256),
-      .lower_fail_blocks = hset_new(64),
-      .surgical_cutouts  = hset_new(64),
+      .proc_cache         = hash_new(256),
+      .prescan_cache      = hash_new(256),
+      .ff_bound_cache     = hash_new(256),
+      .lower_fail_blocks  = hset_new(64),
+      .surgical_cutouts   = hset_new(64),
+      .auto_reject_blocks = hset_new(64),
+      .auto_saved_regions = hash_new(32),
    };
    vc_walk_cache_t *prev_wc = g_vc_walk_cache;
    g_vc_walk_cache = &wc;
@@ -13247,11 +13356,13 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
          g_last_wc_top = NULL;
       }
       wc = (vc_walk_cache_t){
-         .proc_cache        = hash_new(256),
-         .prescan_cache     = hash_new(256),
-         .ff_bound_cache    = hash_new(256),
-         .lower_fail_blocks = hset_new(64),
-         .surgical_cutouts  = hset_new(64),
+         .proc_cache         = hash_new(256),
+         .prescan_cache      = hash_new(256),
+         .ff_bound_cache     = hash_new(256),
+         .lower_fail_blocks  = hset_new(64),
+         .surgical_cutouts   = hset_new(64),
+         .auto_reject_blocks = hset_new(64),
+         .auto_saved_regions = hash_new(32),
       };
    }
    vc_walk_cache_t *prev_wc = g_vc_walk_cache;
