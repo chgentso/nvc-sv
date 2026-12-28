@@ -791,6 +791,16 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
                          unsigned n_edge_sigs,
                          const rt_vhdl_pre_in_t *pre_ins,
                          unsigned n_pre_ins);
+void rt_island_vhdl_mute_ex(rt_model_t *m, uint8_t *flag, bool mute,
+                            const rt_vhdl_edge_sig_t *edge_sigs,
+                            unsigned n_edge_sigs,
+                            const rt_vhdl_pre_in_t *pre_ins,
+                            unsigned n_pre_ins,
+                            rt_signal_t *const *dirty_sigs,
+                            unsigned n_dirty_sigs);
+bool rt_island_put_bytes_exact(rt_model_t *m, rt_signal_t *sig,
+                               const uint8_t *bytes, uint32_t offset,
+                               uint32_t count);
 bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab, bool first_pass, bool *progress);
 void rt_island_mark_sv_reset_edges(rt_island_mgr_t *mgr);

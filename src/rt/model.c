@@ -6184,6 +6184,61 @@ void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag)
    m->vhdl_skipped_procs.count = dst;
 }
 
+static void wake_vhdl_muted_proc(rt_model_t *m, rt_proc_t *p)
+{
+   p->vhdl_skip_queued = 0;
+   if (p->wakeable.pending)
+      return;
+   if (p->wakeable.postponed || p->wakeable.reschedule
+       || p->wakeable.observed || p->wakeable.reactive)
+      procq_do(m, &p->wakeable, async_run_process, p);
+   else if (m->running_procq != NULL) {
+      deferq_do(m->running_procq, async_run_process, p);
+      set_pending(&p->wakeable);
+   }
+   else if (m->cycle_stage == CYCLE_POST_PROCS) {
+      deferq_do(&m->reschedq, async_run_process, p);
+      set_pending(&p->wakeable);
+   }
+   else {
+      procq_do(m, &p->wakeable, async_run_process, p);
+      if (m->process_queue_ran)
+         m->quiet.next_is_delta = true;
+   }
+}
+
+void rt_model_wake_vhdl_muted_on_sig(rt_model_t *m, uint8_t *flag,
+                                     rt_signal_t *sig)
+{
+   if (m == NULL || flag == NULL || sig == NULL)
+      return;
+   rt_nexus_t *n = &(sig->nexus);
+   for (unsigned ni = 0; ni < sig->n_nexus && n != NULL; ni++, n = n->chain) {
+      if (n->pending == NULL)
+         continue;
+      if (pointer_tag(n->pending) == 1) {
+         rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+         if (obj->kind == W_PROC && !obj->zombie) {
+            rt_proc_t *p = container_of(obj, rt_proc_t, wakeable);
+            if (p->vhdl_core_mute == flag)
+               wake_vhdl_muted_proc(m, p);
+         }
+         continue;
+      }
+      const rt_pending_t *pend = untag_pointer(n->pending, rt_pending_t);
+      for (int i = 0; i < pend->count; i++) {
+         if (pend->wake[i] == NULL)
+            continue;
+         rt_wakeable_t *obj = untag_pointer(pend->wake[i], rt_wakeable_t);
+         if (obj->kind == W_PROC && !obj->zombie) {
+            rt_proc_t *p = container_of(obj, rt_proc_t, wakeable);
+            if (p->vhdl_core_mute == flag)
+               wake_vhdl_muted_proc(m, p);
+         }
+      }
+   }
+}
+
 bool rt_signal_has_force(rt_model_t *m, rt_signal_t *s)
 {
    if (s == NULL)
@@ -7909,6 +7964,7 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
    }
 
    if (unlikely(m->svcore != NULL && rt_svcore_has_pending(m->svcore))) {
+      const uint64_t demote_before = rt_svcore_vhdl_demote_seq(m->svcore);
       if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_PROCESS))
          m->force_stop = true;
       else if (!m->force_stop && m->reschedq.count > 0) {
@@ -7916,6 +7972,34 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
          deferq_run_procs(m, &m->next_procq);
          if (unlikely(m->sva_batch.count > 0))
             model_flush_sva_batch(m);
+      }
+      // If a VHDL core region demoted during this delta's post-procs slot,
+      // re-run Mode-B islands immediately in the SAME delta so demoted comb
+      // processes and clocked FFs keep exact IEEE 1076 t + d timing.
+      if (unlikely(rt_svcore_vhdl_demote_seq(m->svcore) != demote_before
+                   && m->islands != NULL && !m->force_stop)) {
+         if (!rt_island_eval_dirty(m->jit, m, m->islands,
+                                   model_thread(m)->tlab))
+            m->force_stop = true;
+         else {
+            if (unlikely(rt_island_has_report_hits(m->islands)))
+               rt_island_flush_reports(m, m->islands);
+            if (!m->force_stop && m->reschedq.count > 0) {
+               deferq_swap(&m->next_procq, &m->reschedq);
+               deferq_run_procs(m, &m->next_procq);
+               if (unlikely(m->sva_batch.count > 0))
+                  model_flush_sva_batch(m);
+            }
+         }
+         if ((!m->force_stop || m->finished || unlikely(m->checker_verify))
+             && rt_island_has_ff_sample(m->islands)) {
+            if (!rt_island_eval_ff(m->jit, m, m->islands,
+                                   model_thread(m)->tlab))
+               m->force_stop = true;
+            else if ((!m->force_stop || m->finished)
+                     && unlikely(rt_island_has_report_hits(m->islands)))
+               rt_island_flush_reports(m, m->islands);
+         }
       }
       if (rt_svcore_has_pending(m->svcore)
           || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))

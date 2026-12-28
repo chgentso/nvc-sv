@@ -128,6 +128,7 @@ void rt_svcore_attach_vhdl_mode_b(rt_model_t *m, rt_scope_t *root_scope,
                                   tree_t *obs_procs, unsigned n_obs);
 bool rt_svcore_has_vhdl_active(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_has_vhdl_tick(const rt_svcore_mgr_t *mgr);
+uint64_t rt_svcore_vhdl_demote_seq(const rt_svcore_mgr_t *mgr);
 void rt_svcore_vhdl_tick(rt_model_t *m, rt_svcore_mgr_t *mgr, bool settled);
 void rt_svcore_vhdl_pre_island(rt_model_t *m, rt_svcore_mgr_t *mgr);
 void rt_svcore_vhdl_on_sig_force(rt_model_t *m, rt_signal_t *sig);
