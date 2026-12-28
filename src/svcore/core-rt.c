@@ -2456,7 +2456,7 @@ struct _core_rt_region {
    uint64_t          vhdl_demotions;
    bool              vhdl_publish_suppressed;
    bool              vhdl_ext_observed;
-   bool              vhdl_trap_pending;
+   uint8_t           vhdl_trap_pending;
    uint8_t           vhdl_guard_reason;
    A(rt_signal_t *)  vhdl_interior_sigs;
 
@@ -3230,10 +3230,11 @@ static __attribute__((noinline)) int64_t core_dispatch_slow(
 
 static void core_record_trap(core_rt_region_t *reg, int64_t ret)
 {
-   if (!reg->vhdl_trap_pending) {
-      reg->vhdl_trap_pending = true;
-      reg->vhdl_guard_reason = (uint8_t)(-ret - 1);
-   }
+   uint8_t expected = 0;
+   if (__atomic_compare_exchange_n(&reg->vhdl_trap_pending, &expected, 1,
+                                   false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      __atomic_store_n(&reg->vhdl_guard_reason, (uint8_t)(-ret - 1),
+                       __ATOMIC_RELEASE);
 }
 
 static inline int64_t call_unit_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
@@ -3657,7 +3658,7 @@ static bool publish_ab_to_signal_ex(rt_model_t *m, rt_signal_t *sig,
          && !(sig->shared.flags & SIG_F_PACKED)
          && rt_model_sig_needs_driving_pub(sig);
       if ((vhdl_sched || need_drv) && model_can_create_delta(m)) {
-         if (diff || (vhdl_sched && !in_reset)) {
+         if (diff || ((vhdl_sched || need_drv) && !in_reset)) {
             sched_island_publish(m, sig, buf, sig_off, 1);
             return true;
          }
@@ -3721,7 +3722,7 @@ static bool publish_ab_to_signal_ex(rt_model_t *m, rt_signal_t *sig,
    bool deposited = false;
    const bool diff = memcmp(sig->shared.data + sig_off, bytes, width) != 0;
    if ((vhdl_sched || need_drv) && model_can_create_delta(m)) {
-      if (diff || (vhdl_sched && !in_reset)) {
+      if (diff || ((vhdl_sched || need_drv) && !in_reset)) {
          sched_island_publish(m, sig, bytes, sig_off, width);
          deposited = true;
       }
@@ -5057,6 +5058,8 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
          memset(reg->dirty_steps, 0, (size_t)smw * sizeof(uint64_t));
       for (uint32_t i = 0; i < nsteps; i++) {
          uint32_t cmask = eval_one_step_ex(reg, i, f4, args, tlab, wdirty, false);
+         if (unlikely(reg->vhdl_trap_pending))
+            return true;
          if (cmask != 0) {
             const core_desc_step_t *st = &(d->steps[i]);
             const core_desc_chg_grp_t *grps = d->chg_grps + st->chg_off;
@@ -5128,7 +5131,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                            reg, sb, todo, reg->ff_dirty_mask, &mwd, args, tlab);
                         if (unlikely(t2r < 0)) {
                            core_record_trap(reg, t2r);
-                           break;
+                           return any_changed;
                         }
                         fd0 = reg->ff_dirty_mask[0];
                         fd1 = reg->ff_dirty_mask[1];
@@ -5168,6 +5171,14 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                      t2_bail_si = -1;
                   ran_cnt++;
                   uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty, t2_bailed);
+                  if (unlikely(reg->vhdl_trap_pending)) {
+                     reg->ff_dirty_mask[0] = fd0;
+                     reg->ff_dirty_mask[1] = fd1;
+                     reg->ff_dirty_mask[2] = fd2;
+                     reg->ff_dirty_mask[3] = fd3;
+                     reg->mw_dirty_mask = mwd;
+                     return any_changed;
+                  }
                   if (cmask != 0) {
                      any_changed = true;
                      const uint32_t chg_off = steps[si].chg_off;
@@ -5266,7 +5277,8 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                               reg, sb, todo, fd, &mwd, args, tlab);
                            if (unlikely(t2r < 0)) {
                               core_record_trap(reg, t2r);
-                              break;
+                              reg->mw_dirty_mask = mwd;
+                              return any_changed;
                            }
                            const uint32_t sb_ran = (uint32_t)((uint64_t)t2r >> 16);
                            ran_cnt += sb_ran;
@@ -5310,6 +5322,10 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                         t2_bail_si = -1;
                      ran_cnt++;
                      uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty, t2_bailed);
+                     if (unlikely(reg->vhdl_trap_pending)) {
+                        reg->mw_dirty_mask = mwd;
+                        return any_changed;
+                     }
                      if (cmask != 0) {
                         any_changed = true;
                         const uint32_t chg_off = steps[si].chg_off;
@@ -5377,6 +5393,10 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                   if (likely(si < nsteps)) {
                      ran_cnt++;
                      uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty, false);
+                     if (unlikely(reg->vhdl_trap_pending)) {
+                        reg->mw_dirty_mask = mwd;
+                        return any_changed;
+                     }
                      if (cmask != 0) {
                         any_changed = true;
                         const uint32_t chg_off = steps[si].chg_off;
@@ -5436,6 +5456,8 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
             if (si < nsteps) {
                ran_cnt++;
                uint32_t cmask = eval_one_step_ex(reg, si, f4, args, tlab, wdirty, false);
+               if (unlikely(reg->vhdl_trap_pending))
+                  return any_changed;
                if (cmask != 0) {
                   any_changed = true;
                   const core_desc_step_t *st = &(d->steps[si]);
@@ -6058,6 +6080,8 @@ static void sample_triggered_clks(core_rt_region_t *reg)
                   const uint32_t bkid = w * 64u + (uint32_t)__builtin_ctzll(act);
                   act &= act - 1u;
                   sample_one_ff_bank(reg, bkid, f4, args, tlab);
+                  if (unlikely(reg->vhdl_trap_pending))
+                     goto clk_trap_out;
                }
             }
          }
@@ -6080,10 +6104,15 @@ static void sample_triggered_clks(core_rt_region_t *reg)
                      mgr_enqueue_commit(reg);
                   }
                }
+               if (unlikely(reg->vhdl_trap_pending))
+                  goto clk_trap_out;
             }
             else {
-               for (uint32_t mi = 0; mi < n_mt_miss; mi++)
+               for (uint32_t mi = 0; mi < n_mt_miss; mi++) {
                   sample_one_ff_bank(reg, mt_miss_buf[mi], f4, args, tlab);
+                  if (unlikely(reg->vhdl_trap_pending))
+                     goto clk_trap_out;
+               }
             }
          }
          if (has_pre) {
@@ -6102,6 +6131,8 @@ static void sample_triggered_clks(core_rt_region_t *reg)
                const uint32_t mbid = (uint32_t)__builtin_ctzll(act);
                act &= act - 1u;
                sample_one_mw_bank(reg, mbid, f4, args, tlab);
+               if (unlikely(reg->vhdl_trap_pending))
+                  goto clk_trap_out;
             }
          }
          continue;
@@ -6163,6 +6194,11 @@ static void sample_triggered_clks(core_rt_region_t *reg)
                   const uint32_t bkid = w * 64u + (uint32_t)__builtin_ctzll(act);
                   act &= act - 1u;
                   sample_one_ff_bank(reg, bkid, f4, args, tlab);
+                  if (unlikely(reg->vhdl_trap_pending)) {
+                     if (miss_buf != NULL && miss_buf != sbuf_miss)
+                        free(miss_buf);
+                     goto clk_trap_out;
+                  }
                }
             }
          }
@@ -6185,10 +6221,21 @@ static void sample_triggered_clks(core_rt_region_t *reg)
                      mgr_enqueue_commit(reg);
                   }
                }
+               if (unlikely(reg->vhdl_trap_pending)) {
+                  if (miss_buf != NULL && miss_buf != sbuf_miss)
+                     free(miss_buf);
+                  goto clk_trap_out;
+               }
             }
             else {
-               for (uint32_t mi = 0; mi < n_mt_miss; mi++)
+               for (uint32_t mi = 0; mi < n_mt_miss; mi++) {
                   sample_one_ff_bank(reg, miss_buf[mi], f4, args, tlab);
+                  if (unlikely(reg->vhdl_trap_pending)) {
+                     if (miss_buf != NULL && miss_buf != sbuf_miss)
+                        free(miss_buf);
+                     goto clk_trap_out;
+                  }
+               }
             }
          }
          if (miss_buf != NULL && miss_buf != sbuf_miss)
@@ -6209,6 +6256,8 @@ static void sample_triggered_clks(core_rt_region_t *reg)
                const uint32_t mbid = (uint32_t)__builtin_ctzll(act);
                act &= act - 1u;
                sample_one_mw_bank(reg, mbid, f4, args, tlab);
+               if (unlikely(reg->vhdl_trap_pending))
+                  goto clk_trap_out;
             }
          }
          continue;
@@ -6225,6 +6274,8 @@ static void sample_triggered_clks(core_rt_region_t *reg)
          }
          clear_ff_bank_dirty(reg, bkid);
          sample_one_ff_bank(reg, bkid, f4, args, tlab);
+         if (unlikely(reg->vhdl_trap_pending))
+            goto clk_trap_out;
       }
 
       // Sample dirty or previously-enabled Memwr banks only
@@ -6236,6 +6287,20 @@ static void sample_triggered_clks(core_rt_region_t *reg)
          }
          clear_mw_bank_dirty(reg, mbid);
          sample_one_mw_bank(reg, mbid, f4, args, tlab);
+         if (unlikely(reg->vhdl_trap_pending))
+            goto clk_trap_out;
+      }
+      continue;
+
+    clk_trap_out:
+      {
+         // Preserve trapped and remaining clock domains so vhdl_collect_edge_sigs
+         // hands every edge from this delta to Mode B.
+         unsigned dst = 0;
+         for (unsigned rti = ti; rti < reg->triggered_clks.count; rti++)
+            reg->triggered_clks.items[dst++] = reg->triggered_clks.items[rti];
+         reg->triggered_clks.count = dst;
+         return;
       }
    }
 
@@ -7233,8 +7298,9 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
    const bool have_pending =
       reg->pending_ff_banks.count > 0 || reg->pending_mw_banks.count > 0
       || reg->pending_arsts.count > 0 || reg->pending_arst_xp.count > 0;
-   const bool apply_pending = !reg->vhdl_trap_pending && have_pending && !pending_taint;
-   reg->vhdl_trap_pending = false;
+   const bool had_trap = reg->vhdl_trap_pending != 0;
+   const bool apply_pending = !had_trap && have_pending && !pending_taint;
+   reg->vhdl_trap_pending = 0;
    bool same_delta_in_taint = false;
    if (!have_pending && !pending_taint && reg->triggered_clks.count == 0
        && h->n_inputs > 0) {
@@ -7304,10 +7370,10 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                                  ds->width, ds->nwords, ds->flags);
       }
    }
-   // When demoting due to X-taint or with pending dirty inputs, skip
+   // When demoting due to trap, X-taint, or with pending dirty inputs, skip
    // unpacking combinational outputs/mats so Mode B recomputes exact 9-state
    // values without overwriting live cutout-driven or newly updated signals.
-   if (!pending_taint && reg->dirty_ins.count == 0) {
+   if (!had_trap && !pending_taint && reg->dirty_ins.count == 0) {
       for (uint32_t i = 0; i < h->n_outputs; i++) {
          const core_desc_io_t *io = &(d->outputs[i]);
          const core_sig_bind_t *sb = &(reg->out_sigs[i]);
@@ -12738,16 +12804,20 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             }
          }
          // 3c. Commit reset-branch memory writes
-         for (uint32_t k = 0; k < ad->mw_bank_count; k++) {
-            const uint32_t mb_i = d->u32_pool[ad->mw_bank_off + k];
-            if (commit_mw_bank(reg, mb_i, true, reg->mw_bank_en_mask[mb_i], false))
-               any_state_changed = true;
+         if (!reg->vhdl_trap_pending) {
+            for (uint32_t k = 0; k < ad->mw_bank_count; k++) {
+               const uint32_t mb_i = d->u32_pool[ad->mw_bank_off + k];
+               if (commit_mw_bank(reg, mb_i, true, reg->mw_bank_en_mask[mb_i], false))
+                  any_state_changed = true;
+            }
          }
+         else
+            break;
       }
       reg->pending_arsts.count = 0;
 
       // 3d. Apply partial-reset FF X/Z-edge updates (rst_in_d merged vectors)
-      for (unsigned pi = 0; pi < reg->pending_arst_xp.count; pi++) {
+      for (unsigned pi = 0; !reg->vhdl_trap_pending && pi < reg->pending_arst_xp.count; pi++) {
          const uint32_t ad_i = reg->pending_arst_xp.items[pi];
          reg->arst_xp_pending[ad_i] = 0;
 
@@ -12803,21 +12873,23 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       reg->pending_arst_xp.count = 0;
 
       // 4. Settle combinational logic & latches driven by newly committed state
-      if (unlikely(reg->dirty_astars.count > 0))
-         (void)check_unfired_astars(reg, reg->pending_ff_banks.items, n_clk_bks);
-      ran_steps = eval_region_steps(reg, false, false);
-      if (unlikely(reg->dirty_astars.count > 0)) {
-         bool dclk = reg->deriv_clk_step_chg;
-         bool darst = reg->deriv_arst_step_chg;
-         while (reg->dirty_astars.count > 0
-                && check_unfired_astars(reg, NULL, 0)) {
-            ran_steps |= eval_region_steps(reg, false,
-                                           !reg->d.hdr->step_gating_ok);
-            dclk |= reg->deriv_clk_step_chg;
-            darst |= reg->deriv_arst_step_chg;
+      if (!reg->vhdl_trap_pending) {
+         if (unlikely(reg->dirty_astars.count > 0))
+            (void)check_unfired_astars(reg, reg->pending_ff_banks.items, n_clk_bks);
+         ran_steps = eval_region_steps(reg, false, false);
+         if (!reg->vhdl_trap_pending && unlikely(reg->dirty_astars.count > 0)) {
+            bool dclk = reg->deriv_clk_step_chg;
+            bool darst = reg->deriv_arst_step_chg;
+            while (!reg->vhdl_trap_pending && reg->dirty_astars.count > 0
+                   && check_unfired_astars(reg, NULL, 0)) {
+               ran_steps |= eval_region_steps(reg, false,
+                                              !reg->d.hdr->step_gating_ok);
+               dclk |= reg->deriv_clk_step_chg;
+               darst |= reg->deriv_arst_step_chg;
+            }
+            reg->deriv_clk_step_chg = dclk;
+            reg->deriv_arst_step_chg = darst;
          }
-         reg->deriv_clk_step_chg = dclk;
-         reg->deriv_arst_step_chg = darst;
       }
       if (unlikely(mt_calibrating)) {
          const uint64_t dt_ns = get_timestamp_ns() - mt_st_t0;
@@ -12838,7 +12910,12 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       }
       }
 
-      if (any_state_changed || ran_steps) {
+      if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
+          && reg->vhdl_mode == VHDL_MODE_CORE
+          && reg->vhdl_trap_pending) {
+         vhdl_core_demote(m, reg);
+      }
+      else if (any_state_changed || ran_steps) {
          if (unlikely(reg->has_comb_viols))
             note_comb_viols_eval(reg);
          if (unlikely(reg->has_sva_dis))
@@ -12861,7 +12938,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 
          if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
              && reg->vhdl_mode == VHDL_MODE_CORE
-             && (reg->vhdl_trap_pending || vhdl_core_has_x_taint(reg))) {
+             && vhdl_core_has_x_taint(reg)) {
             vhdl_core_demote(m, reg);
          }
          else if (reg->vhdl_mode == VHDL_MODE_CORE
@@ -13760,15 +13837,17 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
       const int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
-         if (likely((ret & 1) == 0)) {
-            bail_on_ok(bs);
-            w->st_ff_2s++;
-            if (unlikely(mt->presample_4s[bkid] != 0))
-               mt->presample_4s[bkid] = 0;
-            if (unlikely(mt->presample_has_x[bkid] != 0))
-               mt->presample_has_x[bkid] = 0;
-            ran_2s = true;
-         }
+      if (unlikely(ret < 0))
+         return;
+      if (likely((ret & 1) == 0)) {
+         bail_on_ok(bs);
+         w->st_ff_2s++;
+         if (unlikely(mt->presample_4s[bkid] != 0))
+            mt->presample_4s[bkid] = 0;
+         if (unlikely(mt->presample_has_x[bkid] != 0))
+            mt->presample_has_x[bkid] = 0;
+         ran_2s = true;
+      }
       else {
          bail_on_bail(bs);
          w->st_ff_bails++;
@@ -13776,10 +13855,8 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    }
    if (!ran_2s) {
       const int64_t hx = call_ff_4s_at(reg, &(reg->ff_4s[bkid]), args, tlab);
-      if (unlikely(hx < 0)) {
-         core_record_trap(reg, hx);
+      if (unlikely(hx < 0))
          return;
-      }
       w->st_ff_4s++;
       reg->ff_4s_cnt[bkid]++;
       mt->presample_4s[bkid] = 1;
@@ -14005,8 +14082,12 @@ static void svcore_mt_init_region(rt_svcore_mgr_t *mgr, jit_t *jit,
          const uint32_t b = d->u32_pool[cd->ff_bank_off + k];
          if (b < B) {
             ff_cd[b] = ci;
-            ff_elig[b] = 1;
-            any_presample = true;
+            const uint32_t sh_i = d->ff_banks[b].bc_shape_idx;
+            if (sh_i >= d->bc.n_shapes
+                || (d->bc.shapes[sh_i].flags & CBC_SHAPE_HAS_TRAP) == 0) {
+               ff_elig[b] = 1;
+               any_presample = true;
+            }
          }
       }
    }

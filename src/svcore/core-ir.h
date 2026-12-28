@@ -178,6 +178,8 @@ typedef enum {
 
    // Transactional guard (subkind = core_guard_reason_t, a = 1b cond, b = passthrough or -1)
    CORE_OP_GUARD,
+
+   CORE_OP_COUNT
 } core_op_t;
 
 typedef enum {

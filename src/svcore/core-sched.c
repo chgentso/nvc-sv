@@ -316,6 +316,8 @@ static uint32_t est_vert_irs(const core_region_t *r, const core_vert_t *v)
    case CORE_OP_MEM_WR:
    case CORE_OP_OPAQUE:
       return 0;
+   case CORE_OP_COUNT:
+      should_not_reach_here();
    }
    return v->is_two_state ? (est * 2u + 2u) / 3u : est;
 }
@@ -335,6 +337,8 @@ static void collect_vert_deps(const core_region_t *r,
    case CORE_OP_FF:
    case CORE_OP_MEM_WR:
       break;
+   case CORE_OP_COUNT:
+      should_not_reach_here();
 
    case CORE_OP_NET_RD:
       {

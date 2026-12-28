@@ -13483,6 +13483,10 @@ static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
                r->nets.items[anid].flags |= CORE_NET_PORT_COPY;
          }
          else if (pk == V_PORT_INOUT) {
+            if (find_vhdl_shim_entity(ch->block) != NULL) {
+               emit_opaque(fc, 1, "cutout inout vhdl shim", pm, ch->block);
+               continue;
+            }
             blk_node_t *owner = NULL;
             vlog_node_t decl = NULL;
             uint64_t lo64 = 0, hi64 = 0;
@@ -13999,11 +14003,12 @@ static void print_core_report(const core_design_t *d, const build_index_t *idx,
          }
 
          if (i == 0) {
-            uint32_t op_cnt[CORE_OP_OPAQUE + 1] = {};
+            uint32_t op_cnt[CORE_OP_COUNT] = {};
             for (unsigned v = 0; v < r->verts.count; v++)
-               op_cnt[r->verts.items[v].op]++;
+               if (r->verts.items[v].op < CORE_OP_COUNT)
+                  op_cnt[r->verts.items[v].op]++;
             printf("    region[0] op histogram:");
-            for (unsigned o = 0; o <= CORE_OP_OPAQUE; o++) {
+            for (unsigned o = 0; o < CORE_OP_COUNT; o++) {
                if (op_cnt[o] > 0)
                   printf(" %s=%u", core_op_name((core_op_t)o), op_cnt[o]);
             }

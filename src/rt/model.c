@@ -2282,9 +2282,9 @@ static inline bool proc_is_vhdl_port_conv(tree_t where)
    return where != NULL && tree_kind(where) == T_PARAM;
 }
 
-static void attach_vhdl_mute_scope(rt_scope_t *s, uint8_t *flag,
-                                   rt_scope_t **cuts, unsigned n_cuts,
-                                   tree_t *obs, unsigned n_obs)
+static void attach_vhdl_mute_scope(rt_scope_t *s, rt_scope_t *root_scope,
+                                   uint8_t *flag, rt_scope_t **cuts,
+                                   unsigned n_cuts, tree_t *obs, unsigned n_obs)
 {
    if (s == NULL || scope_is_cutout(s, cuts, n_cuts)
        || vhdl_core_block_is_cutout(s->where)) {
@@ -2301,7 +2301,7 @@ static void attach_vhdl_mute_scope(rt_scope_t *s, uint8_t *flag,
    for (int i = 0; i < s->procs.count; i++) {
       rt_proc_t *p = s->procs.items[i];
       bool is_obs = vhdl_core_proc_is_observer(p->where)
-         || proc_is_vhdl_port_conv(p->where);
+         || (s == root_scope && proc_is_vhdl_port_conv(p->where));
       for (unsigned k = 0; k < n_obs && !is_obs; k++)
          if (p->where == obs[k]) {
             is_obs = true;
@@ -2312,7 +2312,8 @@ static void attach_vhdl_mute_scope(rt_scope_t *s, uint8_t *flag,
       }
    }
    for (int i = 0; i < s->children.count; i++)
-      attach_vhdl_mute_scope(s->children.items[i], flag, cuts, n_cuts, obs, n_obs);
+      attach_vhdl_mute_scope(s->children.items[i], root_scope, flag, cuts,
+                             n_cuts, obs, n_obs);
 }
 
 void rt_model_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
@@ -2322,8 +2323,8 @@ void rt_model_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
 {
    if (m == NULL || root_scope == NULL || flag == NULL)
       return;
-   attach_vhdl_mute_scope(root_scope, flag, cutout_scopes, n_cutouts,
-                          obs_procs, n_obs);
+   attach_vhdl_mute_scope(root_scope, root_scope, flag, cutout_scopes,
+                          n_cutouts, obs_procs, n_obs);
 }
 
 rt_scope_t *find_scope(rt_model_t *m, tree_t container)
@@ -5103,7 +5104,6 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
 
             if (s->vhdl_core_mute != NULL
                 && !vhdl_core_proc_is_observer(t)
-                && !proc_is_vhdl_port_conv(t)
                 && !(s->vhdl_obs_procs != NULL
                      && hset_contains(s->vhdl_obs_procs, t)))
                p->vhdl_core_mute = s->vhdl_core_mute;
@@ -6146,6 +6146,10 @@ void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag)
          procq_do(m, &p->wakeable, async_run_process, p);
       else if (m->running_procq != NULL) {
          deferq_do(m->running_procq, async_run_process, p);
+         set_pending(&p->wakeable);
+      }
+      else if (m->cycle_stage == CYCLE_POST_PROCS) {
+         deferq_do(&m->reschedq, async_run_process, p);
          set_pending(&p->wakeable);
       }
       else {
@@ -7845,6 +7849,12 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
    if (unlikely(m->svcore != NULL && rt_svcore_has_pending(m->svcore))) {
       if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_PROCESS))
          m->force_stop = true;
+      else if (!m->force_stop && m->reschedq.count > 0) {
+         deferq_swap(&m->next_procq, &m->reschedq);
+         deferq_run_procs(m, &m->next_procq);
+         if (unlikely(m->sva_batch.count > 0))
+            model_flush_sva_batch(m);
+      }
       if (rt_svcore_has_pending(m->svcore)
           || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
           || heap_size(m->driving_heap) > 0
@@ -10245,7 +10255,8 @@ void deposit_signal_driving(rt_model_t *m, rt_signal_t *s, const void *values,
       rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
       const size_t valuesz = target->size * target->width;
       if ((target->flags & NET_F_EFFECTIVE) && !(target->flags & NET_F_FORCED)
-          && !(target->flags & NET_F_INOUT) && target->outputs != NULL) {
+          && !(target->flags & NET_F_INOUT) && target->n_sources == 0
+          && target->outputs != NULL) {
          void *drv = nexus_driving(target);
          if (!cmp_bytes(drv, vptr, valuesz)) {
             memcpy(drv, vptr, valuesz);

@@ -1016,6 +1016,8 @@ static void opt_collect_deps(const core_region_t *r,
    case CORE_OP_FF:
    case CORE_OP_MEM_WR:
       break;
+   case CORE_OP_COUNT:
+      should_not_reach_here();
 
    case CORE_OP_NET_RD:
       if (v->a >= 0) {
