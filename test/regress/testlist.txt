@@ -4626,4 +4626,5 @@ compat0321_class1 verilog
 compat0321_stream1 verilog
 vhdl_svcore_ops1 shell
 vhdl_svcore_ops2 shell
+vhdl_svcore_ast1 shell
 vhdl_svcore_mixed_cutout1 shell
