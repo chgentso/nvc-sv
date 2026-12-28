@@ -724,6 +724,7 @@ typedef enum {
 typedef enum {
    VLOG_GF_HIER_REF    = (1 << 0),
    VLOG_GF_UPWARD_CALL = (1 << 1),
+   VLOG_GF_CLASS_STATIC = (1 << 2),
 } vlog_global_flags_t;
 
 // The subkind of a V_PORT_MAP: the --delay selection of its module paths

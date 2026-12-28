@@ -15716,6 +15716,12 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
                vlog_set_ref(v, decl);
                vlog_set_subkind(v, V_METHOD_CLASS);
             }
+            else if (vlog_kind(member) == V_HIER_REF
+                     && (vlog_global_flags(member) & VLOG_GF_CLASS_STATIC)) {
+               vlog_set_ref(v, decl);
+               vlog_set_subkind(v, V_METHOD_CLASS);
+               vlog_set_ident(v, vlog_ident(decl));
+            }
             else if (vlog_ident(v) != vlog_ident(decl))
                vlog_set_ident(v, vlog_ident(decl));
          }
@@ -15873,6 +15879,44 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    }
 
    vlog_node_t prefix = vlog_value(v);
+
+   // A nested class of an interface or module instance may be used as a
+   // scope for its static members, as in iface_inst.cls.method()
+   if (vlog_kind(prefix) == V_MOD_REF && vlog_has_value(prefix)
+       && !vlog_has_ref(prefix)) {
+      vlog_node_t parent = vlog_value(prefix);
+      if (vlog_kind(parent) == V_MOD_REF && vlog_has_ref(parent)
+          && (vlog_kind(vlog_ref(parent)) == V_MOD_INST
+              || vlog_kind(vlog_ref(parent)) == V_IFACE_PORT)) {
+         tree_t pb = elab_walk_mod_refs(parent, hctx->where, hctx->parents);
+         if (pb != NULL && tree_decls(pb) > 0) {
+            tree_t h = tree_decl(pb, 0);
+            vlog_node_t cls = NULL;
+            if (tree_kind(h) == T_HIER && tree_has_ref(h)
+                && tree_kind(tree_ref(h)) == T_VERILOG) {
+               vlog_node_t body = tree_vlog(tree_ref(h));
+               const int ndecls = vlog_decls(body);
+               for (int i = 0; i < ndecls && cls == NULL; i++) {
+                  vlog_node_t d = vlog_decl(body, i);
+                  if (vlog_kind(d) == V_CLASS_DECL
+                      && vlog_ident(d) == vlog_ident(prefix))
+                     cls = d;
+               }
+            }
+            if (cls != NULL) {
+               vlog_node_t member = vlog_scope_member(cls, vlog_ident(v));
+               if (member != NULL
+                   && (vlog_kind(member) == V_FUNC_DECL
+                       || vlog_kind(member) == V_TASK_DECL)) {
+                  vlog_set_ref(v, member);
+                  vlog_set_global_flags(v, vlog_global_flags(v)
+                                        | VLOG_GF_CLASS_STATIC);
+                  return v;
+               }
+            }
+         }
+      }
+   }
 
    // An instance array or interface port array (whole, partially indexed, or
    // sliced) is expanded into individual element connections by elaboration

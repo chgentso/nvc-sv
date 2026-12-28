@@ -1642,6 +1642,22 @@ vlog_scope_t *vlog_symtab_enter(vlog_symtab_t *st, vlog_scope_t *scope)
    return old;
 }
 
+vlog_scope_t *vlog_symtab_parent(vlog_scope_t *scope)
+{
+   return scope != NULL ? scope->parent : NULL;
+}
+
+void vlog_symtab_set_parent(vlog_scope_t *scope, vlog_scope_t *parent)
+{
+   if (scope != NULL)
+      scope->parent = parent;
+}
+
+vlog_node_t vlog_symtab_scope_container(vlog_scope_t *scope)
+{
+   return scope != NULL ? scope->container : NULL;
+}
+
 vlog_node_t vlog_symtab_static_home(vlog_symtab_t *st)
 {
    for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {

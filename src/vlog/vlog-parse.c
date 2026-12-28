@@ -187,6 +187,27 @@ static void p_block_item_declaration(vlog_node_t parent);
 static int push_base_scopes(vlog_node_t class);
 static void put_enum_names(vlog_node_t type_decl);
 static bool defer_class_lookup(vlog_node_t ref, vlog_node_t scope);
+static bool class_is_open(vlog_node_t scope);
+
+typedef struct {
+   vlog_node_t ph;
+   vlog_node_t scope;
+   ident_t     id;
+   loc_t       loc;
+} pending_type_t;
+
+static vlog_node_t *open_classes = NULL;
+static int          nopen_classes = 0;
+static pending_type_t *pending_types = NULL;
+static int          npending_types = 0;
+
+static bool class_is_open(vlog_node_t scope)
+{
+   for (int i = 0; i < nopen_classes; i++)
+      if (open_classes[i] == scope)
+         return true;
+   return false;
+}
 // Is the name before a scope resolution operator a type, class or
 // parameter declared in the file being scanned rather than a package that
 // is to be found elsewhere?
@@ -886,10 +907,36 @@ typedef struct {
    vlog_node_t      container;
 } forward_spec_t;
 
+typedef struct {
+   vlog_node_t cls;
+   vlog_node_t du;
+} forward_class_t;
+
 static A(deferred_body_t) deferred_bodies = AINIT;
 static A(forward_spec_t)  forward_specs = AINIT;
-static A(vlog_node_t)     forward_classes = AINIT;
+static A(forward_class_t) forward_classes = AINIT;
 static hset_t            *bare_forward_refs = NULL;
+
+static void add_forward_class(vlog_node_t c)
+{
+   forward_class_t fc = {
+      .cls = c,
+      .du  = vlog_symtab_design_unit(symtab),
+   };
+   APUSH(forward_classes, fc);
+}
+
+static void remove_forward_class(vlog_node_t c)
+{
+   for (int i = 0; i < forward_classes.count; i++) {
+      if (forward_classes.items[i].cls == c) {
+         for (int j = i; j < forward_classes.count - 1; j++)
+            forward_classes.items[j] = forward_classes.items[j + 1];
+         ATRIM(forward_classes, forward_classes.count - 1);
+         break;
+      }
+   }
+}
 
 typedef struct {
    ident_t id;
@@ -3376,7 +3423,22 @@ static vlog_node_t p_data_type(void)
             vlog_node_t scope = p_scope_prefix();
             ident_t id = p_identifier();
             vlog_node_t d = scope ? vlog_scope_member(scope, id) : NULL;
-            if (d == NULL && scope != NULL)
+            if (d == NULL && scope != NULL
+                && vlog_kind(scope) == V_CLASS_DECL
+                && ((vlog_flags(scope) & VLOG_F_FORWARD)
+                    || class_is_open(scope))) {
+               // The member may be declared later in the class body
+               vlog_node_t ph = vlog_new(V_TYPE_DECL);
+               vlog_set_ident(ph, id);
+               vlog_set_loc(ph, &state.last_loc);
+               pending_types = xrealloc_array(pending_types,
+                                              npending_types + 1,
+                                              sizeof(pending_type_t));
+               pending_types[npending_types++] =
+                  (pending_type_t){ ph, scope, id, state.last_loc };
+               d = ph;
+            }
+            else if (d == NULL && scope != NULL)
                error_at(&state.last_loc, "%pQ is not a member of %s %pQ", id,
                         vlog_kind(scope) == V_PACKAGE ? "package" : "class",
                         vlog_ident(scope));
@@ -4804,8 +4866,6 @@ typedef struct {
    vlog_node_t scope;
 } pending_lookup_t;
 
-static vlog_node_t *open_classes = NULL;
-static int          nopen_classes = 0;
 static pending_lookup_t *pending_lookups = NULL;
 static int          npending_lookups = 0;
 
@@ -4856,6 +4916,29 @@ static void resolve_pending_lookups(vlog_node_t scope)
          pending_lookups[wr++] = pending_lookups[i];
    }
    npending_lookups = wr;
+
+   int twr = 0;
+   const int tn = npending_types;
+   for (int i = 0; i < tn; i++) {
+      if (pending_types[i].scope == scope) {
+         pending_type_t *pt = &pending_types[i];
+         vlog_node_t d = vlog_scope_member(scope, pt->id);
+         if (d == NULL) {
+            error_at(&pt->loc, "%pQ is not a member of class %pQ",
+                     pt->id, vlog_ident(scope));
+            vlog_set_type(pt->ph, logic_type());
+         }
+         else if (!is_data_type(d)) {
+            error_at(&pt->loc, "%pQ is not a data type", pt->id);
+            vlog_set_type(pt->ph, logic_type());
+         }
+         else
+            vlog_set_type(pt->ph, d);
+      }
+      else
+         pending_types[twr++] = pending_types[i];
+   }
+   npending_types = twr;
 }
 static bool foreach_at_last_index(void)
 {
@@ -19002,7 +19085,7 @@ static vlog_node_t p_type_declaration(void)
          vlog_set_flags(c, VLOG_F_FORWARD);
          vlog_set_loc(c, &loc);
          vlog_symtab_put(symtab, c);
-         APUSH(forward_classes, c);
+         add_forward_class(c);
       }
 
       return NULL;
@@ -19021,7 +19104,7 @@ static vlog_node_t p_type_declaration(void)
          vlog_set_flags(c, VLOG_F_FORWARD);
          vlog_set_loc(c, &loc);
          vlog_symtab_put(symtab, c);
-         APUSH(forward_classes, c);
+         add_forward_class(c);
          forward_type_t fwd = { .id = id, .loc = loc };
          APUSH(forward_types, fwd);
       }
@@ -19100,14 +19183,7 @@ static vlog_node_t p_type_declaration(void)
          expected_fwd = 0;
       }
 
-      for (int i = 0; i < forward_classes.count; i++) {
-         if (forward_classes.items[i] == fwd_cls) {
-            for (int j = i; j < forward_classes.count - 1; j++)
-               forward_classes.items[j] = forward_classes.items[j + 1];
-            ATRIM(forward_classes, forward_classes.count - 1);
-            break;
-         }
-      }
+      remove_forward_class(fwd_cls);
    }
    vlog_node_t full_dt = p_variable_dimensions(dt, NULL);
    if (expected_fwd != 0 && !is_recursive && full_dt != NULL
@@ -23840,14 +23916,7 @@ static vlog_node_t resolve_forward_class(ident_t name)
 
    vlog_clear_flags(d, VLOG_F_FORWARD);
 
-   for (int i = 0; i < forward_classes.count; i++) {
-      if (forward_classes.items[i] == d) {
-         for (int j = i; j < forward_classes.count - 1; j++)
-            forward_classes.items[j] = forward_classes.items[j + 1];
-         ATRIM(forward_classes, forward_classes.count - 1);
-         break;
-      }
-   }
+   remove_forward_class(d);
 
    for (int i = 0; i < forward_types.count; i++) {
       if (forward_types.items[i].id == name) {
@@ -24069,14 +24138,7 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
    vlog_symtab_put(symtab, v);
 
    if (fwd != NULL) {
-      for (int i = 0; i < forward_classes.count; i++) {
-         if (forward_classes.items[i] == fwd) {
-            for (int j = i; j < forward_classes.count - 1; j++)
-               forward_classes.items[j] = forward_classes.items[j + 1];
-            ATRIM(forward_classes, forward_classes.count - 1);
-            break;
-         }
-      }
+      remove_forward_class(fwd);
 
       for (int i = 0; i < forward_types.count; i++) {
          if (forward_types.items[i].id == name) {
@@ -24722,6 +24784,10 @@ static bool spec_eval(vlog_node_t v, const spec_env_t *env, int nenv,
          vlog_node_t t = NULL;
          switch (vlog_kind(arg)) {
          case V_DATA_TYPE:
+         case V_TYPE_DECL:
+         case V_ENUM_DECL:
+         case V_STRUCT_DECL:
+         case V_UNION_DECL:
             t = arg;
             break;
          case V_CAST:
@@ -24763,7 +24829,17 @@ static bool spec_eval(vlog_node_t v, const spec_env_t *env, int nenv,
                    && vlog_has_type(t))
                t = vlog_type(t);
 
-            if ((vlog_kind(t) == V_DATA_TYPE || vlog_kind(t) == V_STRUCT_DECL
+            if (vlog_kind(t) == V_DATA_TYPE) {
+               int width;
+               bool is_signed;
+               if (spec_type_width(t, env, nenv, &width, &is_signed)
+                   && width > 0) {
+                  *result = width;
+                  return true;
+               }
+            }
+
+            if ((vlog_kind(t) == V_STRUCT_DECL
                  || vlog_kind(t) == V_UNION_DECL)
                 && !vlog_is_dynamic_type(t)) {
                *result = vlog_size(t);
@@ -25204,6 +25280,18 @@ static vlog_node_t specialise_class(vlog_node_t generic)
              && vlog_has_value(vlog_ref(actuals[i])))
          actuals[i] = vlog_value(vlog_ref(actuals[i]));
 
+      // Fold a constant system function so the parameter has a fixed width
+      if (!g->params[i].is_type
+          && vlog_kind(actuals[i]) == V_SYS_FCALL) {
+         int64_t iv;
+         if (spec_eval(actuals[i], NULL, 0, &iv)) {
+            vlog_node_t num = vlog_new(V_NUMBER);
+            vlog_set_number(num, number_from_int(iv));
+            vlog_set_loc(num, vlog_loc(actuals[i]));
+            actuals[i] = num;
+         }
+      }
+
       int64_t ival;
       if (g->params[i].is_type)
          spec_key_for(key, actuals[i]);
@@ -25576,12 +25664,18 @@ static bool defer_property_init(vlog_node_t decl)
    if (!has_call)
       return false;
 
+   vlog_node_t cls = vlog_symtab_class(symtab);
+   const bool late_base = cls != NULL && vlog_has_ref(cls)
+      && vlog_kind(vlog_ref(cls)) == V_CLASS_DECL
+      && (vlog_flags(vlog_ref(cls)) & VLOG_F_FORWARD);
+
    deferred_body_t d = {
       .subr           = decl,
       .scope          = vlog_symtab_current(symtab),
       .proc_automatic = proc_automatic,
       .subr_automatic = subr_automatic,
       .is_init        = true,
+      .late_base      = late_base,
       .container      = spec_container,
    };
 
@@ -25607,6 +25701,11 @@ static bool defer_subr_body(vlog_node_t subr, token_t end_token)
    if (!want_defer_body())
       return false;
 
+   vlog_node_t cls = vlog_symtab_class(symtab);
+   const bool late_base = cls != NULL && vlog_has_ref(cls)
+      && vlog_kind(vlog_ref(cls)) == V_CLASS_DECL
+      && (vlog_flags(vlog_ref(cls)) & VLOG_F_FORWARD);
+
    deferred_body_t d = {
       .subr           = subr,
       .scope          = vlog_symtab_current(symtab),
@@ -25614,6 +25713,7 @@ static bool defer_subr_body(vlog_node_t subr, token_t end_token)
       .proc_automatic = proc_automatic,
       .subr_automatic = subr_automatic,
       .in_subroutine  = in_subroutine,
+      .late_base      = late_base,
       .func           = current_func,
       .container      = spec_container,
    };
@@ -25628,12 +25728,74 @@ static bool defer_subr_body(vlog_node_t subr, token_t end_token)
    return true;
 }
 
+static hset_t *rebuilt_late_bases = NULL;
+
+static bool class_in_base_chain(vlog_node_t class, vlog_node_t cand)
+{
+   if (cand == NULL || vlog_kind(cand) != V_CLASS_DECL)
+      return false;
+
+   if (vlog_flags(class) & VLOG_F_INTERFACE) {
+      const unsigned nifaces = vlog_class_ifaces(class);
+      for (unsigned i = 0; i < nifaces; i++) {
+         vlog_node_t iface = vlog_class_iface(class, i);
+         if (iface == cand || class_in_base_chain(iface, cand))
+            return true;
+      }
+   }
+
+   if (vlog_has_ref(class)) {
+      vlog_node_t base = vlog_ref(class);
+      if (base == cand || class_in_base_chain(base, cand))
+         return true;
+   }
+
+   return false;
+}
+
+static void rebuild_late_class_bases(vlog_node_t class, bool is_init)
+{
+   if (rebuilt_late_bases == NULL)
+      rebuilt_late_bases = hset_new(16);
+   if (hset_contains(rebuilt_late_bases, class))
+      return;
+   hset_insert(rebuilt_late_bases, class);
+
+   vlog_scope_t *cur_scope = vlog_symtab_current(symtab);
+   vlog_scope_t *class_scope = is_init ? cur_scope
+      : vlog_symtab_parent(cur_scope);
+   if (class_scope == NULL)
+      return;
+
+   vlog_scope_t *outer = vlog_symtab_parent(class_scope);
+   while (outer != NULL) {
+      vlog_node_t c = vlog_symtab_scope_container(outer);
+      if (c == NULL || !class_in_base_chain(class, c))
+         break;
+      outer = vlog_symtab_parent(outer);
+   }
+
+   vlog_symtab_enter(symtab, outer);
+   push_base_scopes(class);
+   vlog_scope_t *bases = vlog_symtab_current(symtab);
+   vlog_symtab_set_parent(class_scope, bases);
+   vlog_symtab_enter(symtab, cur_scope);
+}
+
 static void p_deferred_body(const deferred_body_t *d)
 {
    BEGIN("subroutine body");
 
    vlog_node_t subr = d->subr;
    const vlog_kind_t kind = vlog_kind(subr);
+
+   if (d->late_base && !d->is_constraint) {
+      vlog_node_t cls = d->is_init
+         ? vlog_symtab_scope_container(vlog_symtab_current(symtab))
+         : (vlog_has_ref(subr) ? vlog_ref(subr) : NULL);
+      if (cls != NULL && vlog_kind(cls) == V_CLASS_DECL)
+         rebuild_late_class_bases(cls, d->is_init);
+   }
 
    if (d->is_constraint) {
       // The base class may have been declared after this one
@@ -26143,33 +26305,58 @@ static void fix_spec_scopes(void)
    }
 }
 
+static void drain_unresolved_forward_classes(vlog_node_t du, bool all_units)
+{
+   int wr = 0;
+   for (int i = 0; i < forward_classes.count; i++) {
+      forward_class_t fc = forward_classes.items[i];
+      if (!all_units && (fc.du == NULL || fc.du != du)) {
+         forward_classes.items[wr++] = fc;
+         continue;
+      }
+
+      vlog_node_t c = fc.cls;
+      bool is_fwd_type = false;
+      for (int j = 0; j < forward_types.count; j++) {
+         if (forward_types.items[j].id == vlog_ident(c)) {
+            is_fwd_type = true;
+            break;
+         }
+      }
+      if (!is_fwd_type)
+         error_at(vlog_loc(c), "class %pQ has a forward declaration but is "
+                  "not declared", vlog_ident(c));
+      vlog_clear_flags(c, VLOG_F_FORWARD);
+      resolve_pending_lookups(c);
+   }
+   ATRIM(forward_classes, wr);
+
+   if (all_units) {
+      for (int i = 0; i < npending_types; i++) {
+         pending_type_t *pt = &pending_types[i];
+         error_at(&pt->loc, "%pQ is not a member of class %pQ",
+                  pt->id, vlog_ident(pt->scope));
+         vlog_set_type(pt->ph, logic_type());
+      }
+      npending_types = 0;
+   }
+}
+
 static void flush_deferred_bodies(bool end_of_unit)
 {
    if (flushing_bodies || class_depth > 0)
       return;
 
-   // Methods in a package can use anything declared anywhere in the package
+   // Methods in a package, module, interface or program can use anything
+   // declared anywhere in that design unit.
    vlog_node_t du = vlog_symtab_design_unit(symtab);
-   if (!end_of_unit && du != NULL && vlog_kind(du) == V_PACKAGE)
+   if (!end_of_unit && du != NULL
+       && (vlog_kind(du) == V_PACKAGE || vlog_kind(du) == V_MODULE
+           || vlog_kind(du) == V_PROGRAM))
       return;
 
-   if (end_of_unit) {
-      for (int i = 0; i < forward_classes.count; i++) {
-         vlog_node_t c = forward_classes.items[i];
-         bool is_fwd_type = false;
-         for (int j = 0; j < forward_types.count; j++) {
-            if (forward_types.items[j].id == vlog_ident(c)) {
-               is_fwd_type = true;
-               break;
-            }
-         }
-         if (!is_fwd_type)
-            error_at(vlog_loc(c), "class %pQ has a forward declaration but is "
-                     "not declared", vlog_ident(c));
-         vlog_clear_flags(c, VLOG_F_FORWARD);
-      }
-      ARESIZE(forward_classes, 0);
-   }
+   if (end_of_unit)
+      drain_unresolved_forward_classes(du, false);
    else if (forward_classes.count > 0)
       return;
 
@@ -37033,6 +37220,9 @@ static bool p_directive_list(void)
 
 static vlog_node_t end_of_file(void)
 {
+   if (!opt_get_int(OPT_SINGLE_UNIT) || error_count() > 0)
+      drain_unresolved_forward_classes(NULL, true);
+
    for (int i = 0; i < forward_types.count; i++)
       error_at(&forward_types.items[i].loc, "forward type declaration of "
                "%pQ is never resolved to a data type",
@@ -37327,6 +37517,19 @@ void reset_verilog_parser(void)
    ACLEAR(forward_specs);
    ACLEAR(unit_specs);
    ACLEAR(unit_generics);
+   free(pending_types);
+   pending_types = NULL;
+   npending_types = 0;
+   free(pending_lookups);
+   pending_lookups = NULL;
+   npending_lookups = 0;
+   free(open_classes);
+   open_classes = NULL;
+   nopen_classes = 0;
+   if (rebuilt_late_bases != NULL) {
+      hset_free(rebuilt_late_bases);
+      rebuilt_late_bases = NULL;
+   }
    if (!keep_unit)
       ACLEAR(file_namespaces);
    last_modport = NULL;

@@ -28865,6 +28865,10 @@ static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
 
    vlog_node_t decl = vlog_method_decl(v);
 
+   if (vlog_kind(prefix) == V_HIER_REF
+       && (vlog_global_flags(prefix) & VLOG_GF_CLASS_STATIC))
+      return vlog_lower_subr_call(g, decl, v, MIR_NULL_VALUE, false);
+
    vlog_node_t ptype = vlog_get_type(prefix);
    if (ptype != NULL && vlog_kind(ptype) == V_DATA_TYPE
        && vlog_subkind(ptype) == DT_VIRTUAL) {

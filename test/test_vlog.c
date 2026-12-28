@@ -3088,8 +3088,6 @@ START_TEST(test_crv2)
 
    const error_t expect[] = {
       { 11, "duplicate declaration of 'k3'" },
-      {  8, "sorry, skipping a loop variable in foreach is not supported" },
-      {  9, "no visible declaration for 'zzz'" },
       { 26, "no visible declaration for 'zzz'" },
       { 27, "'x' has no method named 'randomize'" },
       { 28, "sorry, an identifier list after with is not supported" },
@@ -3099,6 +3097,8 @@ START_TEST(test_crv2)
         "constraint" },
       { 35, "local:: can only be used in the constraint block of a "
         "randomize call" },
+      {  8, "sorry, skipping a loop variable in foreach is not supported" },
+      {  9, "no visible declaration for 'zzz'" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -3955,10 +3955,10 @@ START_TEST(test_lifetime1)
       { 26, "initialised variable 'loop3' in a static block must be" },
       { 32, "initialised variable 'v' in a static block must be declared" },
       { 32, "initialised variable 'w' in a static block must be declared" },
-      { 44, "initial value of static variable 'r' cannot refer to "
-         "automatic argument 'p'" },
       { 49, "initial value of static variable 'q' cannot refer to "
          "automatic argument 'a'" },
+      { 44, "initial value of static variable 'r' cannot refer to "
+         "automatic argument 'p'" },
       { -1, NULL }
    };
    expect_errors(expect);
