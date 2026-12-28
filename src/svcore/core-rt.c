@@ -8390,6 +8390,9 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
             }
          }
       }
+      const bool exact_state_sync = st_dirty_delta
+         || (h->flags & CORE_REG_MIXED_FUSED) != 0
+         || (ds->flags & CORE_VS_SV_LOGIC) != 0;
       if (ds->flags & CORE_VS_MEM) {
          const core_desc_mem_t *dm = &(d->mems[ds->mem_idx]);
          const bool inv = (dm->flags & CORE_IO_TWO_STATE) == 0;
@@ -8414,7 +8417,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                       && (size_t)elem_off + ds->width <= sb->sig->shared.size
                       && memcmp(sb->sig->shared.data + elem_off, hb, ds->width) != 0)
                      mem_chg = true;
-                  if (st_dirty_delta) {
+                  if (exact_state_sync) {
                      rt_island_put_bytes_exact(m, sb->sig, hb, elem_off, ds->width);
                   }
                   else if (!rt_island_put_bytes_exact_silent_kernel(
@@ -8442,7 +8445,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
             // resume; only push to chg_wake_sigs for current-delta changes.
             if (vhdl_core_unpack_signal_mode(m, sb->sig, elem_off,
                                              ta, tb, ds->width, ds->nwords,
-                                             ds->flags, st_dirty_delta ? 1 : 3)
+                                             ds->flags, exact_state_sync ? 1 : 3)
                 && st_dirty_delta)
                mem_chg = true;
          }
@@ -8462,7 +8465,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                    && (size_t)sb->offset + ds->width <= sb->sig->shared.size
                    && memcmp(sb->sig->shared.data + sb->offset, hb, ds->width) != 0)
                   st_chg = true;
-               if (st_dirty_delta) {
+               if (exact_state_sync) {
                   rt_island_put_bytes_exact(m, sb->sig, hb, sb->offset, ds->width);
                }
                else if (!rt_island_put_bytes_exact_silent_kernel(
@@ -8479,7 +8482,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                                              reg->state_a + ds->slot,
                                              reg->state_b + ds->slot,
                                              ds->width, ds->nwords,
-                                             ds->flags, st_dirty_delta ? 1 : 3)
+                                             ds->flags, exact_state_sync ? 1 : 3)
                 && st_dirty_delta)
                st_chg = true;
          }

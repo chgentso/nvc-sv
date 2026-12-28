@@ -8001,20 +8001,6 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
                rt_island_flush_reports(m, m->islands);
          }
       }
-      else if (unlikely(m->vhdl_skipped_procs.count > 0)) {
-         // Purge stale skipped-process entries for still-muted regions at the
-         // end of a delta with no demotion so earlier promoted-cycle skips do
-         // not spuriously wake on a much later demote.
-         unsigned keep = 0;
-         for (unsigned si = 0; si < m->vhdl_skipped_procs.count; si++) {
-            rt_proc_t *sp = m->vhdl_skipped_procs.items[si];
-            if (sp->vhdl_core_mute != NULL && *sp->vhdl_core_mute != 0)
-               sp->vhdl_skip_queued = 0;
-            else
-               m->vhdl_skipped_procs.items[keep++] = sp;
-         }
-         m->vhdl_skipped_procs.count = keep;
-      }
       if (rt_svcore_has_pending(m->svcore)
           || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
           || heap_size(m->driving_heap) > 0
@@ -8200,6 +8186,22 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
       sv_poll_end_cycle(m);
 
    if (!m->quiet.next_is_delta) {
+      if (unlikely(m->vhdl_skipped_procs.count > 0)) {
+         // Purge stale skipped-process entries for still-muted regions only
+         // once the whole timestamp has settled, and never drop port-conversion
+         // shims (T_PARAM / non-T_PROCESS) whose latest input value must be
+         // re-applied on a later demote (e.g. rst 1->0 during promoted cycles).
+         unsigned keep = 0;
+         for (unsigned si = 0; si < m->vhdl_skipped_procs.count; si++) {
+            rt_proc_t *sp = m->vhdl_skipped_procs.items[si];
+            if (sp->vhdl_core_mute != NULL && *sp->vhdl_core_mute != 0
+                && sp->where != NULL && tree_kind(sp->where) == T_PROCESS)
+               sp->vhdl_skip_queued = 0;
+            else
+               m->vhdl_skipped_procs.items[keep++] = sp;
+         }
+         m->vhdl_skipped_procs.count = keep;
+      }
       if (unlikely(m->checker_verify)) {
          rt_checker_verify_ccone_step_end(m);
          rt_checker_verify_sva_step_end(m);
