@@ -561,6 +561,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
 
    for (uint32_t iter = 0; iter < max_iters; iter++) {
       any_out_b = 0;
+      any_ieee_warn = 0;
+      any_vhdl_trap = 0;
       any_chg = 0;
       any_b_chg = 0;
       mw_en_mask = 0;
@@ -637,9 +639,18 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      goto done;
                   }
                   if ((cv->a[0] & 1u) != 0) {
-                     if (is_warn) { ret = 1; goto done; }
-                     ret = -(int64_t)(1 + in->subkind);
-                     goto done;
+                     if (is_warn) {
+                        if (is_vhdl)
+                           any_ieee_warn = 1;
+                        else {
+                           ret = 1;
+                           goto done;
+                        }
+                     }
+                     else {
+                        ret = -(int64_t)(1 + in->subkind);
+                        goto done;
+                     }
                   }
                }
                else {
@@ -2341,11 +2352,13 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
          }
       }
    }
-   if (is_4s && is_vhdl) {
+   if (is_vhdl) {
       uint64_t extra = 0;
-      if (any_out_u != 0) extra |= (uint64_t)CBC_RET_OUT_U;
+      if (is_4s) {
+         if (any_out_u != 0) extra |= (uint64_t)CBC_RET_OUT_U;
+         if (any_vhdl_trap != 0) extra |= (uint64_t)CBC_RET_VHDL_TRAP;
+      }
       if (any_ieee_warn != 0) extra |= (uint64_t)CBC_RET_IEEE_WARN;
-      if (any_vhdl_trap != 0) extra |= (uint64_t)CBC_RET_VHDL_TRAP;
       ret = (int64_t)((uint64_t)ret | extra);
    }
 

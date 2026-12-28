@@ -2579,6 +2579,12 @@ struct _core_rt_region {
    uint8_t          *vhdl_mw_bank;
    uint8_t          *vhdl_arst_dom;
    A(core_bridge_t *) vhdl_in_bridges;
+   A(uint32_t)       delta_chg_ins;
+   uint8_t          *in_delta_chg;
+   uint64_t         *vhdl_deferred_steps;
+   bool              vhdl_has_def_steps;
+   A(uint32_t)       vhdl_post_ff_banks;
+   A(uint32_t)       vhdl_post_mw_banks;
 };
 
 struct _rt_svcore_mgr {
@@ -3030,6 +3036,22 @@ static inline void vhdl_post_4s_check(core_rt_region_t *reg, uint32_t x_bit,
          printf("VHDL-DEOPT-WHY %s: ieee_warn (x_bit=%u)\n",
                 desc_str(&reg->d, reg->d.hdr->root_name_str), x_bit);
    }
+}
+
+static inline int64_t vhdl_strip_2s_ieee_warn(core_rt_region_t *reg,
+                                              uint32_t x_bit, int64_t ret,
+                                              bool is_vhdl_reg)
+{
+   if (unlikely(is_vhdl_reg && (ret & CBC_RET_IEEE_WARN) != 0)) {
+      if (reg->vhdl_ieee_warn_on && !reg->vhdl_publish_suppressed) {
+         __atomic_store_n(&reg->vhdl_deopt_pending, 1u, __ATOMIC_RELEASE);
+         if (unlikely(getenv("NVC_VHDL_CORE_DUMP") != NULL))
+            printf("VHDL-DEOPT-WHY %s: ieee_warn_2s (x_bit=%u)\n",
+                   desc_str(&reg->d, reg->d.hdr->root_name_str), x_bit);
+      }
+      return ret & ~CBC_RET_IEEE_WARN;
+   }
+   return ret;
 }
 
 static inline uint8_t read_state_bit4(const core_rt_region_t *reg,
@@ -4463,6 +4485,46 @@ static inline void clear_wdirty(core_rt_region_t *reg)
 
 static bool vhdl_input_clean(rt_model_t *m, const core_rt_region_t *reg,
                              uint32_t i);
+static inline void vhdl_mark_delta_chg_in(core_rt_region_t *reg, uint32_t idx)
+{
+   if (likely(!reg->is_vhdl))
+      return;
+   if (unlikely(reg->in_delta_chg == NULL))
+      reg->in_delta_chg = xcalloc_array(MAX(1u, reg->d.hdr->n_inputs), 1);
+   if (!reg->in_delta_chg[idx]) {
+      reg->in_delta_chg[idx] = 1;
+      APUSH(reg->delta_chg_ins, idx);
+   }
+}
+
+static inline void vhdl_clear_delta_chg(core_rt_region_t *reg)
+{
+   if (likely(!reg->is_vhdl))
+      return;
+   if (reg->in_delta_chg != NULL) {
+      for (unsigned i = 0; i < reg->delta_chg_ins.count; i++)
+         reg->in_delta_chg[reg->delta_chg_ins.items[i]] = 0;
+   }
+   reg->delta_chg_ins.count = 0;
+}
+
+static inline bool region_has_triggered_vhdl_dom(const core_rt_region_t *reg)
+{
+   if (reg->vhdl_clk_dom != NULL) {
+      for (unsigned ti = 0; ti < reg->triggered_clks.count; ti++) {
+         if (reg->vhdl_clk_dom[reg->triggered_clks.items[ti]])
+            return true;
+      }
+   }
+   if (reg->vhdl_arst_dom != NULL) {
+      for (unsigned ti = 0; ti < reg->triggered_arst_x.count; ti++) {
+         if (reg->vhdl_arst_dom[reg->triggered_arst_x.items[ti]])
+            return true;
+      }
+   }
+   return false;
+}
+
 static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg);
 
 static inline void queue_input_clk_doms(core_rt_region_t *reg, uint32_t idx,
@@ -4659,6 +4721,7 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
       const uint8_t cls = vhdl_classify_sig(reg->mgr->model, sb->sig,
                                             sb->offset, io->width, vflags);
       if (cls == 2) {
+         vhdl_mark_delta_chg_in(reg, idx);
          if ((io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0) {
             vhdl_core_demote(reg->mgr->model, reg);
             return false;
@@ -4819,6 +4882,8 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
       for (uint32_t w = 0; w < io->nwords; w++)
          any_b |= sb_p[w];
    }
+   if (changed)
+      vhdl_mark_delta_chg_in(reg, idx);
    apply_input_changed(reg, idx, io, sa, sb_p, changed, b_changed, any_b);
 
    return changed;
@@ -5089,11 +5154,12 @@ static inline __attribute__((always_inline)) uint32_t eval_one_step_impl(
       bool bailed_2s = false;
       bool changed = false;
       if (!f4 && unit_can_run_2s(reg, ls->dep_mask, ls->rd_off, ls->rd_count, bs)) {
-         const int64_t ret = call_unit_2s_at(reg, &(reg->latch_2s[st->idx]), args, tlab);
+         int64_t ret = call_unit_2s_at(reg, &(reg->latch_2s[st->idx]), args, tlab);
          if (unlikely(is_vhdl_reg && ret < 0)) {
             core_record_trap(reg, ret);
             return 0u;
          }
+         ret = vhdl_strip_2s_ieee_warn(reg, ls->x_bit, ret, is_vhdl_reg);
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_latch_2s++;
@@ -5142,11 +5208,12 @@ static inline __attribute__((always_inline)) uint32_t eval_one_step_impl(
          bailed_2s = true;
       }
       else if (!f4 && unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
-         const int64_t ret = call_unit_2s_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
+         int64_t ret = call_unit_2s_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
          if (unlikely(is_vhdl_reg && ret < 0)) {
             core_record_trap(reg, ret);
             return 0u;
          }
+         ret = vhdl_strip_2s_ieee_warn(reg, cp->x_bit, ret, is_vhdl_reg);
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_comb_2s++;
@@ -5211,11 +5278,12 @@ static inline __attribute__((always_inline)) uint32_t eval_one_step_wd_impl(
       bool bailed_2s = false;
       bool changed = false;
       if (!f4 && unit_can_run_2s(reg, ls->dep_mask, ls->rd_off, ls->rd_count, bs)) {
-         const int64_t ret = call_unit_2s_wd_at(reg, &(reg->latch_2s[st->idx]), args, tlab);
+         int64_t ret = call_unit_2s_wd_at(reg, &(reg->latch_2s[st->idx]), args, tlab);
          if (unlikely(is_vhdl_reg && ret < 0)) {
             core_record_trap(reg, ret);
             return 0u;
          }
+         ret = vhdl_strip_2s_ieee_warn(reg, ls->x_bit, ret, is_vhdl_reg);
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_latch_2s++;
@@ -5259,11 +5327,12 @@ static inline __attribute__((always_inline)) uint32_t eval_one_step_wd_impl(
       bool bailed_2s = false;
       uint32_t cmask = 0;
       if (!f4 && unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
-         const int64_t ret = call_unit_2s_wd_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
+         int64_t ret = call_unit_2s_wd_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
          if (unlikely(is_vhdl_reg && ret < 0)) {
             core_record_trap(reg, ret);
             return 0u;
          }
+         ret = vhdl_strip_2s_ieee_warn(reg, cp->x_bit, ret, is_vhdl_reg);
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_comb_2s++;
@@ -6354,6 +6423,7 @@ static inline __attribute__((always_inline)) void sample_one_ff_bank_ex(
          }
          return;
       }
+      ret_2s = vhdl_strip_2s_ieee_warn(reg, bk->x_bit, ret_2s, is_vhdl_reg);
       if (likely((ret_2s & 1) == 0)) {
          bail_on_ok(bs);
          reg->st_ff_2s++;
@@ -6414,7 +6484,7 @@ static inline __attribute__((always_inline)) void sample_one_mw_bank_ex(
    bool ran_2s = false;
    uint64_t en_mask = 0;
    if (!f4 && unit_can_run_2s(reg, mb->dep_mask, mb->rd_off, mb->rd_count, bs)) {
-      const int64_t ret = call_ff_2s_at(reg, &(reg->mw_2s[mbid]), args, tlab);
+      int64_t ret = call_ff_2s_at(reg, &(reg->mw_2s[mbid]), args, tlab);
       if (unlikely(is_vhdl_reg && ret < 0)) {
          core_record_trap(reg, ret);
          if (reg->vhdl_mode == VHDL_MODE_CORE) {
@@ -6423,6 +6493,7 @@ static inline __attribute__((always_inline)) void sample_one_mw_bank_ex(
          }
          return;
       }
+      ret = vhdl_strip_2s_ieee_warn(reg, CORE_NO_SLOT, ret, is_vhdl_reg);
       if (likely((ret & 1) == 0)) {
          bail_on_ok(bs);
          reg->st_mw_2s++;
@@ -7233,6 +7304,8 @@ static void vhdl_core_clear_queues(core_rt_region_t *reg)
 {
    clear_prim_dom_queues(reg);
    reg->dirty_ins.count = 0;
+   vhdl_clear_delta_chg(reg);
+   reg->vhdl_has_def_steps = false;
    if (reg->in_dirty != NULL)
       memset(reg->in_dirty, 0, MAX(1u, reg->d.hdr->n_inputs));
    if (reg->in_event_seen != NULL)
@@ -7260,6 +7333,8 @@ static void vhdl_core_clear_queues(core_rt_region_t *reg)
    reg->dirty_astars.count = 0;
    reg->dirty = false;
    reg->vhdl_post_ff_dirty = false;
+   reg->vhdl_post_ff_banks.count = 0;
+   reg->vhdl_post_mw_banks.count = 0;
    reg->in_dirty_q = false;
    reg->in_trig_q = false;
    reg->in_commit_q = false;
@@ -7736,10 +7811,11 @@ static void vhdl_core_apply_pending_commits(core_rt_region_t *reg)
    }
 }
 
-static bool vhdl_core_unpack_signal(rt_model_t *m, rt_signal_t *sig,
-                                    int32_t off, const uint64_t *a,
-                                    const uint64_t *b, uint32_t width,
-                                    uint32_t nwords, uint32_t flags)
+static bool vhdl_core_unpack_signal_ex(rt_model_t *m, rt_signal_t *sig,
+                                       int32_t off, const uint64_t *a,
+                                       const uint64_t *b, uint32_t width,
+                                       uint32_t nwords, uint32_t flags,
+                                       bool silent)
 {
    if (sig == NULL)
       return false;
@@ -7762,12 +7838,16 @@ static bool vhdl_core_unpack_signal(rt_model_t *m, rt_signal_t *sig,
       }
       else
          memcpy(sbuf, &v, 8);
-      const size_t boff = (size_t)off * sz;
-      if (boff + sz <= sig->shared.size
-          && memcmp(sig->shared.data + boff, sbuf, sz) != 0)
-         changed = true;
+      if (!silent) {
+         const size_t boff = (size_t)off * sz;
+         if (boff + sz <= sig->shared.size
+             && memcmp(sig->shared.data + boff, sbuf, sz) != 0)
+            changed = true;
+      }
       if (!(sig->shared.flags & SIG_F_PACKED)
-          && rt_island_put_bytes_exact(m, sig, sbuf, off, 1))
+          && (silent
+              ? rt_island_put_bytes_silent(m, sig, sbuf, off, 1)
+              : rt_island_put_bytes_exact(m, sig, sbuf, off, 1)))
          return changed;
    }
    else if (!(sig->shared.flags & SIG_F_PACKED)) {
@@ -7777,15 +7857,19 @@ static bool vhdl_core_unpack_signal(rt_model_t *m, rt_signal_t *sig,
       uint8_t sbuf[256];
       uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
       encode_ab_to_bytes(a, b, width, nwords, ts, is_std, is_vhdl, bytes);
-      if ((size_t)off + width <= sig->shared.size
+      if (!silent && (size_t)off + width <= sig->shared.size
           && memcmp(sig->shared.data + off, bytes, width) != 0)
          changed = true;
-      const bool put = rt_island_put_bytes_exact(m, sig, bytes, off, width);
+      const bool put = silent
+         ? rt_island_put_bytes_silent(m, sig, bytes, off, width)
+         : rt_island_put_bytes_exact(m, sig, bytes, off, width);
       if (bytes != sbuf)
          free(bytes);
       if (put)
          return changed;
    }
+   if (silent)
+      return false;
    changed |= publish_ab_to_signal_ex(m, sig, off, a, b, width, nwords, ts,
                                       (flags & CORE_VS_SV_LOGIC) == 0,
                                       false, (flags & CORE_VS_SCALAR_INT) != 0,
@@ -8031,15 +8115,25 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
       }
    }
    (void)same_delta_in_taint;
-   // Capture dirty input signal pointers BEFORE vhdl_core_clear_queues so
-   // Mode-B unmute wakes only processes sensitive to changed signals (B1).
+   // Capture ONLY current-delta changed input signal pointers BEFORE
+   // vhdl_core_clear_queues so Mode-B unmute wakes only processes sensitive
+   // to signals that changed in THIS delta (B1 / P0-1).
    rt_signal_t *dirty_sigs_s[64];
    rt_signal_t **dirty_sigs = dirty_sigs_s;
    unsigned n_dirty_sigs = 0;
-   if (reg->dirty_ins.count > ARRAY_LEN(dirty_sigs_s))
-      dirty_sigs = xmalloc_array(reg->dirty_ins.count, sizeof(rt_signal_t *));
+   const unsigned max_dirty_sigs = reg->delta_chg_ins.count + reg->dirty_ins.count;
+   if (max_dirty_sigs > ARRAY_LEN(dirty_sigs_s))
+      dirty_sigs = xmalloc_array(max_dirty_sigs, sizeof(rt_signal_t *));
+   for (unsigned i = 0; i < reg->delta_chg_ins.count; i++) {
+      rt_signal_t *ds = reg->in_sigs[reg->delta_chg_ins.items[i]].sig;
+      if (ds != NULL)
+         dirty_sigs[n_dirty_sigs++] = ds;
+   }
    for (unsigned i = 0; i < reg->dirty_ins.count; i++) {
-      rt_signal_t *ds = reg->in_sigs[reg->dirty_ins.items[i]].sig;
+      const uint32_t idx = reg->dirty_ins.items[i];
+      if (reg->in_delta_chg != NULL && reg->in_delta_chg[idx])
+         continue;
+      rt_signal_t *ds = reg->in_sigs[idx].sig;
       if (ds != NULL)
          dirty_sigs[n_dirty_sigs++] = ds;
    }
@@ -8047,8 +8141,24 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
    unsigned n_edge_sigs = 0;
    vhdl_collect_edge_sigs(reg, have_pending, apply_pending,
                           edge_sigs, &n_edge_sigs, ARRAY_LEN(edge_sigs));
-   if (apply_pending)
+   // Record which pending FF/MW banks are being committed in this delta
+   // (or committed at t+0d->t+1d with post-FF comb still pending) so
+   // unchanged vhdl_states from earlier promoted cycles sync silently.
+   A(uint32_t) pend_ff_snap = AINIT;
+   A(uint32_t) pend_mw_snap = AINIT;
+   if (reg->vhdl_post_ff_dirty) {
+      for (unsigned pi = 0; pi < reg->vhdl_post_ff_banks.count; pi++)
+         APUSH(pend_ff_snap, reg->vhdl_post_ff_banks.items[pi]);
+      for (unsigned pi = 0; pi < reg->vhdl_post_mw_banks.count; pi++)
+         APUSH(pend_mw_snap, reg->vhdl_post_mw_banks.items[pi]);
+   }
+   if (apply_pending) {
+      for (unsigned pi = 0; pi < reg->pending_ff_banks.count; pi++)
+         APUSH(pend_ff_snap, reg->pending_ff_banks.items[pi]);
+      for (unsigned pi = 0; pi < reg->pending_mw_banks.count; pi++)
+         APUSH(pend_mw_snap, reg->pending_mw_banks.items[pi]);
       vhdl_core_apply_pending_commits(reg);
+   }
    else if (have_pending) {
       // Discard the sampled next state and let Mode B recompute the edge
       reg->pending_ff_banks.count = 0;
@@ -8061,6 +8171,30 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
       const core_sig_bind_t *sb = &(reg->state_sigs[i]);
       if (sb->sig == NULL)
          continue;
+      bool st_dirty_delta = false;
+      if (apply_pending || pend_ff_snap.count > 0 || pend_mw_snap.count > 0) {
+         if (ds->flags & CORE_VS_MEM) {
+            for (unsigned pi = 0; pi < pend_mw_snap.count && !st_dirty_delta; pi++) {
+               const core_desc_mw_bank_t *mb = &(d->mw_banks[pend_mw_snap.items[pi]]);
+               for (uint32_t k = 0; k < mb->mw_count; k++) {
+                  if (d->memwrs[mb->mw_off + k].mem_idx == ds->mem_idx) {
+                     st_dirty_delta = true;
+                     break;
+                  }
+               }
+            }
+         }
+         else if (ds->slot != CORE_NO_SLOT) {
+            const uint32_t st_end = ds->slot + ds->nwords;
+            for (unsigned pi = 0; pi < pend_ff_snap.count; pi++) {
+               const core_desc_ff_bank_t *bk = &(d->ff_banks[pend_ff_snap.items[pi]]);
+               if (ds->slot < bk->state_off + bk->nwords && st_end > bk->state_off) {
+                  st_dirty_delta = true;
+                  break;
+               }
+            }
+         }
+      }
       if (ds->flags & CORE_VS_MEM) {
          const core_desc_mem_t *dm = &(d->mems[ds->mem_idx]);
          const bool inv = (dm->flags & CORE_IO_TWO_STATE) == 0;
@@ -8081,10 +8215,14 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                if (!(sb->sig->shared.flags & SIG_F_PACKED)) {
                   const uint8_t *hb = reg->vhdl_mem_held_data[ds->mem_idx]
                      + (size_t)a * ds->width;
-                  if ((size_t)elem_off + ds->width <= sb->sig->shared.size
+                  if (st_dirty_delta
+                      && (size_t)elem_off + ds->width <= sb->sig->shared.size
                       && memcmp(sb->sig->shared.data + elem_off, hb, ds->width) != 0)
                      mem_chg = true;
-                  rt_island_put_bytes_exact(m, sb->sig, hb, elem_off, ds->width);
+                  if (st_dirty_delta)
+                     rt_island_put_bytes_exact(m, sb->sig, hb, elem_off, ds->width);
+                  else
+                     rt_island_put_bytes_silent(m, sb->sig, hb, elem_off, ds->width);
                }
                continue;
             }
@@ -8098,9 +8236,9 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                ta[w] = (ma[w] ^ xm) & wm;
                tb[w] = (mb[w] ^ xm) & wm;
             }
-            mem_chg |= vhdl_core_unpack_signal(m, sb->sig, elem_off,
-                                               ta, tb, ds->width, ds->nwords,
-                                               ds->flags);
+            mem_chg |= vhdl_core_unpack_signal_ex(m, sb->sig, elem_off,
+                                                  ta, tb, ds->width, ds->nwords,
+                                                  ds->flags, !st_dirty_delta);
          }
          if (mem_chg)
             APUSH(chg_wake_sigs, sb->sig);
@@ -8114,25 +8252,34 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
          if (unlikely(reg->vhdl_state_held != NULL && reg->vhdl_state_held[i])) {
             if (!(sb->sig->shared.flags & SIG_F_PACKED)) {
                const uint8_t *hb = reg->vhdl_held_bytes + reg->vhdl_state_boff[i];
-               if ((size_t)sb->offset + ds->width <= sb->sig->shared.size
+               if (st_dirty_delta
+                   && (size_t)sb->offset + ds->width <= sb->sig->shared.size
                    && memcmp(sb->sig->shared.data + sb->offset, hb, ds->width) != 0)
                   st_chg = true;
-               rt_island_put_bytes_exact(m, sb->sig, hb, sb->offset, ds->width);
+               if (st_dirty_delta)
+                  rt_island_put_bytes_exact(m, sb->sig, hb, sb->offset, ds->width);
+               else
+                  rt_island_put_bytes_silent(m, sb->sig, hb, sb->offset, ds->width);
             }
          }
          else {
-            st_chg = vhdl_core_unpack_signal(m, sb->sig, sb->offset,
-                                             reg->state_a + ds->slot,
-                                             reg->state_b + ds->slot,
-                                             ds->width, ds->nwords, ds->flags);
+            st_chg = vhdl_core_unpack_signal_ex(m, sb->sig, sb->offset,
+                                                reg->state_a + ds->slot,
+                                                reg->state_b + ds->slot,
+                                                ds->width, ds->nwords,
+                                                ds->flags, !st_dirty_delta);
          }
          if (st_chg)
             APUSH(chg_wake_sigs, sb->sig);
       }
    }
+   ACLEAR(pend_ff_snap);
+   ACLEAR(pend_mw_snap);
    // When demoting due to trap, X-taint, or with pending dirty inputs, skip
    // unpacking combinational outputs/mats so Mode B recomputes exact 9-state
    // values without overwriting live cutout-driven or newly updated signals.
+   // Unpack silently so earlier promoted-cycle transitions do not spuriously
+   // wake unrelated sibling processes.
    if (!had_trap && !pending_taint && reg->dirty_ins.count == 0) {
       for (uint32_t i = 0; i < h->n_outputs; i++) {
          const core_desc_io_t *io = &(d->outputs[i]);
@@ -8142,11 +8289,10 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
          uint32_t flags = (io->flags & CORE_IO_SCALAR_INT ? CORE_VS_SCALAR_INT : 0)
             | (io->flags & CORE_IO_TWO_STATE ? CORE_VS_TWO_STATE : 0)
             | (io->flags & CORE_IO_SV_SIG ? CORE_VS_SV_LOGIC : 0);
-         if (vhdl_core_unpack_signal(m, sb->sig, sb->offset,
-                                     reg->state_a + io->slot,
-                                     reg->state_b + io->slot,
-                                     io->width, io->nwords, flags))
-            APUSH(chg_wake_sigs, sb->sig);
+         (void)vhdl_core_unpack_signal_ex(m, sb->sig, sb->offset,
+                                          reg->state_a + io->slot,
+                                          reg->state_b + io->slot,
+                                          io->width, io->nwords, flags, true);
       }
       for (uint32_t i = 0; i < h->n_mats; i++) {
          const core_desc_mat_t *dm = &(d->mats[i]);
@@ -8157,11 +8303,10 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
          uint32_t flags = (dm->flags & CORE_MAT_SCALAR_INT ? CORE_VS_SCALAR_INT : 0)
             | (dm->flags & CORE_MAT_TWO_STATE ? CORE_VS_TWO_STATE : 0)
             | (dm->flags & CORE_MAT_SV_SIG ? CORE_VS_SV_LOGIC : 0);
-         if (vhdl_core_unpack_signal(m, sb->sig, sb->offset,
-                                     reg->state_a + dm->slot,
-                                     reg->state_b + dm->slot,
-                                     dm->width, dm->nwords, flags))
-            APUSH(chg_wake_sigs, sb->sig);
+         (void)vhdl_core_unpack_signal_ex(m, sb->sig, sb->offset,
+                                          reg->state_a + dm->slot,
+                                          reg->state_b + dm->slot,
+                                          dm->width, dm->nwords, flags, true);
       }
    }
    vhdl_core_clear_queues(reg);
@@ -8249,9 +8394,11 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                           pre_ins, n_pre_ins, dirty_sigs, n_dirty_sigs);
    free(pre_ins);
    free(pre_bytes);
+   rt_model_wake_vhdl_muted(m, &reg->vhdl_muted);
+   for (unsigned i = 0; i < n_dirty_sigs; i++)
+      rt_model_wake_vhdl_muted_on_sig(m, &reg->vhdl_muted, dirty_sigs[i]);
    if (dirty_sigs != dirty_sigs_s)
       free(dirty_sigs);
-   rt_model_wake_vhdl_muted(m, &reg->vhdl_muted);
    for (unsigned i = 0; i < chg_wake_sigs.count; i++)
       rt_model_wake_vhdl_muted_on_sig(m, &reg->vhdl_muted,
                                       chg_wake_sigs.items[i]);
@@ -9638,6 +9785,7 @@ static inline void bridge_deliver_to_svcore(rt_model_t *m,
    bool b_changed = false;
    bool sva_snap = false;
    uint64_t any_b = 0;
+   uint64_t any_u = 0;
 
    for (uint32_t w = 0; w < nw; w++) {
       const uint64_t wm = word_mask(width, w);
@@ -9661,6 +9809,7 @@ static inline void bridge_deliver_to_svcore(rt_model_t *m,
             wdirty_mark_slot(reg, dst->slot + w);
       }
       any_b |= bv;
+      any_u |= (~av & bv);
    }
 
    if (unlikely(reg->is_vhdl && !ts
@@ -9671,18 +9820,31 @@ static inline void bridge_deliver_to_svcore(rt_model_t *m,
          vhdl_slot_9s_ext_clear(reg, io->slot, io->nwords);
          if (reg->n_9s_ext_units > 0)
             reg->n_9s_ext_units--;
-         if (io->x_bit != CORE_NO_SLOT)
-            reg_9s_ext_clear(reg, io->x_bit);
+         if (io->x_bit != CORE_NO_SLOT) {
+            bool bucket_held = false;
+            if (reg->d.hdr->n_inputs > 32u) {
+               for (uint32_t j = 0; j < reg->d.hdr->n_inputs; j++) {
+                  if (j != idx && reg->d.inputs[j].x_bit == io->x_bit
+                      && reg->vhdl_in_held[j]) {
+                     bucket_held = true;
+                     break;
+                  }
+               }
+            }
+            if (!bucket_held)
+               reg_9s_ext_clear(reg, io->x_bit);
+         }
       }
    }
 
    if (changed) {
+      vhdl_mark_delta_chg_in(reg, idx);
       if (b_changed) {
          update_input_xbit(reg, idx, any_b != 0);
          if (unlikely(reg->is_vhdl && !ts && io->x_bit != CORE_NO_SLOT
                       && (io->flags & (CORE_IO_SV_SIG | CORE_IO_TWO_STATE
                                        | CORE_IO_SCALAR_INT)) == 0)) {
-            if (any_b != 0)
+            if (any_u != 0)
                reg_9s_set(reg, io->x_bit);
             else if (reg->in_x_bucket_cnt[io->x_bit < 64u ? io->x_bit : 63u] == 0)
                reg_9s_clear(reg, io->x_bit);
@@ -9857,7 +10019,8 @@ static void svcore_drain_pending_vhdl_bridges(rt_model_t *m,
             ? br->src_reg->vhdl_self_pub : false;
          if (br->src_reg != NULL && br->src_reg->is_vhdl)
             br->src_reg->vhdl_self_pub = true;
-         publish_ab_to_signal_ex(m, br->sig, 0, pa, pb, br->width, br->nwords,
+         rt_signal_t *pub_sig = br->n_port_sigs > 0 ? br->port_sigs[0] : br->sig;
+         publish_ab_to_signal_ex(m, pub_sig, 0, pa, pb, br->width, br->nwords,
                                  br->pend_src_2s, vhdl_src, false, false, false);
          if (br->src_reg != NULL && br->src_reg->is_vhdl)
             br->src_reg->vhdl_self_pub = prev_self;
@@ -9879,12 +10042,29 @@ static bool svcore_br_seen(core_bridge_t *const *list, unsigned n,
    return false;
 }
 
-static void svcore_vhdl_bridge_promote_one(core_bridge_t *br)
+static bool bridge_vhdl_chain_safe(rt_signal_t *const *chain, unsigned n_chain,
+                                   uint32_t width,
+                                   const core_rt_region_t *src_reg,
+                                   const core_bridge_dst_t *dsts, uint32_t n_dsts);
+
+static void svcore_vhdl_bridge_promote_one(rt_model_t *m, core_bridge_t *br)
 {
    if (!br->active || br->n_mode_b == 0)
       return;
    if (--br->n_mode_b != 0)
       return;
+   {
+      rt_signal_t *chain[9];
+      unsigned n_chain = 0;
+      chain[n_chain++] = br->sig;
+      for (uint8_t p = 0; p < br->n_port_sigs && n_chain < ARRAY_LEN(chain); p++)
+         chain[n_chain++] = br->port_sigs[p];
+      if (!bridge_vhdl_chain_safe(chain, n_chain, br->width, br->src_reg,
+                                  br->dsts, br->n_dsts)) {
+         rt_svcore_bridge_teardown(m, br->sig);
+         return;
+      }
+   }
    if (br->src_reg != NULL) {
       core_rt_region_t *sreg = br->src_reg;
       if (sreg->pub_sh_ok != NULL)
@@ -9941,6 +10121,40 @@ static void svcore_vhdl_bridge_demote_one(rt_model_t *m, core_bridge_t *br)
       if (br->src_reg != NULL && br->src_reg->is_vhdl)
          br->src_reg->vhdl_self_pub = prev_self;
    }
+   else if (br->src_reg != NULL && br->src_slot != CORE_NO_SLOT
+            && !(br->sig->shared.flags & SIG_F_PACKED)
+            && br->width > 0 && br->nwords > 0) {
+      // Flush the latest live arena value silently into kernel signal data,
+      // shadow buffer, and any muted island state so a demoting consumer or
+      // producer never reads the stale t_promote value.
+      core_rt_region_t *sreg = br->src_reg;
+      const uint64_t *sa = sreg->state_a + br->src_slot;
+      const uint64_t *sb = br->src_2s ? NULL : (sreg->state_b + br->src_slot);
+      const bool vhdl_src = br->vhdl_sched;
+      const bool is_std = vhdl_src ? !br->src_2s
+         : (br->sig->shared.flags & SIG_F_STD_LOGIC) != 0;
+      uint8_t sbuf[256];
+      uint8_t *bytes = br->width <= sizeof(sbuf) ? sbuf : xmalloc(br->width);
+      encode_ab_to_bytes(sa, sb, br->width, br->nwords, br->src_2s, is_std,
+                         vhdl_src, bytes);
+      if (br->width <= br->sig->shared.size) {
+         if (!rt_island_put_bytes_silent(m, br->sig, bytes, 0, br->width))
+            memcpy(br->sig->shared.data, bytes, br->width);
+         memcpy(br->sig->shared.data + br->sig->shared.size,
+                br->sig->shared.data, br->sig->shared.size);
+      }
+      for (uint8_t p = 0; p < br->n_port_sigs; p++) {
+         rt_signal_t *ps = br->port_sigs[p];
+         if (ps->shared.size >= br->width && !(ps->shared.flags & SIG_F_PACKED)) {
+            if (!rt_island_put_bytes_silent(m, ps, bytes, 0, br->width))
+               memcpy(ps->shared.data, bytes, br->width);
+            memcpy(ps->shared.data + ps->shared.size, ps->shared.data,
+                   ps->shared.size);
+         }
+      }
+      if (bytes != sbuf)
+         free(bytes);
+   }
    else if (br->sig->shared.size > 0 && !(br->sig->shared.flags & SIG_F_PACKED)) {
       memcpy(br->sig->shared.data + br->sig->shared.size, br->sig->shared.data,
              br->sig->shared.size);
@@ -9955,7 +10169,6 @@ static void svcore_vhdl_bridge_demote_one(rt_model_t *m, core_bridge_t *br)
 
 static void svcore_vhdl_bridges_on_promote(rt_model_t *m, core_rt_region_t *reg)
 {
-   (void)m;
    const core_desc_hdr_t *h = reg->d.hdr;
    if (reg->out_bridge == NULL && reg->mat_bridge == NULL
        && reg->vhdl_in_bridges.count == 0)
@@ -9966,7 +10179,7 @@ static void svcore_vhdl_bridges_on_promote(rt_model_t *m, core_rt_region_t *reg)
          core_bridge_t *br = reg->out_bridge[i];
          if (br != NULL && !svcore_br_seen(seen.items, seen.count, br)) {
             APUSH(seen, br);
-            svcore_vhdl_bridge_promote_one(br);
+            svcore_vhdl_bridge_promote_one(m, br);
          }
       }
    }
@@ -9975,7 +10188,7 @@ static void svcore_vhdl_bridges_on_promote(rt_model_t *m, core_rt_region_t *reg)
          core_bridge_t *br = reg->mat_bridge[i];
          if (br != NULL && !svcore_br_seen(seen.items, seen.count, br)) {
             APUSH(seen, br);
-            svcore_vhdl_bridge_promote_one(br);
+            svcore_vhdl_bridge_promote_one(m, br);
          }
       }
    }
@@ -9983,7 +10196,7 @@ static void svcore_vhdl_bridges_on_promote(rt_model_t *m, core_rt_region_t *reg)
       core_bridge_t *br = reg->vhdl_in_bridges.items[i];
       if (br != NULL && !svcore_br_seen(seen.items, seen.count, br)) {
          APUSH(seen, br);
-         svcore_vhdl_bridge_promote_one(br);
+         svcore_vhdl_bridge_promote_one(m, br);
       }
    }
    ACLEAR(seen);
@@ -10074,8 +10287,9 @@ void rt_svcore_bridge_teardown(rt_model_t *m, rt_signal_t *sig)
    core_bridge_t *br = hash_get(mgr->bridge_map, sig);
    if (br == NULL || !br->active)
       return;
+   const bool was_queued = br->queued_next_delta;
    br->active = false;
-   if (br->queued_next_delta) {
+   if (was_queued) {
       br->queued_next_delta = false;
       if (br->has_sv_dst && mgr->pending_vhdl_bridges_sv_dst > 0)
          mgr->pending_vhdl_bridges_sv_dst--;
@@ -10096,20 +10310,42 @@ void rt_svcore_bridge_teardown(rt_model_t *m, rt_signal_t *sig)
       core_rt_region_t *reg = br->src_reg;
       const uint32_t no = reg->d.hdr->n_outputs;
       if (br->src_entry < no) {
-         if (reg->out_bridge != NULL)
+         if (reg->out_bridge != NULL && reg->out_bridge[br->src_entry] == br)
             reg->out_bridge[br->src_entry] = NULL;
       }
       else {
          const uint32_t mi = br->src_entry - no;
-         if (reg->mat_bridge != NULL)
+         if (reg->mat_bridge != NULL && reg->mat_bridge[mi] == br)
             reg->mat_bridge[mi] = NULL;
       }
-      if (br->nwords > 1u && reg->pub_sh_ok != NULL)
+      if (reg->mat_bridge != NULL) {
+         for (uint32_t mi = 0; mi < reg->d.hdr->n_mats; mi++) {
+            if (reg->mat_bridge[mi] == br)
+               reg->mat_bridge[mi] = NULL;
+         }
+      }
+      if (reg->pub_sh_ok != NULL)
          reg->pub_sh_ok[br->src_entry >> 6] &=
             ~(UINT64_C(1) << (br->src_entry & 63u));
    }
-   memcpy(sig->shared.data + sig->shared.size, sig->shared.data,
-          sig->shared.size);
+   if (was_queued) {
+      const uint64_t *pa = br->nwords == 1 ? &br->pend_a_inline : br->pend_a_heap;
+      const uint64_t *pb = br->nwords == 1 ? &br->pend_b_inline : br->pend_b_heap;
+      const bool prev_self = (br->src_reg != NULL && br->src_reg->is_vhdl)
+         ? br->src_reg->vhdl_self_pub : false;
+      if (br->src_reg != NULL && br->src_reg->is_vhdl)
+         br->src_reg->vhdl_self_pub = true;
+      rt_signal_t *pub_sig = br->n_port_sigs > 0 ? br->port_sigs[0] : br->sig;
+      publish_ab_to_signal_ex(m, pub_sig, 0, pa, pb, br->width, br->nwords,
+                              br->pend_src_2s, br->vhdl_sched, true, false,
+                              false);
+      if (br->src_reg != NULL && br->src_reg->is_vhdl)
+         br->src_reg->vhdl_self_pub = prev_self;
+   }
+   else if (sig->shared.size > 0 && !(sig->shared.flags & SIG_F_PACKED)) {
+      memcpy(sig->shared.data + sig->shared.size, sig->shared.data,
+             sig->shared.size);
+   }
 }
 
 static void svcore_teardown_all_bridges(rt_model_t *m, rt_svcore_mgr_t *mgr)
@@ -12247,6 +12483,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
    if (mgr == NULL)
       return;
 
+   vhdl_core_reset_cache();
    svcore_free_bridges(m, mgr);
    jit_t *jit = rt_island_model_jit(m);
 
@@ -12659,7 +12896,11 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       }
       reg->dirty = false;
       const uint32_t mt_nthreads = (uint32_t)opt_get_int(OPT_SIM_THREADS);
-      const bool mt_elig = (!mgr->verify_llvm && mt_nthreads > 1u && h->step_gating_ok
+      const bool is_pure_vhdl_reg = reg->is_vhdl
+         && (h->flags & CORE_REG_MIXED_FUSED) == 0;
+      const bool mt_elig = (!mgr->verify_llvm && mt_nthreads > 1u
+                            && !is_pure_vhdl_reg
+                            && h->step_gating_ok
                             && (reg->bank_mask_ok || reg->bank_dyn_mask_ok)
                             && (h->n_steps >= 32u || h->n_ff_banks >= 16u));
       svcore_mt_lazy_init(&reg->mt_lazy, mt_elig);
@@ -13615,6 +13856,9 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                   bv = 0;
                }
                const uint8_t cur4 = (uint8_t)((bv << 1) | av);
+               if (unlikely(is_vhdl && (reg->state_a[io->slot] != av
+                                        || reg->state_b[io->slot] != bv)))
+                  vhdl_mark_delta_chg_in(reg, idx);
                reg->state_a[io->slot] = av;
                if (unlikely(reg->state_b[io->slot] != bv)) {
                   reg->state_b[io->slot] = bv;
@@ -13643,6 +13887,17 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          reg->bridge_in_dirty = false;
          const bool post_ff = unlikely(reg->vhdl_post_ff_dirty);
          reg->vhdl_post_ff_dirty = false;
+         if (unlikely(post_ff)) {
+            reg->vhdl_post_ff_banks.count = 0;
+            reg->vhdl_post_mw_banks.count = 0;
+         }
+         if (unlikely(post_ff && reg->vhdl_has_def_steps
+                      && reg->vhdl_deferred_steps != NULL)) {
+            for (uint32_t w = 0; w < reg->smw; w++)
+               reg->dirty_steps[w] |= reg->vhdl_deferred_steps[w];
+            memset(reg->vhdl_deferred_steps, 0, reg->smw * sizeof(uint64_t));
+            reg->vhdl_has_def_steps = false;
+         }
          const bool in_chg = ingest_dirty_inputs(reg) || br_chg || post_ff;
          if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
              && reg->vhdl_mode == VHDL_MODE_B)
@@ -13732,8 +13987,15 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             continue;
          }
          if (mixed_vhdl_core) {
-            if (reg->n_triggered_clks > 0)
-               sample_triggered_clks_mixed(reg, true);
+            if (reg->n_triggered_clks > 0
+                && region_has_triggered_vhdl_dom(reg)) {
+               // Sample BOTH VHDL and SV triggered domains before the VHDL
+               // t+0d -> t+1d commit overwrites state_a so SV FFs sharing the
+               // clock never suffer a 1-cycle hold-time shoot-through (P0-2).
+               reg->in_trig_q = false;
+               sample_triggered_clks(reg);
+               continue;
+            }
             if (reg->n_triggered_clks > 0) {
                mgr->trig_regs.items[keep++] = reg;
                continue;
@@ -13770,6 +14032,13 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             return false;
          mgr->any_dirty = (mgr->dirty_regs.count > 0);
          mgr->any_trigs = (mgr->trig_regs.count > 0);
+      }
+   }
+   if (unlikely(mgr->has_vhdl_regs)) {
+      for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+         core_rt_region_t *r = mgr->regions.items[ri];
+         if (r->is_vhdl && r->delta_chg_ins.count > 0)
+            vhdl_clear_delta_chg(r);
       }
    }
    return true;
@@ -14412,6 +14681,9 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       A(uint32_t) saved_sv_mw  = AINIT;
       A(uint32_t) saved_sv_ar  = AINIT;
       A(uint32_t) saved_sv_axp = AINIT;
+      A(uint32_t) vhdl_comm_ff = AINIT;
+      A(uint32_t) vhdl_comm_mw = AINIT;
+      uint64_t prev_dsteps_s[8], *prev_dsteps = NULL;
       if (unlikely(vhdl_only && is_mixed_vhdl)) {
          unsigned wf = 0;
          for (unsigned pi = 0; pi < reg->pending_ff_banks.count; pi++) {
@@ -14581,6 +14853,23 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                                                && reg->pending_arsts.count == 0
                                                && reg->pending_arst_xp.count == 0));
       const uint64_t mt_st_t0 = mt_calibrating ? get_timestamp_ns() : 0;
+
+      const bool stash_vhdl_steps = unlikely(
+         vhdl_only && is_mixed_vhdl
+         && (saved_sv_ff.count + saved_sv_mw.count
+             + saved_sv_ar.count + saved_sv_axp.count) > 0
+         && reg->smw > 0);
+      if (stash_vhdl_steps) {
+         prev_dsteps = reg->smw <= ARRAY_LEN(prev_dsteps_s)
+            ? prev_dsteps_s : xmalloc_array(reg->smw, sizeof(uint64_t));
+         memcpy(prev_dsteps, reg->dirty_steps, reg->smw * sizeof(uint64_t));
+      }
+      if (unlikely(vhdl_only)) {
+         for (unsigned pi = 0; pi < reg->pending_ff_banks.count; pi++)
+            APUSH(vhdl_comm_ff, reg->pending_ff_banks.items[pi]);
+         for (unsigned pi = 0; pi < reg->pending_mw_banks.count; pi++)
+            APUSH(vhdl_comm_mw, reg->pending_mw_banks.items[pi]);
+      }
 
       any_state_changed = unlikely(reg->wdirty_bmap != NULL)
          ? commit_pending_ff_banks_wd(reg)
@@ -14802,6 +15091,22 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          if (kept > 0 && reg->vhdl_mode == VHDL_MODE_CORE
              && !reg->vhdl_trap_pending
              && !__atomic_load_n(&reg->vhdl_deopt_pending, __ATOMIC_ACQUIRE)) {
+            if (prev_dsteps != NULL) {
+               if (reg->vhdl_deferred_steps == NULL)
+                  reg->vhdl_deferred_steps = xcalloc_array(MAX(1u, reg->smw),
+                                                           sizeof(uint64_t));
+               bool any_new = false;
+               for (uint32_t w = 0; w < reg->smw; w++) {
+                  const uint64_t nb = reg->dirty_steps[w] & ~prev_dsteps[w];
+                  if (nb != 0) {
+                     reg->vhdl_deferred_steps[w] |= nb;
+                     any_new = true;
+                  }
+                  reg->dirty_steps[w] = prev_dsteps[w];
+               }
+               if (any_new)
+                  reg->vhdl_has_def_steps = true;
+            }
             for (unsigned pi = 0; pi < saved_sv_ff.count; pi++)
                APUSH(reg->pending_ff_banks, saved_sv_ff.items[pi]);
             for (unsigned pi = 0; pi < saved_sv_mw.count; pi++)
@@ -14814,6 +15119,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             reg->in_commit_q = true;
             APUSH(mgr->commit_regs, reg);
          }
+         if (prev_dsteps != NULL && prev_dsteps != prev_dsteps_s)
+            free(prev_dsteps);
          ACLEAR(saved_sv_ff);
          ACLEAR(saved_sv_mw);
          ACLEAR(saved_sv_ar);
@@ -14824,6 +15131,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
           && reg->vhdl_mode == VHDL_MODE_CORE
           && (reg->vhdl_trap_pending
               || __atomic_load_n(&reg->vhdl_deopt_pending, __ATOMIC_ACQUIRE))) {
+         ACLEAR(vhdl_comm_ff);
+         ACLEAR(vhdl_comm_mw);
          vhdl_core_demote(m, reg);
       }
       else if (vhdl_only) {
@@ -14831,12 +15140,19 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             (void)publish_region_outputs(m, reg, false);
          if (any_state_changed
              && (core_smask_any(reg->dirty_steps, reg->smw)
+                 || reg->vhdl_has_def_steps
                  || reg->dirty_astars.count > 0
                  || reg->deriv_clk_ff_chg
                  || reg->deriv_arst_ff_chg)) {
             reg->vhdl_post_ff_dirty = true;
+            for (unsigned pi = 0; pi < vhdl_comm_ff.count; pi++)
+               APUSH(reg->vhdl_post_ff_banks, vhdl_comm_ff.items[pi]);
+            for (unsigned pi = 0; pi < vhdl_comm_mw.count; pi++)
+               APUSH(reg->vhdl_post_mw_banks, vhdl_comm_mw.items[pi]);
             mgr_enqueue_dirty(reg);
          }
+         ACLEAR(vhdl_comm_ff);
+         ACLEAR(vhdl_comm_mw);
       }
       else if (any_state_changed || ran_steps) {
          if (unlikely(reg->has_comb_viols))
@@ -15596,13 +15912,14 @@ uint32_t svcore_rt_mt_eval_step(core_rt_region_t *reg, svcore_mt_reg_t *mt,
       core_bail_state_t *bs = &(reg->latch_bail[st->idx]);
       bool ran_2s = false, bailed_2s = false, changed = false;
       if (!f4 && unit_can_run_2s_mt(reg, ls->dep_mask, ls->rd_off, ls->rd_count, bs)) {
-         const int64_t ret = wdirty
+         int64_t ret = wdirty
             ? call_unit_2s_wd_mt(reg, w, &(reg->latch_2s[st->idx]), args, tlab)
             : call_unit_2s_at(reg, &(reg->latch_2s[st->idx]), args, tlab);
          if (unlikely(ret < 0)) {
             core_record_trap(reg, ret);
             return 0u;
          }
+         ret = vhdl_strip_2s_ieee_warn(reg, ls->x_bit, ret, reg->is_vhdl);
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             w->st_latch_2s++;
@@ -15650,13 +15967,14 @@ uint32_t svcore_rt_mt_eval_step(core_rt_region_t *reg, svcore_mt_reg_t *mt,
       const bool multi_grp = (!cp->is_scc && d->hdr->step_gating_ok && st->chg_count > 0);
       bool ran_2s = false, bailed_2s = false;
       if (!f4 && unit_can_run_2s_mt(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
-         const int64_t ret = wdirty
+         int64_t ret = wdirty
             ? call_unit_2s_wd_mt(reg, w, &(reg->comb_2s[st->idx]), args, tlab)
             : call_unit_2s_at(reg, &(reg->comb_2s[st->idx]), args, tlab);
          if (unlikely(ret < 0)) {
             core_record_trap(reg, ret);
             return 0u;
          }
+         ret = vhdl_strip_2s_ieee_warn(reg, cp->x_bit, ret, reg->is_vhdl);
          if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             w->st_comb_2s++;
@@ -15789,9 +16107,15 @@ void svcore_rt_mt_presample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    tlab_t *tlab = core_tlab;
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
-      const int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+      int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
       if (unlikely(ret < 0))
          return;
+      if (unlikely((reg->d.hdr->flags & CORE_REG_VHDL) != 0
+                   && (ret & CBC_RET_IEEE_WARN) != 0)) {
+         if (reg->vhdl_ieee_warn_on && !reg->vhdl_publish_suppressed)
+            return;
+         ret &= ~CBC_RET_IEEE_WARN;
+      }
       if (likely((ret & 1) == 0)) {
          bail_on_ok(bs);
          w->st_ff_2s++;
@@ -15838,11 +16162,12 @@ void svcore_rt_mt_sample_ff_bank(core_rt_region_t *reg, svcore_mt_reg_t *mt,
    tlab_t *tlab = core_tlab;
    bool ran_2s = false;
    if (!f4 && unit_can_run_2s_mt(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
-      const int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
+      int64_t ret = call_ff_2s_at(reg, &(reg->ff_2s[bkid]), args, tlab);
       if (unlikely(ret < 0)) {
          core_record_trap(reg, ret);
          return;
       }
+      ret = vhdl_strip_2s_ieee_warn(reg, bk->x_bit, ret, reg->is_vhdl);
       if (likely((ret & 1) == 0)) {
          bail_on_ok(bs);
          w->st_ff_2s++;
@@ -16046,8 +16371,11 @@ static void svcore_mt_init_region(rt_svcore_mgr_t *mgr, jit_t *jit,
          if (b < B) {
             ff_cd[b] = ci;
             const uint32_t sh_i = d->ff_banks[b].bc_shape_idx;
-            if (sh_i >= d->bc.n_shapes
-                || (d->bc.shapes[sh_i].flags & CBC_SHAPE_HAS_TRAP) == 0) {
+            const bool is_vhdl_ff = (reg->vhdl_ff_bank != NULL
+                                     && reg->vhdl_ff_bank[b] != 0);
+            if (!is_vhdl_ff
+                && (sh_i >= d->bc.n_shapes
+                    || (d->bc.shapes[sh_i].flags & CBC_SHAPE_HAS_TRAP) == 0)) {
                ff_elig[b] = 1;
                any_presample = true;
             }
@@ -16743,6 +17071,11 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->vhdl_mw_bank);
       free(reg->vhdl_arst_dom);
       ACLEAR(reg->vhdl_in_bridges);
+      ACLEAR(reg->delta_chg_ins);
+      free(reg->in_delta_chg);
+      free(reg->vhdl_deferred_steps);
+      ACLEAR(reg->vhdl_post_ff_banks);
+      ACLEAR(reg->vhdl_post_mw_banks);
       svcore_mt_reg_free(reg->mt);
       if (!abandoned)
          free(reg);

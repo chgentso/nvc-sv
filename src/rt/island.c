@@ -1241,13 +1241,25 @@ static void island_settle_pre_edge_comb_ex(jit_t *jit, rt_model_t *m,
                                            rt_island_t *isl, bool exact_act);
 static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                     tlab_t *tlab);
+static void island_write_bits_slice_mode(rt_island_t *isl, rt_island_sig_t *s,
+                                        uint32_t local_off, uint32_t local_cnt,
+                                        const uint8_t *bytes,
+                                        const uint64_t *a_words,
+                                        const uint64_t *b_words,
+                                        bool is_packed_src, uint32_t total_src_w,
+                                        bool is_force, int act_mode);
 static void island_write_bits_slice_ex(rt_island_t *isl, rt_island_sig_t *s,
                                        uint32_t local_off, uint32_t local_cnt,
                                        const uint8_t *bytes,
                                        const uint64_t *a_words,
                                        const uint64_t *b_words,
                                        bool is_packed_src, uint32_t total_src_w,
-                                       bool is_force, bool exact_act);
+                                       bool is_force, bool exact_act)
+{
+   island_write_bits_slice_mode(isl, s, local_off, local_cnt, bytes, a_words,
+                                b_words, is_packed_src, total_src_w, is_force,
+                                exact_act ? 1 : 0);
+}
 static inline void island_write_bits_slice(rt_island_t *isl, rt_island_sig_t *s,
                                            uint32_t local_off,
                                            uint32_t local_cnt,
@@ -1270,39 +1282,6 @@ static bool island_sig_in_ptr_list(const rt_signal_t *sig,
          return true;
    }
    return false;
-}
-
-static bool island_sync_in_sig_check_diff(rt_island_t *isl,
-                                          const rt_island_sig_t *s)
-{
-   if (s->sig == NULL)
-      return false;
-   if (s->flags & RT_ISIG_STD_LOGIC9) {
-      const size_t nbytes = (size_t)s->width * s->nelems * s->elem_size;
-      uint8_t sbuf[256];
-      uint8_t *old_a = nbytes <= sizeof(sbuf) ? sbuf : xmalloc(nbytes);
-      memcpy(old_a, isl->state + s->a_off, nbytes);
-      island_sync_in_sig_raw(isl, s);
-      const bool chg = (memcmp(old_a, isl->state + s->a_off, nbytes) != 0);
-      if (old_a != sbuf)
-         free(old_a);
-      return chg;
-   }
-   const size_t nbytes = (size_t)s->nwords * s->nelems * 8u;
-   const bool two_state = !!(s->flags & RT_ISIG_TWO_STATE);
-   uint8_t sbuf[256];
-   const size_t tot = two_state ? nbytes : (2u * nbytes);
-   uint8_t *old = tot <= sizeof(sbuf) ? sbuf : xmalloc(tot);
-   memcpy(old, isl->state + s->a_off, nbytes);
-   if (!two_state)
-      memcpy(old + nbytes, isl->state + s->b_off, nbytes);
-   island_sync_in_sig_raw(isl, s);
-   bool chg = (memcmp(old, isl->state + s->a_off, nbytes) != 0);
-   if (!chg && !two_state)
-      chg = (memcmp(old + nbytes, isl->state + s->b_off, nbytes) != 0);
-   if (old != sbuf)
-      free(old);
-   return chg;
 }
 
 static void island_sync_pre_edge_inputs_ex(rt_island_t *isl,
@@ -1332,12 +1311,7 @@ static void island_sync_pre_edge_inputs_ex(rt_island_t *isl,
          }
       }
       if (!full_match) {
-         if (exact_act && isl->act_on) {
-            if (island_sync_in_sig_check_diff(isl, s))
-               isl->state[s->sig_idx] = 1;
-         }
-         else
-            island_sync_in_sig_raw(isl, s);
+         island_sync_in_sig_raw(isl, s);
       }
       if (!any_match)
          continue;
@@ -1351,10 +1325,10 @@ static void island_sync_pre_edge_inputs_ex(rt_island_t *isl,
          const uint32_t r_end = MIN(p_end, s_end);
          if (r_start >= r_end)
             continue;
-         island_write_bits_slice_ex(
+         island_write_bits_slice_mode(
             isl, s, r_start - s_start, r_end - r_start,
             pi->bytes + (size_t)(r_start - pi->offset) * step,
-            NULL, NULL, false, 0, false, exact_act);
+            NULL, NULL, false, 0, false, (exact_act && isl->act_on) ? 2 : 0);
       }
    }
 }
@@ -1523,8 +1497,11 @@ void rt_island_vhdl_mute_ex(rt_model_t *m, uint8_t *flag, bool mute,
                   isl->state[s->sig_idx] = 1;
                   any_dirty_in = true;
                }
-               else if (island_sync_in_sig_check_diff(isl, s)) {
-                  isl->state[s->sig_idx] = 1;
+               else {
+                  // Silently sync unchanged-in-this-delta inputs without
+                  // setting isl->state[s->sig_idx] so earlier promoted-cycle
+                  // transitions do not spuriously wake unrelated siblings.
+                  island_sync_in_sig_raw(isl, s);
                }
             }
          }
@@ -19076,17 +19053,18 @@ static void island_eval_comb_now(rt_model_t *m, rt_island_t *isl)
    island_clear_dirty(isl);
 }
 
-static void island_write_bits_slice_ex(rt_island_t *isl, rt_island_sig_t *s,
-                                       uint32_t local_off, uint32_t local_cnt,
-                                       const uint8_t *bytes,
-                                       const uint64_t *a_words,
-                                       const uint64_t *b_words,
-                                       bool is_packed_src, uint32_t total_src_w,
-                                       bool is_force, bool exact_act)
+static void island_write_bits_slice_mode(rt_island_t *isl, rt_island_sig_t *s,
+                                        uint32_t local_off, uint32_t local_cnt,
+                                        const uint8_t *bytes,
+                                        const uint64_t *a_words,
+                                        const uint64_t *b_words,
+                                        bool is_packed_src, uint32_t total_src_w,
+                                        bool is_force, int act_mode)
 {
    island_snapshot_shadows(isl);
-   if (!exact_act)
+   if (act_mode == 0)
       island_act_invalidate(isl);
+   const bool exact_act = (act_mode == 1);
    bool act_chg = false;
    rt_island_force_t *f = NULL;
    if (is_force)
@@ -19417,9 +19395,9 @@ static void island_apply_deferred_puts(rt_island_mgr_t *mgr)
 static bool rt_island_put_bytes_impl(rt_model_t *m, rt_signal_t *sig,
                                      const uint8_t *bytes, uint32_t offset,
                                      uint32_t count, bool is_force,
-                                     bool exact_act)
+                                     int act_mode)
 {
-   if (!exact_act && unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE))) {
+   if (act_mode == 0 && unlikely(sig != NULL && (sig->shared.flags & SIG_F_VHDL_CORE))) {
       if (is_force)
          rt_svcore_vhdl_on_sig_force(m, sig);
       else
@@ -19482,21 +19460,22 @@ static bool rt_island_put_bytes_impl(rt_model_t *m, rt_signal_t *sig,
       const bool hold = island_hold_save(s->isl, s, &hsv, is_force);
 
       const size_t step = (s->flags & RT_ISIG_STD_LOGIC9) ? s->elem_size : 1u;
-      island_write_bits_slice_ex(s->isl, s, r_start - s_start, r_end - r_start,
-                                 bytes != NULL ? bytes + (size_t)(r_start - offset) * step : NULL,
-                                 NULL, NULL, false, 0, is_force, exact_act);
+      island_write_bits_slice_mode(s->isl, s, r_start - s_start, r_end - r_start,
+                                   bytes != NULL ? bytes + (size_t)(r_start - offset) * step : NULL,
+                                   NULL, NULL, false, 0, is_force, act_mode);
       if (hold && is_force)
          island_hold_force(s->isl, s, r_start - s_start, r_end - r_start,
                            &hsv);
       else if (hold)
          island_hold_take(s->isl, s, r_start - s_start, r_end - r_start,
                           &hsv);
-      island_note_put(s->isl, s, before_p);
+      if (act_mode != 2)
+         island_note_put(s->isl, s, before_p);
       island_flush_out_slice(m, s->isl, s, r_start - s_start, r_end - r_start);
 
       if (saved != NULL)
          island_defer_sig_state(s->isl, s, saved);
-      else if (!exact_act && (is_force || !(s->flags & RT_ISIG_COMB_WRITTEN))) {
+      else if (act_mode == 0 && (is_force || !(s->flags & RT_ISIG_COMB_WRITTEN))) {
          if ((s->flags & RT_ISIG_COMB_READ)
              && s->isl->eval_handle != JIT_HANDLE_INVALID) {
             island_mark_dirty(s->isl);
@@ -19542,15 +19521,21 @@ bool rt_island_put_bytes(rt_model_t *m, rt_signal_t *sig,
                          const uint8_t *bytes, uint32_t offset, uint32_t count,
                          bool is_force)
 {
-   return rt_island_put_bytes_impl(m, sig, bytes, offset, count, is_force,
-                                   false);
+   return rt_island_put_bytes_impl(m, sig, bytes, offset, count, is_force, 0);
 }
 
 bool rt_island_put_bytes_exact(rt_model_t *m, rt_signal_t *sig,
                                const uint8_t *bytes, uint32_t offset,
                                uint32_t count)
 {
-   return rt_island_put_bytes_impl(m, sig, bytes, offset, count, false, true);
+   return rt_island_put_bytes_impl(m, sig, bytes, offset, count, false, 1);
+}
+
+bool rt_island_put_bytes_silent(rt_model_t *m, rt_signal_t *sig,
+                                const uint8_t *bytes, uint32_t offset,
+                                uint32_t count)
+{
+   return rt_island_put_bytes_impl(m, sig, bytes, offset, count, false, 2);
 }
 
 bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,

@@ -211,6 +211,53 @@ end architecture;
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
+
+-- P0-3: Comb guard survival when sig[0] is an unread local and for a
+-- zero-write comb process carrying an assert/report guard.
+entity lrm_grd_dut is
+  port (
+    clk      : in  std_logic;
+    rst      : in  std_logic;
+    go_g     : in  std_logic;
+    g_iv     : in  integer;
+    g_out    : out unsigned(3 downto 0)
+  );
+end entity;
+
+architecture rtl of lrm_grd_dut is
+  signal dead_sig : unsigned(3 downto 0) := (others => '0');
+  signal live_sig : unsigned(3 downto 0) := (others => '0');
+begin
+  process (clk)
+  begin
+    if rising_edge(clk) then
+      if rst = '1' then
+        g_out <= (others => '0');
+      else
+        g_out <= live_sig;
+      end if;
+    end if;
+  end process;
+
+  p_dead_s0 : process (go_g, g_iv)
+  begin
+    dead_sig <= (others => '0');
+    live_sig <= (others => '0');
+    if go_g = '1' then
+      dead_sig <= "1010";
+      live_sig <= to_unsigned(g_iv, 4);
+    end if;
+  end process;
+
+  p_zero_wr : process (go_g)
+  begin
+    assert go_g /= '1' report "P0_3_ZW_ASSERT" severity warning;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
 use std.textio.all;
 
 entity vhdl_svcore_lrm_numstd1 is
@@ -226,6 +273,9 @@ architecture tb of vhdl_svcore_lrm_numstd1 is
   signal go_w  : std_logic := '0';
   signal go_s  : std_logic := '0';
   signal go_o  : std_logic := '0';
+  signal go_g  : std_logic := '0';
+  signal g_iv  : integer := 1;
+  signal g_out : unsigned(3 downto 0);
   signal meta  : std_logic_vector(3 downto 0) := "UUUU";
   signal s1    : std_logic := 'U';
   signal u_a   : unsigned(3 downto 0) := "0101";
@@ -287,6 +337,11 @@ begin
       clk => clk, rst => rst, go => go_o, u32 => u32, q_iv => q_iv
     );
 
+  U_GRD : entity work.lrm_grd_dut
+    port map (
+      clk => clk, rst => rst, go_g => go_g, g_iv => g_iv, g_out => g_out
+    );
+
   stim : process
     procedure tick is
     begin
@@ -316,6 +371,7 @@ begin
       write(l, string'(" qneg=") & to_string(q_neg));
       write(l, string'(" qabs=") & to_string(q_abs));
       write(l, string'(" qiv=") & integer'image(q_iv));
+      write(l, string'(" gout=") & to_string(g_out));
       writeline(output, l);
     end procedure;
   begin
@@ -352,6 +408,13 @@ begin
     tick;
     go_s <= '0';
     show("P4");
+
+    -- Phase 4b: P0-3 dead sig[0] + zero-write comb guard survival
+    g_iv <= 42;
+    go_g <= '1';
+    tick;
+    go_g <= '0';
+    show("P4B");
 
     -- Phase 5: TO_INTEGER(x"80000000") overflow (when DO_OVF=true)
     if DO_OVF then

@@ -44,9 +44,9 @@ sort_t0 < core/err.txt > core/err_cmp.txt
 diff -u ref/out.txt core/out.txt
 diff -u ref/err_cmp.txt core/err_cmp.txt
 
-# Verify SIB_EVAL fired exactly once (no duplicate sibling wakeup on demote)
-test "$(grep -c 'SIB_EVAL' ref/err.txt)" -eq 1
-test "$(grep -c 'SIB_EVAL' core/err.txt)" -eq 1
+# Verify SIB_EVAL fired exactly twice (t=0 + explicit sib3_in change; NO spurious wakeup on demote)
+test "$(grep -c 'SIB_EVAL' ref/err.txt)" -eq 2
+test "$(grep -c 'SIB_EVAL' core/err.txt)" -eq 2
 grep -q 'PASS vhdl_svcore_lrm_delta1' core/err.txt
 
 # Core + --2state=islands

@@ -1293,7 +1293,8 @@ static void opt_compute_topo_and_sccs(opt_ctx_t *oc, i32_list_t *topo_out)
       if (net->alias_to >= 0)
          continue;
       if ((net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
-                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST)) != 0
+                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
+                         | CORE_NET_GUARD_ROOT)) != 0
           && net_is_pure_comb(net))
          APUSH(work, net->driver_v);
       if (net->init_v >= 0)
@@ -4030,7 +4031,8 @@ static void opt_dce_and_compact(core_region_t *r)
    i32_list_t net_work = AINIT;
 
    const uint32_t root_net_flags = CORE_NET_OUTPUT | CORE_NET_MATERIALISED
-      | CORE_NET_WRITABLE | CORE_NET_CLOCK | CORE_NET_ASYNC_RST;
+      | CORE_NET_WRITABLE | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
+      | CORE_NET_GUARD_ROOT;
 
    for (uint32_t i = 0; i < nnets; i++) {
       const core_net_t *net = &(r->nets.items[i]);
@@ -5147,7 +5149,8 @@ static void opt_guard_mem_reads(core_region_t *r, const i32_list_t *topo)
       const bool ext_obs = (net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
                                           | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
                                           | CORE_NET_ASTAR_UNFIRED
-                                          | CORE_NET_SVA_HIST)) != 0;
+                                          | CORE_NET_SVA_HIST
+                                          | CORE_NET_GUARD_ROOT)) != 0;
       if (ext_obs || !net_is_pure_comb(net))
          mem_guard_record(g_vert, g_inv, nverts, net->driver_v, -1, 0);
    }

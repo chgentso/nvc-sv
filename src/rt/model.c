@@ -11010,6 +11010,8 @@ bool rt_model_sig_vhdl_bridge_safe(const rt_signal_t *s,
    if (s->shared.flags & bad)
       return false;
    const rt_nexus_t *n = &(s->nexus);
+   if (s->resolution != NULL && (n->flags & NET_F_R_IDENT) == 0)
+      return false;
    if (n->outputs != NULL
        || (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_INOUT
                        | NET_F_CACHE_EVENT)))
@@ -11086,6 +11088,8 @@ static bool vhdl_bridge_sig_flags_ok(const rt_signal_t *s)
    if (s->shared.flags & bad)
       return false;
    const rt_nexus_t *n = &(s->nexus);
+   if (s->resolution != NULL && (n->flags & NET_F_R_IDENT) == 0)
+      return false;
    if (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_INOUT
                    | NET_F_CACHE_EVENT))
       return false;

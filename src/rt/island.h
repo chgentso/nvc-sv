@@ -801,6 +801,9 @@ void rt_island_vhdl_mute_ex(rt_model_t *m, uint8_t *flag, bool mute,
 bool rt_island_put_bytes_exact(rt_model_t *m, rt_signal_t *sig,
                                const uint8_t *bytes, uint32_t offset,
                                uint32_t count);
+bool rt_island_put_bytes_silent(rt_model_t *m, rt_signal_t *sig,
+                                const uint8_t *bytes, uint32_t offset,
+                                uint32_t count);
 bool rt_vhdl_island_watch_owned_by_mutes(const rt_watch_t *w,
                                          const uint8_t *src_mute,
                                          const uint8_t *const *dst_mutes,

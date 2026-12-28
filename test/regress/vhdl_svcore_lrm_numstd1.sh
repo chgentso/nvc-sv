@@ -27,7 +27,8 @@ mkdir ref cand_on cand_off ref_ovf cand_ovf
   && { grep -v '^\*\* Debug:' raw_err.txt > err.txt || true; } \
   && grep -q 'SVCORE-VHDL: promoted=[1-9]' raw_out.txt \
   && grep -q 'NUMERIC_STD.TO_UNSIGNED: vector truncated' err.txt \
-  && grep -q 'NUMERIC_STD."/": Quotient Truncated' err.txt)
+  && grep -q 'NUMERIC_STD."/": Quotient Truncated' err.txt \
+  && grep -q 'P0_3_ZW_ASSERT' err.txt)
 
 # Core with --ieee-warnings=off: U_WARN / U_B2 / U_SLA stay promoted with 0 demotions
 (cd cand_off && nvc --std=2008 -a "$TESTDIR/regress/vhdl_svcore_lrm_numstd1.vhd" \

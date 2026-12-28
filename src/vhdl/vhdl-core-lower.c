@@ -8945,6 +8945,21 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
          ACLEAR(ctx->pending_memwrs);
          int32_t clk_en_v = -1;
          const int32_t saved_pc = ctx->path_cond;
+         int32_t cur_pc = saved_pc;
+         if (rst_sidx >= 0 && rst_edge != CORE_EDGE_NONE) {
+            const vc_sig_t *rsg = &(ctx->sigs.items[rst_sidx]);
+            int32_t rst_rd = vc_net_rd(ctx->r, rsg->net_id);
+            if (rsg->ti.width > 1u)
+               rst_rd = vc_extract(ctx->r, rst_rd, rst_bit, 1u);
+            if (!ctx->r->verts.items[rst_rd].is_two_state)
+               rst_rd = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, rst_rd);
+            int32_t not_rst_v = (rst_edge == CORE_EDGE_POS)
+               ? vc_unary(ctx->r, CORE_OP_NOT, 1, false, true, rst_rd)
+               : rst_rd;
+            cur_pc = (cur_pc >= 0)
+               ? vc_binary(ctx->r, CORE_OP_AND, 1, false, true, cur_pc, not_rst_v)
+               : not_rst_v;
+         }
          if (clk_en_expr != NULL) {
             clk_en_v = vc_lower_expr(ctx, clk_en_expr, false);
             if (clk_en_v < 0) {
@@ -8954,10 +8969,11 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             clk_en_v = vc_coerce_bool1(ctx, clk_en_v);
             if (!ctx->r->verts.items[clk_en_v].is_two_state)
                clk_en_v = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, clk_en_v);
-            ctx->path_cond = (saved_pc >= 0)
-               ? vc_binary(ctx->r, CORE_OP_AND, 1, false, true, saved_pc, clk_en_v)
+            cur_pc = (cur_pc >= 0)
+               ? vc_binary(ctx->r, CORE_OP_AND, 1, false, true, cur_pc, clk_en_v)
                : clk_en_v;
          }
+         ctx->path_cond = cur_pc;
          ctx->in_clk_body = true;
          bool clk_ok = vc_lower_stmt_list(ctx, clk_container, clk_start,
                                           clk_end, false);
@@ -9094,6 +9110,8 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
             vc_note_unpromotable_block(ctx, ctx->cur_block);
             int32_t rv = (rst_branch != NULL && var_rst[i] >= 0 && var_rst[i] != q_rd)
                ? var_rst[i] : -1;
+            if (ctx->pending_guards.count > 0)
+               ctx->r->nets.items[v->ff_nid].flags |= CORE_NET_GUARD_ROOT;
             int32_t dv = vc_wrap_pending_guards(ctx, v->cur_v);
             const int32_t fvid = vc_add_vert(ctx->r, CORE_OP_FF, v->ti.width,
                                              v->ti.is_signed, v->ti.is_two_state);
@@ -9200,6 +9218,8 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
                                             : ident_sprintf("%s$sl%u_%u",
                                                             istr(ctx->r->nets.items[target_nid].hier_name),
                                                             lo, hi));
+               if (ctx->pending_guards.count > 0)
+                  ctx->r->nets.items[sub_nid].flags |= CORE_NET_GUARD_ROOT;
                int32_t d_v = vc_wrap_pending_guards(
                   ctx, vc_extract(ctx->r, ctx->sig_val[i], lo, sw));
                int32_t rv = (rst_wr[i] && rst_vals[i] >= 0)
@@ -9256,6 +9276,8 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
 
             int32_t d_v = ctx->sig_written[i]
                ? ctx->sig_val[i] : vc_net_rd(ctx->r, target_nid);
+            if (ctx->pending_guards.count > 0)
+               ctx->r->nets.items[target_nid].flags |= CORE_NET_GUARD_ROOT;
             d_v = vc_wrap_pending_guards(ctx, d_v);
             int32_t rv = (rst_wr[i] && rst_vals[i] >= 0) ? rst_vals[i] : -1;
             int32_t ff_rst_nid = (rv >= 0) ? rst_nid : -1;
@@ -9455,19 +9477,19 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
          if (ctx->r->verts.items[val_v].width != w)
             val_v = vc_extract(ctx->r, val_v, ctx->sig_wr_lo[i], w);
       }
-      val_v = vc_wrap_pending_guards(ctx, val_v);
       if (!vc_attach_comb_driver(ctx, (int32_t)i, val_v,
                                  ctx->sig_wr_lo[i], ctx->sig_wr_hi[i],
                                  ctx->sig_wr_whole[i] != 0))
          return false;
    }
    if (ctx->pending_guards.count > 0) {
-      // Zero-write comb process with assert/report: attach guards to an
-      // un-DCEable synthetic comb root so they still fire in svcore (P0-6).
+      // Attach comb assert/report guards to a dedicated un-DCEable synthetic
+      // comb root so dead sig[0] or zero-write processes never drop guards.
       ident_t gn = ident_sprintf("%s.%s$grd", istr(ctx->root_name),
                                  istr(tree_ident(proc)));
       int32_t gnid = vc_add_net(ctx->r, 1, false, true,
-                                CORE_NET_WRITABLE | CORE_NET_PROC_COMB,
+                                CORE_NET_WRITABLE | CORE_NET_PROC_COMB
+                                | CORE_NET_GUARD_ROOT,
                                 ctx->cur_block, gn);
       int32_t gv = vc_wrap_pending_guards(
          ctx, vc_const_u64(ctx->r, 1, false, true, 0, 0));
@@ -13144,6 +13166,15 @@ static void vc_walk_cache_free(vc_walk_cache_t *wc)
    if (wc->lower_fail_blocks != NULL) hset_free(wc->lower_fail_blocks);
    if (wc->surgical_cutouts != NULL) hset_free(wc->surgical_cutouts);
    memset(wc, 0, sizeof(*wc));
+}
+
+void vhdl_core_reset_cache(void)
+{
+   if (g_last_wc_valid) {
+      vc_walk_cache_free(&g_last_wc);
+      g_last_wc_valid = false;
+      g_last_wc_top = NULL;
+   }
 }
 
 bool vhdl_core_has_eligible_subtree(tree_t top)

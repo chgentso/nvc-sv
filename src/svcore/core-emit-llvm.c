@@ -1256,8 +1256,15 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
          const bool is_warn = (in->subkind == CBC_GUARD_IEEE_WARN);
          if (!c->is_4s) {
             LLVMValueRef is1 = u_nz(c, u_and(c, cv->a[0], c->c1));
-            if (is_warn)
-               emit_bail_if(c, or_is_x(c, cv->is_x, is1));
+            if (is_warn) {
+               if (c->is_vhdl) {
+                  emit_bail_if(c, cv->is_x);
+                  c->any_ieee_warn = u_or(c, c->any_ieee_warn, bool_to_u64(c, is1));
+               }
+               else {
+                  emit_bail_if(c, or_is_x(c, cv->is_x, is1));
+               }
+            }
             else if (on_x) {
                emit_trap_bail_if(c, or_is_x(c, cv->is_x, is1), in->subkind);
             }
@@ -3426,20 +3433,22 @@ static void *emit_unit_to_obj(jit_cache_t *cache,
 
    // Return value
    LLVMValueRef ret_extra = c.c0;
-   if (is_4s && c.is_vhdl) {
-      ret_extra = u_or(&c, ret_extra,
-                       u_sel(&c, u_nz(&c, c.any_out_u), c_u64(&c, (uint64_t)CBC_RET_OUT_U), c.c0));
+   if (c.is_vhdl) {
+      if (is_4s)
+         ret_extra = u_or(&c, ret_extra,
+                          u_sel(&c, u_nz(&c, c.any_out_u), c_u64(&c, (uint64_t)CBC_RET_OUT_U), c.c0));
       ret_extra = u_or(&c, ret_extra,
                        u_sel(&c, u_nz(&c, c.any_ieee_warn), c_u64(&c, (uint64_t)CBC_RET_IEEE_WARN), c.c0));
-      ret_extra = u_or(&c, ret_extra,
-                       u_sel(&c, u_nz(&c, c.any_vhdl_trap), c_u64(&c, (uint64_t)CBC_RET_VHDL_TRAP), c.c0));
+      if (is_4s)
+         ret_extra = u_or(&c, ret_extra,
+                          u_sel(&c, u_nz(&c, c.any_vhdl_trap), c_u64(&c, (uint64_t)CBC_RET_VHDL_TRAP), c.c0));
    }
    if (is_mw) {
       LLVMBuildRet(c.b, u_or(&c, c.mw_en_mask, ret_extra));
    }
    else if (!is_4s) {
       if (is_ff && ff_always_chg) {
-         LLVMBuildRet(c.b, c_u64(&c, 2u));
+         LLVMBuildRet(c.b, u_or(&c, c_u64(&c, 2u), ret_extra));
       }
       else if (c.track_changed && sh->n_chg_groups > 0) {
          LLVMValueRef gm = c.c0;
@@ -3447,13 +3456,13 @@ static void *emit_unit_to_obj(jit_cache_t *cache,
             if (!is_c_zero(&c, c.chg_grp[g]))
                gm = u_or(&c, gm, u_sel(&c, u_nz(&c, c.chg_grp[g]), c_u64(&c, UINT64_C(1) << (3u + g)), c.c0));
          gm = u_or(&c, gm, u_sel(&c, u_nz(&c, gm), c_u64(&c, 2u), c.c0));
-         LLVMBuildRet(c.b, gm);
+         LLVMBuildRet(c.b, u_or(&c, gm, ret_extra));
       }
       else if (c.track_changed) {
-         LLVMBuildRet(c.b, u_sel(&c, u_nz(&c, c.any_chg), c_u64(&c, 2u), c.c0));
+         LLVMBuildRet(c.b, u_or(&c, u_sel(&c, u_nz(&c, c.any_chg), c_u64(&c, 2u), c.c0), ret_extra));
       }
       else {
-         LLVMBuildRet(c.b, c.c0);
+         LLVMBuildRet(c.b, ret_extra);
       }
    }
    else {

@@ -204,8 +204,9 @@ architecture tb of vhdl_svcore_lrm_delta1 is
   signal q2_din  : std_logic_vector(7 downto 0);
   signal q2_bad  : std_logic_vector(7 downto 0);
 
-  -- Test 3
-  signal sib3_in : std_logic_vector(3 downto 0) := "UUUU";
+  -- Test 3: start trg3_in at "UUUU" (wait until clean "0001" promotes, then
+  -- pulse "0001" -> "UUUU" -> "0001" -> "UUUU" to test P0-1a/P0-1b!)
+  signal sib3_in : std_logic_vector(3 downto 0) := "0001";
   signal trg3_in : std_logic_vector(3 downto 0) := "0001";
   signal sib3_o  : std_logic_vector(3 downto 0);
   signal trg3_o  : std_logic_vector(3 downto 0);
@@ -321,11 +322,26 @@ begin
     use_b2 <= '0';
     bad2   <= x"05";
 
-    -- Test 3: trigger NUMERIC_STD demotion in p_trig; p_sib must NOT re-fire
+    -- Test 3 (P0-1a & P0-1b):
+    -- First pulse sib3_in during promoted cycles ("0001" -> "0011") and
+    -- wait clean cycles; later when p_trig demotes, p_sib must NOT
+    -- spuriously re-fire!  Then test UUUU -> 0001 -> UUUU across promoted
+    -- cycles so Mode B must still wake on the current-delta change.
+    wait for 2 ns;
+    sib3_in <= "0011";
+    wait until rising_edge(clk);
     wait for 2 ns;
     trg3_in <= "UUUU";
     wait for 2 ns;
-    report "T3_TRIG trg_out=" & to_string(trg3_o) severity note;
+    report "T3_TRIG1 trg_out=" & to_string(trg3_o) severity note;
+    trg3_in <= "0010";
+    for i in 0 to 12 loop
+      wait until rising_edge(clk);
+    end loop;
+    wait for 2 ns;
+    trg3_in <= "UUUU";
+    wait for 2 ns;
+    report "T3_TRIG2 trg_out=" & to_string(trg3_o) severity note;
     trg3_in <= "0010";
     wait for 2 ns;
 
