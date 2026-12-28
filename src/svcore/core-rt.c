@@ -102,7 +102,7 @@ static inline void svll_cond_timedwait_ms(svll_cond_t *c, svll_mutex_t *m, uint3
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  30u
+#define CORE_DESC_VERSION  31u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -2010,6 +2010,21 @@ static bool core_desc_parse(const void *blob, size_t size, core_desc_view_t *v)
    v->bc.n_u64      = h->n_bc_u64;
    v->bc.n_scc_outs = h->n_bc_scc_outs;
    TAKE_SEC(bc.shapes, h->n_bc_shapes, core_bc_shape_t);
+   // Validate memory descriptors and CORE_IO_INIT_TABLE pool bounds (P1-9)
+   for (uint32_t mi = 0; mi < h->n_mems; mi++) {
+      const core_desc_mem_t *dm = &(v->mems[mi]);
+      if (dm->nwords != core_nwords(dm->width))
+         return false;
+      if (dm->flags & CORE_IO_INIT_TABLE) {
+         const uint64_t planes = (dm->flags & CORE_IO_TWO_STATE) ? 1u : 2u;
+         uint64_t ntot = 0, need = 0;
+         if (__builtin_mul_overflow((uint64_t)dm->depth, (uint64_t)dm->nwords, &ntot)
+             || __builtin_mul_overflow(ntot, planes, &need)
+             || need > (uint64_t)h->n_u64_pool
+             || (uint64_t)dm->init_u64_off > (uint64_t)h->n_u64_pool - need)
+            return false;
+      }
+   }
    const size_t exp_raw = core_bc_payload_bytes(h->n_bc_ins, h->n_bc_u32,
                                                 h->n_bc_u64, h->n_bc_scc_outs);
    if (h->bc_raw_bytes != exp_raw)
@@ -7215,7 +7230,7 @@ static void vhdl_push_slot_edge(const core_rt_region_t *reg,
       if (wslot >= io->slot && wslot < io->slot + io->nwords) {
          const uint32_t bidx = (wslot - io->slot) * 64u + brem;
          if (bidx < io->width) {
-            const int32_t off = reg->in_sigs[i].offset + (int32_t)bidx;
+            const int32_t off = reg->in_sigs[i].offset + (int32_t)(io->width - 1u - bidx);
             vhdl_push_edge_sig(out, n_out, cap, reg->in_sigs[i].sig, off,
                                vhdl_sig_prev_raw(reg->in_sigs[i].sig, off));
          }
@@ -7230,7 +7245,7 @@ static void vhdl_push_slot_edge(const core_rt_region_t *reg,
       if (wslot >= ds->slot && wslot < ds->slot + ds->nwords) {
          const uint32_t bidx = (wslot - ds->slot) * 64u + brem;
          if (bidx < ds->width) {
-            const int32_t off = reg->state_sigs[i].offset + (int32_t)bidx;
+            const int32_t off = reg->state_sigs[i].offset + (int32_t)(ds->width - 1u - bidx);
             vhdl_push_edge_sig(out, n_out, cap, reg->state_sigs[i].sig, off,
                                vhdl_sig_cur_raw(reg->state_sigs[i].sig, off));
          }
@@ -7244,7 +7259,7 @@ static void vhdl_push_slot_edge(const core_rt_region_t *reg,
       if (wslot >= io->slot && wslot < io->slot + io->nwords) {
          const uint32_t bidx = (wslot - io->slot) * 64u + brem;
          if (bidx < io->width) {
-            const int32_t off = reg->out_sigs[i].offset + (int32_t)bidx;
+            const int32_t off = reg->out_sigs[i].offset + (int32_t)(io->width - 1u - bidx);
             vhdl_push_edge_sig(out, n_out, cap, reg->out_sigs[i].sig, off,
                                vhdl_sig_cur_raw(reg->out_sigs[i].sig, off));
          }
@@ -7259,7 +7274,7 @@ static void vhdl_push_slot_edge(const core_rt_region_t *reg,
       if (wslot >= dm->slot && wslot < dm->slot + dm->nwords) {
          const uint32_t bidx = (wslot - dm->slot) * 64u + brem;
          if (bidx < dm->width) {
-            const int32_t off = reg->mat_sigs[i].offset + (int32_t)bidx;
+            const int32_t off = reg->mat_sigs[i].offset + (int32_t)(dm->width - 1u - bidx);
             vhdl_push_edge_sig(out, n_out, cap, reg->mat_sigs[i].sig, off,
                                vhdl_sig_cur_raw(reg->mat_sigs[i].sig, off));
          }
