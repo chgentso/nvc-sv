@@ -4,6 +4,23 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
+## Unreleased
+- SystemVerilog:
+  - Fix streaming concatenation bounds, ordering, and targets: clamp dynamic/queue stream slices to the live length, recurse dimension-by-dimension across mixed fixed/unpacked struct array fields, handle fixed arrays of unpacked structures, reals, typedef slices, and parameterized slice types, support continuous assignment streaming targets, and preserve IEEE 1800-2017 right-padding and narrower-fixed-target diagnostics (`compat0321_stream1`, `svstreamw1`).
+  - Fix wide and 64-bit `randc` occupancy keys and unsigned `dist` `$` upper bounds so widths below 64 bits sample the full range evenly instead of collapsing to `UINT64_MAX` (`compat0321_crv1`).
+  - Propagate carry and unknown bits across words in wide `number_add` and compute the width of `INT64_MIN` without `llabs` overflow (`compat0321_number1`).
+  - Include method-call receivers in `always_comb` sensitivity while skipping compiler-generated deferred assertion queues, static class/subroutine receivers, `this` references, and mutating queue/array methods per IEEE 1800-2017 §9.2.2.2.1 (`compat0321_sens1`).
+  - Defer class method bodies until the enclosing design unit ends, preserve compilation-unit forward classes across design-unit boundaries while still diagnosing unresolved forward classes, fall back safely on unresolved scoped type placeholders, rebuild only base-chain scopes for late bases (including property initializers), clear parser pending tables on reset, and lower static calls through interface/module instances (`compat0321_class1`).
+  - Normalize reversed unpacked array and interface-array port slices to the declared element order without mutating frozen ASTs, including parameterized slices during lowering (`compat0321_iface1`).
+- Mixed-language elaboration:
+  - Allow zero-width open VHDL ports to be left unconnected from Verilog instances (`compat0321_m2`).
+  - Support scalar `std_logic` generics across Verilog/VHDL boundaries (using a 1-bit unsigned value from VHDL to Verilog), reject metavalues and non-binary string literals cleanly without falling through in `elab_vlog_number`, and allow underscore separators in binary-string vector generics (`compat0321_m5b`, `compat0321_mvec`).
+- Formal, SDF, coverage, and VHPI:
+  - Reject SVA repetition bounds above 63 before casting to `int` and fail cleanly past `MAX_TGBA_DEG` in Buchi conversion (`compat0321_formal1`).
+  - Consume SDF braced condition closing braces once and reject non-finite or out-of-range delay values before `llround` (`compat0321_sdf1`).
+  - Remove duplicate `strtok` advance and stop line processing after invalid commands in coverage exclude files (`compat0321_cover1`).
+  - Validate `value_p` before dereferencing `format`, bound `vhpi_from_string` copies with `strnlen`, guard against NUL bytes in logic-vector mapping, and NUL-terminate integer strings before parsing (`compat0321_vhpi`).
+
 ## nvc-sv 0.32.0 - 2026-12-28
 - JIT cache:
   - Include fused direct-ABI intrinsic classification (`jit_classify_direct_intrinsic()`) and `__svsim_mark` identity in `jit_cache_prepare_slots_sym()` cache keys and bump `NVC_JIT_CACHE_ABI` to `7`. Previously, non-MIR functions with identical IR shape differing only in a fused callee (such as `cl_fix_add` vs `cl_fix_sub` calling `numeric_std."+"` vs `"-"`) could share a cached object file and execute the wrong operation (`jitcache_direct1`).

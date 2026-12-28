@@ -4590,7 +4590,6 @@ svcore_tier2_chain_run1 shell
 mir_div_min1 verilog
 jit_exp_neg1 verilog
 mir_real_sub_nan1 verilog
-<<<<<<< HEAD
 svsim_dclk_lut_v1 shell
 vhdl_svcore_rec_var1 shell
 vhdl_svcore_dirty_cutout1 shell
