@@ -567,7 +567,8 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover,
       svcore_emit_design(cd, mc);
       for (unsigned i = 0; i < cd->regions.count; i++) {
          core_region_t *r = cd->regions.items[i];
-         if ((r->flags & CORE_REG_VHDL) != 0 && svcore_region_is_active(r))
+         if ((r->flags & CORE_REG_VHDL) != 0 && !(r->flags & CORE_REG_SV_ROOT)
+             && svcore_region_is_active(r))
             vhdl_core_emit_reg_helper(r, mc);
       }
       if (precompile) {
@@ -832,6 +833,8 @@ struct _blk_node {
    bool              has_seq;
    bool              subtree_has_seq;
    bool              must_be_root;
+   bool              is_vhdl_fused;
+   bool              has_fused_vhdl;
    const char       *disq_reason;
    uint32_t          proc_assign_count;
    uint32_t          total_proc_assigns;
@@ -880,6 +883,7 @@ typedef struct {
    A(int64_t *)     const_pool;
    unsigned         n_vlog_blocks;
    bool             has_uvm_hdl;
+   bool             allow_fused_vlog_root;
 } build_index_t;
 
 // A materialised net which something other than a waveform dump reads
@@ -4344,6 +4348,198 @@ static bool blk_input_port_driven(const blk_node_t *bn, vlog_node_t decl,
    return false;
 }
 
+static int g_fuse_depth = 0;
+
+static void tag_sv_nets(core_region_t *r, unsigned from_idx)
+{
+   for (unsigned i = from_idx; i < r->nets.count; i++)
+      r->nets.items[i].flags |= CORE_NET_SV_SIG;
+}
+
+static void svcore_invalidate_active_maps(core_design_t *d)
+{
+   if (d == NULL)
+      return;
+   if (d->root_map != NULL)   { hash_free(d->root_map);   d->root_map = NULL; }
+   if (d->shell_map != NULL)  { hash_free(d->shell_map);  d->shell_map = NULL; }
+   if (d->cutout_map != NULL) { hash_free(d->cutout_map); d->cutout_map = NULL; }
+   if (d->obs_map != NULL)    { hash_free(d->obs_map);    d->obs_map = NULL; }
+   ACLEAR(d->cutout_entries);
+   ACLEAR(d->obs_entries);
+}
+
+void svcore_remove_absorbed_regions(core_design_t *d, hset_t *absorbed_blocks)
+{
+   if (d == NULL || absorbed_blocks == NULL)
+      return;
+   unsigned dst = 0;
+   bool removed = false;
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      core_region_t *r = d->regions.items[i];
+      if (r != NULL && r->root_block != NULL
+          && ((r->flags & CORE_REG_SV_ROOT) != 0
+              || !(r->flags & CORE_REG_VHDL))
+          && hset_contains(absorbed_blocks, r->root_block)) {
+         core_region_free(r);
+         removed = true;
+         continue;
+      }
+      if (r != NULL)
+         r->id = (int32_t)dst;
+      d->regions.items[dst++] = r;
+   }
+   d->regions.count = dst;
+   if (removed)
+      svcore_invalidate_active_maps(d);
+}
+
+bool svcore_region_has_sv_root(const core_region_t *r)
+{
+   return r != NULL && (r->flags & CORE_REG_SV_ROOT) != 0;
+}
+
+static void svcore_append_sv_state_binds(core_region_t *r,
+                                         unsigned prev_ffs,
+                                         unsigned prev_mems,
+                                         unsigned prev_latches)
+{
+   if (r->latches.count > prev_latches)
+      r->vhdl_fusion_unpromotable = true;
+
+   hset_t *seen_ff_nids = hset_new(MAX(16u, (r->ffs.count - prev_ffs) * 2u));
+   for (unsigned i = prev_ffs; i < r->ffs.count; i++) {
+      const core_ff_t *ff = &(r->ffs.items[i]);
+      const int32_t cnid = core_net_find(r, ff->net_id);
+      const core_net_t *net = &(r->nets.items[cnid]);
+      if (!(net->flags & CORE_NET_SV_SIG))
+         continue;
+      if (hset_contains(seen_ff_nids, (void *)(intptr_t)(cnid + 1)))
+         continue;
+      hset_insert(seen_ff_nids, (void *)(intptr_t)(cnid + 1));
+
+      vlog_node_t bd = net->decl;
+      if (bd != NULL && vlog_kind(bd) == V_PORT_DECL && vlog_has_ref(bd))
+         bd = vlog_ref(bd);
+      if (bd == NULL || net->block == NULL
+          || (net->flags & CORE_NET_DIRECT_SLICE)
+          || (vlog_kind(bd) != V_VAR_DECL && vlog_kind(bd) != V_NET_DECL)
+          || vlog_is_fixed_unpacked(bd)) {
+         r->vhdl_fusion_unpromotable = true;
+         continue;
+      }
+
+      core_vhdl_state_bind_t sb = {
+         .kind       = CORE_VHDL_STATE_FF,
+         .vlog_decl  = bd,
+         .vlog_block = net->block,
+         .width      = net->width,
+         .nwords     = core_nwords(net->width),
+         .flags      = CORE_VS_SV_LOGIC
+                       | (net->is_two_state ? CORE_VS_TWO_STATE : 0),
+         .net_id     = cnid,
+         .mem_idx    = -1,
+      };
+      APUSH(r->vhdl_state_binds, sb);
+   }
+   hset_free(seen_ff_nids);
+
+   for (unsigned mi = prev_mems; mi < r->memories.count; mi++) {
+      const int32_t cnid = core_net_find(r, r->memories.items[mi]);
+      const core_net_t *net = &(r->nets.items[cnid]);
+      if (!(net->flags & CORE_NET_SV_SIG))
+         continue;
+      vlog_node_t bd = net->decl;
+      if (bd != NULL && vlog_kind(bd) == V_PORT_DECL && vlog_has_ref(bd))
+         bd = vlog_ref(bd);
+      if (bd == NULL || net->block == NULL
+          || net->width == 0 || net->mem_depth == 0
+          || (vlog_kind(bd) != V_VAR_DECL && vlog_kind(bd) != V_NET_DECL)) {
+         r->vhdl_fusion_unpromotable = true;
+         continue;
+      }
+      core_vhdl_state_bind_t sb = {
+         .kind        = CORE_VHDL_STATE_MEM,
+         .vlog_decl   = bd,
+         .vlog_block  = net->block,
+         .width       = net->width,
+         .nwords      = core_nwords(net->width),
+         .flags       = CORE_VS_MEM | CORE_VS_SV_LOGIC
+                        | (net->is_two_state ? CORE_VS_TWO_STATE : 0),
+         .net_id      = -1,
+         .mem_idx     = (int32_t)mi,
+         .elem_stride = net->width,
+         .depth       = net->mem_depth,
+      };
+      APUSH(r->vhdl_state_binds, sb);
+   }
+}
+
+static bool vhdl_shim_can_fuse(build_index_t *idx, blk_node_t *bn,
+                               blk_node_t *ch)
+{
+   if (g_fuse_depth >= 16)
+      return false;
+   if (ch == NULL || ch->is_gen || ch->body == NULL
+       || vlog_kind(ch->body) != V_INST_BODY)
+      return false;
+   tree_t b_vhdl = find_vhdl_shim_entity(ch->block);
+   if (b_vhdl == NULL || !vhdl_core_is_enabled(NULL))
+      return false;
+   if (core_block_excluded(ch->norm_path))
+      return false;
+
+   const vlog_flags_t cflags = vlog_flags(ch->body);
+   if (cflags & (VLOG_F_INTERFACE | VLOG_F_PATH_COMB | VLOG_F_PATH_ALL
+                 | VLOG_F_SDF_PATH | VLOG_F_SDF_TCHECK))
+      return false;
+
+   const unsigned n_shim_ports = (unsigned)tree_ports(ch->block);
+   if (n_shim_ports != (unsigned)vlog_ports(ch->body))
+      return false;
+
+   const unsigned bdecls = tree_decls(ch->block);
+   for (unsigned j = 0; j < bdecls; j++) {
+      tree_t td = tree_decl(ch->block, j);
+      if (tree_kind(td) != T_VERILOG)
+         continue;
+      vlog_node_t pm = tree_vlog(td);
+      if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm))
+         continue;
+      vlog_node_t formal = vlog_ref(pm);
+      if (vlog_kind(formal) != V_PORT_DECL || vlog_ranges(formal) > 0
+          || (vlog_has_ref(formal)
+              && (vlog_ranges(vlog_ref(formal)) > 0
+                  || (vlog_kind(vlog_ref(formal)) == V_VAR_DECL
+                      && (vlog_flags(vlog_ref(formal))
+                          & (VLOG_F_USERNET | VLOG_F_STRUCT_NET))))))
+         return false;
+
+      const unsigned pk = vlog_subkind(formal);
+      if (pk != V_PORT_INPUT && pk != V_PORT_OUTPUT)
+         return false;
+
+      uint32_t fw = 1, fmd = 0;
+      int64_t fmlo = 0;
+      bool fsg = false, fts = false, fim = false, fmu = true;
+      if (!decl_type_info(formal, &fw, &fsg, &fts, &fim, &fmd, &fmlo, &fmu)
+          || fim)
+         return false;
+
+      if (!vlog_has_value(pm))
+         continue;
+      vlog_node_t actual = vlog_value(pm);
+      if (pk == V_PORT_INPUT && blk_input_port_driven(ch, canonical_decl(formal), 0))
+         return false;
+      if (check_rtl_expr(idx, bn, actual, NULL) != NULL)
+         return false;
+   }
+
+   g_fuse_depth++;
+   const bool ok = vhdl_core_can_fuse_into_sv(b_vhdl);
+   g_fuse_depth--;
+   return ok;
+}
+
 static bool child_can_cutout(build_index_t *idx, blk_node_t *bn,
                              blk_node_t *ch, bool *uses_inout_out)
 {
@@ -4476,10 +4672,15 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
             return;
          }
       }
-      bn->must_be_root = true;
+      bn->must_be_root = !idx->allow_fused_vlog_root;
    }
    else if (tree_ports(bn->block) > 0
-            || (bn->parent != NULL && bn->parent->body == NULL)) {
+            && !(idx->allow_fused_vlog_root && bn->parent == NULL)) {
+      blk_disqualify(bn, "mixed vhdl shim");
+      return;
+   }
+   else if (bn->parent != NULL && bn->parent->body == NULL
+            && !idx->allow_fused_vlog_root) {
       blk_disqualify(bn, "mixed vhdl shim");
       return;
    }
@@ -4912,17 +5113,25 @@ static void compute_subtree_eligibility(build_index_t *idx, blk_node_t *bn)
       if (ch->subtree_eligible && !ch->must_be_root) {
          total += ch->total_proc_assigns;
          sub_seq |= ch->subtree_has_seq;
+         bn->has_fused_vhdl |= ch->has_fused_vhdl;
       }
       else if (bn->eligible && !ch->subtree_eligible) {
-         bool uses_inout = false;
-         if (child_can_cutout(idx, bn, ch, &uses_inout)) {
-            if (uses_inout)
-               bn->must_be_root = true;
+         if (vhdl_shim_can_fuse(idx, bn, ch)) {
+            ch->is_vhdl_fused = true;
+            bn->has_fused_vhdl = true;
+            sub_seq = true;
          }
          else {
-            sub_ok = false;
-            if (bn->disq_reason == NULL)
-               bn->disq_reason = ch->disq_reason ?: "child disqualified";
+            bool uses_inout = false;
+            if (child_can_cutout(idx, bn, ch, &uses_inout)) {
+               if (uses_inout)
+                  bn->must_be_root = true;
+            }
+            else {
+               sub_ok = false;
+               if (bn->disq_reason == NULL)
+                  bn->disq_reason = ch->disq_reason ?: "child disqualified";
+            }
          }
       }
       else {
@@ -4947,6 +5156,11 @@ static void mark_region_blocks(blk_node_t *bn, int32_t region_id,
       blk_node_t *ch = bn->children.items[i];
       if (ch->subtree_eligible && !ch->must_be_root)
          mark_region_blocks(ch, region_id, region_roots);
+      else if (ch->is_vhdl_fused) {
+         // Absorbed into parent region by vhdl_core_flatten_into_region;
+         // do not emit separate regions for descendants inside this shim.
+         continue;
+      }
       else {
          // Cut-out child: stays outside this region; eligible grandchildren
          // inside the cut-out can still be considered for their own regions.
@@ -5097,7 +5311,7 @@ static void check_boundary_output_drivers(build_index_t *idx, blk_node_t *p)
 static void select_regions_walk(blk_node_t *bn, blk_list_t *region_roots)
 {
    if (bn->subtree_eligible && !bn->is_gen) {
-      if (bn->total_proc_assigns > 0) {
+      if (bn->total_proc_assigns > 0 || bn->has_fused_vhdl) {
          const int32_t rid = (int32_t)region_roots->count;
          APUSH(*region_roots, bn);
          mark_region_blocks(bn, rid, region_roots);
@@ -5269,6 +5483,10 @@ typedef struct {
    bool             in_sva_leaf;
    uint32_t         sva_cur_idx;
    hash_t          *sva_sampled_to_src;
+
+   // Mixed VHDL<->SV single-region fusion state
+   bool             is_fused_sv_child;
+   hset_t          *absorbed_blocks;
 } flat_ctx_t;
 
 // Vertex constructors
@@ -11393,6 +11611,7 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
       }
    }
 
+   const unsigned nets_before_blk = fc->r->nets.count;
    // Pass 1: create nets/memories for V_NET_DECL and V_VAR_DECL
    for (unsigned i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
@@ -11552,7 +11771,7 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
       }
       hash_put(env->net_map, d, (void *)(intptr_t)(nid + 1));
 
-      if (is_root) {
+      if (is_root && !fc->is_fused_sv_child) {
          bool is_ext_port = false;
          const int nports = vlog_ports(body);
          for (int p = 0; p < nports; p++) {
@@ -11579,6 +11798,8 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
          }
       }
    }
+
+   tag_sv_nets(fc->r, nets_before_blk);
 
    for (unsigned i = 0; i < bn->children.count; i++) {
       blk_node_t *ch = bn->children.items[i];
@@ -12337,7 +12558,8 @@ static void assemble_slice_drivers(flat_ctx_t *fc)
    core_region_t *r = fc->r;
    for (unsigned i = 0; i < r->nets.count; i++) {
       core_net_t *net = &(r->nets.items[i]);
-      if (net->alias_to >= 0 || net->slice_wrs.count == 0)
+      if (net->alias_to >= 0 || net->slice_wrs.count == 0
+          || !(net->flags & CORE_NET_SV_SIG))
          continue;
 
       qsort(net->slice_wrs.items, net->slice_wrs.count,
@@ -12485,6 +12707,12 @@ static void merge_duplicate_ffs(flat_ctx_t *fc)
    for (unsigned fi = 0; fi < r->ffs.count; fi++) {
       core_ff_t ff = r->ffs.items[fi];
       const int32_t nid = core_net_find(r, ff.net_id);
+      if (!(r->nets.items[nid].flags & CORE_NET_SV_SIG)) {
+         r->ffs.items[out_n] = ff;
+         r->verts.items[ff.vert_id].aux_id = (int32_t)out_n;
+         out_n++;
+         continue;
+      }
       ff.net_id = nid;
 
       if (first_ff[nid] < 0) {
@@ -12620,7 +12848,8 @@ static void split_mixed_state_comb_nets(flat_ctx_t *fc)
    const unsigned orig_nets = r->nets.count;
    for (unsigned i = 0; i < orig_nets; i++) {
       core_net_t *net = &(r->nets.items[i]);
-      if (net->alias_to >= 0 || net->is_mem || net->slice_wrs.count == 0)
+      if (net->alias_to >= 0 || net->is_mem || net->slice_wrs.count == 0
+          || !(net->flags & CORE_NET_SV_SIG))
          continue;
       const uint32_t state_flags = net->flags & (CORE_NET_FF | CORE_NET_LATCH);
       if (state_flags == 0)
@@ -12632,7 +12861,7 @@ static void split_mixed_state_comb_nets(flat_ctx_t *fc)
          .width        = net->width,
          .is_signed    = net->is_signed,
          .is_two_state = net->is_two_state,
-         .flags        = state_flags,
+         .flags        = state_flags | CORE_NET_SV_SIG,
          .block        = net->block,
          .decl         = net->decl,
          .hier_name    = ident_sprintf("%s$state", istr(net->hier_name)),
@@ -12758,7 +12987,7 @@ static void split_writable_nets(flat_ctx_t *fc)
          .width        = orig.width,
          .is_signed    = orig.is_signed,
          .is_two_state = orig.is_two_state,
-         .flags        = CORE_NET_INPUT | CORE_NET_WRITABLE
+         .flags        = CORE_NET_INPUT | CORE_NET_WRITABLE | CORE_NET_SV_SIG
                          | (orig.flags & (CORE_NET_CLOCK | CORE_NET_ASYNC_RST)),
          .block        = orig.block,
          .decl         = orig.decl,
@@ -13325,6 +13554,131 @@ static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
          continue;
       }
 
+      if (ch->is_vhdl_fused) {
+         tree_t b_vhdl = find_vhdl_shim_entity(ch->block);
+         const unsigned n_shim_ports = (unsigned)tree_ports(ch->block);
+         int32_t *shim_port_nids = n_shim_ports > 0
+            ? xmalloc_array(n_shim_ports, sizeof(int32_t)) : NULL;
+         for (unsigned p = 0; p < n_shim_ports; p++)
+            shim_port_nids[p] = -1;
+
+         const unsigned bdecls = tree_decls(ch->block);
+         for (unsigned j = 0; j < bdecls; j++) {
+            tree_t td = tree_decl(ch->block, j);
+            if (tree_kind(td) != T_VERILOG)
+               continue;
+            vlog_node_t pm = tree_vlog(td);
+            if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm))
+               continue;
+            vlog_node_t formal = vlog_ref(pm);
+            int port_idx = -1;
+            for (unsigned p = 0; p < n_shim_ports; p++) {
+               vlog_node_t pref = vlog_port(ch->body, p);
+               if (vlog_kind(pref) == V_REF && vlog_ref(pref) == formal) {
+                  port_idx = (int)p;
+                  break;
+               }
+            }
+            if (port_idx < 0)
+               continue;
+
+            uint32_t fw = 1, fmd = 0;
+            int64_t fmlo = 0;
+            bool fsg = false, fts = false, fim = false, fmu = true;
+            if (!decl_type_info(formal, &fw, &fsg, &fts, &fim, &fmd, &fmlo, &fmu)
+                || fim)
+               continue;
+
+            const unsigned pk = vlog_subkind(formal);
+            vlog_node_t actual = vlog_has_value(pm) ? vlog_value(pm) : NULL;
+            if (pk == V_PORT_INPUT) {
+               if (actual != NULL) {
+                  const int32_t pnid = whole_net_ref(fc, penv, actual);
+                  if (pnid >= 0 && r->nets.items[pnid].width == fw
+                      && r->nets.items[pnid].is_two_state == fts) {
+                     shim_port_nids[port_idx] = pnid;
+                     continue;
+                  }
+               }
+               const int32_t syn_nid = (int32_t)r->nets.count;
+               core_net_t snet = {
+                  .id           = syn_nid,
+                  .width        = fw,
+                  .is_signed    = fsg,
+                  .is_two_state = fts,
+                  .flags        = CORE_NET_SV_SIG,
+                  .block        = ch->block,
+                  .decl         = formal,
+                  .hier_name    = ident_prefix(ch->hier_name, vlog_ident(formal), '.'),
+                  .alias_to     = -1,
+                  .driver_v     = -1,
+                  .init_v       = -1,
+                  .rd_vert      = -1,
+               };
+               APUSH(r->nets, snet);
+               if (actual != NULL) {
+                  int32_t rhs_v = lower_rhs_expr(fc, penv, NULL, actual, fw);
+                  rhs_v = emit_resize(fc, rhs_v, fw,
+                                      r->verts.items[rhs_v].is_signed != 0);
+                  r->nets.items[syn_nid].driver_v = rhs_v;
+                  if (r->verts.items[rhs_v].op == CORE_OP_CONST)
+                     r->nets.items[syn_nid].flags |= CORE_NET_CONST;
+               }
+               shim_port_nids[port_idx] = syn_nid;
+            }
+            else if (pk == V_PORT_OUTPUT) {
+               const int32_t syn_nid = (int32_t)r->nets.count;
+               core_net_t snet = {
+                  .id           = syn_nid,
+                  .width        = fw,
+                  .is_signed    = fsg,
+                  .is_two_state = fts,
+                  .flags        = CORE_NET_SV_SIG,
+                  .block        = ch->block,
+                  .decl         = formal,
+                  .hier_name    = ident_prefix(ch->hier_name, vlog_ident(formal), '.'),
+                  .alias_to     = -1,
+                  .driver_v     = -1,
+                  .init_v       = -1,
+                  .rd_vert      = -1,
+               };
+               APUSH(r->nets, snet);
+               shim_port_nids[port_idx] = syn_nid;
+               if (actual != NULL) {
+                  const int32_t rhs_v = emit_net_rd(fc, syn_nid);
+                  record_cont_assign_lhs(fc, penv, actual, rhs_v);
+               }
+            }
+         }
+
+         if ((r->flags & CORE_REG_MIXED_FUSED) == 0
+             && !r->vhdl_fusion_unpromotable)
+            r->flags |= CORE_REG_VHDL_PROMOTABLE;
+
+         g_fuse_depth++;
+         const bool fused_ok = (b_vhdl != NULL)
+            && vhdl_core_flatten_into_region(r, ch->block, b_vhdl,
+                                             shim_port_nids, n_shim_ports,
+                                             fc->absorbed_blocks);
+         g_fuse_depth--;
+         free(shim_port_nids);
+
+         if (fused_ok) {
+            r->flags |= CORE_REG_VHDL | CORE_REG_MIXED_FUSED;
+            if (!fc->is_fused_sv_child)
+               r->flags |= CORE_REG_SV_ROOT;
+            APUSH(r->blocks, ch->block);
+            if (fc->absorbed_blocks != NULL) {
+               hset_insert(fc->absorbed_blocks, ch->block);
+               hset_insert(fc->absorbed_blocks, b_vhdl);
+            }
+            continue;
+         }
+         // Unexpected fallback to M1b cutout (should not happen after dry-run)
+         emit_opaque(fc, 1, "vhdl fusion failed", NULL, ch->block);
+         continue;
+      }
+
       // Cut-out child boundary: record ancestor shells up to root_bn
       for (blk_node_t *anc = bn; anc != NULL && anc != root_bn; anc = anc->parent) {
          if (!add_cutout_shell(r, shell_set, anc->block))
@@ -13421,7 +13775,7 @@ static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
                   .width        = fw,
                   .is_signed    = fsg,
                   .is_two_state = fts,
-                  .flags        = CORE_NET_OUTPUT,
+                  .flags        = CORE_NET_OUTPUT | CORE_NET_SV_SIG,
                   .block        = ch->block,
                   .decl         = formal,
                   .hier_name    = ident_prefix(ch->hier_name, vlog_ident(formal), '.'),
@@ -13455,7 +13809,7 @@ static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
                .width        = fw,
                .is_signed    = fsg,
                .is_two_state = fts,
-               .flags        = CORE_NET_INPUT,
+               .flags        = CORE_NET_INPUT | CORE_NET_SV_SIG,
                .block        = ch->block,
                .decl         = formal,
                .hier_name    = ident_prefix(ch->hier_name, vlog_ident(formal), '.'),
@@ -13712,7 +14066,8 @@ static void lower_region_svas_walk(flat_ctx_t *fc, blk_node_t *bn,
 }
 
 static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
-                                     int32_t region_id)
+                                     int32_t region_id,
+                                     hset_t *absorbed_blocks)
 {
    core_region_t *r = xcalloc(sizeof(core_region_t));
    r->id = region_id;
@@ -13730,6 +14085,7 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
       .max_unroll      = core_max_unroll(),
       .override_net_id = -1,
       .override_val_v  = -1,
+      .absorbed_blocks = absorbed_blocks,
    };
 
    fc.v_const0_1 = emit_const_u64(&fc, 1, 0, 0, false);
@@ -13802,8 +14158,8 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    // 5a. Apply IEEE 1800 pull-0/pull-1 semantics to single/zero-driver tri0/tri1
    for (unsigned i = 0; i < r->nets.count; i++) {
       core_net_t *net = &(r->nets.items[i]);
-      if (net->alias_to >= 0 || net->is_mem || net->decl == NULL
-          || vlog_kind(net->decl) != V_NET_DECL)
+      if (net->alias_to >= 0 || net->is_mem || !(net->flags & CORE_NET_SV_SIG)
+          || net->decl == NULL || vlog_kind(net->decl) != V_NET_DECL)
          continue;
       const vlog_net_kind_t nk = vlog_subkind(net->decl);
       if (nk != V_NET_TRI0 && nk != V_NET_TRI1)
@@ -13905,6 +14261,13 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
       }
    }
 
+   if (r->flags & CORE_REG_MIXED_FUSED) {
+      r->flags |= CORE_REG_VHDL | CORE_REG_SV_ROOT;
+      svcore_append_sv_state_binds(r, 0, 0, 0);
+      if (r->vhdl_fusion_unpromotable)
+         r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   }
+
    // Clean up transient flattening state
    for (unsigned i = 0; i < fc.envs.count; i++) {
       if (fc.envs.items[i]->net_map != NULL)
@@ -13987,13 +14350,14 @@ static void print_core_report(const core_design_t *d, const build_index_t *idx,
          const core_region_t *r = d->regions.items[i];
          printf("  region[%u] %s: blocks=%u verts=%u (expr=%u const=%u rd=%u "
                 "memrd=%u ff=%u latch=%u memwr=%u opaque=%u) mems=%u "
-                "nets=%u (collapsed=%u in=%u out=%u mat=%u cut=%u)\n",
+                "nets=%u (collapsed=%u in=%u out=%u mat=%u cut=%u%s)\n",
                 i, istr(r->root_name), r->blocks.count, r->verts.count,
                 r->n_expr_verts, r->n_const_verts, r->n_net_rd_verts,
                 r->n_mem_rd_verts, r->ffs.count, r->latches.count,
                 r->memwrs.count, r->opaques.count, r->memories.count,
                 r->nets.count, r->n_collapsed_nets, r->inputs.count,
-                r->outputs.count, r->n_materialised, r->cutouts.count);
+                r->outputs.count, r->n_materialised, r->cutouts.count,
+                (r->flags & CORE_REG_MIXED_FUSED) ? " mixed_fused=1" : "");
 
          if (r->opaques.count > 0) {
             const unsigned show = MIN(r->opaques.count, 10u);
@@ -14900,6 +15264,370 @@ static void svcore_discover_fused_svas(build_index_t *idx,
    }
 }
 
+static void free_build_index(build_index_t *idx)
+{
+   for (unsigned i = 0; i < idx->drv_pool.count; i++) {
+      ACLEAR(idx->drv_pool.items[i]->ranges);
+      free(idx->drv_pool.items[i]);
+   }
+   ACLEAR(idx->drv_pool);
+   for (unsigned i = 0; i < idx->const_pool.count; i++)
+      free(idx->const_pool.items[i]);
+   ACLEAR(idx->const_pool);
+   for (unsigned i = 0; i < idx->all_blocks.count; i++) {
+      blk_node_t *bn = idx->all_blocks.items[i];
+      ACLEAR(bn->children);
+      free(bn->norm_path);
+      if (bn->decl_set != NULL) hset_free(bn->decl_set);
+      if (bn->const_cache != NULL) hash_free(bn->const_cache);
+      if (bn->drv_map != NULL) hash_free(bn->drv_map);
+      if (bn->dyn_wr_mems != NULL) hset_free(bn->dyn_wr_mems);
+      if (bn->mat_decls != NULL) hset_free(bn->mat_decls);
+      if (bn->nd_decls != NULL) hset_free(bn->nd_decls);
+      if (bn->wr_decls != NULL) hset_free(bn->wr_decls);
+      if (bn->cut_assign_decls != NULL) hset_free(bn->cut_assign_decls);
+      if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
+      if (bn->forced_decls != NULL) hset_free(bn->forced_decls);
+      if (bn->inout_passthru_ports != NULL) hset_free(bn->inout_passthru_ports);
+      ACLEAR(bn->obs_stmts);
+      if (bn->obs_stmt_set != NULL) hset_free(bn->obs_stmt_set);
+      for (unsigned j = 0; j < bn->fused_svas.count; j++)
+         ACLEAR(bn->fused_svas.items[j].leaves);
+      ACLEAR(bn->fused_svas);
+      if (bn->fused_sva_set != NULL) hset_free(bn->fused_sva_set);
+      if (bn->sva_sampled_map != NULL) hash_free(bn->sva_sampled_map);
+      ACLEAR(bn->obs_sva_decls);
+      ACLEAR(bn->obs_refs);
+      ACLEAR(bn->obs_wr_refs);
+      ACLEAR(bn->obs_funcs);
+      free(bn);
+   }
+   ACLEAR(idx->all_blocks);
+   ACLEAR(idx->roots);
+   ACLEAR(idx->hrefs);
+   ACLEAR(idx->ext_rd_refs);
+   ACLEAR(idx->dump_refs);
+   hash_free(idx->block_map);
+   shash_free(idx->path_map);
+}
+
+static tree_t resolve_vlog_child_block(tree_t block)
+{
+   if (block == NULL || tree_kind(block) != T_BLOCK)
+      return NULL;
+   if (tree_decls(block) > 0) {
+      tree_t h = tree_decl(block, 0);
+      if (h != NULL && tree_kind(h) == T_HIER && tree_subkind(h) == T_VERILOG)
+         return block;
+   }
+   if (tree_stmts(block) == 1 && tree_kind(tree_stmt(block, 0)) == T_BLOCK) {
+      tree_t ch = tree_stmt(block, 0);
+      if (tree_decls(ch) > 0) {
+         tree_t chh = tree_decl(ch, 0);
+         if (chh != NULL && tree_kind(chh) == T_HIER
+             && tree_subkind(chh) == T_VERILOG)
+            return ch;
+      }
+   }
+   return NULL;
+}
+
+static bool vlog_block_ports_fusable(tree_t b_vlog)
+{
+   vlog_node_t body = block_body(b_vlog);
+   if (body == NULL || vlog_kind(body) != V_INST_BODY)
+      return false;
+   const unsigned np = (unsigned)vlog_ports(body);
+   for (unsigned i = 0; i < np; i++) {
+      vlog_node_t pref = vlog_port(body, i);
+      if (vlog_kind(pref) != V_REF)
+         return false;
+      vlog_node_t pd = vlog_ref(pref);
+      if (vlog_kind(pd) != V_PORT_DECL)
+         return false;
+      const unsigned pk = vlog_subkind(pd);
+      if (pk != V_PORT_INPUT && pk != V_PORT_OUTPUT)
+         return false;
+      uint32_t pw = 1, pmd = 0;
+      int64_t pmlo = 0;
+      bool psg = false, pts = false, pim = false, pmu = true;
+      if (!decl_type_info(pd, &pw, &psg, &pts, &pim, &pmd, &pmlo, &pmu) || pim)
+         return false;
+   }
+   return true;
+}
+
+bool svcore_can_fuse_into_vhdl(tree_t b_comp_or_vlog)
+{
+   if (g_fuse_depth >= 16)
+      return false;
+   const int sv_eng = opt_get_int(OPT_SV_ENGINE);
+   if (sv_eng != SV_ENGINE_CORE && sv_eng != SV_ENGINE_AUTO)
+      return false;
+   if (access_is_full(NULL) || access_has_wave_specs()
+       || access_has_implied_full())
+      return false;
+   tree_t b_vlog = resolve_vlog_child_block(b_comp_or_vlog);
+   if (b_vlog == NULL || find_vhdl_shim_entity(b_vlog) != NULL)
+      return false;
+   if (!vlog_block_ports_fusable(b_vlog))
+      return false;
+
+   build_index_t idx = {
+      .block_map             = hash_new(32),
+      .path_map              = shash_new(32),
+      .allow_fused_vlog_root = true,
+   };
+   g_fuse_depth++;
+   blk_node_t *rb = index_build_walk(&idx, b_vlog, NULL);
+   APUSH(idx.roots, rb);
+   for (unsigned i = 0; i < idx.all_blocks.count; i++)
+      check_block_local_eligibility(&idx, idx.all_blocks.items[i]);
+   compute_subtree_eligibility(&idx, rb);
+   g_fuse_depth--;
+
+   const bool ok = rb->subtree_eligible && !rb->must_be_root;
+   free_build_index(&idx);
+   return ok;
+}
+
+bool svcore_flatten_into_vhdl_region(core_region_t *r, tree_t b_comp_or_vlog,
+                                     const int32_t *comp_port_nids,
+                                     unsigned n_comp_ports,
+                                     hset_t *absorbed_blocks)
+{
+   if (r == NULL || g_fuse_depth >= 16)
+      return false;
+   tree_t b_vlog = resolve_vlog_child_block(b_comp_or_vlog);
+   if (b_vlog == NULL || !vlog_block_ports_fusable(b_vlog))
+      return false;
+   const bool has_comp_wrap = (b_vlog != b_comp_or_vlog);
+
+   build_index_t idx = {
+      .block_map             = hash_new(32),
+      .path_map              = shash_new(32),
+      .allow_fused_vlog_root = true,
+   };
+   g_fuse_depth++;
+   blk_node_t *rb = index_build_walk(&idx, b_vlog, NULL);
+   APUSH(idx.roots, rb);
+   for (unsigned i = 0; i < idx.all_blocks.count; i++)
+      check_block_local_eligibility(&idx, idx.all_blocks.items[i]);
+   compute_subtree_eligibility(&idx, rb);
+   if (!rb->subtree_eligible || rb->must_be_root) {
+      g_fuse_depth--;
+      free_build_index(&idx);
+      return false;
+   }
+
+   blk_list_t dummy_roots = AINIT;
+   mark_region_blocks(rb, r->id, &dummy_roots);
+   ACLEAR(dummy_roots);
+
+   const unsigned prev_ffs = r->ffs.count;
+   const unsigned prev_mems = r->memories.count;
+   const unsigned prev_latches = r->latches.count;
+   const unsigned prev_opaques = r->opaques.count;
+
+   flat_ctx_t fc = {
+      .idx               = &idx,
+      .r                 = r,
+      .bn_to_env         = hash_new(32),
+      .const1_map        = ihash_new(64),
+      .extract_map       = ihash_new(256),
+      .unary_map         = ihash_new(256),
+      .max_unroll        = core_max_unroll(),
+      .override_net_id   = -1,
+      .override_val_v    = -1,
+      .is_fused_sv_child = true,
+      .absorbed_blocks   = absorbed_blocks,
+   };
+   fc.v_const0_1 = emit_const_u64(&fc, 1, 0, 0, false);
+   fc.v_const1_1 = emit_const_u64(&fc, 1, 1, 0, false);
+
+   // 1. Populate nets for the SV child subtree (without creating region IOs)
+   populate_block_nets(&fc, rb, NULL, true);
+
+   if (absorbed_blocks != NULL) {
+      hset_insert(absorbed_blocks, b_comp_or_vlog);
+      for (unsigned i = 0; i < idx.all_blocks.count; i++) {
+         blk_node_t *bn = idx.all_blocks.items[i];
+         if (bn->region_id == r->id)
+            hset_insert(absorbed_blocks, bn->block);
+      }
+   }
+
+   // 2. Wire b_vlog's V_PORT_DECLs directly to comp_port_nids[]
+   blk_env_t *rb_env = hash_get(fc.bn_to_env, rb);
+   vlog_node_t body = rb->body;
+   const unsigned np = (unsigned)vlog_ports(body);
+   for (unsigned i = 0; i < np; i++) {
+      vlog_node_t pref = vlog_port(body, i);
+      vlog_node_t pd = vlog_ref(pref);
+      const int32_t raw_cnid = env_lookup_net(rb_env, pd);
+      if (raw_cnid < 0)
+         continue;
+      const int32_t cnid = core_net_find(r, raw_cnid);
+
+      int32_t parent_nid = -1;
+      if (!has_comp_wrap) {
+         if (i < n_comp_ports)
+            parent_nid = comp_port_nids[i];
+      }
+      else if ((int)i < tree_params(b_vlog)) {
+         tree_t pm = tree_param(b_vlog, (int)i);
+         tree_t val = tree_value(pm);
+         if (tree_kind(val) == T_OPEN)
+            continue;
+         while (tree_kind(val) == T_CONV_FUNC || tree_kind(val) == T_TYPE_CONV)
+            val = tree_value(val);
+         if (tree_kind(val) == T_REF) {
+            tree_t cport = tree_ref(val);
+            const unsigned nc = (unsigned)tree_ports(b_comp_or_vlog);
+            for (unsigned j = 0; j < nc && j < n_comp_ports; j++) {
+               if (tree_port(b_comp_or_vlog, (int)j) == cport) {
+                  parent_nid = comp_port_nids[j];
+                  break;
+               }
+            }
+         }
+      }
+      if (parent_nid < 0)
+         continue;
+      parent_nid = core_net_find(r, parent_nid);
+
+      core_net_t *cnet = &(r->nets.items[cnid]);
+      core_net_t *pnet = &(r->nets.items[parent_nid]);
+      const unsigned pk = vlog_subkind(pd);
+
+      if (pk == V_PORT_INPUT) {
+         if (cnet->width == pnet->width
+             && cnet->is_two_state == pnet->is_two_state
+             && cnet->driver_v < 0 && cnet->slice_wrs.count == 0) {
+            r->nets.items[cnid].alias_to = parent_nid;
+            r->n_collapsed_nets++;
+         }
+         else {
+            int32_t v = emit_net_rd(&fc, parent_nid);
+            if (cnet->is_two_state && r->verts.items[v].is_two_state == 0)
+               v = emit_coerce_2s(&fc, v);
+            v = emit_resize(&fc, v, cnet->width, cnet->is_signed);
+            r->nets.items[cnid].driver_v = v;
+         }
+      }
+      else if (pk == V_PORT_OUTPUT) {
+         int32_t v = emit_net_rd(&fc, cnid);
+         if (pnet->is_two_state && r->verts.items[v].is_two_state == 0)
+            v = emit_coerce_2s(&fc, v);
+         v = emit_resize(&fc, v, pnet->width, cnet->is_signed);
+         r->nets.items[parent_nid].driver_v = v;
+      }
+   }
+
+   // 3. Collapse internal SV child port maps & wire cutouts / fused VHDL children
+   collapse_port_maps(&fc, rb, true);
+
+   hset_t *shell_set = hset_new(32);
+   wire_cutout_children(&fc, rb, rb, shell_set);
+   hset_free(shell_set);
+
+   for (unsigned i = 0; i < fc.port_assigns.count; i++) {
+      const port_assign_t *pa = &(fc.port_assigns.items[i]);
+      const int32_t raw_cnid = env_lookup_net(pa->child_env, pa->formal);
+      if (raw_cnid < 0)
+         continue;
+      const int32_t cnid = core_net_find(r, raw_cnid);
+      const core_net_t *cnet = &(r->nets.items[cnid]);
+      if (vlog_subkind(pa->formal) == V_PORT_INPUT) {
+         int32_t rhs_v = lower_rhs_expr(&fc, pa->parent_env, NULL, pa->actual,
+                                        cnet->width);
+         rhs_v = emit_resize(&fc, rhs_v, cnet->width,
+                             r->verts.items[rhs_v].is_signed != 0);
+         r->nets.items[cnid].driver_v = rhs_v;
+         if (r->verts.items[rhs_v].op == CORE_OP_CONST)
+            r->nets.items[cnid].flags |= CORE_NET_CONST;
+      }
+      else if (vlog_subkind(pa->formal) == V_PORT_OUTPUT) {
+         const int32_t rhs_v = emit_net_rd(&fc, cnid);
+         record_cont_assign_lhs(&fc, pa->parent_env, pa->actual, rhs_v);
+      }
+   }
+
+   // 4. Lower SV body, slice assembly, FF merge, and 2-state coercion
+   lower_block_body(&fc, rb);
+   assemble_slice_drivers(&fc);
+   emit_multi_nba_pulse_ffs(&fc);
+   merge_duplicate_ffs(&fc);
+   split_mixed_state_comb_nets(&fc);
+
+   for (unsigned i = 0; i < r->nets.count; i++) {
+      if (r->nets.items[i].alias_to < 0 && r->nets.items[i].is_two_state
+          && (r->nets.items[i].flags & CORE_NET_SV_SIG)) {
+         if (r->nets.items[i].driver_v >= 0) {
+            const int32_t cv = emit_coerce_2s(&fc, r->nets.items[i].driver_v);
+            r->nets.items[i].driver_v = cv;
+         }
+         if (r->nets.items[i].init_v >= 0) {
+            const int32_t cv = emit_coerce_2s(&fc, r->nets.items[i].init_v);
+            r->nets.items[i].init_v = cv;
+         }
+      }
+   }
+   for (unsigned i = prev_ffs; i < r->ffs.count; i++) {
+      const int32_t qn = core_net_find(r, r->ffs.items[i].net_id);
+      if (r->nets.items[qn].is_two_state) {
+         const int32_t dv = emit_coerce_2s(&fc, r->ffs.items[i].d_v);
+         r->ffs.items[i].d_v = dv;
+         if (r->ffs.items[i].rst_val_v >= 0) {
+            const int32_t rv = emit_coerce_2s(&fc, r->ffs.items[i].rst_val_v);
+            r->ffs.items[i].rst_val_v = rv;
+         }
+      }
+   }
+
+   // 5. Register SV FF & memory state bindings for Mode-B <-> core switching
+   svcore_append_sv_state_binds(r, prev_ffs, prev_mems, prev_latches);
+   r->flags |= CORE_REG_MIXED_FUSED;
+
+   const bool ok = (r->opaques.count == prev_opaques);
+
+   for (unsigned i = 0; i < fc.envs.count; i++) {
+      if (fc.envs.items[i]->net_map != NULL)
+         hash_free(fc.envs.items[i]->net_map);
+      if (fc.envs.items[i]->unpacked_map != NULL)
+         hash_free(fc.envs.items[i]->unpacked_map);
+      if (fc.envs.items[i]->const_map != NULL)
+         hash_free(fc.envs.items[i]->const_map);
+      free(fc.envs.items[i]);
+   }
+   ACLEAR(fc.envs);
+   for (unsigned i = 0; i < fc.unpacked_arrs.count; i++)
+      free(fc.unpacked_arrs.items[i]);
+   ACLEAR(fc.unpacked_arrs);
+   for (unsigned i = 0; i < fc.const_vals.count; i++) {
+      free(fc.const_vals.items[i]->a_wide);
+      free(fc.const_vals.items[i]->b_wide);
+      free(fc.const_vals.items[i]);
+   }
+   ACLEAR(fc.const_vals);
+   ACLEAR(fc.port_assigns);
+   ACLEAR(fc.locals);
+   ACLEAR(fc.comb_rbw_nets);
+   ACLEAR(fc.comb_sens_slices);
+   ACLEAR(fc.explicit_sens_uncov);
+   ACLEAR(fc.multi_nba_pulses);
+   if (fc.local_map != NULL)
+      hash_free(fc.local_map);
+   hash_free(fc.bn_to_env);
+   ihash_free(fc.const1_map);
+   ihash_free(fc.extract_map);
+   ihash_free(fc.unary_map);
+
+   g_fuse_depth--;
+   free_build_index(&idx);
+   return ok;
+}
+
 core_design_t *svcore_build_regions(tree_t top)
 {
    assert(tree_kind(top) == T_ELAB);
@@ -15070,6 +15798,7 @@ core_design_t *svcore_build_regions(tree_t top)
    // Phase 3: Flatten each region into a word-level 4-state DFG
    const bool is_auto = (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO);
    const bool dump_detail = core_dump_enabled();
+   hset_t *absorbed_blocks = hset_new(64);
    design = xcalloc(sizeof(core_design_t));
    design->top = top;
 
@@ -15081,8 +15810,9 @@ core_design_t *svcore_build_regions(tree_t top)
                    istr(rb->hier_name));
          continue;
       }
-      core_region_t *r = flatten_region(&idx, rb, rb->region_id);
-      if (is_auto) {
+      core_region_t *r = flatten_region(&idx, rb, rb->region_id,
+                                        absorbed_blocks);
+      if (is_auto && !(r->flags & CORE_REG_MIXED_FUSED)) {
          const char *why = NULL;
          if (!core_auto_pre_opt_ok(r, &why)) {
             if (dump_detail)
@@ -15100,7 +15830,8 @@ core_design_t *svcore_build_regions(tree_t top)
    }
 
    if (vhdl_core_is_enabled(NULL))
-      vhdl_core_build_regions(top, &design);
+      vhdl_core_build_regions_ex(top, &design, absorbed_blocks);
+   hset_free(absorbed_blocks);
 
    if (is_auto && design->regions.count == 0) {
       core_design_free(design);
@@ -15118,49 +15849,7 @@ core_design_t *svcore_build_regions(tree_t top)
  cleanup:
    // Free index structures
    ACLEAR(region_roots);
-   for (unsigned i = 0; i < idx.drv_pool.count; i++) {
-      ACLEAR(idx.drv_pool.items[i]->ranges);
-      free(idx.drv_pool.items[i]);
-   }
-   ACLEAR(idx.drv_pool);
-   for (unsigned i = 0; i < idx.const_pool.count; i++)
-      free(idx.const_pool.items[i]);
-   ACLEAR(idx.const_pool);
-   for (unsigned i = 0; i < idx.all_blocks.count; i++) {
-      blk_node_t *bn = idx.all_blocks.items[i];
-      ACLEAR(bn->children);
-      free(bn->norm_path);
-      if (bn->decl_set != NULL) hset_free(bn->decl_set);
-      if (bn->const_cache != NULL) hash_free(bn->const_cache);
-      if (bn->drv_map != NULL) hash_free(bn->drv_map);
-      if (bn->dyn_wr_mems != NULL) hset_free(bn->dyn_wr_mems);
-      if (bn->mat_decls != NULL) hset_free(bn->mat_decls);
-      if (bn->nd_decls != NULL) hset_free(bn->nd_decls);
-      if (bn->wr_decls != NULL) hset_free(bn->wr_decls);
-      if (bn->cut_assign_decls != NULL) hset_free(bn->cut_assign_decls);
-      if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
-      if (bn->forced_decls != NULL) hset_free(bn->forced_decls);
-      if (bn->inout_passthru_ports != NULL) hset_free(bn->inout_passthru_ports);
-      ACLEAR(bn->obs_stmts);
-      if (bn->obs_stmt_set != NULL) hset_free(bn->obs_stmt_set);
-      for (unsigned j = 0; j < bn->fused_svas.count; j++)
-         ACLEAR(bn->fused_svas.items[j].leaves);
-      ACLEAR(bn->fused_svas);
-      if (bn->fused_sva_set != NULL) hset_free(bn->fused_sva_set);
-      if (bn->sva_sampled_map != NULL) hash_free(bn->sva_sampled_map);
-      ACLEAR(bn->obs_sva_decls);
-      ACLEAR(bn->obs_refs);
-      ACLEAR(bn->obs_wr_refs);
-      ACLEAR(bn->obs_funcs);
-      free(bn);
-   }
-   ACLEAR(idx.all_blocks);
-   ACLEAR(idx.roots);
-   ACLEAR(idx.hrefs);
-   ACLEAR(idx.ext_rd_refs);
-   ACLEAR(idx.dump_refs);
-   hash_free(idx.block_map);
-   shash_free(idx.path_map);
+   free_build_index(&idx);
 
    return design;
 }

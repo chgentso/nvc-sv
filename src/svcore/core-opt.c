@@ -84,7 +84,8 @@ static int32_t net_const_init_v(const core_region_t *r, const core_net_t *net)
    if (net->driver_v >= 0 || net->init_v < 0 || net->is_mem
        || net->alias_to >= 0 || net->slice_wrs.count > 0
        || (net->flags & ~(uint32_t)(CORE_NET_CONST
-                                    | CORE_NET_MATERIALISED)) != 0)
+                                    | CORE_NET_MATERIALISED
+                                    | CORE_NET_SV_SIG)) != 0)
       return -1;
    const core_vert_t *iv = &(r->verts.items[net->init_v]);
    if (iv->op != CORE_OP_CONST || iv->width != net->width)
@@ -911,7 +912,7 @@ static bool opt_net_never_changes(const core_region_t *r, int32_t nid)
    return net->driver_v < 0 && net->init_v < 0 && !net->is_mem
       && net->alias_to < 0 && net->slice_wrs.count == 0
       && (net->flags & ~(uint32_t)(CORE_NET_MATERIALISED | CORE_NET_CLOCK
-                                   | CORE_NET_ASYNC_RST)) == 0;
+                                   | CORE_NET_ASYNC_RST | CORE_NET_SV_SIG)) == 0;
 }
 
 static void opt_canonicalize_nets(core_region_t *r)

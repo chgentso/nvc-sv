@@ -50,6 +50,7 @@
 #include "svsim/svsim.h"
 #include "thread.h"
 #include "type.h"
+#include "vhdl/vhdl-core-lower.h"
 #include "vlog/vlog-defs.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-island-lower.h"
@@ -56439,6 +56440,8 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
           != SVSIM_FB_NONE
        || (vlog_flags(body) & (VLOG_F_GEN_BODY | VLOG_F_INTERFACE))
        || vlog_instance_is_mixed(body, trans)
+       || ({ core_region_t *_mr = svcore_find_region_member(trans);
+             _mr != NULL && (_mr->flags & CORE_REG_MIXED_FUSED) != 0; })
        || !vlog_svsim_body_selected(body))
       return NULL;
 
@@ -57373,12 +57376,17 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
    if (islands_enabled && !is_gen_body) {
       const bool is_mixed = vlog_instance_is_mixed(body, trans);
+      core_region_t *mr = svcore_find_region_member(trans);
+      const bool in_mixed_fused = (mr != NULL
+                                   && (mr->flags & CORE_REG_MIXED_FUSED) != 0);
       // Code coverage observes kernel signals: the design falls back.
       // Assertion/functional coverage keeps fast engines active.
-      vlog_island_set_pending(hide);
-      st->svsim_ctx = vlog_svsim_prepare(body, qual, is_mixed, mu,
-                                         island_cover_fb, assert_cover, hide);
-      vlog_island_set_pending(NULL);
+      if (!in_mixed_fused) {
+         vlog_island_set_pending(hide);
+         st->svsim_ctx = vlog_svsim_prepare(body, qual, is_mixed, mu,
+                                            island_cover_fb, assert_cover, hide);
+         vlog_island_set_pending(NULL);
+      }
 
       if (hide != NULL) {
          // The kernel signals of the nets svsim does not leave out, in
@@ -64259,9 +64267,108 @@ static mir_value_t vlog_emit_core_obs_init(vlog_gen_t *g, tree_t b,
    return mir_build_instance_init(mu, inst_name, args, nargs);
 }
 
-static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
-                                        tree_t root_block, vlog_node_t body,
-                                        ident_t qual, mir_value_t resfn)
+static void vlog_emit_core_find_helper(mir_context_t *mc,
+                                       const core_region_t *r)
+{
+   ident_t fsym = vhdl_core_find_helper_sym(r->root_name);
+   if (mir_contains_unit(mc, fsym))
+      return;
+   mir_unit_t *fmu = mir_unit_new(mc, fsym, tree_to_object(r->root_block),
+                                  MIR_UNIT_FUNCTION, NULL);
+   mir_type_t fb = mir_int_type(fmu, 0, 255);
+   mir_type_t fp = mir_pointer_type(fmu, fb);
+   mir_type_t fo = mir_offset_type(fmu);
+   mir_set_result(fmu, fp);
+   const char *rstr_s = istr(r->root_name);
+   mir_value_t rptr = mir_build_address_of(fmu, mir_const_string(fmu, rstr_s));
+   mir_value_t fargs[2] = {
+      rptr,
+      mir_const(fmu, fo, (int64_t)strlen(rstr_s)),
+   };
+   mir_value_t res = mir_build_fcall(fmu, ident_new("__svcore_find_region"),
+                                     fp, MIR_NULL_STAMP, fargs, 2);
+   mir_build_return(fmu, res);
+   mir_optimise(fmu, MIR_PASS_O0);
+   mir_put_unit(mc, fmu);
+}
+
+static void vlog_emit_sv_state_binds(vlog_gen_t *g, tree_t b, vlog_node_t body,
+                                     const core_region_t *r, mir_value_t reg,
+                                     mir_value_t inst)
+{
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_shape_t *bshape = mir_get_shape(g->mir, vlog_ident(body));
+
+   for (unsigned i = 0; i < r->vhdl_state_binds.count; i++) {
+      const core_vhdl_state_bind_t *sb = &(r->vhdl_state_binds.items[i]);
+      if (!(sb->flags & CORE_VS_SV_LOGIC) || sb->vlog_block != b
+          || sb->vlog_decl == NULL)
+         continue;
+
+      mir_value_t sig = MIR_NULL_VALUE;
+      int hops = 0;
+      mir_value_t found = mir_search_object(mu, sb->vlog_decl, &hops);
+      if (mir_is_null(found) && vlog_kind(body) == V_INST_BODY) {
+         const int nports = vlog_ports(body);
+         for (int p = 0; p < nports; p++) {
+            vlog_node_t pref = vlog_port(body, p);
+            if (vlog_kind(pref) != V_REF)
+               continue;
+            vlog_node_t pd = vlog_ref(pref);
+            if (vlog_kind(pd) == V_PORT_DECL && vlog_has_ref(pd)
+                && vlog_ref(pd) == sb->vlog_decl) {
+               hops = 0;
+               found = mir_search_object(mu, pd, &hops);
+               if (!mir_is_null(found))
+                  break;
+            }
+         }
+      }
+      if (!mir_is_null(found) && hops == 0) {
+         mir_type_t ft = mir_get_type(mu, found);
+         if (mir_get_class(mu, ft) == MIR_TYPE_SIGNAL)
+            sig = found;
+         else if (mir_get_class(mu, ft) == MIR_TYPE_POINTER
+                  && mir_get_class(mu, mir_get_pointer(mu, ft)) == MIR_TYPE_SIGNAL)
+            sig = mir_build_load(mu, found);
+      }
+      if (mir_is_null(sig) && bshape != NULL && !mir_is_null(inst)) {
+         int sh_hops = 0;
+         mir_type_t st = MIR_NULL_TYPE;
+         int slot = mir_shape_search_object(bshape, sb->vlog_decl,
+                                            vlog_ident(sb->vlog_decl),
+                                            &sh_hops, &st);
+         if (slot >= 0 && sh_hops == 0 && !mir_is_null(st)
+             && mir_get_class(mu, st) == MIR_TYPE_SIGNAL) {
+            mir_value_t lv = mir_build_link_var(mu, inst,
+                                                vlog_ident(sb->vlog_decl), st);
+            sig = mir_build_load(mu, lv);
+         }
+      }
+      if (mir_is_null(sig))
+         continue;
+
+      mir_value_t b_args[] = {
+         reg,
+         mir_const(mu, t_offset, SVCORE_BIND_STATE),
+         mir_const(mu, t_offset, (int64_t)i),
+         sig,
+      };
+      mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_bind"),
+                                        t_offset, MIR_NULL_STAMP,
+                                        b_args, ARRAY_LEN(b_args));
+      mir_build_consume(mu, res);
+   }
+}
+
+static mir_value_t vlog_lower_core_region_root_ex(vlog_gen_t *g,
+                                                  const core_region_t *r,
+                                                  tree_t root_block,
+                                                  vlog_node_t body,
+                                                  ident_t qual,
+                                                  mir_value_t resfn,
+                                                  bool emit_return)
 {
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
@@ -64510,6 +64617,9 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
       mir_build_consume(mu, res);
    }
 
+   if (!emit_return)
+      return reg;
+
    const core_obs_block_t *root_obs = svcore_find_obs_block(root_block, NULL);
    if (root_obs != NULL) {
       mir_value_t inst = vlog_emit_core_obs_init(g, root_block, body, qual,
@@ -64517,11 +64627,12 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
                                                  MIR_NULL_VALUE);
       mir_set_result(mu, mir_get_type(mu, inst));
       mir_build_return(mu, inst);
-      return;
+      return inst;
    }
 
    mir_set_result(mu, t_ptr);
    mir_build_return(mu, reg);
+   return reg;
 }
 
 static void vlog_lower_vhdl_port_convs(mir_context_t *mc, mir_unit_t *mu,
@@ -64744,9 +64855,12 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    ident_t co_root_name = NULL;
    const core_cutout_t *co = sv_elab_only
       ? NULL : svcore_find_cutout(b, &co_root_name);
+   core_region_t *co_region = (co != NULL) ? svcore_find_cutout_region(b) : NULL;
+   const bool co_fused = (co != NULL && co_region != NULL
+                          && (co_region->flags & CORE_REG_MIXED_FUSED) != 0);
 
    mir_shape_t *shape = NULL;
-   if (parent != NULL && co == NULL)
+   if (parent != NULL && (co == NULL || co_fused))
       shape = mir_get_shape(mc, parent);
 
    mir_unit_t *mu = mir_unit_new(mc, qual, tree_to_object(b),
@@ -64854,7 +64968,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       vlog_node_t port = vlog_ref(v);
       assert(vlog_kind(port) == V_PORT_DECL);
 
-      if (co != NULL) {
+      if (co != NULL && !co_fused) {
          const core_cutout_port_t *cp = NULL;
          for (unsigned k = 0; k < co->ports.count; k++) {
             if (co->ports.items[k].formal == port) {
@@ -65145,6 +65259,30 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       }
    }
 
+   if (co_fused && co->ports.count > 0) {
+      for (unsigned k = 0; k < co->ports.count; k++) {
+         const core_cutout_port_t *cp = &(co->ports.items[k]);
+         if (cp->kind == CORE_CUTOUT_PASSTHROUGH)
+            continue;
+         int hops = 0;
+         mir_value_t nets = mir_search_object(mu, cp->formal, &hops);
+         if (mir_is_null(nets) || hops != 0)
+            continue;
+         const svcore_bind_kind_t bk = (cp->kind == CORE_CUTOUT_INPUT)
+            ? SVCORE_BIND_OUTPUT : SVCORE_BIND_INPUT;
+         mir_value_t b_args[] = {
+            co_reg,
+            mir_const(mu, t_offset, bk),
+            mir_const(mu, t_offset, (int64_t)cp->io_idx),
+            nets,
+         };
+         mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_bind"),
+                                           t_offset, MIR_NULL_STAMP,
+                                           b_args, ARRAY_LEN(b_args));
+         mir_build_consume(mu, res);
+      }
+   }
+
    for (int i = 0; i < vlog_nports; i++) {
       vlog_node_t ref = vlog_port(body, i);
       assert(vlog_kind(ref) == V_REF);
@@ -65221,20 +65359,30 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    }
 
    core_region_t *core_r = sv_elab_only ? NULL : svcore_find_region_by_root(b);
+   mir_value_t fused_root_reg = MIR_NULL_VALUE;
    if (core_r != NULL) {
-      if (vhdl_nports > 0 && shape != NULL) {
-         mir_value_t dummy_inst = mir_build_null(
-            mu, mir_context_type(mu, qual));
-         vlog_lower_vhdl_port_convs(mc, mu, qual, body, b, shape, qual,
-                                    dummy_inst, vhdl_nports, vlog_nports);
+      if ((core_r->flags & CORE_REG_MIXED_FUSED) != 0) {
+         vlog_emit_core_find_helper(mc, core_r);
+         fused_root_reg = vlog_lower_core_region_root_ex(&g, core_r, b, body,
+                                                         qual, resfn, false);
+         // Fall through to emit Mode-B fallback instance & child blocks
       }
-      vlog_lower_core_region_root(&g, core_r, b, body, qual, resfn);
-      ACLEAR(path_ports);
-      vlog_lower_cleanup(&g);
-      hash_free(map);
-      mir_optimise(mu, MIR_PASS_O1);
-      mir_put_unit(mc, mu);
-      return;
+      else {
+         if (vhdl_nports > 0 && shape != NULL) {
+            mir_value_t dummy_inst = mir_build_null(
+               mu, mir_context_type(mu, qual));
+            vlog_lower_vhdl_port_convs(mc, mu, qual, body, b, shape, qual,
+                                       dummy_inst, vhdl_nports, vlog_nports);
+         }
+         (void)vlog_lower_core_region_root_ex(&g, core_r, b, body, qual, resfn,
+                                              true);
+         ACLEAR(path_ports);
+         vlog_lower_cleanup(&g);
+         hash_free(map);
+         mir_optimise(mu, MIR_PASS_O1);
+         mir_put_unit(mc, mu);
+         return;
+      }
    }
 
    const int extra_args = (body_kind == V_INST_BODY
@@ -65342,6 +65490,30 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    vlog_lower_vhdl_port_convs(mc, mu, qual, body, b, shape, vlog_ident(body),
                               inst, vhdl_nports, vlog_nports);
+
+   if (!sv_elab_only) {
+      if (!mir_is_null(fused_root_reg) && core_r != NULL) {
+         vlog_emit_sv_state_binds(&g, b, body, core_r, fused_root_reg, inst);
+      }
+      else {
+         core_region_t *mem_r = svcore_find_region_member(b);
+         if (mem_r != NULL && (mem_r->flags & CORE_REG_MIXED_FUSED) != 0
+             && b != mem_r->root_block) {
+            mir_type_t t_ptr = mir_pointer_type(mu, t_net_value);
+            mir_value_t rstr = mir_build_address_of(
+               mu, mir_const_string(mu, istr(mem_r->root_name)));
+            mir_value_t f_args[] = {
+               rstr,
+               mir_const(mu, t_offset, (int64_t)ident_len(mem_r->root_name)),
+            };
+            mir_value_t freg = mir_build_fcall(mu,
+                                               ident_new("__svcore_find_region"),
+                                               t_ptr, MIR_NULL_STAMP,
+                                               f_args, ARRAY_LEN(f_args));
+            vlog_emit_sv_state_binds(&g, b, body, mem_r, freg, inst);
+         }
+      }
+   }
 
    mir_build_return(mu, inst);
 

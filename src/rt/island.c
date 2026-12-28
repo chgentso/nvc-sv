@@ -18327,6 +18327,8 @@ void rt_island_sync_to_signal(rt_model_t *m, rt_signal_t *sig)
 
    rt_island_sig_t *s = hash_get(mgr->sig_map, sig);
    for (; s != NULL; s = s->next_owner) {
+      if (island_vhdl_muted(s->isl))
+         continue;
       if ((s->flags & RT_ISIG_VHDL_SCHED)
           && (s->flags & (RT_ISIG_OUT | RT_ISIG_OBSERVED))
           && !(s->flags & (RT_ISIG_DIRECT_LINK | RT_ISIG_PRUNED)))
@@ -18336,6 +18338,8 @@ void rt_island_sync_to_signal(rt_model_t *m, rt_signal_t *sig)
 
    for (rt_island_alias_t *a = hash_get(mgr->alias_map, sig);
         a != NULL; a = a->next) {
+      if (island_vhdl_muted(a->src_s->isl))
+         continue;
       if (a->src_s->flags & RT_ISIG_DIRECT_LINK) {
          if (a->width > 0)
             island_sync_alias_raw_slice_to(a, 0, a->width, false);
@@ -18369,6 +18373,8 @@ void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig)
 
    rt_island_sig_t *s = hash_get(mgr->sig_map, sig);
    for (; s != NULL; s = s->next_owner) {
+      if (island_vhdl_muted(s->isl))
+         continue;
       if ((s->flags & (RT_ISIG_PRUNED | RT_ISIG_DIRECT_LINK))
           || !(s->flags & (RT_ISIG_OUT | RT_ISIG_OBSERVED)))
          island_sync_sig_raw(s->isl, s, false);
@@ -18376,6 +18382,8 @@ void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig)
 
    for (rt_island_alias_t *a = hash_get(mgr->alias_map, sig);
         a != NULL; a = a->next) {
+      if (island_vhdl_muted(a->src_s->isl))
+         continue;
       if (a->src_s->flags & RT_ISIG_DIRECT_LINK) {
          if (a->width > 0)
             island_sync_alias_raw_slice_to(a, 0, a->width, false);
@@ -18413,6 +18421,8 @@ void rt_island_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
 
    rt_island_sig_t *s = hash_get(mgr->sig_map, sig);
    for (; s != NULL; s = s->next_owner) {
+      if (island_vhdl_muted(s->isl))
+         continue;
       if ((s->flags & RT_ISIG_VHDL_SCHED)
           && (s->flags & (RT_ISIG_OUT | RT_ISIG_OBSERVED))
           && !(s->flags & (RT_ISIG_DIRECT_LINK | RT_ISIG_PRUNED)))
@@ -18428,6 +18438,8 @@ void rt_island_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
 
    for (rt_island_alias_t *a = hash_get(mgr->alias_map, sig);
         a != NULL; a = a->next) {
+      if (island_vhdl_muted(a->src_s->isl))
+         continue;
       if (!(a->src_s->flags & RT_ISIG_DIRECT_LINK))
          continue;
       const uint32_t a_start = (uint32_t)a->sig_offset;
@@ -18699,10 +18711,14 @@ void rt_island_on_hier_bound(rt_model_t *m, rt_signal_t *sig)
    rt_island_on_observer_attached(m, sig);
 }
 
-static const uint8_t *island_watch_owner_mute(const rt_watch_t *w)
+const uint8_t *rt_island_watch_owner_mute(const rt_watch_t *w)
 {
    if (w == NULL)
       return NULL;
+   if (w->fn == island_input_watch_cb) {
+      const rt_island_sig_t *s = w->user_data;
+      return s != NULL && s->isl != NULL ? s->isl->vhdl_core_mute : NULL;
+   }
    if (w->fn == island_clk_watch_cb || w->fn == island_rst_watch_cb) {
       const rt_island_domain_t *dom = w->user_data;
       return dom != NULL && dom->isl != NULL ? dom->isl->vhdl_core_mute : NULL;
@@ -18799,7 +18815,7 @@ static void island_on_internal_obs(rt_model_t *m, rt_island_t *isl,
 void rt_island_on_watch_observer_attached(rt_model_t *m, rt_signal_t *sig,
                                           const rt_watch_t *w)
 {
-   island_on_observer_attached_ex(m, sig, island_watch_owner_mute(w));
+   island_on_observer_attached_ex(m, sig, rt_island_watch_owner_mute(w));
 }
 
 void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)

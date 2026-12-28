@@ -43,6 +43,7 @@ typedef enum {
    CORE_NET_SVA_HIST      = (1u << 14), // Synthetic $past/$rose/... history output net
    CORE_NET_INIT_STD_U    = (1u << 15), // Uninitialized VHDL std_logic ('U' at t=0)
    CORE_NET_SCALAR_INT    = (1u << 16), // VHDL scalar integer/enum rt_signal_t
+   CORE_NET_SV_SIG        = (1u << 17), // Verilog/SV signal encoding (0/1/Z/X)
 } core_net_flags_t;
 
 typedef enum {
@@ -64,8 +65,10 @@ typedef enum {
 } core_clk_t0_t;
 
 typedef enum {
-   CORE_REG_VHDL    = (1u << 0),   // VHDL RTL region (next-delta publish, skip UPDATE slot)
-   CORE_REG_VHDL_PROMOTABLE = (1u << 1), // all state can be bound to VHDL signals
+   CORE_REG_VHDL            = (1u << 0), // VHDL RTL region (next-delta publish, skip UPDATE slot)
+   CORE_REG_VHDL_PROMOTABLE = (1u << 1), // all state can be bound to VHDL/SV signals
+   CORE_REG_SV_ROOT         = (1u << 2), // Root block is Verilog/SV (registered by vlog-lower.c)
+   CORE_REG_MIXED_FUSED     = (1u << 3), // Fused mixed VHDL<->SV single region
 } core_reg_flags_t;
 
 #define CORE_VHDL_BIND_MAX_DEPTH 8
@@ -90,17 +93,20 @@ typedef enum {
    CORE_VS_TWO_STATE  = (1u << 2),
    CORE_VS_MEM        = (1u << 3),
    CORE_VS_ARRAY_ELEM = (1u << 4), // element of an unpacked array signal
+   CORE_VS_SV_LOGIC   = (1u << 5), // SV 4-state logic signal (0/1/Z/X)
 } core_vhdl_state_flags_t;
 
 typedef struct {
    core_vhdl_bind_t bind;
-   uint8_t  kind;         // core_vhdl_state_kind_t
+   vlog_node_t vlog_decl;  // Set when flags & CORE_VS_SV_LOGIC
+   tree_t      vlog_block; // Owning SV T_BLOCK when flags & CORE_VS_SV_LOGIC
+   uint8_t  kind;          // core_vhdl_state_kind_t
    uint32_t width;
    uint32_t nwords;
-   uint32_t flags;        // core_vhdl_state_flags_t
-   int32_t  net_id;       // FF/latch core net
-   int32_t  mem_idx;      // index into r->memories for MEM
-   uint32_t elem_stride;  // bytes per element in the VHDL memory signal
+   uint32_t flags;         // core_vhdl_state_flags_t
+   int32_t  net_id;        // FF/latch core net
+   int32_t  mem_idx;       // index into r->memories for MEM
+   uint32_t elem_stride;   // bytes per element in the VHDL/SV memory signal
    uint32_t depth;
 } core_vhdl_state_bind_t;
 
@@ -481,6 +487,7 @@ typedef struct {
    A(core_vhdl_bind_t)   vhdl_mat_binds;
    A(core_vhdl_state_bind_t) vhdl_state_binds;
    A(tree_t)             vhdl_obs_procs;
+   bool                  vhdl_fusion_unpromotable;
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;
@@ -944,6 +951,15 @@ void svcore_reset(void);
 void svcore_release_region_graph(core_region_t *r);
 void svcore_release_sched(core_design_t *d);
 const char *core_op_name(core_op_t op);
+
+// Mixed-language single-region fusion hooks (core-build.c <-> vhdl-core-lower.c)
+bool svcore_can_fuse_into_vhdl(tree_t b_comp_or_vlog);
+bool svcore_flatten_into_vhdl_region(core_region_t *r, tree_t b_comp_or_vlog,
+                                     const int32_t *comp_port_nids,
+                                     unsigned n_comp_ports,
+                                     hset_t *absorbed_blocks);
+void svcore_remove_absorbed_regions(core_design_t *d, hset_t *absorbed_blocks);
+bool svcore_region_has_sv_root(const core_region_t *r);
 
 bool svcore_is_enabled(cover_data_t *cover);
 bool svcore_region_is_active(const core_region_t *r);

@@ -323,14 +323,23 @@ static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
    vlog_node_t body = tree_vlog(tree_ref(hier));
 
    if (svcore_is_region_root(b) || svcore_is_cutout_shell(b)) {
+      core_region_t *vr = svcore_find_region_by_root(b);
+      const bool vr_fused = (vr != NULL && (vr->flags & CORE_REG_MIXED_FUSED));
+      if (vr_fused && !hset_contains(parent->instances, body)) {
+         reheat_lower_vlog_instance(parent, body, parent_cloned, b,
+                                    tree_ident(hier));
+         hset_insert(parent->instances, body);
+      }
       vlog_lower_block(parent->mir, parent_cloned, b);
       hset_insert(parent->lowered_blocks, b);
-      if (svcore_is_cutout_shell(b) || svcore_region_has_cutouts(b)) {
+      if (vr_fused || svcore_is_cutout_shell(b)
+          || svcore_region_has_cutouts(b)) {
          const int nstmts = tree_stmts(b);
          for (int i = 0; i < nstmts; i++) {
             tree_t s = tree_stmt(b, i);
             if (tree_kind(s) == T_BLOCK
-                && (svcore_is_cutout_shell(s) || svcore_is_cutout_root(s)))
+                && (vr_fused || svcore_is_cutout_shell(s)
+                    || svcore_is_cutout_root(s)))
                reheat_lower_verilog(s, parent, tree_ident2(hier));
          }
       }
@@ -780,7 +789,18 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    ctx.cloned = tree_ident2(hier);
 
    bool vc_dual = false;
+   core_region_t *vr_root = NULL;
    if (tree_subkind(hier) == T_VERILOG) {
+      vr_root = svcore_find_region_by_root(b);
+      const bool vr_fused = (vr_root != NULL
+                             && (vr_root->flags & CORE_REG_MIXED_FUSED))
+         || mir_contains_unit(ctx.mir, vhdl_core_find_helper_sym(ctx.dotted));
+      core_region_t *vm = svcore_find_region_member(b);
+      const bool vm_fused = (vm != NULL && (vm->flags & CORE_REG_MIXED_FUSED))
+         || parent->in_vhdl_core;
+      if (vr_fused || vm_fused)
+         vc_dual = true;
+
       if (!hset_contains(ctx.lowered_blocks, b)) {
          vlog_node_t body = tree_vlog(tree_ref(hier));
          const bool have_inst = mir_contains_unit(ctx.mir, vlog_ident(body));
@@ -788,7 +808,8 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
             || mir_has_leaf_desc(ctx.mir, ctx.dotted);
 
          if (!have_inst && !have_blk && !hset_contains(ctx.instances, body)) {
-            if (!svcore_is_region_root(b) && !svcore_is_cutout_shell(b)) {
+            if (vr_fused || vm_fused
+                || (!svcore_is_region_root(b) && !svcore_is_cutout_shell(b))) {
                reheat_lower_vlog_instance(&ctx, body, parent->cloned, b,
                                           ctx.dotted);
                hset_insert(ctx.instances, body);
@@ -816,7 +837,8 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          }
 
          if (!have_blk) {
-            if (reheat_is_vhdl_shim(b) || svcore_is_region_root(b)
+            if (reheat_is_vhdl_shim(b) || vr_fused || vm_fused
+                || svcore_is_region_root(b)
                 || svcore_is_cutout_shell(b) || svcore_is_cutout_root(b)
                 || !vlog_try_leaf_desc(ctx.mir, parent->cloned, b))
                vlog_lower_block(ctx.mir, parent->cloned, b);
@@ -922,14 +944,15 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    }
 
    if (vc_dual && !parent->in_vhdl_core && ctx.scope != NULL) {
-      const unsigned nc = vcore != NULL ? vcore->cutouts.count : 0;
-      const unsigned no = vcore != NULL ? vcore->vhdl_obs_procs.count : 0;
+      core_region_t *ar = vr_root != NULL ? vr_root : vcore;
+      const unsigned nc = ar != NULL ? ar->cutouts.count : 0;
+      const unsigned no = ar != NULL ? ar->vhdl_obs_procs.count : 0;
       tree_t *cuts = nc > 0 ? xmalloc_array(nc, sizeof(tree_t)) : NULL;
       tree_t *obs = no > 0 ? xmalloc_array(no, sizeof(tree_t)) : NULL;
       for (unsigned i = 0; i < nc; i++)
-         cuts[i] = vcore->cutouts.items[i].block;
+         cuts[i] = ar->cutouts.items[i].block;
       for (unsigned i = 0; i < no; i++)
-         obs[i] = vcore->vhdl_obs_procs.items[i];
+         obs[i] = ar->vhdl_obs_procs.items[i];
       rt_svcore_attach_vhdl_mode_b(ctx.model, ctx.scope,
                                    istr(ctx.dotted), cuts, nc, obs, no);
       free(cuts);

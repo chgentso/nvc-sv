@@ -780,6 +780,9 @@ typedef struct {
    A(vc_decl_entry_t) var_decls;
    hash_t            *var_decl_map;  // tree_t decl -> (void *)(uintptr_t)(idx + 1)
    A(tree_t)          port_cutouts;  // Child blocks carved out with PORT_OUT ports
+   A(tree_t)          fused_vlog_children; // SV child blocks fused into this region
+   hset_t            *absorbed_blocks;     // Shared set of blocks absorbed into regions
+   bool               is_fused_child;      // Lowering a VHDL child inside an SV parent
    hset_t            *cutout_drv_nids; // Canonical nets driven whole-leaf by cutout PORT_OUT
    bool               cutout_partial_drv; // Cutout PORT_OUT drives a proper sub-slice
    bool               in_port_cutout;
@@ -8276,7 +8279,8 @@ static bool vc_vlog_block_is_cutout_candidate(tree_t block)
 static unsigned vc_count_subtree_procs(tree_t block, bool *has_non_vhdl)
 {
    if (vc_block_is_vlog_cutout(block)) {
-      if (vc_block_is_port_cutout_candidate_ex(block, true))
+      if (svcore_can_fuse_into_vhdl(block)
+          || vc_block_is_port_cutout_candidate_ex(block, true))
          return 0;
       *has_non_vhdl = true;
       return 0;
@@ -8623,6 +8627,8 @@ static bool vc_prescan_block(tree_t block, bool is_root,
 static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent)
 {
    APUSH(ctx->r->blocks, block);
+   if (ctx->absorbed_blocks != NULL)
+      hset_insert(ctx->absorbed_blocks, block);
    if (parent != NULL)
       hash_put(ctx->block_parent, block, parent);
    const int nstmts = tree_stmts(block);
@@ -8630,6 +8636,13 @@ static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent
       tree_t s = tree_stmt(block, i);
       if (tree_kind(s) == T_BLOCK) {
          const char *child_reason = NULL;
+         if (vc_block_is_vlog_cutout(s) && svcore_can_fuse_into_vhdl(s)) {
+            APUSH(ctx->fused_vlog_children, s);
+            hash_put(ctx->block_parent, s, block);
+            if (ctx->absorbed_blocks != NULL)
+               hset_insert(ctx->absorbed_blocks, s);
+            continue;
+         }
          if (vc_vlog_block_is_cutout_candidate(s)) {
             tree_t sh = tree_decl(s, 0);
             core_cutout_t co = {
@@ -8819,7 +8832,8 @@ static bool vc_expand_sig_leaves(vc_ctx_t *ctx, tree_t block, ident_t bname,
                                   false, pmode, path, path_len, name_pfx);
 }
 
-static bool vc_register_cutout_ports(vc_ctx_t *ctx, tree_t block)
+static bool vc_register_cutout_ports_ex(vc_ctx_t *ctx, tree_t block,
+                                        bool is_cutout)
 {
    vc_load_block_generics(ctx, block);
    tree_t hier = tree_decl(block, 0);
@@ -8838,8 +8852,8 @@ static bool vc_register_cutout_ports(vc_ctx_t *ctx, tree_t block)
       ident_t hname = ident_prefix(bname, tree_ident(p), '.');
       const uint32_t start = ctx->sigs.count;
       int path[CORE_VHDL_BIND_MAX_DEPTH] = { 0 };
-      if (!vc_expand_sig_leaves_ex(ctx, block, bname, p, dt, true, false, true,
-                                   pmode, path, 0, hname))
+      if (!vc_expand_sig_leaves_ex(ctx, block, bname, p, dt, is_cutout, false,
+                                   is_cutout, pmode, path, 0, hname))
          return false;
       const uint32_t count = ctx->sigs.count - start;
       vc_decl_entry_t de = {
@@ -8854,6 +8868,11 @@ static bool vc_register_cutout_ports(vc_ctx_t *ctx, tree_t block)
       vc_put_decl_in_block(ctx, block, p, didx);
    }
    return true;
+}
+
+static bool vc_register_cutout_ports(vc_ctx_t *ctx, tree_t block)
+{
+   return vc_register_cutout_ports_ex(ctx, block, true);
 }
 
 static bool vc_classify_packed_record(vc_ctx_t *ctx, type_t t,
@@ -9606,6 +9625,8 @@ static bool vc_prescan_block(tree_t block, bool is_root,
       tree_t s = tree_stmt(block, i);
       const tree_kind_t sk = tree_kind(s);
       if (sk == T_BLOCK) {
+         if (vc_block_is_vlog_cutout(s) && svcore_can_fuse_into_vhdl(s))
+            continue;
          if (vc_block_is_readonly_cutout(s))
             continue;
          if (vc_block_is_dirty_state_cutout(s, NULL))
@@ -9651,9 +9672,586 @@ static bool vc_prescan_block(tree_t block, bool is_root,
    return true;
 }
 
+static bool vc_record_vhdl_state_binds(vc_ctx_t *ctx,
+                                       unsigned base_ffs,
+                                       unsigned base_mems,
+                                       unsigned base_latches,
+                                       unsigned sv_ffs,
+                                       unsigned sv_mems,
+                                       unsigned sv_latches,
+                                       bool set_promotable_flag)
+{
+   core_region_t *r = ctx->r;
+   bool ok = true;
+   for (unsigned bi = 0; bi < ctx->ff_binds.count; bi++) {
+      const vc_ff_bind_t *fb = &(ctx->ff_binds.items[bi]);
+      const vc_sig_t *sg = &(ctx->sigs.items[fb->sig_idx]);
+      core_vhdl_state_bind_t sb = { 0 };
+      sb.kind  = CORE_VHDL_STATE_FF;
+      sb.width = fb->width;
+      sb.nwords = core_nwords(fb->width);
+      sb.flags = fb->flags;
+      for (uint8_t k = 0; k < sg->path_len; k++)
+         if (sg->field_path[k] < 0)
+            sb.flags |= CORE_VS_ARRAY_ELEM;
+      sb.net_id = fb->net_id;
+      sb.mem_idx = -1;
+      sb.bind.decl = sg->decl;
+      sb.bind.owner_block = sg->owner_block;
+      sb.bind.path_len = sg->path_len;
+      for (uint8_t k = 0; k < sg->path_len; k++)
+         sb.bind.field_path[k] = sg->field_path[k];
+      sb.bind.bit_off = fb->bit_off;
+      APUSH(r->vhdl_state_binds, sb);
+   }
+   for (unsigned mi = base_mems; mi < r->memories.count; mi++) {
+      const int32_t nid = r->memories.items[mi];
+      if (r->nets.items[core_net_find(r, nid)].flags & CORE_NET_SV_SIG)
+         continue;
+      const vc_decl_entry_t *found = NULL;
+      for (unsigned di = 0; di < ctx->sig_decls.count; di++) {
+         const vc_decl_entry_t *de = &(ctx->sig_decls.items[di]);
+         if (de->is_mem && core_net_find(r, de->mem_nid) == core_net_find(r, nid)) {
+            found = de;
+            break;
+         }
+      }
+      if (found == NULL || found->mem_is_rec) {
+         if (vc_dump_enabled(1))
+            printf("VHDL-CORE: unpromotable %s: unbound/packed mem %s\n",
+                   istr(r->root_name),
+                   r->nets.items[core_net_find(r, nid)].hier_name
+                   ? istr(r->nets.items[core_net_find(r, nid)].hier_name) : "?");
+         ok = false;
+         continue;
+      }
+      const vc_type_info_t *eti = &(found->mem_elem_ti);
+      core_vhdl_state_bind_t sb = { 0 };
+      sb.kind = CORE_VHDL_STATE_MEM;
+      sb.width = eti->width;
+      sb.nwords = core_nwords(eti->width);
+      sb.flags = CORE_VS_MEM | vc_state_flags(eti);
+      sb.net_id = -1;
+      sb.mem_idx = (int32_t)mi;
+      sb.elem_stride = eti->is_scalar_int
+         ? (uint32_t)eti->byte_size
+         : (uint32_t)eti->byte_size * eti->width;
+      sb.depth = found->mem_depth;
+      sb.bind.decl = found->decl;
+      sb.bind.owner_block = found->owner_block;
+      APUSH(r->vhdl_state_binds, sb);
+   }
+   (void)sv_mems;
+   if (ctx->obs_unsafe) {
+      if (vc_dump_enabled(1))
+         printf("VHDL-CORE: unpromotable %s: observer reads memory or impure subprogram\n",
+                istr(r->root_name));
+      ok = false;
+   }
+   if (ctx->cutout_partial_drv) {
+      if (vc_dump_enabled(1))
+         printf("VHDL-CORE: unpromotable %s: cutout PORT_OUT drives partial sub-slice\n",
+                istr(r->root_name));
+      ok = false;
+   }
+   if (ctx->has_local_var_ff)
+      ok = false;
+   const unsigned vhdl_ffs = (r->ffs.count - base_ffs) - sv_ffs;
+   if (vhdl_ffs != ctx->ff_binds.count) {
+      if (vc_dump_enabled(1))
+         printf("VHDL-CORE: unpromotable %s: ffs=%u != binds=%u\n",
+                istr(r->root_name), vhdl_ffs, ctx->ff_binds.count);
+      ok = false;
+   }
+   const unsigned vhdl_latches = (r->latches.count - base_latches) - sv_latches;
+   if (vhdl_latches != 0)
+      ok = false;
+   if (ok) {
+      // Undriven uninitialized/X std_logic nets ('U'/'X') that are read inside the
+      // region can feed NUMERIC_STD metavalue-warning ops (COERCE_2S) whose
+      // 2-state output hides the 'U'/'X'; keep such regions in Mode B (P2-R2-1).
+      for (unsigned vi = 0; vi < r->verts.count; vi++) {
+         const core_vert_t *v = &(r->verts.items[vi]);
+         if (v->op != CORE_OP_NET_RD || v->a < 0)
+            continue;
+         const int32_t nid = core_net_find(r, v->a);
+         const core_net_t *net = &(r->nets.items[nid]);
+         const bool uninit_or_x = (net->init_v < 0)
+            || (r->verts.items[net->init_v].is_two_state == 0);
+         if ((net->flags & CORE_NET_INIT_STD_U) && !net->is_mem
+             && !(net->flags & (CORE_NET_INPUT | CORE_NET_FF))
+             && net->driver_v < 0 && uninit_or_x) {
+            if (vc_dump_enabled(1))
+               printf("VHDL-CORE: unpromotable %s: undriven STD_U net %s\n",
+                      istr(r->root_name),
+                      net->hier_name ? istr(net->hier_name) : "?");
+            ok = false;
+            break;
+         }
+      }
+   }
+   if (set_promotable_flag) {
+      if (ok && !r->vhdl_fusion_unpromotable)
+         r->flags |= CORE_REG_VHDL_PROMOTABLE;
+      else
+         r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   }
+   else if (!ok) {
+      r->vhdl_fusion_unpromotable = true;
+      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
+   }
+   return ok;
+}
+
+static bool vc_flatten_fused_vlog_children(vc_ctx_t *ctx,
+                                           unsigned *sv_ffs_out,
+                                           unsigned *sv_mems_out,
+                                           unsigned *sv_latches_out)
+{
+   unsigned sv_ffs = 0, sv_mems = 0, sv_latches = 0;
+   for (unsigned fi = 0; fi < ctx->fused_vlog_children.count; fi++) {
+      tree_t vs = ctx->fused_vlog_children.items[fi];
+      const unsigned nports = (unsigned)tree_ports(vs);
+      int32_t *port_nids = nports > 0
+         ? xmalloc_array(nports, sizeof(int32_t)) : NULL;
+      for (unsigned p = 0; p < nports; p++) {
+         tree_t pd = tree_port(vs, (int)p);
+         const int32_t sidx = vc_find_sig_in_block(ctx, vs, pd);
+         port_nids[p] = (sidx >= 0) ? ctx->sigs.items[sidx].net_id : -1;
+      }
+      const unsigned pf = ctx->r->ffs.count;
+      const unsigned pm = ctx->r->memories.count;
+      const unsigned pl = ctx->r->latches.count;
+      const bool ok = svcore_flatten_into_vhdl_region(
+         ctx->r, vs, port_nids, nports, ctx->absorbed_blocks);
+      free(port_nids);
+      if (!ok)
+         return vc_fail(ctx, "sv child fusion failed");
+      sv_ffs += ctx->r->ffs.count - pf;
+      sv_mems += ctx->r->memories.count - pm;
+      sv_latches += ctx->r->latches.count - pl;
+      ctx->r->flags |= CORE_REG_MIXED_FUSED;
+   }
+   if (sv_ffs_out) *sv_ffs_out = sv_ffs;
+   if (sv_mems_out) *sv_mems_out = sv_mems;
+   if (sv_latches_out) *sv_latches_out = sv_latches;
+   return true;
+}
+
+static bool vc_connect_shim_to_vhdl(vc_ctx_t *ctx, tree_t b_shim,
+                                    tree_t b_vhdl,
+                                    const int32_t *shim_port_nids,
+                                    unsigned n_shim_ports)
+{
+   core_region_t *r = ctx->r;
+   ctx->cur_block = b_vhdl;
+   vc_load_block_generics(ctx, b_vhdl);
+
+   const int nparams = tree_params(b_vhdl);
+   for (int i = 0; i < nparams; i++) {
+      tree_t p = tree_param(b_vhdl, i);
+      tree_t formal_e = NULL;
+      tree_t fdecl = NULL;
+      if (tree_subkind(p) == P_POS) {
+         fdecl = tree_port(b_vhdl, tree_pos(p));
+      }
+      else {
+         formal_e = tree_name(p);
+         while (tree_kind(formal_e) == T_TYPE_CONV
+                || tree_kind(formal_e) == T_CONV_FUNC)
+            formal_e = tree_value(formal_e);
+         if (tree_kind(formal_e) == T_REF)
+            fdecl = tree_ref(formal_e);
+      }
+
+      uint32_t fstart = 0, fcnt = 0;
+      if (formal_e != NULL && tree_kind(formal_e) != T_REF) {
+         if (!vc_resolve_sig_leaf_range(ctx, b_vhdl, formal_e,
+                                        &fstart, &fcnt, NULL) || fcnt != 1)
+            return vc_fail_at(ctx, "unsupported fused formal port", formal_e);
+      }
+      else if (fdecl != NULL) {
+         const int32_t sidx = vc_find_sig_in_block(ctx, b_vhdl, fdecl);
+         if (sidx < 0)
+            return vc_fail(ctx, "unregistered fused formal port");
+         fstart = (uint32_t)sidx;
+         fcnt = 1;
+      }
+      else
+         return vc_fail(ctx, "unsupported fused formal port");
+
+      tree_t actual = tree_value(p);
+      if (tree_kind(actual) == T_OPEN)
+         continue;
+      while (tree_kind(actual) == T_CONV_FUNC
+             || tree_kind(actual) == T_TYPE_CONV)
+         actual = tree_value(actual);
+
+      int32_t snid = -1;
+      uint32_t bit_lo = 0, bit_w = 0;
+      bool is_whole = true;
+
+      if (tree_kind(actual) == T_REF) {
+         tree_t vp = tree_ref(actual);
+         if (b_shim != NULL) {
+            for (unsigned k = 0; k < n_shim_ports; k++) {
+               if (tree_port(b_shim, (int)k) == vp) {
+                  snid = shim_port_nids[k];
+                  break;
+               }
+            }
+         }
+         if (snid < 0)
+            return vc_fail_at(ctx, "unmapped shim port", actual);
+         bit_lo = 0;
+         bit_w = r->nets.items[core_net_find(r, snid)].width;
+      }
+      else if (tree_kind(actual) == T_ARRAY_REF && tree_params(actual) == 1
+               && tree_kind(tree_value(actual)) == T_REF) {
+         tree_t vp = tree_ref(tree_value(actual));
+         if (b_shim != NULL) {
+            for (unsigned k = 0; k < n_shim_ports; k++) {
+               if (tree_port(b_shim, (int)k) == vp) {
+                  snid = shim_port_nids[k];
+                  break;
+               }
+            }
+         }
+         int64_t idx = 0;
+         if (snid < 0 || !vc_eval_const_int(ctx, tree_value(tree_param(actual, 0)), &idx))
+            return vc_fail_at(ctx, "unsupported shim array ref", actual);
+         bit_lo = (uint32_t)idx;
+         bit_w = 1;
+         is_whole = (bit_lo == 0 && r->nets.items[core_net_find(r, snid)].width == 1u);
+      }
+      else if (tree_kind(actual) == T_ARRAY_SLICE
+               && tree_kind(tree_value(actual)) == T_REF) {
+         tree_t vp = tree_ref(tree_value(actual));
+         if (b_shim != NULL) {
+            for (unsigned k = 0; k < n_shim_ports; k++) {
+               if (tree_port(b_shim, (int)k) == vp) {
+                  snid = shim_port_nids[k];
+                  break;
+               }
+            }
+         }
+         int64_t l = 0, rr = 0;
+         if (snid < 0 || !vc_eval_range(ctx, tree_range(actual, 0), &l, &rr, NULL))
+            return vc_fail_at(ctx, "unsupported shim slice", actual);
+         const int64_t lo = MIN(l, rr), hi = MAX(l, rr);
+         bit_lo = (uint32_t)lo;
+         bit_w = (uint32_t)(hi - lo + 1);
+         is_whole = (bit_lo == 0 && bit_w == r->nets.items[core_net_find(r, snid)].width);
+      }
+      else
+         return vc_fail_at(ctx, "unsupported shim port expr", actual);
+
+      snid = core_net_find(r, snid);
+      const vc_sig_t *fsg = &(ctx->sigs.items[fstart]);
+      const int32_t fnid = core_net_find(r, fsg->net_id);
+      const port_mode_t mode = fsg->port_mode;
+
+      if (mode == PORT_IN) {
+         if (is_whole
+             && r->nets.items[snid].width == fsg->ti.width
+             && r->nets.items[snid].is_two_state == fsg->ti.is_two_state
+             && !fsg->driven_whole && !fsg->has_slice_drv && snid != fnid) {
+            r->nets.items[fnid].alias_to = snid;
+            r->n_collapsed_nets++;
+         }
+         else {
+            int32_t v = vc_net_rd(r, snid);
+            if (!is_whole)
+               v = vc_extract(r, v, bit_lo, bit_w);
+            if (fsg->ti.is_two_state && r->verts.items[v].is_two_state == 0)
+               v = vc_unary(r, CORE_OP_COERCE_2S,
+                            r->verts.items[v].width,
+                            r->verts.items[v].is_signed != 0, true, v);
+            v = vc_resize(r, v, fsg->ti.width, fsg->ti.is_signed);
+            if (!vc_attach_comb_driver(ctx, (int32_t)fstart, v, 0,
+                                       fsg->ti.width, true))
+               return false;
+         }
+      }
+      else if (mode == PORT_OUT || mode == PORT_BUFFER) {
+         int32_t v = vc_net_rd(r, fnid);
+         if (r->nets.items[snid].is_two_state
+             && r->verts.items[v].is_two_state == 0)
+            v = vc_unary(r, CORE_OP_COERCE_2S,
+                         r->verts.items[v].width,
+                         r->verts.items[v].is_signed != 0, true, v);
+         v = vc_resize(r, v, bit_w, fsg->ti.is_signed);
+         if (is_whole) {
+            if (r->nets.items[snid].driver_v < 0
+                && r->nets.items[snid].slice_wrs.count == 0
+                && r->nets.items[snid].width == fsg->ti.width
+                && r->nets.items[snid].is_two_state == fsg->ti.is_two_state
+                && !(r->nets.items[snid].flags & (CORE_NET_INPUT | CORE_NET_OUTPUT))
+                && snid != fnid) {
+               r->nets.items[snid].alias_to = fnid;
+               r->n_collapsed_nets++;
+            }
+            else
+               r->nets.items[snid].driver_v = v;
+         }
+         else {
+            core_slice_wr_t swr = {
+               .lo    = bit_lo,
+               .width = bit_w,
+               .val_v = v,
+            };
+            APUSH(r->nets.items[snid].slice_wrs, swr);
+         }
+      }
+      else
+         return vc_fail(ctx, "inout fused port");
+   }
+   return true;
+}
+
+static bool vc_flatten_into_region_impl(core_region_t *r, tree_t b_shim,
+                                        tree_t b_vhdl,
+                                        const int32_t *shim_port_nids,
+                                        unsigned n_shim_ports,
+                                        hset_t *absorbed_blocks,
+                                        bool is_probe)
+{
+   const unsigned base_blocks = r->blocks.count;
+   const unsigned base_ffs = r->ffs.count;
+   const unsigned base_mems = r->memories.count;
+   const unsigned base_latches = r->latches.count;
+
+   vc_ctx_t ctx = {
+      .r              = r,
+      .root_block     = r->root_block,
+      .root_name      = r->root_name,
+      .block_sig_maps = hash_new(32),
+      .block_parent   = hash_new(32),
+      .cur_block      = b_vhdl,
+      .path_cond      = -1,
+      .is_fused_child = true,
+      .absorbed_blocks = absorbed_blocks,
+   };
+
+   if (!vc_collect_subtree_blocks(&ctx, b_vhdl, NULL))
+      goto cleanup;
+
+   for (unsigned bi = base_blocks; bi < r->blocks.count; bi++) {
+      if (!vc_register_block_sigs(&ctx, r->blocks.items[bi], false))
+         goto cleanup;
+   }
+   for (unsigned ci = 0; ci < ctx.port_cutouts.count; ci++) {
+      if (!vc_register_cutout_ports(&ctx, ctx.port_cutouts.items[ci]))
+         goto cleanup;
+   }
+   for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++) {
+      if (!vc_register_cutout_ports_ex(&ctx, ctx.fused_vlog_children.items[fi],
+                                       false))
+         goto cleanup;
+   }
+
+   ctx.sig_val      = xmalloc_array(MAX(1u, ctx.sigs.count), sizeof(int32_t));
+   ctx.sig_written  = xcalloc_array(MAX(1u, ctx.sigs.count), 1);
+   ctx.sig_wr_lo    = xcalloc_array(MAX(1u, ctx.sigs.count), sizeof(uint32_t));
+   ctx.sig_wr_hi    = xcalloc_array(MAX(1u, ctx.sigs.count), sizeof(uint32_t));
+   ctx.sig_wr_whole = xcalloc_array(MAX(1u, ctx.sigs.count), 1);
+
+   if (!is_probe) {
+      if (!vc_connect_shim_to_vhdl(&ctx, b_shim, b_vhdl,
+                                   shim_port_nids, n_shim_ports))
+         goto cleanup;
+   }
+   else {
+      // Dry-run: check that all params reference valid ports/slices
+      const int nparams = tree_params(b_vhdl);
+      for (int i = 0; i < nparams; i++) {
+         tree_t p = tree_param(b_vhdl, i);
+         tree_t actual = tree_value(p);
+         if (tree_kind(actual) == T_OPEN)
+            continue;
+         while (tree_kind(actual) == T_CONV_FUNC
+                || tree_kind(actual) == T_TYPE_CONV)
+            actual = tree_value(actual);
+         if (tree_kind(actual) == T_REF)
+            continue;
+         if (tree_kind(actual) == T_ARRAY_REF && tree_params(actual) == 1
+             && tree_kind(tree_value(actual)) == T_REF) {
+            int64_t idx = 0;
+            if (vc_eval_const_int(&ctx, tree_value(tree_param(actual, 0)), &idx))
+               continue;
+         }
+         if (tree_kind(actual) == T_ARRAY_SLICE
+             && tree_kind(tree_value(actual)) == T_REF) {
+            int64_t l = 0, rr = 0;
+            if (vc_eval_range(&ctx, tree_range(actual, 0), &l, &rr, NULL))
+               continue;
+         }
+         vc_fail_at(&ctx, "unsupported shim port expr", actual);
+         goto cleanup;
+      }
+   }
+
+   for (unsigned bi = base_blocks + 1; bi < r->blocks.count; bi++) {
+      vc_load_block_generics(&ctx, r->blocks.items[bi]);
+      if (!vc_connect_child_ports(&ctx, r->blocks.items[bi]))
+         goto cleanup;
+   }
+   for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++) {
+      tree_t vs = ctx.fused_vlog_children.items[fi];
+      vc_load_block_generics(&ctx, vs);
+      if (!vc_connect_child_ports(&ctx, vs))
+         goto cleanup;
+   }
+   ctx.in_port_cutout = true;
+   for (unsigned ci = 0; ci < ctx.port_cutouts.count; ci++) {
+      vc_load_block_generics(&ctx, ctx.port_cutouts.items[ci]);
+      if (!vc_connect_child_ports(&ctx, ctx.port_cutouts.items[ci]))
+         goto cleanup;
+   }
+   ctx.in_port_cutout = false;
+
+   const unsigned n_vhdl_blocks = r->blocks.count;
+   unsigned sv_ffs = 0, sv_mems = 0, sv_latches = 0;
+   if (!is_probe) {
+      if (!vc_flatten_fused_vlog_children(&ctx, &sv_ffs, &sv_mems, &sv_latches))
+         goto cleanup;
+   }
+
+   hset_t *obs_mat_seen = hset_new(16);
+   hset_t *obs_subp_seen = hset_new(16);
+   for (unsigned bi = base_blocks; bi < n_vhdl_blocks; bi++) {
+      tree_t b = r->blocks.items[bi];
+      ctx.cur_block = b;
+      vc_load_block_generics(&ctx, b);
+      const int nstmts = tree_stmts(b);
+      for (int i = 0; i < nstmts; i++) {
+         tree_t s = tree_stmt(b, i);
+         if (tree_kind(s) == T_PROCESS) {
+            if (vc_proc_is_readonly_observer(s)) {
+               APUSH(r->vhdl_obs_procs, s);
+               vc_obs_mat_ctx_t omc = {
+                  .ctx        = &ctx,
+                  .block      = b,
+                  .seen_nids  = obs_mat_seen,
+                  .seen_subps = obs_subp_seen,
+               };
+               tree_visit_only(s, vc_obs_mat_visit, &omc, T_REF);
+               tree_visit_only(s, vc_obs_mat_visit, &omc, T_FCALL);
+               tree_visit_only(s, vc_obs_mat_visit, &omc, T_PCALL);
+               continue;
+            }
+            if (!vc_lower_process(&ctx, s)) {
+               hset_free(obs_mat_seen);
+               hset_free(obs_subp_seen);
+               goto cleanup;
+            }
+         }
+      }
+   }
+   hset_free(obs_mat_seen);
+   hset_free(obs_subp_seen);
+
+   if (!vc_finalize_slice_drivers(&ctx))
+      goto cleanup;
+
+   if (!is_probe)
+      (void)vc_record_vhdl_state_binds(&ctx, base_ffs, base_mems, base_latches,
+                                       sv_ffs, sv_mems, sv_latches, false);
+
+cleanup:
+   free(ctx.sig_val);
+   free(ctx.sig_written);
+   free(ctx.sig_wr_lo);
+   free(ctx.sig_wr_hi);
+   free(ctx.sig_wr_whole);
+   ACLEAR(ctx.sigs);
+   ACLEAR(ctx.sig_decls);
+   ACLEAR(ctx.pending_memwrs);
+   ACLEAR(ctx.pending_guards);
+   ACLEAR(ctx.ff_binds);
+   ACLEAR(ctx.vars);
+   ACLEAR(ctx.var_decls);
+   ACLEAR(ctx.port_cutouts);
+   ACLEAR(ctx.fused_vlog_children);
+   if (ctx.cutout_drv_nids != NULL)
+      hset_free(ctx.cutout_drv_nids);
+   ACLEAR(ctx.gen_vals);
+   if (ctx.gen_map != NULL)
+      hash_free(ctx.gen_map);
+   if (ctx.gen_expr_map != NULL)
+      hash_free(ctx.gen_expr_map);
+   if (ctx.block_parent != NULL)
+      hash_free(ctx.block_parent);
+   if (ctx.block_sig_maps != NULL)
+      hash_free(ctx.block_sig_maps);
+   for (unsigned i = 0; i < ctx.owned_sig_maps.count; i++)
+      hash_free(ctx.owned_sig_maps.items[i]);
+   ACLEAR(ctx.owned_sig_maps);
+   if (ctx.var_map != NULL)
+      hash_free(ctx.var_map);
+   if (ctx.var_decl_map != NULL)
+      hash_free(ctx.var_decl_map);
+
+   return !ctx.failed;
+}
+
+bool vhdl_core_can_fuse_into_sv(tree_t b_vhdl)
+{
+   if (b_vhdl == NULL || tree_kind(b_vhdl) != T_BLOCK)
+      return false;
+   if (!vhdl_core_is_enabled(NULL) || vc_block_is_readonly_cutout(b_vhdl))
+      return false;
+
+   tree_t hier = tree_decl(b_vhdl, 0);
+   if (hier == NULL || tree_kind(hier) != T_HIER
+       || tree_subkind(hier) == T_VERILOG)
+      return false;
+
+   const int nports = tree_ports(b_vhdl);
+   for (int i = 0; i < nports; i++) {
+      tree_t p = tree_port(b_vhdl, i);
+      if (tree_class(p) == C_VARIABLE)
+         return false;
+      const port_mode_t pmode = tree_subkind(p);
+      if (pmode == PORT_INOUT || pmode == PORT_LINKAGE)
+         return false;
+      if (type_is_real(tree_type(p)))
+         return false;
+   }
+
+   const char *reason = NULL;
+   if (!vc_prescan_block(b_vhdl, true, &reason))
+      return false;
+
+   core_region_t *probe = xcalloc(sizeof(core_region_t));
+   probe->root_block = b_vhdl;
+   probe->root_name  = tree_ident(hier);
+   probe->flags      = CORE_REG_VHDL;
+
+   vc_suppress_dump++;
+   const bool ok = vc_flatten_into_region_impl(probe, NULL, b_vhdl, NULL, 0,
+                                               NULL, true);
+   vc_suppress_dump--;
+   core_region_free(probe);
+   return ok;
+}
+
+bool vhdl_core_flatten_into_region(core_region_t *r, tree_t b_shim,
+                                   tree_t b_vhdl,
+                                   const int32_t *shim_port_nids,
+                                   unsigned n_shim_ports,
+                                   hset_t *absorbed_blocks)
+{
+   if (r == NULL || b_vhdl == NULL)
+      return false;
+   return vc_flatten_into_region_impl(r, b_shim, b_vhdl, shim_port_nids,
+                                      n_shim_ports, absorbed_blocks, false);
+}
+
 static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
                                            const tree_t *outer_anc,
-                                           int n_outer_anc)
+                                           int n_outer_anc,
+                                           hset_t *absorbed_blocks)
 {
    if (vc_block_is_readonly_cutout(root))
       return NULL;
@@ -9692,9 +10290,10 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       .block_sig_maps = hash_new(64),
       .block_parent   = hash_new(64),
       .cur_block      = root,
-      .outer_anc      = outer_anc,
-      .n_outer_anc    = n_outer_anc,
-      .path_cond      = -1,
+      .outer_anc       = outer_anc,
+      .n_outer_anc     = n_outer_anc,
+      .path_cond       = -1,
+      .absorbed_blocks = absorbed_blocks,
    };
 
    // 1. Collect all blocks in subtree
@@ -9710,6 +10309,11 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       if (!vc_register_cutout_ports(&ctx, ctx.port_cutouts.items[ci]))
          goto cleanup;
    }
+   for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++) {
+      if (!vc_register_cutout_ports_ex(&ctx, ctx.fused_vlog_children.items[fi],
+                                       false))
+         goto cleanup;
+   }
 
    ctx.sig_val      = xmalloc_array(MAX(1u, ctx.sigs.count), sizeof(int32_t));
    ctx.sig_written  = xcalloc_array(MAX(1u, ctx.sigs.count), 1);
@@ -9723,6 +10327,12 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       if (!vc_connect_child_ports(&ctx, r->blocks.items[bi]))
          goto cleanup;
    }
+   for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++) {
+      tree_t vs = ctx.fused_vlog_children.items[fi];
+      vc_load_block_generics(&ctx, vs);
+      if (!vc_connect_child_ports(&ctx, vs))
+         goto cleanup;
+   }
    ctx.in_port_cutout = true;
    for (unsigned ci = 0; ci < ctx.port_cutouts.count; ci++) {
       vc_load_block_generics(&ctx, ctx.port_cutouts.items[ci]);
@@ -9730,6 +10340,12 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
          goto cleanup;
    }
    ctx.in_port_cutout = false;
+
+   // 3z. Flatten any fused SV children directly into this region
+   const unsigned n_vhdl_blocks = r->blocks.count;
+   unsigned sv_ffs = 0, sv_mems = 0, sv_latches = 0;
+   if (!vc_flatten_fused_vlog_children(&ctx, &sv_ffs, &sv_mems, &sv_latches))
+      goto cleanup;
 
    // 3a. Drop cutout PORT_IN outputs that alias directly to a region PORT_IN:
    // those signals are already driven externally (e.g. clk/rst), so re-driving
@@ -9838,7 +10454,7 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       tree_visit_only(cb, vc_obs_mat_visit, &omc, T_FCALL);
       tree_visit_only(cb, vc_obs_mat_visit, &omc, T_PCALL);
    }
-   for (unsigned bi = 0; bi < r->blocks.count; bi++) {
+   for (unsigned bi = 0; bi < n_vhdl_blocks; bi++) {
       tree_t b = r->blocks.items[bi];
       ctx.cur_block = b;
       vc_load_block_generics(&ctx, b);
@@ -9876,111 +10492,10 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       goto cleanup;
 
    // 6. Record lossless state bindings for runtime Mode-B <-> core switching.
-   // Every FF must correspond to a VHDL signal leaf; process-local clocked
+   // Every FF must correspond to a VHDL or SV signal leaf; process-local clocked
    // variables have no rt_signal_t and make the region stay in Mode B.
-   r->flags |= CORE_REG_VHDL_PROMOTABLE;
-   for (unsigned bi = 0; bi < ctx.ff_binds.count; bi++) {
-      const vc_ff_bind_t *fb = &(ctx.ff_binds.items[bi]);
-      const vc_sig_t *sg = &(ctx.sigs.items[fb->sig_idx]);
-      core_vhdl_state_bind_t sb = { 0 };
-      sb.kind  = CORE_VHDL_STATE_FF;
-      sb.width = fb->width;
-      sb.nwords = core_nwords(fb->width);
-      sb.flags = fb->flags;
-      for (uint8_t k = 0; k < sg->path_len; k++)
-         if (sg->field_path[k] < 0)
-            sb.flags |= CORE_VS_ARRAY_ELEM;
-      sb.net_id = fb->net_id;
-      sb.mem_idx = -1;
-      sb.bind.decl = sg->decl;
-      sb.bind.owner_block = sg->owner_block;
-      sb.bind.path_len = sg->path_len;
-      for (uint8_t k = 0; k < sg->path_len; k++)
-         sb.bind.field_path[k] = sg->field_path[k];
-      sb.bind.bit_off = fb->bit_off;
-      APUSH(r->vhdl_state_binds, sb);
-   }
-   for (unsigned mi = 0; mi < r->memories.count; mi++) {
-      const int32_t nid = r->memories.items[mi];
-      const vc_decl_entry_t *found = NULL;
-      for (unsigned di = 0; di < ctx.sig_decls.count; di++) {
-         const vc_decl_entry_t *de = &(ctx.sig_decls.items[di]);
-         if (de->is_mem && core_net_find(r, de->mem_nid) == core_net_find(r, nid)) {
-            found = de;
-            break;
-         }
-      }
-      if (found == NULL || found->mem_is_rec) {
-         if (vc_dump_enabled(1))
-            printf("VHDL-CORE: unpromotable %s: unbound/packed mem %s\n",
-                   istr(r->root_name),
-                   r->nets.items[core_net_find(r, nid)].hier_name
-                   ? istr(r->nets.items[core_net_find(r, nid)].hier_name) : "?");
-         r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
-         continue;
-      }
-      const vc_type_info_t *eti = &(found->mem_elem_ti);
-      core_vhdl_state_bind_t sb = { 0 };
-      sb.kind = CORE_VHDL_STATE_MEM;
-      sb.width = eti->width;
-      sb.nwords = core_nwords(eti->width);
-      sb.flags = CORE_VS_MEM | vc_state_flags(eti);
-      sb.net_id = -1;
-      sb.mem_idx = (int32_t)mi;
-      sb.elem_stride = eti->is_scalar_int
-         ? (uint32_t)eti->byte_size
-         : (uint32_t)eti->byte_size * eti->width;
-      sb.depth = found->mem_depth;
-      sb.bind.decl = found->decl;
-      sb.bind.owner_block = found->owner_block;
-      APUSH(r->vhdl_state_binds, sb);
-   }
-   if (ctx.obs_unsafe) {
-      if (vc_dump_enabled(1))
-         printf("VHDL-CORE: unpromotable %s: observer reads memory or impure subprogram\n",
-                istr(r->root_name));
-      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
-   }
-   if (ctx.cutout_partial_drv) {
-      if (vc_dump_enabled(1))
-         printf("VHDL-CORE: unpromotable %s: cutout PORT_OUT drives partial sub-slice\n",
-                istr(r->root_name));
-      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
-   }
-   if (ctx.has_local_var_ff)
-      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
-   if (r->ffs.count != ctx.ff_binds.count) {
-      if (vc_dump_enabled(1))
-         printf("VHDL-CORE: unpromotable %s: ffs=%u != binds=%u\n",
-                istr(r->root_name), r->ffs.count, ctx.ff_binds.count);
-      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
-   }
-   if (r->latches.count != 0)
-      r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
-   if (r->flags & CORE_REG_VHDL_PROMOTABLE) {
-      // Undriven uninitialized/X std_logic nets ('U'/'X') that are read inside the
-      // region can feed NUMERIC_STD metavalue-warning ops (COERCE_2S) whose
-      // 2-state output hides the 'U'/'X'; keep such regions in Mode B (P2-R2-1).
-      for (unsigned vi = 0; vi < r->verts.count; vi++) {
-         const core_vert_t *v = &(r->verts.items[vi]);
-         if (v->op != CORE_OP_NET_RD || v->a < 0)
-            continue;
-         const int32_t nid = core_net_find(r, v->a);
-         const core_net_t *net = &(r->nets.items[nid]);
-         const bool uninit_or_x = (net->init_v < 0)
-            || (r->verts.items[net->init_v].is_two_state == 0);
-         if ((net->flags & CORE_NET_INIT_STD_U) && !net->is_mem
-             && !(net->flags & (CORE_NET_INPUT | CORE_NET_FF))
-             && net->driver_v < 0 && uninit_or_x) {
-            if (vc_dump_enabled(1))
-               printf("VHDL-CORE: unpromotable %s: undriven STD_U net %s\n",
-                      istr(r->root_name),
-                      net->hier_name ? istr(net->hier_name) : "?");
-            r->flags &= ~CORE_REG_VHDL_PROMOTABLE;
-            break;
-         }
-      }
-   }
+   (void)vc_record_vhdl_state_binds(&ctx, 0, 0, 0,
+                                    sv_ffs, sv_mems, sv_latches, true);
 
    if (r->cutouts.count > 0 && r->ffs.count == 0 && r->memories.count == 0
        && r->n_expr_verts == 0) {
@@ -10022,6 +10537,7 @@ cleanup:
    ACLEAR(ctx.vars);
    ACLEAR(ctx.var_decls);
    ACLEAR(ctx.port_cutouts);
+   ACLEAR(ctx.fused_vlog_children);
    if (ctx.cutout_drv_nids != NULL)
       hset_free(ctx.cutout_drv_nids);
    ACLEAR(ctx.gen_vals);
@@ -10061,11 +10577,12 @@ cleanup:
    }
 
    if (vc_dump_enabled(1))
-      printf("VHDL-CORE: lowered %s (blocks=%u procs=%u nets=%u collapsed=%u ffs=%u in=%u out=%u promotable=%d lvff=%d ffb=%u lat=%u)\n",
+      printf("VHDL-CORE: lowered %s (blocks=%u procs=%u nets=%u collapsed=%u ffs=%u in=%u out=%u promotable=%d lvff=%d ffb=%u lat=%u%s)\n",
              istr(r->root_name), r->blocks.count, n_procs, r->nets.count,
              r->n_collapsed_nets, r->ffs.count, r->inputs.count, r->outputs.count,
              !!(r->flags & CORE_REG_VHDL_PROMOTABLE), (int)ctx.has_local_var_ff,
-             ctx.ff_binds.count, r->latches.count);
+             ctx.ff_binds.count, r->latches.count,
+             (r->flags & CORE_REG_MIXED_FUSED) ? " mixed_fused=1" : "");
    return r;
 }
 
@@ -10076,14 +10593,18 @@ static void vc_free_region(core_region_t *r)
 
 static void vc_walk_blocks(tree_t block, unsigned min_procs,
                            core_design_t **design_io, tree_t top,
-                           tree_t *anc, int n_anc)
+                           tree_t *anc, int n_anc, hset_t *absorbed_blocks)
 {
+   if (absorbed_blocks != NULL && hset_contains(absorbed_blocks, block))
+      return;
+
    tree_t hier = tree_decl(block, 0);
    const bool is_vlog = (hier != NULL && tree_kind(hier) == T_HIER
                          && tree_subkind(hier) == T_VERILOG);
 
    if (!is_vlog && tree_ports(block) > 0) {
-      core_region_t *r = vc_try_lower_subtree(block, min_procs, anc, n_anc);
+      core_region_t *r = vc_try_lower_subtree(block, min_procs, anc, n_anc,
+                                              absorbed_blocks);
       if (r != NULL) {
          if (*design_io == NULL) {
             *design_io = xcalloc(sizeof(core_design_t));
@@ -10103,7 +10624,8 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
    for (int i = 0; i < nstmts; i++) {
       tree_t s = tree_stmt(block, i);
       if (tree_kind(s) == T_BLOCK)
-         vc_walk_blocks(s, min_procs, design_io, top, anc, next_n);
+         vc_walk_blocks(s, min_procs, design_io, top, anc, next_n,
+                        absorbed_blocks);
    }
 }
 
@@ -10128,7 +10650,7 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
                   return true;
                vc_suppress_dump++;
                core_region_t *probe =
-                  vc_try_lower_subtree(block, min_procs, anc, n_anc);
+                  vc_try_lower_subtree(block, min_procs, anc, n_anc, NULL);
                vc_suppress_dump--;
                if (probe != NULL) {
                   vc_free_region(probe);
@@ -10172,7 +10694,8 @@ bool vhdl_core_has_eligible_subtree(tree_t top)
    return false;
 }
 
-void vhdl_core_build_regions(tree_t top, core_design_t **design_io)
+void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
+                                hset_t *absorbed_blocks)
 {
    assert(tree_kind(top) == T_ELAB);
 
@@ -10185,8 +10708,15 @@ void vhdl_core_build_regions(tree_t top, core_design_t **design_io)
    for (int i = 0; i < ntops; i++) {
       tree_t s = tree_stmt(top, i);
       if (tree_kind(s) == T_BLOCK)
-         vc_walk_blocks(s, min_procs, design_io, top, anc, 0);
+         vc_walk_blocks(s, min_procs, design_io, top, anc, 0, absorbed_blocks);
    }
+   if (absorbed_blocks != NULL && *design_io != NULL)
+      svcore_remove_absorbed_regions(*design_io, absorbed_blocks);
+}
+
+void vhdl_core_build_regions(tree_t top, core_design_t **design_io)
+{
+   vhdl_core_build_regions_ex(top, design_io, NULL);
 }
 
 bool vhdl_core_block_is_cutout(tree_t block)

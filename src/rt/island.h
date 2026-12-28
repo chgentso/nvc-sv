@@ -831,6 +831,7 @@ void rt_island_on_watch_observer_attached(rt_model_t *m, rt_signal_t *sig,
                                           const rt_watch_t *w);
 void rt_island_on_hier_bound(rt_model_t *m, rt_signal_t *sig);
 bool rt_island_is_input_watch(const rt_watch_t *w);
+const uint8_t *rt_island_watch_owner_mute(const rt_watch_t *w);
 void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb);
 bool rt_island_edge_watch_hit(rt_model_t *m, rt_watch_t *w);
 void rt_island_edge_watch_fire(rt_model_t *m, rt_watch_t *w, bool edge);

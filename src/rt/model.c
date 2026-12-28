@@ -2279,7 +2279,14 @@ static bool scope_is_cutout(rt_scope_t *s, rt_scope_t **cuts, unsigned n)
 
 static inline bool proc_is_vhdl_port_conv(tree_t where)
 {
-   return where != NULL && tree_kind(where) == T_PARAM;
+   if (where == NULL)
+      return false;
+   if (tree_kind(where) == T_PARAM)
+      return true;
+   if (tree_kind(where) == T_VERILOG
+       && vlog_kind(tree_vlog(where)) == V_PORT_MAP)
+      return true;
+   return false;
 }
 
 static void attach_vhdl_mute_scope(rt_scope_t *s, rt_scope_t *root_scope,
@@ -10849,8 +10856,10 @@ void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset,
    if (unlikely(s->shared.flags & SIG_F_ISLAND) && !rt_island_is_input_watch(w))
       rt_island_on_watch_observer_attached(m, s, w);
    else if (unlikely(s->shared.flags & SIG_F_VHDL_CORE)
-            && !rt_island_is_input_watch(w))
-      rt_svcore_vhdl_on_observer_attached(m, s);
+            && !rt_island_is_input_watch(w)
+            && !w->inline_svcore_input)
+      rt_svcore_vhdl_on_observer_attached_from(m, s,
+                                               rt_island_watch_owner_mute(w));
 
    if (unlikely(s->shared.flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
