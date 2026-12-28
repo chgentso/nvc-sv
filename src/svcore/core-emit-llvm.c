@@ -21,10 +21,11 @@
 #include "util.h"
 #include "ident.h"
 #include "jit/jit-cache.h"
-#include "jit/jit-code.h"
 #include "option.h"
 #include "svcore/core-bc.h"
 #include "thread.h"
+
+extern void jit_llvm_native_setup(void);
 
 #ifdef HAVE_GIT_SHA
 #include "gitsha.h"
@@ -3520,39 +3521,32 @@ static void *emit_unit_to_obj(jit_cache_t *cache,
    return (void *)obj_data;
 }
 
-static void *load_obj_into_code_cache_named(code_cache_t *code, ident_t name,
+static void *load_obj_into_code_cache_named(core_loader_t *loader, ident_t name,
                                             const void *obj_data, size_t obj_sz)
 {
-   void *entry = NULL;
-   for (unsigned tries = 0; tries < 4; tries++) {
-      const size_t hint = MAX((size_t)4096, obj_sz * 2u * (tries + 1u));
-      code_blob_t *blob = code_blob_new(code, name, hint);
-      code_load_object(blob, obj_data, obj_sz);
-      code_blob_finalise_raw(blob, &entry);
-      if (entry != NULL)
-         break;
-   }
+   void *entry = core_loader_load_obj(loader, istr(name), obj_data, obj_sz);
    if (entry == NULL)
       fatal_trace("core-emit-llvm: failed to load object (%zu bytes)", obj_sz);
    return entry;
 }
 
-static void *load_obj_into_code_cache(code_cache_t *code, const core_bc_shape_t *sh,
+static void *load_obj_into_code_cache(core_loader_t *loader,
+                                      const core_bc_shape_t *sh,
                                       bool is_4s, bool wdirty,
                                       const void *obj_data, size_t obj_sz)
 {
    ident_t name = ident_sprintf("$svcore_k%u_%s%s", (unsigned)sh->kind,
                                 is_4s ? "4s" : "2s", wdirty ? "_wd" : "");
-   return load_obj_into_code_cache_named(code, name, obj_data, obj_sz);
+   return load_obj_into_code_cache_named(loader, name, obj_data, obj_sz);
 }
 
-void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_try_load_cached_tier(core_loader_t *loader, jit_cache_t *cache,
                                        const core_bc_shape_t *sh,
                                        bool is_4s, bool wdirty,
                                        bool *is_cold_out)
 {
    if (is_cold_out != NULL) *is_cold_out = false;
-   if (code == NULL || cache == NULL || !jit_cache_enabled(cache))
+   if (loader == NULL || cache == NULL || !jit_cache_enabled(cache))
       return NULL;
 
    const bool hot = svcore_should_opt_hot(sh, false);
@@ -3563,7 +3557,7 @@ void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
    // First check hot/normal tier
    svcore_make_cache_key(cache, sh, is_4s, wdirty, hot, false, &key);
    if (jit_cache_lookup(cache, &key, &data, &size)) {
-      void *entry = load_obj_into_code_cache(code, sh, is_4s, wdirty, data, size);
+      void *entry = load_obj_into_code_cache(loader, sh, is_4s, wdirty, data, size);
       free(data);
       if (opt_get_int(OPT_JIT_LOG))
          debugf("svcore_llvm kind=%u %s%s [%s] [cache hit]",
@@ -3575,7 +3569,7 @@ void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
    // Fall back to cold O0 tier if present
    svcore_make_cache_key(cache, sh, is_4s, wdirty, false, true, &key);
    if (jit_cache_lookup(cache, &key, &data, &size)) {
-      void *entry = load_obj_into_code_cache(code, sh, is_4s, wdirty, data, size);
+      void *entry = load_obj_into_code_cache(loader, sh, is_4s, wdirty, data, size);
       free(data);
       if (is_cold_out != NULL) *is_cold_out = true;
       if (opt_get_int(OPT_JIT_LOG))
@@ -3586,22 +3580,22 @@ void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
    return NULL;
 }
 
-void *svcore_llvm_try_load_cached(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_try_load_cached(core_loader_t *loader, jit_cache_t *cache,
                                   const core_bc_shape_t *sh,
                                   bool is_4s, bool wdirty)
 {
    bool is_cold = false;
-   return svcore_llvm_try_load_cached_tier(code, cache, sh, is_4s, wdirty, &is_cold);
+   return svcore_llvm_try_load_cached_tier(loader, cache, sh, is_4s, wdirty, &is_cold);
 }
 
-void *svcore_llvm_compile_unit_tier(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_compile_unit_tier(core_loader_t *loader, jit_cache_t *cache,
                                     const core_bc_view_t *view,
                                     uint32_t shape_idx, bool is_4s,
                                     bool wdirty, bool cold_o0,
                                     bool force_hot, bool *was_hit_out)
 {
    if (was_hit_out != NULL) *was_hit_out = false;
-   if (code == NULL) return NULL;
+   if (loader == NULL) return NULL;
    const core_bc_shape_t *sh = &view->shapes[shape_idx];
    const bool hot = cold_o0 ? false : svcore_should_opt_hot(sh, force_hot);
    const bool cache_on = cache != NULL && jit_cache_enabled(cache);
@@ -3613,7 +3607,7 @@ void *svcore_llvm_compile_unit_tier(code_cache_t *code, jit_cache_t *cache,
       void *data = NULL;
       size_t size = 0;
       if (jit_cache_lookup_or_claim(cache, &key, NULL, &data, &size, &claimed)) {
-         void *entry = load_obj_into_code_cache(code, sh, is_4s, wdirty, data, size);
+         void *entry = load_obj_into_code_cache(loader, sh, is_4s, wdirty, data, size);
          free(data);
          if (was_hit_out != NULL) *was_hit_out = true;
          if (opt_get_int(OPT_JIT_LOG))
@@ -3634,7 +3628,7 @@ void *svcore_llvm_compile_unit_tier(code_cache_t *code, jit_cache_t *cache,
    if (claimed)
       jit_cache_release_claim(cache, &key);
 
-   void *entry = load_obj_into_code_cache(code, sh, is_4s, wdirty, obj_data, obj_sz);
+   void *entry = load_obj_into_code_cache(loader, sh, is_4s, wdirty, obj_data, obj_sz);
    LLVMDisposeMemoryBuffer(obj_buf);
    if (opt_get_int(OPT_JIT_LOG))
       debugf("svcore_llvm kind=%u %s%s at %p [%zu bytes in %"PRIu64" us] [%s] [cache miss]",
@@ -3644,12 +3638,12 @@ void *svcore_llvm_compile_unit_tier(code_cache_t *code, jit_cache_t *cache,
    return entry;
 }
 
-void *svcore_llvm_compile_unit(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_compile_unit(core_loader_t *loader, jit_cache_t *cache,
                                const core_bc_view_t *view, uint32_t shape_idx,
                                bool is_4s, bool wdirty, bool force_hot,
                                bool *was_hit_out)
 {
-   return svcore_llvm_compile_unit_tier(code, cache, view, shape_idx, is_4s,
+   return svcore_llvm_compile_unit_tier(loader, cache, view, shape_idx, is_4s,
                                         wdirty, false, force_hot, was_hit_out);
 }
 
@@ -3685,12 +3679,12 @@ static void t2_make_cache_key(jit_cache_t *cache, const core_bc_t2_desc_t *desc,
    if (pipe_key_out != NULL) *pipe_key_out = pipe_key;
 }
 
-void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
+void *svcore_llvm_try_load_cached_tier2_sb(core_loader_t *loader,
                                            jit_cache_t *cache,
                                            const core_bc_t2_desc_t *desc,
                                            const char *region_name)
 {
-   if (code == NULL || cache == NULL || !jit_cache_enabled(cache)
+   if (loader == NULL || cache == NULL || !jit_cache_enabled(cache)
        || desc == NULL || desc->n_steps == 0)
       return NULL;
 
@@ -3706,7 +3700,7 @@ void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
          : ident_sprintf("$svcore_t2sb_%u_%u",
                          desc->steps[0].si,
                          desc->steps[desc->n_steps - 1u].si + 1u);
-      void *entry = load_obj_into_code_cache_named(code, sb_name, data, size);
+      void *entry = load_obj_into_code_cache_named(loader, sb_name, data, size);
       free(data);
       if (opt_get_int(OPT_JIT_LOG))
          debugf("svcore_llvm t2sb n=%u [cache hit]", desc->n_steps);
@@ -3715,14 +3709,14 @@ void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
    return NULL;
 }
 
-void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_compile_tier2_sb(core_loader_t *loader, jit_cache_t *cache,
                                    const core_bc_view_t *view,
                                    const core_bc_t2_desc_t *desc,
                                    const char *region_name,
                                    bool *was_hit_out)
 {
    if (was_hit_out != NULL) *was_hit_out = false;
-   if (code == NULL || desc == NULL || desc->n_steps == 0)
+   if (loader == NULL || desc == NULL || desc->n_steps == 0)
       return NULL;
 
    const bool cache_on = cache != NULL && jit_cache_enabled(cache);
@@ -3744,7 +3738,7 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
       void *data = NULL;
       size_t size = 0;
       if (jit_cache_lookup_or_claim(cache, &key, NULL, &data, &size, &claimed)) {
-         void *entry = load_obj_into_code_cache_named(code, sb_name, data, size);
+         void *entry = load_obj_into_code_cache_named(loader, sb_name, data, size);
          free(data);
          if (was_hit_out != NULL) *was_hit_out = true;
          if (opt_get_int(OPT_JIT_LOG))
@@ -4028,7 +4022,7 @@ void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
    if (claimed)
       jit_cache_release_claim(cache, &key);
 
-   void *entry = load_obj_into_code_cache_named(code, sb_name, obj_data, obj_sz);
+   void *entry = load_obj_into_code_cache_named(loader, sb_name, obj_data, obj_sz);
    LLVMDisposeMemoryBuffer(obj_buf);
    LLVMDisposeBuilder(c.b);
    LLVMDisposeModule(c.mod);
