@@ -797,6 +797,12 @@ typedef struct {
 typedef A(vc_sig_delta_t) vc_sig_delta_list_t;
 
 typedef struct {
+   int32_t  nid;
+   uint32_t lo;
+   uint32_t width;
+} vc_cutout_slice_t;
+
+typedef struct {
    core_region_t *r;
    tree_t         root_block;
    ident_t        root_name;
@@ -831,11 +837,17 @@ typedef struct {
    A(tree_t)          port_cutouts;  // Child blocks carved out with PORT_OUT ports
    A(tree_t)          unpromotable_blocks; // Blocks causing promotable=0
    hset_t            *forced_cutouts;      // Optional surgical port cutouts on retry
+   const tree_t      *forced_cutout_procs; // Optional root T_PROCESS cutouts on retry
+   unsigned           n_forced_cutout_procs;
+   hset_t            *root_9s_open_ports;  // Root PORT_INs open with 9-state defaults
+   unsigned           n_9s_periph_cutouts;
    A(tree_t)          fused_vlog_children; // SV child blocks fused into this region
    hset_t            *absorbed_blocks;     // Shared set of blocks absorbed into regions
    bool               is_fused_child;      // Lowering a VHDL child inside an SV parent
    hset_t            *cutout_drv_nids; // Canonical nets driven whole-leaf by cutout PORT_OUT
-   bool               cutout_partial_drv; // Cutout PORT_OUT drives a proper sub-slice
+   A(int32_t)         cutout_partial_nids; // Canonical nets with slice driver from cutout PORT_OUT
+   A(vc_cutout_slice_t) cutout_slices; // Exact [lo, lo+width) slices driven by cutout PORT_OUT
+   bool               cutout_partial_drv; // Cutout PORT_OUT drives a conflicting partial sub-slice
    bool               in_port_cutout;
    int32_t       *sig_val;       // [sigs.count] current SSA vertex
    uint8_t       *sig_written;   // [sigs.count] 1 if written
@@ -9938,6 +9950,7 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
          uint32_t astart = 0, acnt = 0;
          int32_t target_sidx = -1;
          bool target_whole = true;
+         uint32_t target_lo = 0, target_width = 0;
          if (vc_resolve_sig_leaf_range(ctx, parent, act, &astart, &acnt, NULL)
              && acnt == 1) {
             const int32_t asidx = (int32_t)astart;
@@ -9973,6 +9986,8 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
             if (bit < 0 || bit >= (int64_t)ati->width)
                return vc_fail(ctx, "actual array ref out OOB");
             target_whole = (bit == 0 && ati->width == 1u);
+            target_lo = (uint32_t)bit;
+            target_width = 1u;
             if (!vc_attach_comb_driver(ctx, asidx, fval, (uint32_t)bit,
                                        (uint32_t)bit + 1u, target_whole))
                return false;
@@ -9991,6 +10006,8 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
             uint32_t alo = (uint32_t)MIN(b0, b1);
             uint32_t ahi = (uint32_t)MAX(b0, b1) + 1u;
             target_whole = (alo == 0 && ahi == ati->width);
+            target_lo = alo;
+            target_width = ahi - alo;
             if (!vc_attach_comb_driver(ctx, asidx, fval, alo, ahi,
                                        target_whole))
                return false;
@@ -10006,10 +10023,26 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
                hset_insert(ctx->cutout_drv_nids, (void *)(intptr_t)(an + 1));
             }
             else {
+               const int32_t an = core_net_find(
+                  ctx->r, ctx->sigs.items[target_sidx].net_id);
+               bool seen = false;
+               for (unsigned pi = 0; pi < ctx->cutout_partial_nids.count; pi++) {
+                  if (ctx->cutout_partial_nids.items[pi] == an) {
+                     seen = true;
+                     break;
+                  }
+               }
+               if (!seen)
+                  APUSH(ctx->cutout_partial_nids, an);
+               vc_cutout_slice_t cs = {
+                  .nid   = an,
+                  .lo    = target_lo,
+                  .width = target_width,
+               };
+               APUSH(ctx->cutout_slices, cs);
                if (vc_dump_enabled(1))
                   printf("VHDL-CORE: cutout_partial_drv child=%s actual_sidx=%d\n",
                          child ? istr(tree_ident(child)) : "?", target_sidx);
-               ctx->cutout_partial_drv = true;
             }
          }
       }
@@ -10434,6 +10467,10 @@ static bool vc_block_is_dirty_state_cutout(tree_t block, const char **why_out)
 
 static bool vc_prescan_block(tree_t block, bool is_root,
                              const char **reason_out);
+static bool vc_block_uses_root_9s_port(vc_ctx_t *ctx, tree_t block);
+static unsigned vc_ast_block_max_ffs_ex(tree_t block, hset_t *skip_cutouts);
+
+#define VC_MAX_9S_PERIPH_CUTOUTS 16u
 
 static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent)
 {
@@ -10483,6 +10520,29 @@ static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent
                       (sh != NULL && tree_kind(sh) == T_HIER)
                       ? istr(tree_ident(sh)) : istr(tree_ident(s)),
                       dirty_why ?: "?");
+            core_cutout_t co = {
+               .block     = s,
+               .hier_name = (sh != NULL && tree_kind(sh) == T_HIER)
+                            ? tree_ident(sh) : tree_ident(s),
+            };
+            APUSH(ctx->r->cutouts, co);
+            APUSH(ctx->port_cutouts, s);
+            hash_put(ctx->block_parent, s, block);
+            vc_add_cutout_shell_chain(ctx, block);
+            continue;
+         }
+         if (ctx->root_9s_open_ports != NULL
+             && ctx->n_9s_periph_cutouts < VC_MAX_9S_PERIPH_CUTOUTS
+             && vc_block_is_port_cutout_candidate(s)
+             && vc_block_uses_root_9s_port(ctx, s)
+             && vc_ast_block_max_ffs_ex(s, NULL) <= 128u) {
+            ctx->n_9s_periph_cutouts++;
+            tree_t sh = tree_decl(s, 0);
+            if (vc_dump_enabled(1))
+               printf("VHDL-CORE: 9s peripheral cutout %s for %s\n",
+                      (sh != NULL && tree_kind(sh) == T_HIER)
+                      ? istr(tree_ident(sh)) : istr(tree_ident(s)),
+                      istr(ctx->root_name));
             core_cutout_t co = {
                .block     = s,
                .hier_name = (sh != NULL && tree_kind(sh) == T_HIER)
@@ -11275,10 +11335,24 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
                                          init_a, init_b, &all_clean)) {
                   free(init_a);
                   free(init_b);
-                  vc_fail_at(ctx, "inferred memory with initializer", d);
-                  return false;
+                  if (((ctx->r->flags & CORE_REG_VHDL) != 0)
+                      || ctx->is_fused_child) {
+                     // Defer non-constant/function-computed VHDL memory init
+                     // to runtime vhdl_core_pack_state(), which copies the
+                     // exact kernel-elaborated memory contents.
+                     init_a = NULL;
+                     init_b = NULL;
+                     has_init = false;
+                     all_clean = false;
+                     ctx->r->flags |= CORE_REG_VHDL_DEF_9S_INIT;
+                  }
+                  else {
+                     vc_fail_at(ctx, "inferred memory with initializer", d);
+                     return false;
+                  }
                }
-               has_init = true;
+               else
+                  has_init = true;
             }
 
             uint32_t mfl = 0u;
@@ -11492,34 +11566,7 @@ static bool vc_prescan_block_impl(tree_t block, bool is_root,
    }
 
    const int ndecls = tree_decls(block);
-   for (int i = 0; i < ndecls; i++) {
-      tree_t d = tree_decl(block, i);
-      if (tree_kind(d) != T_SIGNAL_DECL || !tree_has_value(d))
-         continue;
-      type_t dt = tree_type(d);
-      if (type_is_array(dt) && !type_is_unconstrained(dt)
-          && !vc_type_is_bit_vector(dt)) {
-         tree_t rng = range_of(dt, 0);
-         int64_t l = 0, rr = 0;
-         if (vc_range_is_explicit(rng)
-             && folded_int(tree_left(rng), &l)
-             && folded_int(tree_right(rng), &rr)) {
-            const int64_t len = (tree_subkind(rng) == RANGE_TO)
-               ? (rr - l + 1) : (l - rr + 1);
-            if (len > 64 && len <= 65536) {
-               tree_t iv = tree_value(d);
-               while (tree_kind(iv) == T_QUALIFIED)
-                  iv = tree_value(iv);
-               const tree_kind_t ik = tree_kind(iv);
-               if (ik != T_AGGREGATE && ik != T_STRING
-                   && !(ik == T_REF && tree_kind(tree_ref(iv)) == T_CONST_DECL)) {
-                  *reason_out = "inferred memory with initializer";
-                  return false;
-               }
-            }
-         }
-      }
-   }
+   (void)ndecls;
 
    const int nstmts = tree_stmts(block);
    for (int i = 0; i < nstmts; i++) {
@@ -12312,6 +12359,10 @@ cleanup:
    ACLEAR(ctx.fused_vlog_children);
    if (ctx.cutout_drv_nids != NULL)
       hset_free(ctx.cutout_drv_nids);
+   ACLEAR(ctx.cutout_partial_nids);
+   ACLEAR(ctx.cutout_slices);
+   if (ctx.root_9s_open_ports != NULL)
+      hset_free(ctx.root_9s_open_ports);
    ACLEAR(ctx.gen_vals);
    if (ctx.gen_map != NULL)
       hash_free(ctx.gen_map);
@@ -12387,7 +12438,326 @@ bool vhdl_core_flatten_into_region(core_region_t *r, tree_t b_shim,
                                       n_shim_ports, absorbed_blocks, false);
 }
 
-#define VC_MAX_SURGICAL_CUTOUTS 16u
+#define VC_MAX_SURGICAL_CUTOUTS 24u
+#define VC_MAX_PROC_CUTOUTS     4u
+
+static bool vc_expr_has_9s_ext_lit(tree_t e, unsigned depth)
+{
+   if (e == NULL || depth > 8u)
+      return false;
+   while (tree_kind(e) == T_QUALIFIED || tree_kind(e) == T_TYPE_CONV)
+      e = tree_value(e);
+   switch (tree_kind(e)) {
+   case T_REF:
+      {
+         tree_t d = tree_has_ref(e) ? tree_ref(e) : NULL;
+         if (d != NULL && tree_kind(d) == T_ENUM_LIT) {
+            type_t base = type_base_recur(tree_type(e));
+            const well_known_t wk = is_well_known(type_ident(base));
+            if ((wk == W_IEEE_ULOGIC || wk == W_IEEE_LOGIC)
+                && tree_pos(d) >= 4)
+               return true;
+         }
+         return false;
+      }
+   case T_STRING:
+      {
+         const int n = tree_chars(e);
+         for (int i = 0; i < n; i++) {
+            tree_t ch = tree_char(e, i);
+            tree_t d = (ch != NULL && tree_has_ref(ch)) ? tree_ref(ch) : NULL;
+            if (d != NULL && tree_kind(d) == T_ENUM_LIT && tree_pos(d) >= 4) {
+               type_t base = type_base_recur(tree_type(ch));
+               const well_known_t wk = is_well_known(type_ident(base));
+               if (wk == W_IEEE_ULOGIC || wk == W_IEEE_LOGIC)
+                  return true;
+            }
+         }
+         return false;
+      }
+   case T_AGGREGATE:
+      {
+         const int na = tree_assocs(e);
+         for (int i = 0; i < na; i++) {
+            tree_t a = tree_assoc(e, i);
+            if (tree_has_value(a)
+                && vc_expr_has_9s_ext_lit(tree_value(a), depth + 1u))
+               return true;
+         }
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+static unsigned vc_ast_block_max_ffs_cap(tree_t block, unsigned cap);
+
+static void vc_collect_root_9s_open_ports(vc_ctx_t *ctx, tree_t root)
+{
+   if (vc_ast_block_max_ffs_cap(root, 512u) < 512u)
+      return;
+   const int nports = tree_ports(root);
+   if (nports <= 0)
+      return;
+   for (int i = 0; i < nports; i++) {
+      tree_t p = tree_port(root, i);
+      if (tree_subkind(p) != PORT_IN || !tree_has_value(p))
+         continue;
+      if (!vc_expr_has_9s_ext_lit(tree_value(p), 0))
+         continue;
+      if (ctx->root_9s_open_ports == NULL)
+         ctx->root_9s_open_ports = hset_new(16);
+      hset_insert(ctx->root_9s_open_ports, tree_ident(p));
+      if (vc_dump_enabled(1))
+         printf("VHDL-CORE: root 9s default port %s on %s\n",
+                istr(tree_ident(p)), istr(ctx->root_name));
+   }
+}
+
+static tree_t vc_unwrap_sig_base_decl(tree_t e)
+{
+   while (e != NULL) {
+      const tree_kind_t k = tree_kind(e);
+      if (k == T_QUALIFIED || k == T_TYPE_CONV || k == T_CONV_FUNC
+          || k == T_ARRAY_REF || k == T_ARRAY_SLICE || k == T_RECORD_REF)
+         e = tree_value(e);
+      else if (k == T_REF && tree_has_ref(e))
+         return tree_ref(e);
+      else
+         return NULL;
+   }
+   return NULL;
+}
+
+static bool vc_block_uses_root_9s_port(vc_ctx_t *ctx, tree_t block)
+{
+   if (ctx->root_9s_open_ports == NULL)
+      return false;
+   const int nports = tree_ports(block);
+   const int nparams = tree_params(block);
+   for (int pi = 0; pi < nparams; pi++) {
+      tree_t mp = tree_param(block, pi);
+      if (!tree_has_value(mp) || tree_kind(tree_value(mp)) == T_OPEN)
+         continue;
+      tree_t formal = (tree_subkind(mp) == P_POS)
+         ? (tree_pos(mp) < (unsigned)nports ? tree_port(block, (int)tree_pos(mp)) : NULL)
+         : ((tree_has_name(mp) && tree_kind(tree_name(mp)) == T_REF
+             && tree_has_ref(tree_name(mp)))
+            ? tree_ref(tree_name(mp)) : NULL);
+      if (formal == NULL || tree_subkind(formal) != PORT_IN)
+         continue;
+      tree_t base_decl = vc_unwrap_sig_base_decl(tree_value(mp));
+      if (base_decl != NULL && tree_kind(base_decl) == T_PORT_DECL
+          && tree_subkind(base_decl) == PORT_IN
+          && hset_contains(ctx->root_9s_open_ports, tree_ident(base_decl)))
+         return true;
+   }
+   return false;
+}
+
+static bool vc_verify_cutout_partial_nids(vc_ctx_t *ctx)
+{
+   core_region_t *r = ctx->r;
+   for (unsigned i = 0; i < ctx->cutout_partial_nids.count; i++) {
+      const int32_t nid = core_net_find(r, ctx->cutout_partial_nids.items[i]);
+      const core_net_t *net = &(r->nets.items[nid]);
+      if (net->driver_v >= 0 || (net->flags & (CORE_NET_FF | CORE_NET_LATCH)) != 0) {
+         if (vc_dump_enabled(1))
+            printf("VHDL-CORE: cutout_partial_drv reject nid=%d (drv=%d flags=0x%x)\n",
+                   nid, net->driver_v, net->flags);
+         return false;
+      }
+      if ((net->flags & CORE_NET_OUTPUT) != 0) {
+         if (vc_dump_enabled(1))
+            printf("VHDL-CORE: cutout_partial_drv reject nid=%d (out flags=0x%x)\n",
+                   nid, net->flags);
+         return false;
+      }
+      const unsigned nsw = net->slice_wrs.count;
+      for (unsigned a = 0; a < nsw; a++) {
+         const uint32_t a_lo = net->slice_wrs.items[a].lo;
+         const uint32_t a_hi = a_lo + net->slice_wrs.items[a].width;
+         for (unsigned b = a + 1u; b < nsw; b++) {
+            const uint32_t b_lo = net->slice_wrs.items[b].lo;
+            const uint32_t b_hi = b_lo + net->slice_wrs.items[b].width;
+            if (a_lo < b_hi && b_lo < a_hi) {
+               if (vc_dump_enabled(1))
+                  printf("VHDL-CORE: cutout_partial_drv reject nid=%d (overlap [%u,%u) vs [%u,%u))\n",
+                         nid, a_lo, a_hi, b_lo, b_hi);
+               return false;
+            }
+         }
+      }
+      // If a cutout/observer reads this partially cutout-driven signal, replace
+      // the whole-signal materialisation with per-slice materialisations of
+      // ONLY the non-cutout slices (via core_vhdl_bind_t.bit_off) so svcore
+      // never double-drives cutout-owned bit ranges in the kernel.
+      if ((net->flags & CORE_NET_MATERIALISED) != 0) {
+         core_vhdl_bind_t base_vb = { 0 };
+         bool found_mat = false;
+         unsigned dst = 0;
+         for (unsigned mi = 0; mi < r->mat_nets.count; mi++) {
+            const int32_t mn = core_net_find(r, r->mat_nets.items[mi].raw_nid);
+            if (mn == nid) {
+               if (!found_mat && mi < r->vhdl_mat_binds.count) {
+                  base_vb = r->vhdl_mat_binds.items[mi];
+                  found_mat = true;
+               }
+               continue;
+            }
+            r->mat_nets.items[dst] = r->mat_nets.items[mi];
+            if (mi < r->vhdl_mat_binds.count)
+               r->vhdl_mat_binds.items[dst] = r->vhdl_mat_binds.items[mi];
+            dst++;
+         }
+         r->mat_nets.count = dst;
+         if (r->vhdl_mat_binds.count > dst)
+            r->vhdl_mat_binds.count = dst;
+         if (!found_mat || base_vb.decl == NULL) {
+            if (vc_dump_enabled(1))
+               printf("VHDL-CORE: cutout_partial_drv reject nid=%d (no mat bind)\n", nid);
+            return false;
+         }
+         r->nets.items[nid].flags &= ~CORE_NET_MATERIALISED;
+         const uint32_t nw = r->nets.items[nid].width;
+         const bool n_signed = r->nets.items[nid].is_signed;
+         const bool n_2s = r->nets.items[nid].is_two_state;
+         const uint32_t n_extra_fl = r->nets.items[nid].flags
+            & (CORE_NET_INIT_STD_U | CORE_NET_SCALAR_INT);
+         tree_t owner_blk = base_vb.owner_block;
+         const unsigned n_sw = r->nets.items[nid].slice_wrs.count;
+         for (unsigned a = 0; a < n_sw; a++) {
+            const core_slice_wr_t sw = r->nets.items[nid].slice_wrs.items[a];
+            bool is_co = false;
+            for (unsigned ci = 0; ci < ctx->cutout_slices.count; ci++) {
+               const vc_cutout_slice_t cs = ctx->cutout_slices.items[ci];
+               if (cs.nid == nid && cs.lo == sw.lo && cs.width == sw.width) {
+                  is_co = true;
+                  break;
+               }
+            }
+            if (is_co)
+               continue;
+            const int32_t snid = vc_add_net(r, sw.width, n_signed, n_2s,
+                                            CORE_NET_MATERIALISED | n_extra_fl,
+                                            owner_blk, NULL);
+            r->nets.items[snid].driver_v = sw.val_v;
+            r->n_materialised++;
+            core_mat_t cm = {
+               .raw_nid = snid,
+               .nelems  = 1,
+               .block   = owner_blk,
+            };
+            core_vhdl_bind_t vb = base_vb;
+            vb.bit_off = nw - (sw.lo + sw.width);
+            APUSH(r->mat_nets, cm);
+            APUSH(r->vhdl_mat_binds, vb);
+         }
+         if (vc_dump_enabled(1))
+            printf("VHDL-CORE: cutout_partial_drv split-mat nid=%d (slices=%u)\n",
+                   nid, n_sw);
+      }
+   }
+   return true;
+}
+
+static bool vc_is_forced_cutout_proc(const vc_ctx_t *ctx, tree_t p)
+{
+   for (unsigned i = 0; i < ctx->n_forced_cutout_procs; i++)
+      if (ctx->forced_cutout_procs[i] == p)
+         return true;
+   return false;
+}
+
+typedef struct {
+   vc_ctx_t *ctx;
+   hset_t   *wr_nids;
+   bool      ok;
+} vc_proc_wr_ctx_t;
+
+static void vc_proc_wr_visit_cb(tree_t t, void *arg)
+{
+   vc_proc_wr_ctx_t *wc = arg;
+   if (!wc->ok || tree_kind(t) != T_SIGNAL_ASSIGN)
+      return;
+   tree_t tgt = tree_target(t);
+   while (tgt != NULL && (tree_kind(tgt) == T_ARRAY_REF
+                          || tree_kind(tgt) == T_ARRAY_SLICE))
+      tgt = tree_value(tgt);
+   uint32_t start = 0, cnt = 0;
+   if (tgt == NULL
+       || !vc_resolve_sig_leaf_range(wc->ctx, wc->ctx->root_block, tgt,
+                                     &start, &cnt, NULL)) {
+      wc->ok = false;
+      return;
+   }
+   core_region_t *r = wc->ctx->r;
+   for (uint32_t k = 0; k < cnt; k++) {
+      const vc_sig_t *sg = &(wc->ctx->sigs.items[start + k]);
+      const int32_t nid = core_net_find(r, sg->net_id);
+      core_net_t *net = &(r->nets.items[nid]);
+      if (net->is_mem) {
+         wc->ok = false;
+         return;
+      }
+      hset_insert(wc->wr_nids, (void *)(intptr_t)(nid + 1));
+      if ((net->flags & CORE_NET_INPUT) != 0)
+         continue;
+      if ((net->flags & CORE_NET_OUTPUT) != 0) {
+         unsigned dst = 0;
+         for (unsigned oi = 0; oi < r->outputs.count; oi++) {
+            if (core_net_find(r, r->outputs.items[oi]) == nid)
+               continue;
+            r->outputs.items[dst] = r->outputs.items[oi];
+            r->output_ports.items[dst] = r->output_ports.items[oi];
+            r->vhdl_out_binds.items[dst] = r->vhdl_out_binds.items[oi];
+            dst++;
+         }
+         r->outputs.count = dst;
+         r->output_ports.count = dst;
+         r->vhdl_out_binds.count = dst;
+         net->flags &= ~CORE_NET_OUTPUT;
+      }
+      net->flags |= CORE_NET_INPUT;
+      core_vhdl_bind_t bind = {
+         .decl        = sg->decl,
+         .owner_block = sg->owner_block,
+         .path_len    = sg->path_len,
+      };
+      for (uint8_t pi = 0; pi < sg->path_len; pi++)
+         bind.field_path[pi] = sg->field_path[pi];
+      APUSH(r->inputs, nid);
+      APUSH(r->input_ports, NULL);
+      APUSH(r->vhdl_in_binds, bind);
+   }
+}
+
+static bool vc_collect_proc_wr_nids(vc_ctx_t *ctx, tree_t proc, hset_t *wr_nids)
+{
+   vc_proc_wr_ctx_t wc = {
+      .ctx     = ctx,
+      .wr_nids = wr_nids,
+      .ok      = true,
+   };
+   tree_visit(proc, vc_proc_wr_visit_cb, &wc);
+   return wc.ok;
+}
+
+static bool vc_check_no_proc_wr_conflict(core_region_t *r, hset_t *wr_nids)
+{
+   if (wr_nids == NULL)
+      return true;
+   for (unsigned nid = 0; nid < r->nets.count; nid++) {
+      if (!hset_contains(wr_nids, (void *)(intptr_t)(nid + 1)))
+         continue;
+      const core_net_t *net = &(r->nets.items[nid]);
+      if (net->driver_v >= 0 || net->slice_wrs.count > 0
+          || (net->flags & (CORE_NET_FF | CORE_NET_LATCH)) != 0)
+         return false;
+   }
+   return true;
+}
 
 static tree_t vc_find_cutout_ancestor(tree_t start, tree_t root,
                                       hash_t *block_parent,
@@ -12426,6 +12796,8 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
                                                  hset_t *forced_cutouts,
                                                  tree_t *forced_list,
                                                  unsigned *forced_count_io,
+                                                 tree_t *forced_procs,
+                                                 unsigned *forced_procs_cnt_io,
                                                  bool *retry_out,
                                                  tree_t *fail_block_out,
                                                  bool *fail_hard_out)
@@ -12503,18 +12875,24 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
    bool batch_abort = false;
 
    vc_ctx_t ctx = {
-      .r              = r,
-      .root_block     = root,
-      .root_name      = r->root_name,
-      .block_sig_maps = hash_new(64),
-      .block_parent   = hash_new(64),
-      .cur_block      = root,
-      .outer_anc       = outer_anc,
-      .n_outer_anc     = n_outer_anc,
-      .path_cond       = -1,
-      .absorbed_blocks = absorbed_blocks,
-      .forced_cutouts  = forced_cutouts,
+      .r                     = r,
+      .root_block            = root,
+      .root_name             = r->root_name,
+      .block_sig_maps        = hash_new(64),
+      .block_parent          = hash_new(64),
+      .cur_block             = root,
+      .outer_anc             = outer_anc,
+      .n_outer_anc           = n_outer_anc,
+      .path_cond             = -1,
+      .absorbed_blocks       = absorbed_blocks,
+      .forced_cutouts        = forced_cutouts,
+      .forced_cutout_procs   = forced_procs,
+      .n_forced_cutout_procs = forced_procs_cnt_io ? *forced_procs_cnt_io : 0u,
    };
+
+   // 0. Identify open root PORT_INs with 9-state ('Z'/'W'/'L'/'H'/'-') defaults
+   //    on large regions so tiny peripheral child blocks stay in Mode B / kernel.
+   vc_collect_root_9s_open_ports(&ctx, root);
 
    // 1. Collect all blocks in subtree
    if (!vc_collect_subtree_blocks(&ctx, root, NULL))
@@ -12746,6 +13124,27 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
    // 4. Lower all processes in all blocks (coexisting read-only observers on root)
    hset_t *obs_mat_seen = hset_new(16);
    hset_t *obs_subp_seen = hset_new(16);
+   hset_t *cutout_proc_wr_nids = NULL;
+   tree_t new_cutout_procs[VC_MAX_PROC_CUTOUTS];
+   unsigned n_new_cutout_procs = 0;
+
+   if (ctx.n_forced_cutout_procs > 0) {
+      cutout_proc_wr_nids = hset_new(32);
+      ctx.cur_block = root;
+      vc_load_block_generics(&ctx, root);
+      for (unsigned pi = 0; pi < ctx.n_forced_cutout_procs; pi++) {
+         if (!vc_collect_proc_wr_nids(&ctx, ctx.forced_cutout_procs[pi],
+                                      cutout_proc_wr_nids)) {
+            hset_free(cutout_proc_wr_nids);
+            cutout_proc_wr_nids = NULL;
+            hset_free(obs_mat_seen);
+            hset_free(obs_subp_seen);
+            vc_fail(&ctx, "process cutout target unresolved");
+            batch_abort = true;
+            goto cleanup;
+         }
+      }
+   }
 
    // Materialise any signals read by carved-out read-only child blocks
    // (port_cutouts interact strictly via bound ports; skip scanning them!)
@@ -12788,6 +13187,17 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
       for (int i = 0; i < nstmts; i++) {
          tree_t s = tree_stmt(b, i);
          if (tree_kind(s) == T_PROCESS) {
+            if (b == root && vc_is_forced_cutout_proc(&ctx, s)) {
+               APUSH(r->vhdl_obs_procs, s);
+               vc_obs_mat_ctx_t omc = {
+                  .ctx        = &ctx,
+                  .block      = b,
+                  .seen_nids  = obs_mat_seen,
+                  .seen_subps = obs_subp_seen,
+               };
+               tree_visit(s, vc_obs_mat_visit, &omc);
+               continue;
+            }
             if (vc_proc_is_readonly_observer(s)) {
                if (b == root)
                   APUSH(r->vhdl_obs_procs, s);
@@ -12800,6 +13210,7 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
                tree_visit(s, vc_obs_mat_visit, &omc);
                continue;
             }
+            const bool prev_lvff = ctx.has_local_var_ff;
             if (!vc_lower_process(&ctx, s)) {
                if (forced_cutouts != NULL && forced_count_io != NULL
                    && b != root) {
@@ -12831,6 +13242,11 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
                batch_abort = true;
                break;
             }
+            if (b == root && !prev_lvff && ctx.has_local_var_ff
+                && forced_procs != NULL && forced_procs_cnt_io != NULL
+                && *forced_procs_cnt_io + n_new_cutout_procs < VC_MAX_PROC_CUTOUTS) {
+               new_cutout_procs[n_new_cutout_procs++] = s;
+            }
          }
       }
       if (batch_abort)
@@ -12838,6 +13254,17 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
    }
    hset_free(obs_mat_seen);
    hset_free(obs_subp_seen);
+   if (!vc_check_no_proc_wr_conflict(r, cutout_proc_wr_nids)) {
+      hset_free(cutout_proc_wr_nids);
+      cutout_proc_wr_nids = NULL;
+      vc_fail(&ctx, "process cutout signal conflict");
+      batch_abort = true;
+      goto cleanup;
+   }
+   if (cutout_proc_wr_nids != NULL) {
+      hset_free(cutout_proc_wr_nids);
+      cutout_proc_wr_nids = NULL;
+   }
    if (batch_abort)
       goto cleanup;
    if (n_batch > 0) {
@@ -12865,7 +13292,11 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
    ctx.cur_block = root;
    vc_materialise_wave_sigs(&ctx);
 
-   // 5. Assemble disjoint slice drivers into canonical driver_v
+   // 5. Verify any partial cutout slice drivers are disjoint and never published
+   if (ctx.cutout_partial_nids.count > 0 && !vc_verify_cutout_partial_nids(&ctx))
+      ctx.cutout_partial_drv = true;
+
+   // Assemble disjoint slice drivers into canonical driver_v
    if (!vc_finalize_slice_drivers(&ctx))
       goto cleanup;
 
@@ -12929,6 +13360,28 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
          ctx.fail_reason = "surgical retry (unpromotable)";
          goto cleanup;
       }
+   }
+
+   // Case C: If unpromotable solely due to root T_PROCESS(es) with local-var FFs,
+   // retry with those process(es) left unmuted in Mode B / kernel.
+   if (!(r->flags & CORE_REG_VHDL_PROMOTABLE)
+       && n_new_cutout_procs > 0
+       && !ctx.cutout_partial_drv
+       && !ctx.obs_unsafe
+       && forced_procs != NULL && forced_procs_cnt_io != NULL
+       && *forced_procs_cnt_io + n_new_cutout_procs <= VC_MAX_PROC_CUTOUTS) {
+      for (unsigned pi = 0; pi < n_new_cutout_procs; pi++) {
+         forced_procs[*forced_procs_cnt_io] = new_cutout_procs[pi];
+         (*forced_procs_cnt_io)++;
+         if (vc_dump_enabled(1))
+            printf("VHDL-CORE: surgical proc cutout %s for %s\n",
+                   new_cutout_procs[pi] ? istr(tree_ident(new_cutout_procs[pi])) : "?",
+                   istr(r->root_name));
+      }
+      *retry_out = true;
+      ctx.failed = true;
+      ctx.fail_reason = "surgical retry (proc cutout)";
+      goto cleanup;
    }
 
    // Smart --vhdl-engine=auto filtering: do not dual-lower regions that cannot
@@ -12996,6 +13449,10 @@ cleanup:
    ACLEAR(ctx.fused_vlog_children);
    if (ctx.cutout_drv_nids != NULL)
       hset_free(ctx.cutout_drv_nids);
+   ACLEAR(ctx.cutout_partial_nids);
+   ACLEAR(ctx.cutout_slices);
+   if (ctx.root_9s_open_ports != NULL)
+      hset_free(ctx.root_9s_open_ports);
    ACLEAR(ctx.gen_vals);
    if (ctx.gen_map != NULL)
       hash_free(ctx.gen_map);
@@ -13071,12 +13528,15 @@ static core_region_t *vc_try_lower_subtree_ex(tree_t root, unsigned min_procs,
    hset_t *forced = hset_new(16);
    tree_t forced_list[VC_MAX_SURGICAL_CUTOUTS];
    unsigned n_forced = 0;
+   tree_t forced_procs[VC_MAX_PROC_CUTOUTS];
+   unsigned n_forced_procs = 0;
    core_region_t *res = NULL;
    const bool is_auto = (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO);
    bool has_non_vhdl = false, has_fused_vlog = false;
    if (is_auto)
       (void)vc_count_subtree_procs(root, &has_non_vhdl, &has_fused_vlog);
-   for (unsigned attempt = 0; attempt <= VC_MAX_SURGICAL_CUTOUTS; attempt++) {
+   const unsigned max_attempts = VC_MAX_SURGICAL_CUTOUTS + VC_MAX_PROC_CUTOUTS;
+   for (unsigned attempt = 0; attempt <= max_attempts; attempt++) {
       bool retry = false;
       tree_t fb = NULL;
       bool fhard = false;
@@ -13085,7 +13545,8 @@ static core_region_t *vc_try_lower_subtree_ex(tree_t root, unsigned min_procs,
       res = vc_try_lower_subtree_inner(root, min_procs, outer_anc, n_outer_anc,
                                        absorbed_blocks, out_absorbed,
                                        forced, forced_list,
-                                       &n_forced, &retry, &fb, &fhard);
+                                       &n_forced, forced_procs, &n_forced_procs,
+                                       &retry, &fb, &fhard);
       if (res != NULL || !retry) {
          if (res != NULL && g_vc_walk_cache != NULL
              && g_vc_walk_cache->surgical_cutouts != NULL) {
@@ -13331,6 +13792,81 @@ static void vc_ast_count_ff_assigns_cb(tree_t t, void *arg)
    *sum += (leaves > 0u) ? leaves : 1u;
    if (*sum >= VHDL_CORE_AUTO_MIN_FFS)
       *sum = VHDL_CORE_AUTO_MIN_FFS;
+}
+
+static void vc_ast_count_ff_assigns_cap_cb(tree_t t, void *arg)
+{
+   unsigned *st = arg;   // [0] = sum, [1] = cap
+   if (st[0] >= st[1])
+      return;
+   if (tree_kind(t) != T_SIGNAL_ASSIGN)
+      return;
+   tree_t tgt = tree_target(t);
+   const tree_kind_t tk = tree_kind(tgt);
+   if (tk == T_ARRAY_SLICE
+       && vc_type_is_bit_vector(tree_type(tree_value(tgt)))) {
+      st[0]++;
+      return;
+   }
+   if (tk == T_ARRAY_REF) {
+      type_t bt = tree_type(tree_value(tgt));
+      if (vc_type_is_bit_vector(bt)) {
+         st[0]++;
+         return;
+      }
+      bool all_const = true;
+      const int np = tree_params(tgt);
+      for (int i = 0; i < np; i++) {
+         int64_t tmp = 0;
+         if (!folded_int(tree_value(tree_param(tgt, i)), &tmp)) {
+            all_const = false;
+            break;
+         }
+      }
+      if (!all_const) {
+         const unsigned bleaves = vc_ast_type_max_leaves(bt, 0);
+         st[0] += (bleaves > 0u) ? bleaves : 1u;
+         if (st[0] >= st[1])
+            st[0] = st[1];
+         return;
+      }
+   }
+   const unsigned leaves = vc_ast_type_max_leaves(tree_type(tgt), 0);
+   st[0] += (leaves > 0u) ? leaves : 1u;
+   if (st[0] >= st[1])
+      st[0] = st[1];
+}
+
+static unsigned vc_ast_block_max_ffs_cap(tree_t block, unsigned cap)
+{
+   unsigned sum = 0;
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts && sum < cap; i++) {
+      tree_t s = tree_stmt(block, i);
+      const tree_kind_t sk = tree_kind(s);
+      if (sk == T_BLOCK) {
+         if (vc_block_is_vlog_cutout(s) || vc_block_is_readonly_cutout(s)
+             || vc_block_is_dirty_state_cutout(s, NULL))
+            continue;
+         sum += vc_ast_block_max_ffs_cap(s, cap - sum);
+      }
+      else if (sk == T_PROCESS) {
+         if (vc_proc_is_readonly_observer(s))
+            continue;
+         vc_ast_proc_scan_t st = { 0 };
+         tree_visit(s, vc_ast_proc_scan_cb, &st);
+         if (!st.has_edge && !st.has_non_trail_wait)
+            continue;
+         if (st.has_loop_or_pcall) {
+            sum = cap;
+            break;
+         }
+         unsigned sc[2] = { sum, cap };
+         tree_visit(s, vc_ast_count_ff_assigns_cap_cb, sc);
+         sum = sc[0];
+      }
+   }
+   return (sum > cap) ? cap : sum;
 }
 
 static unsigned vc_ast_block_max_ffs_ex(tree_t block, hset_t *skip_cutouts)
