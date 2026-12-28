@@ -695,7 +695,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      state_a[sl + w] = na;
                      state_b[sl + w] = nb;
                      any_out_b |= nb;
-                     any_out_u |= (~na & nb);
+                     if (is_vhdl)
+                        any_out_u |= (~na & nb);
                   }
                   if (pub)
                      interp_wdirty_mark(wdirty_bmap, wdirty_list, sl + w, wd);
@@ -730,7 +731,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      wd |= xb;
                      state_b[sl + w] = nb;
                      any_out_b |= nb;
-                     any_out_u |= (~na & nb);
+                     if (is_vhdl)
+                        any_out_u |= (~na & nb);
                   }
                   if (pub)
                      interp_wdirty_mark(wdirty_bmap, wdirty_list, sl + w, wd);
@@ -813,7 +815,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      const uint64_t nb = c2s ? 0 : sv->b[w];
                      next_b[noff + w] = nb;
                      any_out_b |= nb;
-                     any_out_u |= (~na & nb);
+                     if (is_vhdl)
+                        any_out_u |= (~na & nb);
                   }
                }
             }
@@ -2283,7 +2286,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                wd |= xb;
                state_b[sl + w] = nb;
                any_out_b |= nb;
-               any_out_u |= (~na & nb);
+               if (is_vhdl)
+                  any_out_u |= (~na & nb);
             }
             if (pub)
                interp_wdirty_mark(wdirty_bmap, wdirty_list, sl + w, wd);
@@ -2327,7 +2331,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
          }
       }
    }
-   if (is_4s) {
+   if (is_4s && is_vhdl) {
       uint64_t extra = 0;
       if (any_out_u != 0) extra |= (uint64_t)CBC_RET_OUT_U;
       if (any_ieee_warn != 0) extra |= (uint64_t)CBC_RET_IEEE_WARN;

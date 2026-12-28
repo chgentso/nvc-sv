@@ -9778,6 +9778,10 @@ static void svsim_bridge_cb(rt_signal_t *sig, uint32_t g, uint32_t width,
    br->n_dsts  = il->dsts.count;
    br->dsts    = xmalloc_array(br->n_dsts, sizeof(core_bridge_dst_t));
    memcpy(br->dsts, il->dsts.items, br->n_dsts * sizeof(core_bridge_dst_t));
+   bool has_vhdl = (br->src_reg != NULL && br->src_reg->is_vhdl);
+   for (uint32_t k = 0; !has_vhdl && k < br->n_dsts; k++)
+      has_vhdl = br->dsts[k].reg->is_vhdl;
+   br->has_vhdl = has_vhdl;
    hash_put(mgr->bridge_map, sig, br);
    APUSH(mgr->bridges, br);
    sig->shared.flags = (sig->shared.flags
@@ -9926,6 +9930,10 @@ static void svcore_build_bridges(rt_model_t *m, rt_svcore_mgr_t *mgr)
             memcpy(br->dsts, il->dsts.items,
                    n_dsts * sizeof(core_bridge_dst_t));
          }
+         bool has_vhdl = (br->src_reg != NULL && br->src_reg->is_vhdl);
+         for (uint32_t k = 0; !has_vhdl && k < n_dsts; k++)
+            has_vhdl = br->dsts[k].reg->is_vhdl;
+         br->has_vhdl = has_vhdl;
          hash_put(mgr->bridge_map, sig, br);
          APUSH(mgr->bridges, br);
          if (reg->out_bridge == NULL)
@@ -10003,6 +10011,10 @@ static void svcore_build_bridges(rt_model_t *m, rt_svcore_mgr_t *mgr)
             memcpy(br->dsts, il->dsts.items,
                    n_dsts * sizeof(core_bridge_dst_t));
          }
+         bool has_vhdl = (br->src_reg != NULL && br->src_reg->is_vhdl);
+         for (uint32_t k = 0; !has_vhdl && k < n_dsts; k++)
+            has_vhdl = br->dsts[k].reg->is_vhdl;
+         br->has_vhdl = has_vhdl;
          hash_put(mgr->bridge_map, sig, br);
          APUSH(mgr->bridges, br);
          if (reg->mat_bridge == NULL)
@@ -13945,13 +13957,13 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                mgr_enqueue_dirty(reg);
          }
 
-         if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
+         if (unlikely(reg->is_vhdl)
              && reg->vhdl_mode == VHDL_MODE_CORE
              && (reg->vhdl_trap_pending
                  || __atomic_load_n(&reg->vhdl_deopt_pending, __ATOMIC_ACQUIRE))) {
             vhdl_core_demote(m, reg);
          }
-         else if (reg->vhdl_mode == VHDL_MODE_CORE
+         else if ((!reg->is_vhdl || reg->vhdl_mode == VHDL_MODE_CORE)
                   && (reg->out_pub_dirty || reg->has_always_out))
             (void)publish_region_outputs(m, reg, false);
       }
