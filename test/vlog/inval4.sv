@@ -103,4 +103,11 @@ module inval4;
     end
     return x;
   endfunction
+
+  logic [7:0] u_desc [3:0];
+  logic [7:0] u_asc  [0:3];
+  initial begin
+    u_desc[1:2] = '{8'd1, 8'd2};
+    u_asc[2:1]  = '{8'd1, 8'd2};
+  end
 endmodule

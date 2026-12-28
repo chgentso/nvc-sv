@@ -3626,6 +3626,8 @@ START_TEST(test_inval4)
       { 81, "assignment pattern replication count must be positive" },
       { 82, "cannot assign scalar value to unpacked array" },
       { 83, "'$' index is only allowed for queues" },
+      { 110, "part-select direction [1:2] does not match declared range [3:0]" },
+      { 111, "part-select direction [2:1] does not match declared range [0:3]" },
       { -1, NULL }
    };
    expect_errors(expect);

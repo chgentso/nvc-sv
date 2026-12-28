@@ -2503,7 +2503,8 @@ static void partsel_check_pre_cb(vlog_node_t v, void *context)
                 && vlog_subkind(dim) != V_DIM_ASSOC
                 && vlog_bounds(dim, &dl, &dr) && dl != dr
                 && (lval > rval) != (dl > dr)) {
-               if (vlog_subkind(dim) != V_DIM_UNPACKED)
+               if (vlog_subkind(dim) != V_DIM_UNPACKED
+                   || !(vlog_flags(dim) & VLOG_F_SIZE_DIM))
                   error_at(vlog_loc(v), "part-select direction "
                            "[%"PRIi64":%"PRIi64"] does not match declared "
                            "range [%"PRIi64":%"PRIi64"]",

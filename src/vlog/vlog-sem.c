@@ -7384,8 +7384,10 @@ static type_mask_t vlog_check_part_select(vlog_node_t v)
              && !vlog_expr_has_param(vlog_right(dim), 0)
              && vlog_bounds(dim, &dl, &dr) && dl != dr
              && (sl > sr) != (dl > dr)) {
-            if (vlog_subkind(dim) == V_DIM_UNPACKED) {
-               // An unpacked array slice is taken in declared element order
+            if (vlog_subkind(dim) == V_DIM_UNPACKED
+                && (vlog_flags(dim) & VLOG_F_SIZE_DIM)) {
+               // A slice of an unpacked array declared with a size [N]
+               // is taken in declared element order
                vlog_node_t tmp = vlog_left(v);
                vlog_set_left(v, vlog_right(v));
                vlog_set_right(v, tmp);
