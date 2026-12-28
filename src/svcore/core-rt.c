@@ -5733,7 +5733,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                if (likely(si < nsteps)) {
                   if (!wdirty && !f4 && reg->tier2_n_sbs > 0
                       && likely(reg->n_unfired_astars == 0)
-                      && likely(reg->n_9s_ext_units == 0)
+                      && likely(!is_vhdl_reg || reg->n_9s_ext_units == 0)
                       && likely((int32_t)si != t2_bail_si)
                       && reg->tier2_sb_at[si] >= 0) {
                      core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
@@ -5886,7 +5886,7 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                   if (likely(si < nsteps)) {
                      if (!wdirty && !f4 && reg->tier2_n_sbs > 0
                          && likely(reg->n_unfired_astars == 0)
-                         && likely(reg->n_9s_ext_units == 0)
+                         && likely(!is_vhdl_reg || reg->n_9s_ext_units == 0)
                          && likely((int32_t)si != t2_bail_si)
                          && reg->tier2_sb_at[si] >= 0) {
                         core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
@@ -8413,8 +8413,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                if (!(sb->sig->shared.flags & SIG_F_PACKED)) {
                   const uint8_t *hb = reg->vhdl_mem_held_data[ds->mem_idx]
                      + (size_t)a * ds->width;
-                  if (st_dirty_delta
-                      && (size_t)elem_off + ds->width <= sb->sig->shared.size
+                  if ((size_t)elem_off + ds->width <= sb->sig->shared.size
                       && memcmp(sb->sig->shared.data + elem_off, hb, ds->width) != 0)
                      mem_chg = true;
                   if (exact_state_sync) {
@@ -8445,8 +8444,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
             // resume; only push to chg_wake_sigs for current-delta changes.
             if (vhdl_core_unpack_signal_mode(m, sb->sig, elem_off,
                                              ta, tb, ds->width, ds->nwords,
-                                             ds->flags, exact_state_sync ? 1 : 3)
-                && st_dirty_delta)
+                                             ds->flags, exact_state_sync ? 1 : 3))
                mem_chg = true;
          }
          if (mem_chg)
@@ -8461,8 +8459,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
          if (unlikely(reg->vhdl_state_held != NULL && reg->vhdl_state_held[i])) {
             if (!(sb->sig->shared.flags & SIG_F_PACKED)) {
                const uint8_t *hb = reg->vhdl_held_bytes + reg->vhdl_state_boff[i];
-               if (st_dirty_delta
-                   && (size_t)sb->offset + ds->width <= sb->sig->shared.size
+               if ((size_t)sb->offset + ds->width <= sb->sig->shared.size
                    && memcmp(sb->sig->shared.data + sb->offset, hb, ds->width) != 0)
                   st_chg = true;
                if (exact_state_sync) {
@@ -8482,8 +8479,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                                              reg->state_a + ds->slot,
                                              reg->state_b + ds->slot,
                                              ds->width, ds->nwords,
-                                             ds->flags, exact_state_sync ? 1 : 3)
-                && st_dirty_delta)
+                                             ds->flags, exact_state_sync ? 1 : 3))
                st_chg = true;
          }
          if (st_chg)
@@ -8506,10 +8502,13 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
          uint32_t flags = (io->flags & CORE_IO_SCALAR_INT ? CORE_VS_SCALAR_INT : 0)
             | (io->flags & CORE_IO_TWO_STATE ? CORE_VS_TWO_STATE : 0)
             | (io->flags & CORE_IO_SV_SIG ? CORE_VS_SV_LOGIC : 0);
+         const int act_mode = ((h->flags & CORE_REG_MIXED_FUSED) != 0
+                               || (flags & CORE_VS_SV_LOGIC) != 0) ? 1 : 2;
          (void)vhdl_core_unpack_signal_mode(m, sb->sig, sb->offset,
                                             reg->state_a + io->slot,
                                             reg->state_b + io->slot,
-                                            io->width, io->nwords, flags, 2);
+                                            io->width, io->nwords, flags,
+                                            act_mode);
       }
       for (uint32_t i = 0; i < h->n_mats; i++) {
          const core_desc_mat_t *dm = &(d->mats[i]);
@@ -8520,10 +8519,13 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
          uint32_t flags = (dm->flags & CORE_MAT_SCALAR_INT ? CORE_VS_SCALAR_INT : 0)
             | (dm->flags & CORE_MAT_TWO_STATE ? CORE_VS_TWO_STATE : 0)
             | (dm->flags & CORE_MAT_SV_SIG ? CORE_VS_SV_LOGIC : 0);
+         const int act_mode = ((h->flags & CORE_REG_MIXED_FUSED) != 0
+                               || (flags & CORE_VS_SV_LOGIC) != 0) ? 1 : 2;
          (void)vhdl_core_unpack_signal_mode(m, sb->sig, sb->offset,
                                             reg->state_a + dm->slot,
                                             reg->state_b + dm->slot,
-                                            dm->width, dm->nwords, flags, 2);
+                                            dm->width, dm->nwords, flags,
+                                            act_mode);
       }
    }
    vhdl_core_clear_queues(reg);
@@ -15395,10 +15397,13 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                // observers at t+1d). Settle them inline to avoid an extra
                // kernel delta round-trip while keeping FF.d exact.
                (void)eval_region_steps(reg, false, false);
-               if (reg->wdirty_list != NULL) {
+               if (reg->wdirty_list != NULL)
                   clear_wdirty(reg);
-                  reg->out_pub_dirty = false;
-               }
+               else if (reg->out_pub_dirty && reg->ran_steps != NULL
+                        && reg->smw > 0)
+                  memset(reg->ran_steps, 0,
+                         (size_t)reg->smw * sizeof(uint64_t));
+               reg->out_pub_dirty = false;
                if (unlikely(reg->vhdl_trap_pending
                             || __atomic_load_n(&reg->vhdl_deopt_pending,
                                                __ATOMIC_ACQUIRE))) {

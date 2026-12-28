@@ -1423,13 +1423,24 @@ void rt_island_vhdl_mute_ex(rt_model_t *m, uint8_t *flag, bool mute,
                   m, cs->sig, coff, dom->edge_flags);
                const rt_vhdl_edge_sig_t *es =
                   find_edge_sig(cs->sig, coff, edge_sigs, n_edge_sigs);
-               if (es != NULL
-                   && (dom->edge_flags & (RT_IEDGE_VHDL
-                                          | RT_IEDGE_VHDL_EVENT))) {
-                  const bool is_std = island_sig_is_std(cs->sig, cs->flags);
-                  if (island_vhdl_clk_match(es->prev_raw, cur, dom->edge_flags,
-                                            is_std))
-                     enqueue = true;
+               if (es != NULL) {
+                  if (dom->edge_flags & (RT_IEDGE_VHDL
+                                         | RT_IEDGE_VHDL_EVENT)) {
+                     const bool is_std = island_sig_is_std(cs->sig, cs->flags);
+                     if (island_vhdl_clk_match(es->prev_raw, cur,
+                                               dom->edge_flags, is_std))
+                        enqueue = true;
+                  }
+                  else {
+                     const uint8_t prev_sv =
+                        (cs->sig->shared.flags & SIG_F_PACKED)
+                        ? es->prev_raw
+                        : (cs->sig->shared.flags & SIG_F_STD_LOGIC)
+                        ? std_logic_to_sv(es->prev_raw)
+                        : es->prev_raw;
+                     if (island_edge_match(prev_sv, cur, dom->clk_posedge))
+                        enqueue = true;
+                  }
                }
                dom->prev_clk = cur;
             }

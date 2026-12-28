@@ -8825,6 +8825,18 @@ static bool vc_range_uses_sentinel(const core_region_t *r, int32_t vid,
    case CORE_OP_NET_RD:
    case CORE_OP_OPAQUE:
       return false;
+   case CORE_OP_MEM_RD:
+      if (v->b >= 0
+          && vc_range_uses_sentinel(r, v->b, sent_vid, 0,
+                                    r->verts.items[v->b].width, budget, memo,
+                                    sent_bloom, sent_base, sent_bit))
+         return true;
+      if (v->c >= 0
+          && vc_range_uses_sentinel(r, v->c, sent_vid, 0,
+                                    r->verts.items[v->c].width, budget, memo,
+                                    sent_bloom, sent_base, sent_bit))
+         return true;
+      return false;
    case CORE_OP_PART_INSERT: {
       const uint32_t ilo = v->bit_lo;
       const uint32_t ihi = ilo + v->ins_width;

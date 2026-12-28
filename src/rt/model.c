@@ -2278,6 +2278,40 @@ static bool scope_is_cutout(rt_scope_t *s, rt_scope_t **cuts, unsigned n)
    return false;
 }
 
+static void proc_clk_visit_cb(tree_t t, void *ctx)
+{
+   bool *is_clk = ctx;
+   if (*is_clk)
+      return;
+   switch (tree_kind(t)) {
+   case T_ATTR_REF:
+      if (tree_subkind(t) == ATTR_EVENT)
+         *is_clk = true;
+      break;
+   case T_FCALL: {
+      tree_t ref = tree_ref(t);
+      if (ref != NULL) {
+         ident_t id = tree_ident(ref);
+         const char *s = istr(id);
+         if (strcmp(s, "RISING_EDGE") == 0 || strcmp(s, "FALLING_EDGE") == 0)
+            *is_clk = true;
+      }
+      break;
+   }
+   default:
+      break;
+   }
+}
+
+static bool proc_is_vhdl_clocked(tree_t where)
+{
+   if (where == NULL || tree_kind(where) != T_PROCESS)
+      return false;
+   bool is_clk = false;
+   tree_visit(where, proc_clk_visit_cb, &is_clk);
+   return is_clk;
+}
+
 static inline bool proc_is_vhdl_port_conv(tree_t where)
 {
    if (where == NULL)
@@ -8188,14 +8222,16 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
    if (!m->quiet.next_is_delta) {
       if (unlikely(m->vhdl_skipped_procs.count > 0)) {
          // Purge stale skipped-process entries for still-muted regions only
-         // once the whole timestamp has settled, and never drop port-conversion
-         // shims (T_PARAM / non-T_PROCESS) whose latest input value must be
-         // re-applied on a later demote (e.g. rst 1->0 during promoted cycles).
+         // once the whole timestamp has settled. Keep port-conversion shims
+         // (non-T_PROCESS) and combinational T_PROCESSes so promoted-cycle
+         // port transitions and interior non-materialised signals remain
+         // consistent on a later demote.
          unsigned keep = 0;
          for (unsigned si = 0; si < m->vhdl_skipped_procs.count; si++) {
             rt_proc_t *sp = m->vhdl_skipped_procs.items[si];
             if (sp->vhdl_core_mute != NULL && *sp->vhdl_core_mute != 0
-                && sp->where != NULL && tree_kind(sp->where) == T_PROCESS)
+                && sp->where != NULL && tree_kind(sp->where) == T_PROCESS
+                && proc_is_vhdl_clocked(sp->where))
                sp->vhdl_skip_queued = 0;
             else
                m->vhdl_skipped_procs.items[keep++] = sp;
