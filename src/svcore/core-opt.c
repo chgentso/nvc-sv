@@ -119,6 +119,19 @@ static bool const_has_xz(const core_region_t *r, const core_vert_t *v)
    return false;
 }
 
+static bool const_has_u(const core_region_t *r, const core_vert_t *v)
+{
+   assert(v->op == CORE_OP_CONST);
+   const uint64_t *ca = const_a_ptr(r, v);
+   const uint64_t *cb = const_b_ptr(r, v);
+   for (uint32_t i = 0; i < v->const_nwords; i++) {
+      const uint64_t wm = word_mask(v->width, i);
+      if ((~ca[i] & cb[i] & wm) != 0)
+         return true;
+   }
+   return false;
+}
+
 static bool const_has_z(const core_region_t *r, const core_vert_t *v)
 {
    assert(v->op == CORE_OP_CONST);
@@ -1522,35 +1535,47 @@ static int32_t fold_unary_const(opt_ctx_t *oc, const core_vert_t *v,
       break;
 
    case CORE_OP_NOT:
-      for (uint32_t i = 0; i < nw; i++) {
-         const uint64_t wm = word_mask(width, i);
-         rb[i] = ab[i] & wm;
-         ra[i] = (~aa[i] | ab[i]) & wm;
+      {
+         const bool vhdl_op = ((r->flags & CORE_REG_VHDL) != 0)
+            && ((v->flags & CORE_VERT_SV_4S) == 0);
+         for (uint32_t i = 0; i < nw; i++) {
+            const uint64_t wm = word_mask(width, i);
+            rb[i] = ab[i] & wm;
+            ra[i] = (vhdl_op ? (aa[i] ^ ~ab[i]) : (~aa[i] | ab[i])) & wm;
+         }
       }
       break;
 
    case CORE_OP_LNOT:
    case CORE_OP_RED_NOR:
       {
+         const bool vhdl_op = ((r->flags & CORE_REG_VHDL) != 0)
+            && ((v->flags & CORE_VERT_SV_4S) == 0);
          const bool any_d1 = const_is_def1(r, av);
          const bool any_u = const_has_xz(r, av);
-         ra[0] = any_d1 ? 0u : 1u;
+         const bool has_u = vhdl_op && const_has_u(r, av);
          rb[0] = (!any_d1 && any_u) ? 1u : 0u;
+         ra[0] = (rb[0] && vhdl_op) ? (has_u ? 0u : 1u) : (any_d1 ? 0u : 1u);
       }
       break;
 
    case CORE_OP_RED_OR:
       {
+         const bool vhdl_op = ((r->flags & CORE_REG_VHDL) != 0)
+            && ((v->flags & CORE_VERT_SV_4S) == 0);
          const bool any_d1 = const_is_def1(r, av);
          const bool any_u = const_has_xz(r, av);
-         ra[0] = (any_d1 || any_u) ? 1u : 0u;
+         const bool has_u = vhdl_op && const_has_u(r, av);
          rb[0] = (!any_d1 && any_u) ? 1u : 0u;
+         ra[0] = (rb[0] && vhdl_op) ? (has_u ? 0u : 1u) : ((any_d1 || any_u) ? 1u : 0u);
       }
       break;
 
    case CORE_OP_RED_AND:
    case CORE_OP_RED_NAND:
       {
+         const bool vhdl_op = ((r->flags & CORE_REG_VHDL) != 0)
+            && ((v->flags & CORE_VERT_SV_4S) == 0);
          bool any_d0 = false;
          for (uint32_t i = 0; i < anw; i++) {
             const uint64_t wm = word_mask(av->width, i);
@@ -1560,8 +1585,11 @@ static int32_t fold_unary_const(opt_ctx_t *oc, const core_vert_t *v,
             }
          }
          const bool any_u = const_has_xz(r, av);
+         const bool has_u = vhdl_op && const_has_u(r, av);
          rb[0] = (!any_d0 && any_u) ? 1u : 0u;
-         if (v->op == CORE_OP_RED_AND)
+         if (rb[0] && vhdl_op)
+            ra[0] = has_u ? 0u : 1u;
+         else if (v->op == CORE_OP_RED_AND)
             ra[0] = (!any_d0) ? 1u : 0u;
          else
             ra[0] = (any_d0 || any_u) ? 1u : 0u;
@@ -1571,8 +1599,10 @@ static int32_t fold_unary_const(opt_ctx_t *oc, const core_vert_t *v,
    case CORE_OP_RED_XOR:
    case CORE_OP_RED_XNOR:
       {
+         const bool vhdl_op = ((r->flags & CORE_REG_VHDL) != 0)
+            && ((v->flags & CORE_VERT_SV_4S) == 0);
          if (const_has_xz(r, av)) {
-            ra[0] = 1u;
+            ra[0] = (vhdl_op && const_has_u(r, av)) ? 0u : 1u;
             rb[0] = 1u;
          }
          else {
@@ -1712,34 +1742,56 @@ static int32_t fold_binary_const(opt_ctx_t *oc, const core_vert_t *v,
 
    switch (v->op) {
    case CORE_OP_AND:
-      for (uint32_t i = 0; i < nw; i++) {
-         const uint64_t wm = word_mask(width, i);
-         const uint64_t b = (lb[i] & (ra[i] | rb[i])) | (rb[i] & (la[i] | lb[i]));
-         ob[i] = b & wm;
-         oa[i] = ((la[i] & ra[i]) | b) & wm;
+      {
+         const bool vhdl_op = ((r->flags & CORE_REG_VHDL) != 0)
+            && ((v->flags & CORE_VERT_SV_4S) == 0);
+         for (uint32_t i = 0; i < nw; i++) {
+            const uint64_t wm = word_mask(width, i);
+            const uint64_t b = (lb[i] & (ra[i] | rb[i])) | (rb[i] & (la[i] | lb[i]));
+            ob[i] = b & wm;
+            oa[i] = (vhdl_op ? (la[i] & ra[i]) : ((la[i] & ra[i]) | b)) & wm;
+         }
       }
       break;
 
    case CORE_OP_OR:
-      for (uint32_t i = 0; i < nw; i++) {
-         const uint64_t wm = word_mask(width, i);
-         const uint64_t d1_l = la[i] & ~lb[i];
-         const uint64_t d1_r = ra[i] & ~rb[i];
-         const uint64_t b = (lb[i] & ~d1_r) | (rb[i] & ~d1_l);
-         ob[i] = b & wm;
-         oa[i] = (d1_l | d1_r | b) & wm;
+      {
+         const bool vhdl_op = ((r->flags & CORE_REG_VHDL) != 0)
+            && ((v->flags & CORE_VERT_SV_4S) == 0);
+         for (uint32_t i = 0; i < nw; i++) {
+            const uint64_t wm = word_mask(width, i);
+            const uint64_t d1_l = la[i] & ~lb[i];
+            const uint64_t d1_r = ra[i] & ~rb[i];
+            const uint64_t b = (lb[i] & ~d1_r) | (rb[i] & ~d1_l);
+            ob[i] = b & wm;
+            if (vhdl_op) {
+               const uint64_t has_u = (~la[i] & lb[i]) | (~ra[i] & rb[i]);
+               oa[i] = (d1_l | d1_r | (b & ~has_u)) & wm;
+            }
+            else
+               oa[i] = (d1_l | d1_r | b) & wm;
+         }
       }
       break;
 
    case CORE_OP_XOR:
    case CORE_OP_XNOR:
-      for (uint32_t i = 0; i < nw; i++) {
-         const uint64_t wm = word_mask(width, i);
-         uint64_t x = la[i] ^ ra[i];
-         if (v->op == CORE_OP_XNOR) x = ~x;
-         const uint64_t b = lb[i] | rb[i];
-         ob[i] = b & wm;
-         oa[i] = (x | b) & wm;
+      {
+         const bool vhdl_op = ((r->flags & CORE_REG_VHDL) != 0)
+            && ((v->flags & CORE_VERT_SV_4S) == 0);
+         for (uint32_t i = 0; i < nw; i++) {
+            const uint64_t wm = word_mask(width, i);
+            uint64_t x = la[i] ^ ra[i];
+            if (v->op == CORE_OP_XNOR) x = ~x;
+            const uint64_t b = lb[i] | rb[i];
+            ob[i] = b & wm;
+            if (vhdl_op) {
+               const uint64_t has_u = (~la[i] & lb[i]) | (~ra[i] & rb[i]);
+               oa[i] = ((x & ~b) | (b & ~has_u)) & wm;
+            }
+            else
+               oa[i] = (x | b) & wm;
+         }
       }
       break;
 
@@ -2848,7 +2900,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
             break;
 
          case CORE_OP_ADD:
-            if ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv))) {
+            if (!(v->flags & CORE_VERT_IEEE_WARN)
+                && ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv)))) {
                opt_redirect(oc, vid, opt_make_const_fill(oc, width, UINT64_MAX, UINT64_MAX));
                r->opt.n_const_folds++;
                return;
@@ -2862,7 +2915,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
             break;
 
          case CORE_OP_SUB:
-            if ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv))) {
+            if (!(v->flags & CORE_VERT_IEEE_WARN)
+                && ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv)))) {
                opt_redirect(oc, vid, opt_make_const_fill(oc, width, UINT64_MAX, UINT64_MAX));
                r->opt.n_const_folds++;
                return;
@@ -2878,7 +2932,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
             break;
 
          case CORE_OP_MUL:
-            if ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv))) {
+            if (!(v->flags & CORE_VERT_IEEE_WARN)
+                && ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv)))) {
                opt_redirect(oc, vid, opt_make_const_fill(oc, width, UINT64_MAX, UINT64_MAX));
                r->opt.n_const_folds++;
                return;
@@ -2907,8 +2962,10 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
          case CORE_OP_DIV:
          case CORE_OP_MOD:
          case CORE_OP_VMOD:
-            if ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv))
-                || (b_c && const_is_def0(r, bv))) {
+            if (!(v->flags & CORE_VERT_IEEE_WARN)
+                && !(r->flags & CORE_REG_VHDL)
+                && ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv))
+                    || (b_c && const_is_def0(r, bv)))) {
                const uint64_t f = r->two_state_mode ? 0u : UINT64_MAX;
                opt_redirect(oc, vid, opt_make_const_fill(oc, width, f, f));
                r->opt.n_const_folds++;
@@ -2971,6 +3028,7 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
          case CORE_OP_GT:
          case CORE_OP_GE:
             if ((op != CORE_OP_EQ && op != CORE_OP_NEQ)
+                && !(v->flags & CORE_VERT_IEEE_WARN)
                 && ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv)))) {
                opt_redirect(oc, vid, opt_make_const_u64(oc, 1, 1, 1));
                r->opt.n_const_folds++;
@@ -3488,6 +3546,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
                return;
             }
             // Out of bounds constant index
+            if ((r->flags & CORE_REG_VHDL) != 0 && !(v->flags & CORE_VERT_OOB_ZERO))
+               return;
             opt_redirect(oc, vid, opt_make_const_fill(oc, width, f, f));
             r->opt.n_const_folds++;
             return;
@@ -3661,6 +3721,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
             if (const_has_xz(r, idx_v)
                 || !const_is_u64(r, idx_v, &idx_val)
                 || idx_val >= width) {
+               if ((r->flags & CORE_REG_VHDL) != 0 && !const_has_xz(r, idx_v))
+                  return;
                // OOB or X index -> no-op, returns base!
                opt_redirect(oc, vid, base);
                r->opt.n_const_folds++;
@@ -4447,7 +4509,7 @@ static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
    case CORE_OP_GT:
    case CORE_OP_GE:
       h = hash_mix64(h, v->is_signed);
-      h = hash_mix64(h, (uint64_t)(v->flags & CORE_VERT_IEEE_WARN));
+      h = hash_mix64(h, (uint64_t)(v->flags & (CORE_VERT_IEEE_WARN | CORE_VERT_SV_4S)));
       h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
       return hash_mix64(h, (uint64_t)(uint32_t)v->b);
 
@@ -4514,7 +4576,7 @@ static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
       return h;
 
    default:
-      h = hash_mix64(h, (uint64_t)(v->flags & CORE_VERT_IEEE_WARN));
+      h = hash_mix64(h, (uint64_t)(v->flags & (CORE_VERT_IEEE_WARN | CORE_VERT_SV_4S)));
       h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
       h = hash_mix64(h, (uint64_t)(uint32_t)v->b);
       return hash_mix64(h, (uint64_t)(uint32_t)v->c);
@@ -4525,7 +4587,8 @@ static bool cse_verts_equal(const core_region_t *r, const core_vert_t *x,
                             const core_vert_t *y)
 {
    if (x->op != y->op || x->width != y->width
-       || (x->flags & CORE_VERT_IEEE_WARN) != (y->flags & CORE_VERT_IEEE_WARN))
+       || (x->flags & (CORE_VERT_IEEE_WARN | CORE_VERT_SV_4S))
+          != (y->flags & (CORE_VERT_IEEE_WARN | CORE_VERT_SV_4S)))
       return false;
 
    switch (x->op) {

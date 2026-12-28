@@ -5559,6 +5559,24 @@ static int32_t alloc_vert(flat_ctx_t *fc, core_op_t op, uint32_t width,
       .c            = -1,
       .aux_id       = -1,
    };
+   switch (op) {
+   case CORE_OP_NOT:
+   case CORE_OP_LNOT:
+   case CORE_OP_AND:
+   case CORE_OP_OR:
+   case CORE_OP_XOR:
+   case CORE_OP_XNOR:
+   case CORE_OP_RED_AND:
+   case CORE_OP_RED_OR:
+   case CORE_OP_RED_XOR:
+   case CORE_OP_RED_NAND:
+   case CORE_OP_RED_NOR:
+   case CORE_OP_RED_XNOR:
+      v.flags |= CORE_VERT_SV_4S;
+      break;
+   default:
+      break;
+   }
    APUSH(r->verts, v);
 
    switch (op) {

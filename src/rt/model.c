@@ -10868,10 +10868,10 @@ void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset,
 
    if (unlikely(s->shared.flags & SIG_F_ISLAND) && !rt_island_is_input_watch(w))
       rt_island_on_watch_observer_attached(m, s, w);
-   else if (unlikely(s->shared.flags & SIG_F_VHDL_CORE)
-            && !rt_island_is_input_watch(w)
-            && !w->inline_svcore_input
-            && !wave_watch_is_dumper(w))
+   if (unlikely(s->shared.flags & SIG_F_VHDL_CORE)
+       && !rt_island_is_input_watch(w)
+       && !w->inline_svcore_input
+       && !wave_watch_is_dumper(w))
       rt_svcore_vhdl_on_observer_attached_from(m, s,
                                                rt_island_watch_owner_mute(w));
 

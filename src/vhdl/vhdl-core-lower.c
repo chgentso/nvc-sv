@@ -596,6 +596,23 @@ static inline bool vc_range_is_explicit(tree_t rng)
    return rk == RANGE_TO || rk == RANGE_DOWNTO;
 }
 
+static bool vc_type_is_bit_vector(type_t t)
+{
+   if (t == NULL || !type_is_array(t) || dimension_of(t) != 1)
+      return false;
+   type_t base = type_base_recur(t);
+   const well_known_t wk = is_well_known(type_ident(base));
+   if (wk == W_STD_BIT_VECTOR || wk == W_IEEE_LOGIC_VECTOR
+       || wk == W_IEEE_ULOGIC_VECTOR || wk == W_IEEE_UNSIGNED
+       || wk == W_IEEE_SIGNED)
+      return true;
+   const char *nm = istr(type_ident(base));
+   return strcmp(nm, "IEEE.NUMERIC_STD.UNRESOLVED_UNSIGNED") == 0
+       || strcmp(nm, "IEEE.NUMERIC_STD.UNRESOLVED_SIGNED") == 0
+       || strcmp(nm, "IEEE.STD_LOGIC_ARITH.UNSIGNED") == 0
+       || strcmp(nm, "IEEE.STD_LOGIC_ARITH.SIGNED") == 0;
+}
+
 static bool vc_classify_type(type_t t, vc_type_info_t *out)
 {
    if (t == NULL)
@@ -3103,6 +3120,7 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
                }
                int32_t g = vc_add_vert(ctx->r, CORE_OP_GUARD, cw, sgn,
                                        ctx->r->verts.items[res].is_two_state != 0);
+               ctx->r->verts.items[res].flags |= CORE_VERT_SV_4S;
                ctx->r->verts.items[g].subkind = CORE_GUARD_DIV_ZERO;
                ctx->r->verts.items[g].a = is_z;
                ctx->r->verts.items[g].b = res;
@@ -7197,8 +7215,25 @@ static bool vc_stmt_has_sig_assign(tree_t s)
       return false;
    switch (tree_kind(s)) {
    case T_SIGNAL_ASSIGN:
-   case T_PCALL:
       return true;
+   case T_PCALL:
+      {
+         if (!tree_has_ref(s))
+            return true;
+         tree_t fn = tree_ref(s);
+         const tree_kind_t fk = tree_kind(fn);
+         if (fk != T_PROC_DECL && fk != T_PROC_BODY)
+            return true;
+         const int np = tree_ports(fn);
+         for (int i = 0; i < np; i++) {
+            tree_t f = tree_port(fn, i);
+            const port_mode_t pm = tree_subkind(f);
+            if ((pm == PORT_OUT || pm == PORT_INOUT)
+                && tree_class(f) == C_SIGNAL)
+               return true;
+         }
+         return false;
+      }
    case T_IF:
       for (int i = 0; i < tree_conds(s); i++) {
          tree_t c = tree_cond(s, i);
@@ -7363,6 +7398,10 @@ static void vc_obs_mat_visit(tree_t t, void *arg)
       };
       for (uint8_t pi = 0; pi < sg->path_len; pi++)
          vb.field_path[pi] = sg->field_path[pi];
+      while (mc->ctx->r->vhdl_mat_binds.count < mc->ctx->r->mat_nets.count) {
+         core_vhdl_bind_t z = {0};
+         APUSH(mc->ctx->r->vhdl_mat_binds, z);
+      }
       APUSH(mc->ctx->r->mat_nets, cm);
       APUSH(mc->ctx->r->vhdl_mat_binds, vb);
    }
@@ -8591,6 +8630,7 @@ static bool vc_ast_block_has_dirty_state(tree_t block, const char **why_out)
       type_t dt = tree_type(d);
       if (type_is_array(dt) && dimension_of(dt) == 1
           && !type_is_unconstrained(dt)
+          && !vc_type_is_bit_vector(dt)
           && vc_ast_type_has_std_logic(type_elem(dt))) {
          tree_t rng = range_of(dt, 0);
          int64_t l = 0, rr = 0;
@@ -9391,8 +9431,10 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
    ident_t hname = ident_prefix(bname, tree_ident(d), '.');
 
    // Check for inferred 1D/multi-dim RAM/ROM memory (non-port signal:
-   // 65..65536 elements of scalar, enum, vector <= 4096 bits, or packed record)
-   if (!is_port && type_is_array(dt) && !type_is_unconstrained(dt)) {
+   // 65..65536 elements of scalar, enum, vector <= 4096 bits, or packed record;
+   // exclude 1D standard bit-vectors such as std_ulogic_vector(255 downto 0))
+   if (!is_port && type_is_array(dt) && !type_is_unconstrained(dt)
+       && !vc_type_is_bit_vector(dt)) {
       const unsigned nd = dimension_of(dt);
       type_t elem = type_elem(dt);
       vc_type_info_t eti;
@@ -9518,12 +9560,13 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
       int32_t iv = vc_lower_expr(ctx, tree_value(d), false);
       if (iv < 0) {
          if (!prev_failed && ctx->failed
-             && (ctx->r->flags & CORE_REG_VHDL) != 0
+             && (((ctx->r->flags & CORE_REG_VHDL) != 0) || ctx->is_fused_child)
              && ctx->fail_reason != NULL
              && (strcmp(ctx->fail_reason, "9-state std_logic literal") == 0
                  || strcmp(ctx->fail_reason, "9-state std_logic enum literal") == 0)) {
             // Defer Tier-B ('Z','W','L','H','-') initial value to runtime
             // vhdl_core_pack_state(), which snapshots exact 9-state bytes.
+            ctx->r->flags |= CORE_REG_VHDL_DEF_9S_INIT;
             ctx->failed = false;
             ctx->fail_reason = NULL;
             ctx->fail_node = NULL;
@@ -9654,7 +9697,8 @@ static bool vc_prescan_block(tree_t block, bool is_root,
       if (tree_kind(d) != T_SIGNAL_DECL || !tree_has_value(d))
          continue;
       type_t dt = tree_type(d);
-      if (type_is_array(dt) && !type_is_unconstrained(dt)) {
+      if (type_is_array(dt) && !type_is_unconstrained(dt)
+          && !vc_type_is_bit_vector(dt)) {
          tree_t rng = range_of(dt, 0);
          int64_t l = 0, rr = 0;
          if (vc_range_is_explicit(rng)
@@ -10063,7 +10107,8 @@ static bool vc_connect_shim_to_vhdl(vc_ctx_t *ctx, tree_t b_shim,
 
 static void vc_materialise_wave_sigs(vc_ctx_t *ctx)
 {
-   if (!access_has_wave_specs() || !(ctx->r->flags & CORE_REG_VHDL))
+   if (!access_has_wave_specs()
+       || !(((ctx->r->flags & CORE_REG_VHDL) != 0) || ctx->is_fused_child))
       return;
    core_region_t *r = ctx->r;
    hset_t *wseen = hset_new(32);
@@ -10349,7 +10394,8 @@ static bool vc_flatten_into_region_impl(core_region_t *r, tree_t b_shim,
    }
    hset_free(obs_mat_seen);
    hset_free(obs_subp_seen);
-   vc_materialise_wave_sigs(&ctx);
+   if (!is_probe)
+      vc_materialise_wave_sigs(&ctx);
 
    if (!vc_finalize_slice_drivers(&ctx))
       goto cleanup;
@@ -10582,12 +10628,18 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
    }
 
    // 3b. Lower default initializers for open (unconnected) child PORT_IN ports
+   // and deferred composite (count > 1) non-PORT_IN signal declarations.
    for (unsigned di = 0; di < ctx.sig_decls.count; di++) {
       const vc_decl_entry_t *de = &(ctx.sig_decls.items[di]);
-      if (de->is_mem || de->owner_block == root
-          || tree_kind(de->decl) != T_PORT_DECL
-          || tree_subkind(de->decl) != PORT_IN
-          || !tree_has_value(de->decl))
+      if (de->is_mem || !tree_has_value(de->decl))
+         continue;
+      const bool is_open_port_in = (de->owner_block != root
+                                    && tree_kind(de->decl) == T_PORT_DECL
+                                    && tree_subkind(de->decl) == PORT_IN);
+      const bool is_comp_sig = (de->n_leaves > 1
+                                && !(tree_kind(de->decl) == T_PORT_DECL
+                                     && tree_subkind(de->decl) == PORT_IN));
+      if (!is_open_port_in && !is_comp_sig)
          continue;
       bool is_cutout = false;
       for (unsigned ci = 0; ci < ctx.port_cutouts.count; ci++) {

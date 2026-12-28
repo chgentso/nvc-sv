@@ -28,7 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SVCORE_DIRECT_ABI_VERSION 5u
+#define SVCORE_DIRECT_ABI_VERSION 6u
 #define CORE_BC_SCC_MAX_ITERS     16u
 #define CORE_BC_MAX_CHG_GROUPS    32u
 #define CORE_BC_NO_REG            UINT32_MAX
@@ -158,6 +158,7 @@ enum {
    CBC_F_CONST_2S       = CBC_F_IS_2S,
    CBC_F_GUARD_ON_X     = CBC_F_SIGNED,
    CBC_F_IEEE_WARN      = CBC_F_POW2_INBOUNDS,
+   CBC_F_SV_4S          = CBC_F_MEM_INV,
 };
 
 typedef enum {

@@ -671,7 +671,7 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
       rt_svcore_bridge_teardown(get_model(), sv_sig);
    if (unlikely(sv_sig->shared.flags & SIG_F_ISLAND))
       rt_island_on_observer_attached(get_model(), sv_sig);
-   else if (unlikely(sv_sig->shared.flags & SIG_F_VHDL_CORE))
+   if (unlikely(sv_sig->shared.flags & SIG_F_VHDL_CORE))
       rt_svcore_vhdl_on_observer_attached(get_model(), sv_sig);
 
    const uint32_t sv_width = signal_width(sv_sig);

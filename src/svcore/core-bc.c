@@ -1010,7 +1010,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   else {
                      const uint64_t ab = av->b[w] & wm;
                      dst->b[w] = ab;
-                     dst->a[w] = (is_vhdl ? (av->a[w] ^ ~ab) : ((~av->a[w]) | ab)) & wm;
+                     const bool vhdl_op = is_vhdl && (in->flags & CBC_F_SV_4S) == 0;
+                     dst->a[w] = (vhdl_op ? (av->a[w] ^ ~ab) : ((~av->a[w]) | ab)) & wm;
                   }
                }
             }
@@ -1029,7 +1030,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   const bool u = interp_or_b(av, true) != 0;
                   const bool rb = (!d1 && u);
                   dst->b[0] = rb ? 1u : 0u;
-                  if (rb && is_vhdl) {
+                  if (rb && is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                      bool any_u = false;
                      for (uint32_t w = 0; w < av->nw; w++) {
                         const uint64_t wm = core_bc_word_mask(av->width, w);
@@ -1054,7 +1055,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   const bool u = interp_or_b(av, true) != 0;
                   const bool rb = (!d1 && u);
                   dst->b[0] = rb ? 1u : 0u;
-                  if (rb && is_vhdl) {
+                  if (rb && is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                      bool any_u = false;
                      for (uint32_t w = 0; w < av->nw; w++) {
                         const uint64_t wm = core_bc_word_mask(av->width, w);
@@ -1087,7 +1088,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   const bool u = interp_or_b(av, true) != 0;
                   const bool rb = (!any_d0 && u);
                   dst->b[0] = rb ? 1u : 0u;
-                  if (rb && is_vhdl) {
+                  if (rb && is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                      bool any_u = false;
                      for (uint32_t w = 0; w < av->nw; w++) {
                         const uint64_t wm = core_bc_word_mask(av->width, w);
@@ -1116,7 +1117,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                else {
                   const bool u = interp_or_b(av, true) != 0;
                   dst->b[0] = u ? 1u : 0u;
-                  if (u && is_vhdl) {
+                  if (u && is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                      bool any_u = false;
                      for (uint32_t w = 0; w < av->nw; w++) {
                         const uint64_t wm = core_bc_word_mask(av->width, w);
@@ -1242,7 +1243,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      const uint64_t rb = (lv->b[w] & (rv->a[w] | rv->b[w]))
                         | (rv->b[w] & (lv->a[w] | lv->b[w]));
                      dst->b[w] = rb;
-                     dst->a[w] = is_vhdl ? (lv->a[w] & rv->a[w])
+                     dst->a[w] = (is_vhdl && (in->flags & CBC_F_SV_4S) == 0)
+                        ? (lv->a[w] & rv->a[w])
                         : ((lv->a[w] & rv->a[w]) | rb);
                   }
                }
@@ -1277,7 +1279,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      const uint64_t d1r = rv->a[w] & ~rv->b[w];
                      const uint64_t rb = (lv->b[w] & ~d1r) | (rv->b[w] & ~d1l);
                      dst->b[w] = rb;
-                     if (is_vhdl) {
+                     if (is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                         const uint64_t has_u = (~lv->a[w] & lv->b[w]) | (~rv->a[w] & rv->b[w]);
                         dst->a[w] = d1l | d1r | (rb & ~has_u);
                      }
@@ -1307,7 +1309,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                   else {
                      const uint64_t rb = (lv->b[w] | rv->b[w]) & wm;
                      dst->b[w] = rb;
-                     if (is_vhdl) {
+                     if (is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                         const uint64_t has_u = (~lv->a[w] & lv->b[w]) | (~rv->a[w] & rv->b[w]);
                         dst->a[w] = ((x & ~rb) | (rb & ~has_u)) & wm;
                      }
@@ -1384,7 +1386,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      const bool op_u = ((lv->b[0] | rv->b[0]) != 0);
                      if (op_u && (in->flags & CBC_F_IEEE_WARN))
                         any_ieee_warn = 1;
-                     if (is_vhdl && !op_u && div_zero)
+                     if (is_vhdl && (in->flags & CBC_F_SV_4S) == 0 && !op_u && div_zero)
                         any_vhdl_trap = 1;
                      const bool bad = op_u || div_zero;
                      if (bad) {
@@ -1425,7 +1427,7 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                const bool op_u = is_4s && (interp_or_b(lv, true) | interp_or_b(rv, true)) != 0;
                if (op_u && (in->flags & CBC_F_IEEE_WARN))
                   any_ieee_warn = 1;
-               if (is_4s && is_vhdl && !op_u && div_zero)
+               if (is_4s && is_vhdl && (in->flags & CBC_F_SV_4S) == 0 && !op_u && div_zero)
                   any_vhdl_trap = 1;
                const bool bad = div_zero || op_u;
                if (bad) {
@@ -2857,7 +2859,13 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
             .flags = (uint8_t)((out_2s ? CBC_F_IS_2S : 0)
                                | ((v->op == CORE_OP_COERCE_2S
                                    && (v->flags & CORE_VERT_IEEE_WARN))
-                                  ? CBC_F_IEEE_WARN : 0)),
+                                  ? CBC_F_IEEE_WARN : 0)
+                               | (((v->op == CORE_OP_NOT || v->op == CORE_OP_LNOT
+                                    || v->op == CORE_OP_RED_AND || v->op == CORE_OP_RED_OR
+                                    || v->op == CORE_OP_RED_XOR || v->op == CORE_OP_RED_NAND
+                                    || v->op == CORE_OP_RED_NOR || v->op == CORE_OP_RED_XNOR)
+                                   && (v->flags & CORE_VERT_SV_4S))
+                                  ? CBC_F_SV_4S : 0)),
             .dst   = dst,
             .width = width,
             .a     = ar,
@@ -3050,7 +3058,13 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
                                | (l2s ? CBC_F_LHS_2S : 0)
                                | (r2s ? CBC_F_RHS_2S : 0)
                                | ((v->flags & CORE_VERT_IEEE_WARN)
-                                  ? CBC_F_IEEE_WARN : 0)),
+                                  ? CBC_F_IEEE_WARN : 0)
+                               | (((v->op == CORE_OP_AND || v->op == CORE_OP_OR
+                                    || v->op == CORE_OP_XOR || v->op == CORE_OP_XNOR
+                                    || v->op == CORE_OP_DIV || v->op == CORE_OP_MOD
+                                    || v->op == CORE_OP_VMOD)
+                                   && (v->flags & CORE_VERT_SV_4S))
+                                  ? CBC_F_SV_4S : 0)),
             .dst   = dst,
             .width = width,
             .a     = lr,
@@ -4159,7 +4173,7 @@ void svcore_bc_build_region(core_region_t *r, bool share_en,
 typedef struct {
    uint8_t  digest[32];
    uint8_t  kind;
-   uint8_t  flags;
+   uint16_t flags;
    uint32_t freq;
 } bc_freq_ent_t;
 

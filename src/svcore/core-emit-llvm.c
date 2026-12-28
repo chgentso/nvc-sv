@@ -1719,8 +1719,9 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             else {
                LLVMValueRef ab = u_mask(c, av->b[w], wm);
                dst->b[w] = ab;
-               dst->a[w] = u_mask(c, c->is_vhdl ? LLVMBuildXor(c->b, av->a[w], u_not(c, ab), "")
-                                                : u_or(c, u_not(c, av->a[w]), ab), wm);
+               const bool vhdl_op = c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0;
+               dst->a[w] = u_mask(c, vhdl_op ? LLVMBuildXor(c->b, av->a[w], u_not(c, ab), "")
+                                             : u_or(c, u_not(c, av->a[w]), ab), wm);
             }
          }
       }
@@ -1737,7 +1738,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             LLVMValueRef u = u_nz(c, eval_or_b(c, av));
             LLVMValueRef rb = b_and(c, nd1, u);
             dst->b[0] = bool_to_u64(c, rb);
-            if (c->is_vhdl) {
+            if (c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                LLVMValueRef au = c->c0;
                for (uint32_t w = 0; w < av->nw; w++)
                   au = u_or(c, au, u_mask(c, u_and(c, u_not(c, av->a[w]), av->b[w]),
@@ -1762,7 +1763,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             LLVMValueRef u = u_nz(c, eval_or_b(c, av));
             LLVMValueRef rb = b_and(c, b_not(c, d1), u);
             dst->b[0] = bool_to_u64(c, rb);
-            if (c->is_vhdl) {
+            if (c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                LLVMValueRef au = c->c0;
                for (uint32_t w = 0; w < av->nw; w++)
                   au = u_or(c, au, u_mask(c, u_and(c, u_not(c, av->a[w]), av->b[w]),
@@ -1794,7 +1795,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             LLVMValueRef u = u_nz(c, eval_or_b(c, av));
             LLVMValueRef rb = b_and(c, no_d0, u);
             dst->b[0] = bool_to_u64(c, rb);
-            if (c->is_vhdl) {
+            if (c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                LLVMValueRef au = c->c0;
                for (uint32_t w = 0; w < av->nw; w++)
                   au = u_or(c, au, u_mask(c, u_and(c, u_not(c, av->a[w]), av->b[w]),
@@ -1826,7 +1827,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
          else {
             LLVMValueRef u = u_nz(c, eval_or_b(c, av));
             dst->b[0] = bool_to_u64(c, u);
-            if (c->is_vhdl) {
+            if (c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                LLVMValueRef au = c->c0;
                for (uint32_t w = 0; w < av->nw; w++)
                   au = u_or(c, au, u_mask(c, u_and(c, u_not(c, av->a[w]), av->b[w]),
@@ -1949,8 +1950,9 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                LLVMValueRef rb = u_or(c, u_and(c, lv->b[w], u_or(c, rv->a[w], rv->b[w])),
                                       u_and(c, rv->b[w], u_or(c, lv->a[w], lv->b[w])));
                dst->b[w] = rb;
-               dst->a[w] = c->is_vhdl ? u_and(c, lv->a[w], rv->a[w])
-                                      : u_or(c, u_and(c, lv->a[w], rv->a[w]), rb);
+               dst->a[w] = (c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0)
+                  ? u_and(c, lv->a[w], rv->a[w])
+                  : u_or(c, u_and(c, lv->a[w], rv->a[w]), rb);
             }
          }
       }
@@ -1984,7 +1986,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                LLVMValueRef rb = u_or(c, u_and(c, lv->b[w], u_not(c, d1r)),
                                       u_and(c, rv->b[w], u_not(c, d1l)));
                dst->b[w] = rb;
-               if (c->is_vhdl) {
+               if (c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                   LLVMValueRef has_u = u_or(c, u_and(c, u_not(c, lv->a[w]), lv->b[w]),
                                             u_and(c, u_not(c, rv->a[w]), rv->b[w]));
                   dst->a[w] = u_or(c, u_or(c, d1l, d1r), u_and(c, rb, u_not(c, has_u)));
@@ -2014,7 +2016,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             else {
                LLVMValueRef rb = u_mask(c, u_or(c, lv->b[w], rv->b[w]), wm);
                dst->b[w] = rb;
-               if (c->is_vhdl) {
+               if (c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0) {
                   LLVMValueRef has_u = u_or(c, u_and(c, u_not(c, lv->a[w]), lv->b[w]),
                                             u_and(c, u_not(c, rv->a[w]), rv->b[w]));
                   dst->a[w] = u_mask(c, u_or(c, u_and(c, x, u_not(c, rb)),
@@ -2080,7 +2082,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             LLVMValueRef any_u = c->is_4s ? u_nz(c, u_or(c, lv->b[0], rv->b[0])) : c->c_false;
             if (c->is_4s && (in->flags & CBC_F_IEEE_WARN) && (!lv->is_2s || !rv->is_2s))
                c->any_ieee_warn = u_or(c, c->any_ieee_warn, bool_to_u64(c, any_u));
-            if (c->is_4s && c->is_vhdl)
+            if (c->is_4s && c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0)
                c->any_vhdl_trap = u_or(c, c->any_vhdl_trap,
                                        bool_to_u64(c, b_and(c, b_not(c, any_u), div_zero)));
             LLVMValueRef bad = b_or(c, any_u, div_zero);
@@ -2129,7 +2131,7 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
          LLVMValueRef any_u = c->is_4s ? u_nz(c, u_or(c, eval_or_b(c, lv), eval_or_b(c, rv))) : c->c_false;
          if (c->is_4s && (in->flags & CBC_F_IEEE_WARN) && (!lv->is_2s || !rv->is_2s))
             c->any_ieee_warn = u_or(c, c->any_ieee_warn, bool_to_u64(c, any_u));
-         if (c->is_4s && c->is_vhdl)
+         if (c->is_4s && c->is_vhdl && (in->flags & CBC_F_SV_4S) == 0)
             c->any_vhdl_trap = u_or(c, c->any_vhdl_trap,
                                     bool_to_u64(c, b_and(c, b_not(c, any_u), div_zero)));
          LLVMValueRef bad = b_or(c, any_u, div_zero);

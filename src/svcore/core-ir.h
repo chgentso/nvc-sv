@@ -69,6 +69,7 @@ typedef enum {
    CORE_REG_VHDL_PROMOTABLE = (1u << 1), // all state can be bound to VHDL/SV signals
    CORE_REG_SV_ROOT         = (1u << 2), // Root block is Verilog/SV (registered by vlog-lower.c)
    CORE_REG_MIXED_FUSED     = (1u << 3), // Fused mixed VHDL<->SV single region
+   CORE_REG_VHDL_DEF_9S_INIT = (1u << 4), // Deferred Tier-B 9-state signal init
 } core_reg_flags_t;
 
 #define CORE_VHDL_BIND_MAX_DEPTH 8
@@ -369,6 +370,7 @@ typedef enum {
    CORE_VERT_GUARD_INV      = (1u << 3),
    CORE_VERT_GUARD_ON_X     = (1u << 4),
    CORE_VERT_IEEE_WARN      = (1u << 5),
+   CORE_VERT_SV_4S          = (1u << 6),
 } core_vert_flags_t;
 
 typedef enum {
