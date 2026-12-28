@@ -56440,8 +56440,7 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
           != SVSIM_FB_NONE
        || (vlog_flags(body) & (VLOG_F_GEN_BODY | VLOG_F_INTERFACE))
        || vlog_instance_is_mixed(body, trans)
-       || ({ core_region_t *_mr = svcore_find_region_member(trans);
-             _mr != NULL && (_mr->flags & CORE_REG_MIXED_FUSED) != 0; })
+       || svcore_body_in_mixed_fused(body)
        || !vlog_svsim_body_selected(body))
       return NULL;
 
@@ -57376,9 +57375,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
    if (islands_enabled && !is_gen_body) {
       const bool is_mixed = vlog_instance_is_mixed(body, trans);
-      core_region_t *mr = svcore_find_region_member(trans);
-      const bool in_mixed_fused = (mr != NULL
-                                   && (mr->flags & CORE_REG_MIXED_FUSED) != 0);
+      const bool in_mixed_fused = svcore_body_in_mixed_fused(body);
       // Code coverage observes kernel signals: the design falls back.
       // Assertion/functional coverage keeps fast engines active.
       if (!in_mixed_fused) {
@@ -64339,7 +64336,7 @@ static void vlog_emit_sv_state_binds(vlog_gen_t *g, tree_t b, vlog_node_t body,
          int slot = mir_shape_search_object(bshape, sb->vlog_decl,
                                             vlog_ident(sb->vlog_decl),
                                             &sh_hops, &st);
-         if (slot >= 0 && sh_hops == 0 && !mir_is_null(st)
+         if (slot >= 0 && sh_hops == 1 && !mir_is_null(st)
              && mir_get_class(mu, st) == MIR_TYPE_SIGNAL) {
             mir_value_t lv = mir_build_link_var(mu, inst,
                                                 vlog_ident(sb->vlog_decl), st);

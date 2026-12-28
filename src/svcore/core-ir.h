@@ -94,6 +94,7 @@ typedef enum {
    CORE_VS_MEM        = (1u << 3),
    CORE_VS_ARRAY_ELEM = (1u << 4), // element of an unpacked array signal
    CORE_VS_SV_LOGIC   = (1u << 5), // SV 4-state logic signal (0/1/Z/X)
+   CORE_VS_MEM_DOWN   = (1u << 6), // Descending memory storage order (!mem_up)
 } core_vhdl_state_flags_t;
 
 typedef struct {
@@ -960,6 +961,7 @@ bool svcore_flatten_into_vhdl_region(core_region_t *r, tree_t b_comp_or_vlog,
                                      hset_t *absorbed_blocks);
 void svcore_remove_absorbed_regions(core_design_t *d, hset_t *absorbed_blocks);
 bool svcore_region_has_sv_root(const core_region_t *r);
+bool svcore_body_in_mixed_fused(vlog_node_t body);
 
 bool svcore_is_enabled(cover_data_t *cover);
 bool svcore_region_is_active(const core_region_t *r);

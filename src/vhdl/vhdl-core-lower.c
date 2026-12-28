@@ -8627,8 +8627,6 @@ static bool vc_prescan_block(tree_t block, bool is_root,
 static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent)
 {
    APUSH(ctx->r->blocks, block);
-   if (ctx->absorbed_blocks != NULL)
-      hset_insert(ctx->absorbed_blocks, block);
    if (parent != NULL)
       hash_put(ctx->block_parent, block, parent);
    const int nstmts = tree_stmts(block);
@@ -8639,8 +8637,6 @@ static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent
          if (vc_block_is_vlog_cutout(s) && svcore_can_fuse_into_vhdl(s)) {
             APUSH(ctx->fused_vlog_children, s);
             hash_put(ctx->block_parent, s, block);
-            if (ctx->absorbed_blocks != NULL)
-               hset_insert(ctx->absorbed_blocks, s);
             continue;
          }
          if (vc_vlog_block_is_cutout_candidate(s)) {
@@ -9823,7 +9819,7 @@ static bool vc_flatten_fused_vlog_children(vc_ctx_t *ctx,
       const unsigned pm = ctx->r->memories.count;
       const unsigned pl = ctx->r->latches.count;
       const bool ok = svcore_flatten_into_vhdl_region(
-         ctx->r, vs, port_nids, nports, ctx->absorbed_blocks);
+         ctx->r, vs, port_nids, nports, NULL);
       free(port_nids);
       if (!ok)
          return vc_fail(ctx, "sv child fusion failed");
@@ -9920,9 +9916,12 @@ static bool vc_connect_shim_to_vhdl(vc_ctx_t *ctx, tree_t b_shim,
          int64_t idx = 0;
          if (snid < 0 || !vc_eval_const_int(ctx, tree_value(tree_param(actual, 0)), &idx))
             return vc_fail_at(ctx, "unsupported shim array ref", actual);
+         const uint32_t aw = r->nets.items[core_net_find(r, snid)].width;
+         if (idx < 0 || (uint64_t)idx >= aw)
+            return vc_fail_at(ctx, "shim array ref out of bounds", actual);
          bit_lo = (uint32_t)idx;
          bit_w = 1;
-         is_whole = (bit_lo == 0 && r->nets.items[core_net_find(r, snid)].width == 1u);
+         is_whole = (bit_lo == 0 && aw == 1u);
       }
       else if (tree_kind(actual) == T_ARRAY_SLICE
                && tree_kind(tree_value(actual)) == T_REF) {
@@ -9939,9 +9938,12 @@ static bool vc_connect_shim_to_vhdl(vc_ctx_t *ctx, tree_t b_shim,
          if (snid < 0 || !vc_eval_range(ctx, tree_range(actual, 0), &l, &rr, NULL))
             return vc_fail_at(ctx, "unsupported shim slice", actual);
          const int64_t lo = MIN(l, rr), hi = MAX(l, rr);
+         const uint32_t aw = r->nets.items[core_net_find(r, snid)].width;
+         if (lo < 0 || (uint64_t)hi >= aw)
+            return vc_fail_at(ctx, "shim slice out of bounds", actual);
          bit_lo = (uint32_t)lo;
          bit_w = (uint32_t)(hi - lo + 1);
-         is_whole = (bit_lo == 0 && bit_w == r->nets.items[core_net_find(r, snid)].width);
+         is_whole = (bit_lo == 0 && bit_w == aw);
       }
       else
          return vc_fail_at(ctx, "unsupported shim port expr", actual);
@@ -9950,9 +9952,12 @@ static bool vc_connect_shim_to_vhdl(vc_ctx_t *ctx, tree_t b_shim,
       const vc_sig_t *fsg = &(ctx->sigs.items[fstart]);
       const int32_t fnid = core_net_find(r, fsg->net_id);
       const port_mode_t mode = fsg->port_mode;
+      const bool same_lang = (r->nets.items[snid].flags & CORE_NET_SV_SIG)
+         == (r->nets.items[fnid].flags & CORE_NET_SV_SIG);
 
       if (mode == PORT_IN) {
-         if (is_whole
+         if (same_lang
+             && is_whole
              && r->nets.items[snid].width == fsg->ti.width
              && r->nets.items[snid].is_two_state == fsg->ti.is_two_state
              && !fsg->driven_whole && !fsg->has_slice_drv && snid != fnid) {
@@ -9980,9 +9985,19 @@ static bool vc_connect_shim_to_vhdl(vc_ctx_t *ctx, tree_t b_shim,
             v = vc_unary(r, CORE_OP_COERCE_2S,
                          r->verts.items[v].width,
                          r->verts.items[v].is_signed != 0, true, v);
+         else if (!r->nets.items[snid].is_two_state
+                  && (r->nets.items[snid].flags & CORE_NET_SV_SIG)
+                  && !(r->nets.items[fnid].flags & CORE_NET_SV_SIG)
+                  && r->verts.items[v].is_two_state == 0) {
+            // Map VHDL 'U' (0,1) -> SV 'X' (1,1) via v | (v ^ v)
+            const uint32_t vw = r->verts.items[v].width;
+            const int32_t xv = vc_binary(r, CORE_OP_XOR, vw, false, false, v, v);
+            v = vc_binary(r, CORE_OP_OR, vw, false, false, v, xv);
+         }
          v = vc_resize(r, v, bit_w, fsg->ti.is_signed);
          if (is_whole) {
-            if (r->nets.items[snid].driver_v < 0
+            if (same_lang
+                && r->nets.items[snid].driver_v < 0
                 && r->nets.items[snid].slice_wrs.count == 0
                 && r->nets.items[snid].width == fsg->ti.width
                 && r->nets.items[snid].is_two_state == fsg->ti.is_two_state
@@ -10062,29 +10077,85 @@ static bool vc_flatten_into_region_impl(core_region_t *r, tree_t b_shim,
          goto cleanup;
    }
    else {
-      // Dry-run: check that all params reference valid ports/slices
+      // Dry-run: perform the same formal, mode, actual, and bounds checks
+      // as vc_connect_shim_to_vhdl so real flattening cannot fail mid-way.
+      ctx.cur_block = b_vhdl;
+      vc_load_block_generics(&ctx, b_vhdl);
       const int nparams = tree_params(b_vhdl);
       for (int i = 0; i < nparams; i++) {
          tree_t p = tree_param(b_vhdl, i);
+         tree_t formal_e = NULL;
+         tree_t fdecl = NULL;
+         if (tree_subkind(p) == P_POS) {
+            fdecl = tree_port(b_vhdl, tree_pos(p));
+         }
+         else {
+            formal_e = tree_name(p);
+            while (tree_kind(formal_e) == T_TYPE_CONV
+                   || tree_kind(formal_e) == T_CONV_FUNC)
+               formal_e = tree_value(formal_e);
+            if (tree_kind(formal_e) == T_REF)
+               fdecl = tree_ref(formal_e);
+         }
+
+         uint32_t fstart = 0, fcnt = 0;
+         if (formal_e != NULL && tree_kind(formal_e) != T_REF) {
+            if (!vc_resolve_sig_leaf_range(&ctx, b_vhdl, formal_e,
+                                           &fstart, &fcnt, NULL) || fcnt != 1) {
+               vc_fail_at(&ctx, "unsupported fused formal port", formal_e);
+               goto cleanup;
+            }
+         }
+         else if (fdecl != NULL) {
+            const int32_t sidx = vc_find_sig_in_block(&ctx, b_vhdl, fdecl);
+            if (sidx < 0) {
+               vc_fail(&ctx, "unregistered fused formal port");
+               goto cleanup;
+            }
+            fstart = (uint32_t)sidx;
+         }
+         else {
+            vc_fail(&ctx, "unsupported fused formal port");
+            goto cleanup;
+         }
+
          tree_t actual = tree_value(p);
          if (tree_kind(actual) == T_OPEN)
             continue;
          while (tree_kind(actual) == T_CONV_FUNC
                 || tree_kind(actual) == T_TYPE_CONV)
             actual = tree_value(actual);
+
+         const port_mode_t fmode = ctx.sigs.items[fstart].port_mode;
+         if (fmode != PORT_IN && fmode != PORT_OUT && fmode != PORT_BUFFER) {
+            vc_fail(&ctx, "inout fused port");
+            goto cleanup;
+         }
+
          if (tree_kind(actual) == T_REF)
             continue;
          if (tree_kind(actual) == T_ARRAY_REF && tree_params(actual) == 1
              && tree_kind(tree_value(actual)) == T_REF) {
             int64_t idx = 0;
-            if (vc_eval_const_int(&ctx, tree_value(tree_param(actual, 0)), &idx))
-               continue;
+            if (vc_eval_const_int(&ctx, tree_value(tree_param(actual, 0)), &idx)) {
+               vc_type_info_t ati = { 0 };
+               if (idx >= 0
+                   && (!vc_expr_type_info(&ctx, tree_value(actual), &ati)
+                       || (uint64_t)idx < ati.width))
+                  continue;
+            }
          }
          if (tree_kind(actual) == T_ARRAY_SLICE
              && tree_kind(tree_value(actual)) == T_REF) {
             int64_t l = 0, rr = 0;
-            if (vc_eval_range(&ctx, tree_range(actual, 0), &l, &rr, NULL))
-               continue;
+            if (vc_eval_range(&ctx, tree_range(actual, 0), &l, &rr, NULL)) {
+               const int64_t lo = MIN(l, rr), hi = MAX(l, rr);
+               vc_type_info_t ati = { 0 };
+               if (lo >= 0
+                   && (!vc_expr_type_info(&ctx, tree_value(actual), &ati)
+                       || (uint64_t)hi < ati.width))
+                  continue;
+            }
          }
          vc_fail_at(&ctx, "unsupported shim port expr", actual);
          goto cleanup;
@@ -10157,6 +10228,13 @@ static bool vc_flatten_into_region_impl(core_region_t *r, tree_t b_shim,
    if (!is_probe)
       (void)vc_record_vhdl_state_binds(&ctx, base_ffs, base_mems, base_latches,
                                        sv_ffs, sv_mems, sv_latches, false);
+
+   if (!is_probe && absorbed_blocks != NULL) {
+      for (unsigned bi = base_blocks; bi < r->blocks.count; bi++)
+         hset_insert(absorbed_blocks, r->blocks.items[bi]);
+      for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++)
+         hset_insert(absorbed_blocks, ctx.fused_vlog_children.items[fi]);
+   }
 
 cleanup:
    free(ctx.sig_val);
@@ -10583,6 +10661,12 @@ cleanup:
              !!(r->flags & CORE_REG_VHDL_PROMOTABLE), (int)ctx.has_local_var_ff,
              ctx.ff_binds.count, r->latches.count,
              (r->flags & CORE_REG_MIXED_FUSED) ? " mixed_fused=1" : "");
+   if (absorbed_blocks != NULL) {
+      for (unsigned bi = 0; bi < r->blocks.count; bi++)
+         hset_insert(absorbed_blocks, r->blocks.items[bi]);
+      for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++)
+         hset_insert(absorbed_blocks, ctx.fused_vlog_children.items[fi]);
+   }
    return r;
 }
 

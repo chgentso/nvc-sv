@@ -352,7 +352,9 @@ static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
       hset_insert(parent->instances, body);
    }
 
-   if (svcore_is_cutout_root(b)
+   core_region_t *vm = svcore_find_region_member(b);
+   const bool vm_fused = (vm != NULL && (vm->flags & CORE_REG_MIXED_FUSED));
+   if (svcore_is_cutout_root(b) || vm_fused
        || !vlog_try_leaf_desc(parent->mir, parent_cloned, b))
       vlog_lower_block(parent->mir, parent_cloned, b);
    hset_insert(parent->lowered_blocks, b);
@@ -748,8 +750,10 @@ static void reheat_lower_verilog_all(tree_t top, int ntops,
             vlog_lower_instance_finish(item->lower, item->parent_cloned);
          hset_insert(ctx->instances, item->body);
       }
+      core_region_t *bvm = svcore_find_region_member(blk->b);
+      const bool bvm_fused = (bvm != NULL && (bvm->flags & CORE_REG_MIXED_FUSED));
       if (svcore_is_region_root(blk->b) || svcore_is_cutout_shell(blk->b)
-          || svcore_is_cutout_root(blk->b)
+          || svcore_is_cutout_root(blk->b) || bvm_fused
           || !vlog_try_leaf_desc(ctx->mir, blk->parent_cloned, blk->b))
          vlog_lower_block(ctx->mir, blk->parent_cloned, blk->b);
       hset_insert(ctx->lowered_blocks, blk->b);

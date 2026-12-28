@@ -4629,3 +4629,4 @@ vhdl_svcore_ops2 shell
 vhdl_svcore_ast1 shell
 vhdl_svcore_mixed_cutout1 shell
 vhdl_svcore_mixed_fuse1 shell
+vhdl_svcore_mixed_fuse2 shell

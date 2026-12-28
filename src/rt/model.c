@@ -2300,6 +2300,17 @@ static void attach_vhdl_mute_scope(rt_scope_t *s, rt_scope_t *root_scope,
       return;
    }
    s->vhdl_core_mute = flag;
+   bool is_cutout_shell = false;
+   if (s != root_scope) {
+      for (int i = 0; i < s->children.count; i++) {
+         rt_scope_t *ch = s->children.items[i];
+         if (ch != NULL && (scope_is_cutout(ch, cuts, n_cuts)
+                            || vhdl_core_block_is_cutout(ch->where))) {
+            is_cutout_shell = true;
+            break;
+         }
+      }
+   }
    if (n_obs > 0 && s->vhdl_obs_procs == NULL) {
       s->vhdl_obs_procs = hset_new(4);
       for (unsigned k = 0; k < n_obs; k++)
@@ -2308,7 +2319,8 @@ static void attach_vhdl_mute_scope(rt_scope_t *s, rt_scope_t *root_scope,
    for (int i = 0; i < s->procs.count; i++) {
       rt_proc_t *p = s->procs.items[i];
       bool is_obs = vhdl_core_proc_is_observer(p->where)
-         || (s == root_scope && proc_is_vhdl_port_conv(p->where));
+         || ((s == root_scope || is_cutout_shell)
+             && proc_is_vhdl_port_conv(p->where));
       for (unsigned k = 0; k < n_obs && !is_obs; k++)
          if (p->where == obs[k]) {
             is_obs = true;

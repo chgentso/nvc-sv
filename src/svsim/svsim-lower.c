@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "option.h"
+#include "svcore/core-ir.h"
 #include "svsim/svsim-auto.h"
 #include "svsim/svsim-census.h"
 #include "svsim/svsim-lower.h"
@@ -320,6 +321,8 @@ bool vlog_svsim_link_enabled(void)
 // chose svsim for the subtrees of its instances
 bool vlog_svsim_body_selected(vlog_node_t body)
 {
+   if (svcore_body_in_mixed_fused(body))
+      return false;
    const int engine = opt_get_int(OPT_SV_ENGINE);
    return (engine == SV_ENGINE_FAST || engine == SV_ENGINE_CORE)
       || (engine == SV_ENGINE_AUTO && svsim_auto_selects(body));
