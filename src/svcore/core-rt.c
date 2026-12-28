@@ -3005,6 +3005,38 @@ static inline bool vhdl_dep_hits_9s_ext(const core_rt_region_t *reg,
    return desc_xmask_overlaps(reg->has_9s_ext, reg->d.u64_pool, dep_mask);
 }
 
+static bool vhdl_dirty_steps_hit_9s_ext(const core_rt_region_t *reg)
+{
+   if (likely(reg->n_9s_ext_units == 0))
+      return false;
+   if (reg->has_9s_ext == NULL || reg->dirty_steps == NULL)
+      return true;
+   const core_desc_view_t *d = &(reg->d);
+   const uint32_t nsteps = d->hdr->n_steps;
+   for (uint32_t w = 0; w < reg->smw; w++) {
+      uint64_t mask = reg->dirty_steps[w];
+      while (mask != 0) {
+         const uint32_t bit = (uint32_t)__builtin_ctzll(mask);
+         mask &= mask - 1u;
+         const uint32_t si = w * 64u + bit;
+         if (si >= nsteps)
+            continue;
+         const core_desc_step_t *st = &(d->steps[si]);
+         if (st->kind == CORE_STEP_COMB) {
+            if (desc_xmask_overlaps(reg->has_9s_ext, d->u64_pool,
+                                    d->comb_parts[st->idx].dep_mask))
+               return true;
+         }
+         else if (st->kind == CORE_STEP_LATCH) {
+            if (desc_xmask_overlaps(reg->has_9s_ext, d->u64_pool,
+                                    d->latch_steps[st->idx].dep_mask))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static inline bool vhdl_step_pre_check(core_rt_region_t *reg,
                                        core_desc_smask_t dep_mask)
 {
@@ -3012,9 +3044,19 @@ static inline bool vhdl_step_pre_check(core_rt_region_t *reg,
       return false;
    if (unlikely(vhdl_dep_hits_9s_ext(reg, dep_mask))) {
       __atomic_store_n(&reg->vhdl_deopt_pending, 1u, __ATOMIC_RELEASE);
-      if (unlikely(getenv("NVC_VHDL_CORE_DUMP") != NULL))
-         printf("VHDL-DEOPT-WHY %s: 9s_ext overlap (n=%u)\n",
+      if (unlikely(getenv("NVC_VHDL_CORE_DUMP") != NULL)) {
+         printf("VHDL-DEOPT-WHY %s: 9s_ext overlap (n=%u)",
                 desc_str(&reg->d, reg->d.hdr->root_name_str), reg->n_9s_ext_units);
+         for (uint32_t m = 0; m < dep_mask.n_w; m++) {
+            uint64_t ov = reg->has_9s_ext[(uint32_t)dep_mask.lo_w + m] & reg->d.u64_pool[dep_mask.off + m];
+            while (ov != 0) {
+               uint32_t b = (uint32_t)__builtin_ctzll(ov);
+               ov &= ov - 1u;
+               printf(" xb=%u", ((uint32_t)dep_mask.lo_w + m) * 64u + b);
+            }
+         }
+         printf("\n");
+      }
       return true;
    }
    return false;
@@ -5501,8 +5543,18 @@ static inline uint32_t eval_one_step_ex(core_rt_region_t *reg, uint32_t si, bool
 // Lazy Tier-2 _2s Superblock Megakernels (zero compile/elab tax)
 
 static inline bool tier2_sb_can_run_2s(const core_rt_region_t *reg,
-                                       core_tier2_sb_t *sb)
+                                       core_tier2_sb_t *sb,
+                                       bool is_vhdl_reg)
 {
+   if (unlikely(is_vhdl_reg && reg->n_9s_ext_units > 0)) {
+      if (sb->dep_xmask == NULL || reg->has_9s_ext == NULL)
+         return false;
+      const uint32_t xmw = reg->xmw;
+      for (uint32_t k = 0; k < xmw; k++) {
+         if ((reg->has_9s_ext[k] & sb->dep_xmask[k]) != 0)
+            return false;
+      }
+   }
    if (reg->two_state_mode)
       return true;
    if (likely(sb->clean_epoch == reg->b_epoch))
@@ -5801,11 +5853,11 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                if (likely(si < nsteps)) {
                   if (!wdirty && !f4 && reg->tier2_n_sbs > 0
                       && likely(reg->n_unfired_astars == 0)
-                      && likely(!is_vhdl_reg || reg->n_9s_ext_units == 0)
                       && likely((int32_t)si != t2_bail_si)
                       && reg->tier2_sb_at[si] >= 0) {
                      core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
-                     if (tier2_sb_ready(reg, sb) && tier2_sb_can_run_2s(reg, sb)) {
+                     if (tier2_sb_ready(reg, sb)
+                         && tier2_sb_can_run_2s(reg, sb, is_vhdl_reg)) {
                         todo[w] |= (UINT64_C(1) << bit);
                         reg->ff_dirty_mask[0] = fd0;
                         reg->ff_dirty_mask[1] = fd1;
@@ -5954,11 +6006,11 @@ static inline __attribute__((always_inline)) bool eval_region_steps_ex(
                   if (likely(si < nsteps)) {
                      if (!wdirty && !f4 && reg->tier2_n_sbs > 0
                          && likely(reg->n_unfired_astars == 0)
-                         && likely(!is_vhdl_reg || reg->n_9s_ext_units == 0)
                          && likely((int32_t)si != t2_bail_si)
                          && reg->tier2_sb_at[si] >= 0) {
                         core_tier2_sb_t *sb = &(reg->tier2_sbs[reg->tier2_sb_at[si]]);
-                        if (tier2_sb_ready(reg, sb) && tier2_sb_can_run_2s(reg, sb)) {
+                        if (tier2_sb_ready(reg, sb)
+                            && tier2_sb_can_run_2s(reg, sb, is_vhdl_reg)) {
                            todo[w] |= (UINT64_C(1) << bit);
                            int64_t t2r = call_tier2_sb(
                               reg, sb, todo, fd, &mwd, args, tlab);
@@ -7576,6 +7628,9 @@ static void vhdl_core_clear_queues(core_rt_region_t *reg)
    reg->n_triggered_clks = 0;
    reg->n_pending_commits = 0;
    reg->dirty_astars.count = 0;
+   reg->vhdl_post_ff_dirty = false;
+   reg->vhdl_post_ff_banks.count = 0;
+   reg->vhdl_post_mw_banks.count = 0;
    reg->dirty = false;
    reg->vhdl_post_ff_dirty = false;
    reg->vhdl_post_ff_banks.count = 0;
@@ -8093,6 +8148,8 @@ static bool vhdl_core_unpack_signal_mode(rt_model_t *m, rt_signal_t *sig,
             ? rt_island_put_bytes_exact_silent_kernel(m, sig, sbuf, off, 1)
             : (act_mode == 2)
             ? rt_island_put_bytes_silent(m, sig, sbuf, off, 1)
+            : (act_mode == 0)
+            ? rt_island_put_bytes(m, sig, sbuf, off, 1, false)
             : rt_island_put_bytes_exact(m, sig, sbuf, off, 1);
          if (put)
             return changed;
@@ -8117,6 +8174,8 @@ static bool vhdl_core_unpack_signal_mode(rt_model_t *m, rt_signal_t *sig,
          ? rt_island_put_bytes_exact_silent_kernel(m, sig, bytes, off, width)
          : (act_mode == 2)
          ? rt_island_put_bytes_silent(m, sig, bytes, off, width)
+         : (act_mode == 0)
+         ? rt_island_put_bytes(m, sig, bytes, off, width, false)
          : rt_island_put_bytes_exact(m, sig, bytes, off, width);
       if (!put && silent_kern && (size_t)off + width <= sig->shared.size) {
          memcpy(sig->shared.data + off, bytes, width);
@@ -8512,7 +8571,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
             // resume; only push to chg_wake_sigs for current-delta changes.
             if (vhdl_core_unpack_signal_mode(m, sb->sig, elem_off,
                                              ta, tb, ds->width, ds->nwords,
-                                             ds->flags, exact_state_sync ? 1 : 3))
+                                             ds->flags, st_dirty_delta ? 0 : (exact_state_sync ? 1 : 3)))
                mem_chg = true;
          }
          if (mem_chg)
@@ -8547,7 +8606,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
                                              reg->state_a + ds->slot,
                                              reg->state_b + ds->slot,
                                              ds->width, ds->nwords,
-                                             ds->flags, exact_state_sync ? 1 : 3))
+                                             ds->flags, st_dirty_delta ? 0 : (exact_state_sync ? 1 : 3)))
                st_chg = true;
          }
          if (st_chg)
@@ -8677,8 +8736,23 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
          }
       }
    }
+   // Include changed FF/MW state signals in the dirty set passed to
+   // rt_island_vhdl_mute_ex so Mode-B islands reading those FFs recompute
+   // instead of silently absorbing the updated value into isl->sigs.
+   rt_signal_t *all_dirty_s[128];
+   rt_signal_t **all_dirty = all_dirty_s;
+   unsigned n_all_dirty = n_dirty_sigs + chg_wake_sigs.count;
+   if (n_all_dirty > ARRAY_LEN(all_dirty_s))
+      all_dirty = xmalloc_array(n_all_dirty, sizeof(rt_signal_t *));
+   if (n_dirty_sigs > 0)
+      memcpy(all_dirty, dirty_sigs, n_dirty_sigs * sizeof(rt_signal_t *));
+   if (chg_wake_sigs.count > 0)
+      memcpy(all_dirty + n_dirty_sigs, chg_wake_sigs.items,
+             chg_wake_sigs.count * sizeof(rt_signal_t *));
    rt_island_vhdl_mute_ex(m, &reg->vhdl_muted, false, edge_sigs, n_edge_sigs,
-                          pre_ins, n_pre_ins, dirty_sigs, n_dirty_sigs);
+                          pre_ins, n_pre_ins, all_dirty, n_all_dirty);
+   if (all_dirty != all_dirty_s)
+      free(all_dirty);
    free(pre_ins);
    free(pre_bytes);
    rt_model_wake_vhdl_muted(m, &reg->vhdl_muted);
@@ -8690,6 +8764,16 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
       rt_model_wake_vhdl_muted_on_sig(m, &reg->vhdl_muted,
                                       chg_wake_sigs.items[i]);
    ACLEAR(chg_wake_sigs);
+   for (uint32_t i = 0; i < h->n_outputs; i++) {
+      if (reg->out_sigs[i].sig != NULL)
+         rt_model_sync_vhdl_demote_port(m, &reg->vhdl_muted,
+                                        reg->out_sigs[i].sig);
+   }
+   for (uint32_t i = 0; i < h->n_mats; i++) {
+      if (reg->mat_sigs[i].sig != NULL)
+         rt_model_sync_vhdl_demote_port(m, &reg->vhdl_muted,
+                                        reg->mat_sigs[i].sig);
+   }
 }
 
 static void vhdl_reg_map_sig(rt_svcore_mgr_t *mgr, rt_signal_t *sig,
@@ -14199,11 +14283,9 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          const bool br_chg = reg->bridge_in_dirty;
          reg->bridge_in_dirty = false;
          const bool post_ff = unlikely(reg->vhdl_post_ff_dirty);
-         reg->vhdl_post_ff_dirty = false;
-         if (unlikely(post_ff)) {
-            reg->vhdl_post_ff_banks.count = 0;
-            reg->vhdl_post_mw_banks.count = 0;
-         }
+         // Keep vhdl_post_ff_dirty / vhdl_post_{ff,mw}_banks live through
+         // eval_region_steps() so a t+1d trap/deopt demotion wakes Mode-B
+         // processes and cutouts on newly committed FF/MW banks.
          if (unlikely(post_ff && reg->vhdl_has_def_steps
                       && reg->vhdl_deferred_steps != NULL)) {
             for (uint32_t w = 0; w < reg->smw; w++)
@@ -14213,8 +14295,14 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          }
          const bool in_chg = ingest_dirty_inputs(reg) || br_chg || post_ff;
          if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
-             && reg->vhdl_mode == VHDL_MODE_B)
+             && reg->vhdl_mode == VHDL_MODE_B) {
+            if (unlikely(post_ff)) {
+               reg->vhdl_post_ff_dirty = false;
+               reg->vhdl_post_ff_banks.count = 0;
+               reg->vhdl_post_mw_banks.count = 0;
+            }
             continue;
+         }
          if (in_chg) {
             reg->st_active_steps++;
             if (reg->clk_in_changed) {
@@ -14266,6 +14354,11 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                 && (reg->vhdl_trap_pending
                     || __atomic_load_n(&reg->vhdl_deopt_pending, __ATOMIC_ACQUIRE))) {
                vhdl_core_demote(m, reg);
+            }
+            if (unlikely(post_ff)) {
+               reg->vhdl_post_ff_dirty = false;
+               reg->vhdl_post_ff_banks.count = 0;
+               reg->vhdl_post_mw_banks.count = 0;
             }
             if ((!reg->is_vhdl || reg->vhdl_mode == VHDL_MODE_CORE)
                 && (reg->out_pub_dirty || reg->has_always_out))
@@ -15466,7 +15559,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                || reg->has_sva_dis
                || reg->has_svas
                || reg->vhdl_has_def_steps
-               || reg->n_9s_ext_units > 0
+               || vhdl_dirty_steps_hit_9s_ext(reg)
                || (h->flags & CORE_REG_MIXED_FUSED) != 0
                || reg->dirty_astars.count > 0
                || reg->deriv_clk_ff_chg

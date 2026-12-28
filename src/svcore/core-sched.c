@@ -3739,8 +3739,9 @@ bool svcore_schedule_region(core_region_t *r)
    // (runs AFTER FF bank reordering so rd_slots capture final net_slot layout!)
    s->undriven_x_bit = alloc_x_bit(s);
 
-   // Inputs (1 bit each if <= 32, else bucket into 32 bits)
-   if (r->inputs.count <= 32) {
+   // Inputs (1 bit each if <= 32 or VHDL region to avoid aliasing weak 9-state
+   // unused ports onto live CPU/bus inputs; else bucket into 32 bits)
+   if (r->inputs.count <= 32 || (r->flags & CORE_REG_VHDL) != 0) {
       for (unsigned i = 0; i < r->inputs.count; i++)
          s->net_x_bit[r->inputs.items[i]] = alloc_x_bit(s);
    }

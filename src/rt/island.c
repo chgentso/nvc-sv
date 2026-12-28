@@ -1515,6 +1515,18 @@ void rt_island_vhdl_mute_ex(rt_model_t *m, uint8_t *flag, bool mute,
                   island_sync_in_sig_raw(isl, s);
                }
             }
+            if (n_dirty_sigs > 0) {
+               // Also activate non-input signals (e.g. internal FF/MW states
+               // and mixed FF/comb records) whose values changed on demote so
+               // Mode-B recomputes their combinational fanout (outputs/mats).
+               for (uint32_t k = 0; k < isl->nsigs; k++) {
+                  rt_island_sig_t *s = &(isl->sigs[k]);
+                  if (s->sig != NULL
+                      && island_sig_in_ptr_list(s->sig, dirty_sigs,
+                                                n_dirty_sigs))
+                     isl->state[s->sig_idx] = 1;
+               }
+            }
          }
          if (any_dirty_in) {
             isl->has_dirty_inputs = true;
@@ -1554,6 +1566,39 @@ void rt_island_vhdl_mute_ex(rt_model_t *m, uint8_t *flag, bool mute,
       }
    }
    mgr->n_vhdl_muted = n_muted;
+}
+
+void rt_island_mark_vhdl_sig_stale(rt_model_t *m, uint8_t *flag,
+                                   rt_signal_t *sig)
+{
+   rt_island_mgr_t *mgr = rt_island_model_mgr(m);
+   if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
+      return;
+   rt_island_sig_t *owners = hash_get(mgr->sig_map, sig);
+   for (rt_island_sig_t *s = owners; s != NULL; s = s->next_owner) {
+      rt_island_t *isl = s->isl;
+      if (isl->vhdl_core_mute != flag)
+         continue;
+      s->flags &= ~RT_ISIG_LAST_OUT_VALID;
+      if (isl->act_on)
+         island_act_info(isl)->all = true;
+      island_mark_dirty(isl);
+   }
+}
+
+bool rt_island_vhdl_sig_is_comb(rt_model_t *m, uint8_t *flag,
+                                rt_signal_t *sig)
+{
+   rt_island_mgr_t *mgr = rt_island_model_mgr(m);
+   if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
+      return false;
+   rt_island_sig_t *owners = hash_get(mgr->sig_map, sig);
+   for (rt_island_sig_t *s = owners; s != NULL; s = s->next_owner) {
+      if (s->isl->vhdl_core_mute == flag
+          && (s->flags & RT_ISIG_COMB_WRITTEN) != 0)
+         return true;
+   }
+   return false;
 }
 
 static inline bool island_mute_allowed(const uint8_t *f,

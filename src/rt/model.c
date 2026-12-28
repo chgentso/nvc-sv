@@ -6280,6 +6280,77 @@ void rt_model_wake_vhdl_muted_on_sig(rt_model_t *m, uint8_t *flag,
    }
 }
 
+void rt_model_sync_vhdl_demote_port(rt_model_t *m, uint8_t *flag,
+                                    rt_signal_t *sig)
+{
+   if (m == NULL || flag == NULL || sig == NULL
+       || (sig->shared.flags & SIG_F_PACKED) != 0)
+      return;
+   // When svcore deposited onto a parent/wrapper output signal while the VHDL
+   // region was promoted, the child's internal SOURCE_PORT signal still holds
+   // its pre-promotion value.  If Mode-B later recomputes that same old value,
+   // sched_island_publish()'s memcmp sees no change and skips propagating back
+   // to the parent, leaving the parent stuck at the svcore value forever.
+   // Sync any mismatched child port signal to match the parent's currently
+   // visible value and mark its Mode-B owner dirty so a true change publishes
+   // cleanly (with 'event) while an equal value produces zero spurious events.
+   rt_nexus_t *nx = &(sig->nexus);
+   for (unsigned ni = 0; ni < sig->n_nexus && nx != NULL; ni++, nx = nx->chain) {
+      if (nx->n_sources == 0)
+         continue;
+      const size_t nbytes = (size_t)nx->width * nx->size;
+      if (nbytes == 0)
+         continue;
+      const uint8_t *pbytes = nexus_effective(nx);
+      for (rt_source_t *src = &(nx->sources); src != NULL;
+           src = src->chain_input) {
+         if (src->tag != SOURCE_PORT || src->disconnected
+             || src->u.port.input == NULL)
+            continue;
+         rt_nexus_t *in = src->u.port.input;
+         for (int depth = 0; depth < 8 && in != NULL; depth++) {
+            rt_signal_t *isig = in->signal;
+            if (isig == NULL || (isig->shared.flags & SIG_F_PACKED) != 0
+                || (size_t)in->width * in->size != nbytes)
+               break;
+            uint8_t *ibytes = nexus_effective(in);
+            uint8_t *ilast = nexus_last_value(in);
+            if (memcmp(ibytes, pbytes, nbytes) != 0) {
+               const bool is_isl_comb = (isig->shared.flags & SIG_F_ISLAND) != 0
+                  && rt_island_vhdl_sig_is_comb(m, flag, isig);
+               bool has_comb_drv = false;
+               for (rt_source_t *isrc = &(in->sources); isrc != NULL;
+                    isrc = isrc->chain_input) {
+                  if (isrc->tag == SOURCE_DRIVER && isrc->u.driver.proc != NULL
+                      && isrc->u.driver.proc->vhdl_core_mute == flag)
+                     has_comb_drv = true;
+               }
+               if (is_isl_comb || has_comb_drv) {
+                  memcpy(ibytes, pbytes, nbytes);
+                  memcpy(ilast, pbytes, nbytes);
+                  if (is_isl_comb)
+                     rt_island_mark_vhdl_sig_stale(m, flag, isig);
+                  if (has_comb_drv) {
+                     for (rt_source_t *isrc = &(in->sources); isrc != NULL;
+                          isrc = isrc->chain_input) {
+                        if (isrc->tag == SOURCE_DRIVER
+                            && isrc->u.driver.proc != NULL
+                            && isrc->u.driver.proc->vhdl_core_mute == flag)
+                           wake_vhdl_muted_proc(m, isrc->u.driver.proc);
+                     }
+                  }
+               }
+            }
+            if (in->n_sources == 1 && in->sources.tag == SOURCE_PORT
+                && !in->sources.disconnected)
+               in = in->sources.u.port.input;
+            else
+               break;
+         }
+      }
+   }
+}
+
 bool rt_signal_has_force(rt_model_t *m, rt_signal_t *s)
 {
    if (s == NULL)

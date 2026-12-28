@@ -798,6 +798,10 @@ void rt_island_vhdl_mute_ex(rt_model_t *m, uint8_t *flag, bool mute,
                             unsigned n_pre_ins,
                             rt_signal_t *const *dirty_sigs,
                             unsigned n_dirty_sigs);
+void rt_island_mark_vhdl_sig_stale(rt_model_t *m, uint8_t *flag,
+                                   rt_signal_t *sig);
+bool rt_island_vhdl_sig_is_comb(rt_model_t *m, uint8_t *flag,
+                                rt_signal_t *sig);
 bool rt_island_put_bytes_exact(rt_model_t *m, rt_signal_t *sig,
                                const uint8_t *bytes, uint32_t offset,
                                uint32_t count);
