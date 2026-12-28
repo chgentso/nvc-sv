@@ -4590,6 +4590,7 @@ svcore_tier2_chain_run1 shell
 mir_div_min1 verilog
 jit_exp_neg1 verilog
 mir_real_sub_nan1 verilog
+<<<<<<< HEAD
 svsim_dclk_lut_v1 shell
 vhdl_svcore_rec_var1 shell
 vhdl_svcore_dirty_cutout1 shell
@@ -4623,3 +4624,4 @@ compat0321_vhpi normal,vhpi
 compat0321_m5b mixed
 compat0321_mvec mixed
 compat0321_class1 verilog
+compat0321_stream1 verilog

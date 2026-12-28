@@ -8944,42 +8944,64 @@ static vlog_node_t p_streaming_concatenation(void)
 
    int width = 0;
    bool type_name = false;
-   if (peek() == tID && peek_nth(2) == tLBRACE) {
+   bool consumed_type = false;
+   vlog_node_t slice_type = NULL;
+   if (peek() == tID && (peek_nth(2) == tLBRACE || peek_nth(2) == tLSQUARE)) {
       // The size of a slice may be the width of a type (11.4.14.1)
       vlog_node_t d = vlog_symtab_query(symtab, peek_ident_nth(1));
       if (d != NULL && vlog_kind(d) == V_TYPE_DECL && vlog_has_type(d)) {
-         vlog_node_t t = vlog_get_type(d);
-         if (t != NULL && !vlog_is_dynamic_type(t)) {
-            width = vlog_size(t);
-            type_name = width > 0;
+         if (peek_nth(2) == tLSQUARE) {
+            slice_type = p_data_type();
+            width = (int)vlog_size(slice_type);
+            consumed_type = true;
+         }
+         else {
+            vlog_node_t t = vlog_get_type(d);
+            if (t != NULL && !vlog_is_dynamic_type(t)) {
+               width = vlog_size(t);
+               type_name = width > 0;
+            }
          }
       }
    }
+   else if (peek() == tBIT || peek() == tLOGIC || peek() == tREG
+            || peek() == tBYTE || peek() == tSHORTINT
+            || peek() == tSVINT || peek() == tLONGINT
+            || peek() == tINTEGER || peek() == tTIME) {
+      slice_type = p_data_type();
+      width = (int)vlog_size(slice_type);
+      consumed_type = true;
+   }
 
-   switch (type_name ? tLBRACE : peek()) {
-   case tBIT:
-   case tLOGIC:
-   case tREG:      width = 1; break;
-   case tBYTE:     width = 8; break;
-   case tSHORTINT: width = 16; break;
-   case tSVINT:
-   case tINTEGER:  width = 32; break;
-   case tLONGINT:
-   case tTIME:     width = 64; break;
-   case tLBRACE:
-      break;
-   default:
-      vlog_set_value(v, p_expression());
-      break;
+   if (!consumed_type) {
+      switch (type_name ? tLBRACE : peek()) {
+      case tBIT:
+      case tLOGIC:
+      case tREG:      width = 1; break;
+      case tBYTE:     width = 8; break;
+      case tSHORTINT: width = 16; break;
+      case tSVINT:
+      case tINTEGER:  width = 32; break;
+      case tLONGINT:
+      case tTIME:     width = 64; break;
+      case tLBRACE:
+         break;
+      default:
+         vlog_set_value(v, p_expression());
+         break;
+      }
    }
 
    if (width != 0) {
-      drop_token(&state);   // The type or its name
+      if (!consumed_type)
+         drop_token(&state);   // The type or its name
 
       vlog_node_t size = vlog_new(V_NUMBER);
       vlog_set_number(size, number_from_int(width));
       vlog_set_value(v, size);
    }
+   else if (consumed_type && slice_type != NULL)
+      vlog_set_value(v, slice_type);
 
    consume(tLBRACE);
 
@@ -11938,6 +11960,10 @@ static vlog_node_t p_net_lvalue(void)
    //   | [ assignment_pattern_expression_type ] assignment_pattern_net_lvalue
 
    BEGIN("net lvalue");
+
+   if (peek() == tLBRACE
+       && (peek_nth(2) == tSHIFTLL || peek_nth(2) == tSHIFTRL))
+      return p_streaming_concatenation();
 
    if (optional(tLBRACE)) {
       vlog_node_t v = vlog_new(V_CONCAT);

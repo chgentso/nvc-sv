@@ -550,6 +550,15 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
          }
       }
       return;
+   case V_STREAM:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t p = vlog_param(v, i);
+            vlog_check_net_lvalue(p, p);
+         }
+      }
+      return;
    default:
       break;
    }
@@ -719,6 +728,15 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                && (vlog_subkind(ltype) == DT_QUEUE
                    || vlog_subkind(ltype) == DT_DYNARRAY))))
       return;   // Streaming concatenation unpacked into bit-stream target (11.4.14)
+
+   if (vlog_kind(left) == V_STREAM && rtype != NULL
+       && (vlog_kind(rtype) == V_STRUCT_DECL
+           || vlog_kind(rtype) == V_UNION_DECL
+           || (vlog_kind(rtype) == V_DATA_TYPE
+               && (vlog_subkind(rtype) == DT_QUEUE
+                   || vlog_subkind(rtype) == DT_DYNARRAY))
+           || vlog_unpacked_dims(right) > 0))
+      return;   // Bit-stream source packed into a streaming target (11.4.14)
 
    vlog_check_unpacked_dims_match(left, right);
 
@@ -9486,8 +9504,13 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
       return vlog_check_op_assign(v);
    case V_STREAM:
       {
-         if (vlog_has_value(v))
-            vlog_check_expr(vlog_value(v));
+         if (vlog_has_value(v)) {
+            vlog_node_t val = vlog_value(v);
+            if (vlog_kind(val) == V_DATA_TYPE || vlog_kind(val) == V_TYPE_DECL)
+               vlog_check_type(val);
+            else
+               vlog_check_expr(val);
+         }
 
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
