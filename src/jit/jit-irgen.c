@@ -3753,6 +3753,11 @@ static void irgen_op_closure(jit_irgen_t *g, mir_value_t n)
          jit_value_t val = (slots > 1)
             ? irgen_get_slot(g, arg, j)
             : irgen_get_value(g, arg);
+         if (jit_value_is_addr(val)) {
+            jit_value_t tmp = irgen_alloc_temp(g);
+            irgen_lea(g, tmp, val);
+            val = tmp;
+         }
          j_store(g, JIT_SZ_64, val, slot_ptr);
       }
    }

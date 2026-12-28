@@ -4039,6 +4039,17 @@ static bool publish_ab_to_signal_ex(rt_model_t *m, rt_signal_t *sig,
             return false;
       }
 
+      if (vhdl_sched && model_can_create_delta(m)) {
+         uint8_t sbuf[256];
+         uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
+         encode_ab_to_bytes(a, b, width, nwords, two_state, false, is_vhdl,
+                            bytes);
+         sched_island_publish(m, sig, bytes, sig_off, width);
+         if (bytes != sbuf)
+            free(bytes);
+         return true;
+      }
+
       const uint32_t flags = two_state ? PACK_SRC_VEC2 : 0;
       if (nwords == 1)
          rt_island_deposit_packed(m, sig, (uint32_t)sig_off, width,
@@ -12585,8 +12596,16 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
    // be sampled in the next delta cycle, matching kernel always @(posedge),
    // svsim (trig_cur/trig_next), and dynamic SV pollers.
    if (slot == SVCORE_SLOT_PROCESS && mgr->trig_regs.count > 0) {
+      unsigned keep = 0;
       for (unsigned ti = 0; ti < mgr->trig_regs.count; ti++) {
          core_rt_region_t *reg = mgr->trig_regs.items[ti];
+         const bool pure_vhdl_core = (reg->d.hdr->flags & CORE_REG_VHDL) != 0
+            && (reg->d.hdr->flags & CORE_REG_MIXED_FUSED) == 0
+            && reg->vhdl_mode == VHDL_MODE_CORE;
+         if (pure_vhdl_core) {
+            mgr->trig_regs.items[keep++] = reg;
+            continue;
+         }
          reg->in_trig_q = false;
          if ((reg->d.hdr->flags & CORE_REG_VHDL) != 0
              && reg->vhdl_mode == VHDL_MODE_B) {
@@ -12597,7 +12616,7 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          if (reg->n_triggered_clks > 0)
             sample_triggered_clks(reg);
       }
-      mgr->trig_regs.count = 0;
+      mgr->trig_regs.count = keep;
    }
 
    // Phase A: settle all dirty regions (including core->core cascades such as
@@ -12775,11 +12794,30 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          break;
    }
 
+   // Pure-VHDL clocked signal assignments (after 0 ns) sample edges detected
+   // during this delta's Phase A and commit in t + 1d rather than waiting for
+   // the SystemVerilog NBA region.
+   if (slot == SVCORE_SLOT_PROCESS && mgr->trig_regs.count > 0) {
+      unsigned keep = 0;
+      for (unsigned ti = 0; ti < mgr->trig_regs.count; ti++) {
+         core_rt_region_t *reg = mgr->trig_regs.items[ti];
+         const bool pure_vhdl_core = (reg->d.hdr->flags & CORE_REG_VHDL) != 0
+            && (reg->d.hdr->flags & CORE_REG_MIXED_FUSED) == 0
+            && reg->vhdl_mode == VHDL_MODE_CORE;
+         if (!pure_vhdl_core) {
+            mgr->trig_regs.items[keep++] = reg;
+            continue;
+         }
+         reg->in_trig_q = false;
+         if (reg->n_triggered_clks > 0)
+            sample_triggered_clks(reg);
+      }
+      mgr->trig_regs.count = keep;
+   }
+
    mgr->any_dirty = (mgr->dirty_regs.count > 0);
    mgr->any_trigs = (mgr->trig_regs.count > 0);
 
-   // VHDL clocked signal assignments (after 0 ns) update in the next delta
-   // cycle rather than waiting for the SystemVerilog NBA region.
    if (slot == SVCORE_SLOT_PROCESS && mgr->commit_regs.count > 0) {
       bool any_vhdl_commit = false;
       for (unsigned ci = 0; ci < mgr->commit_regs.count; ci++) {
@@ -12795,6 +12833,8 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       if (any_vhdl_commit) {
          if (!core_commit_inner(m, mgr, (void *)(uintptr_t)1))
             return false;
+         mgr->any_dirty = (mgr->dirty_regs.count > 0);
+         mgr->any_trigs = (mgr->trig_regs.count > 0);
       }
    }
    return true;

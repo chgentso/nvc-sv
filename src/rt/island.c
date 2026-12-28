@@ -1344,7 +1344,6 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
          for (uint32_t d = 0; d < isl->ndomains; d++) {
             rt_island_domain_t *dom = &(isl->domains[d]);
             dom->ff_dirty_mask = 0;
-            dom->in_commit_q = false;
             dom->vhdl_rst_skip = false;
             rt_super_domain_t *sd = dom->super_dom;
             if (sd != NULL && sd->ff_entries != NULL) {
@@ -1363,8 +1362,22 @@ void rt_island_vhdl_mute(rt_model_t *m, uint8_t *flag, bool mute,
          island_act_invalidate(isl);
          for (uint32_t k = 0; k < isl->n_in_sigs; k++)
             island_mark_in_dirty(isl, k);
-         if (isl->n_in_sigs > 0)
+         if (isl->n_in_sigs > 0) {
             isl->has_dirty_inputs = true;
+            if (unlikely(isl->shadow_state != NULL
+                         && !isl->in_dirty_shadow_in_q)) {
+               isl->in_dirty_shadow_in_q = true;
+               APUSH(mgr->dirty_shadow_in_q, isl);
+            }
+            if (isl->cluster != NULL) {
+               rt_super_island_t *cl = isl->cluster;
+               cl->has_dirty_inputs = true;
+               if (!isl->in_cl_dirty_in) {
+                  isl->in_cl_dirty_in = true;
+                  cl->dirty_in_list[cl->n_dirty_in++] = isl;
+               }
+            }
+         }
          bool any_enq = false;
          for (uint32_t d = 0; d < isl->ndomains; d++) {
             rt_island_domain_t *dom = &(isl->domains[d]);

@@ -6270,7 +6270,8 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
          proc->wakeable.delayed = false;
       }
 
-      if (unlikely(m->blocking_update) && tree_kind(proc->where) == T_PARAM) {
+      if (unlikely(m->blocking_update && !m->procq_is_current)
+          && tree_kind(proc->where) == T_PARAM) {
          // A Verilog process changed the source of this conversion so
          // run it with the signal updates in the next delta cycle
          deferq_do(&m->driverq, async_run_process, proc);
@@ -7515,14 +7516,12 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
 
    if (unlikely(m->svcore != NULL && rt_svcore_has_update_dirty(m->svcore))) {
       // Evaluating combinational svcore regions replaces kernel continuous
-      // assignments: keep blocking_update clear so converted VHDL outputs
+      // assignments: keep procq_is_current set (while leaving blocking_update
+      // untouched so W_TRIGGER behaves normally) so converted VHDL outputs
       // woken via deposit_signal run on reschedq in this delta cycle.
-      const bool prev_blocking = m->blocking_update;
-      m->blocking_update = false;
       m->procq_is_current = !finishing;
       for (unsigned pass = 0; pass < 16; pass++) {
          if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_UPDATE)) {
-            m->blocking_update = prev_blocking;
             m->procq_is_current = false;
             m->force_stop = true;
             return false;
@@ -7545,7 +7544,6 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
                : rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE);
             rt_svsim_set_update_loop(m->svsim, false);
             if (!ok) {
-               m->blocking_update = prev_blocking;
                m->procq_is_current = false;
                m->force_stop = true;
                return false;
@@ -7553,10 +7551,30 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
             if (m->reschedq.count > 0)
                run_resched_procs(m);
          }
+         if (m->islands != NULL) {
+            rt_island_promote_deferred(m->islands);
+            if (rt_island_has_sv_dirty(m->islands)) {
+               if (finishing && rt_island_sv_dirty_has_procs(m->islands)) {
+                  m->procq_is_current = false;
+                  return false;
+               }
+               if (!rt_island_eval_sv_dirty(m->jit, m, m->islands,
+                                            model_thread(m)->tlab)) {
+                  m->procq_is_current = false;
+                  m->force_stop = true;
+                  return false;
+               }
+               const bool go2 = !m->force_stop || finishing;
+               if (go2 && unlikely(rt_island_has_report_hits(m->islands)))
+                  rt_island_flush_reports(m, m->islands);
+               if (go2 && m->reschedq.count > 0)
+                  run_resched_procs(m);
+               rt_island_promote_deferred(m->islands);
+            }
+         }
          if (!rt_svcore_has_update_dirty(m->svcore))
             break;
       }
-      m->blocking_update = prev_blocking;
       m->procq_is_current = false;
    }
 
