@@ -903,6 +903,23 @@ static bool vc_fail(vc_ctx_t *ctx, const char *why)
    return vc_fail_at(ctx, why, NULL);
 }
 
+static bool vc_fail_soft_at(vc_ctx_t *ctx, const char *why, tree_t node)
+{
+   if (!ctx->failed) {
+      ctx->failed = true;
+      ctx->fail_reason = why;
+      ctx->fail_node = node;
+      ctx->fail_block = ctx->cur_block;
+      ctx->fail_hard = false;
+   }
+   return false;
+}
+
+static bool vc_fail_soft(vc_ctx_t *ctx, const char *why)
+{
+   return vc_fail_soft_at(ctx, why, NULL);
+}
+
 static bool vc_std_lit_to_ab(int64_t ord, uint64_t *a_out, uint64_t *b_out)
 {
    switch (ord) {
@@ -3401,7 +3418,7 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
             return vc_net_rd(ctx->r, ctx->sigs.items[sidx].net_id);
          }
 
-         vc_fail_at(ctx, "unresolved T_REF", expr);
+         vc_fail_soft_at(ctx, "unresolved T_REF", expr);
          return -1;
       }
 
@@ -4478,7 +4495,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
       }
       const int32_t sidx = vc_find_sig_idx(ctx, decl);
       if (sidx < 0)
-         return vc_fail(ctx, "unknown signal target");
+         return vc_fail_soft(ctx, "unknown signal target");
       const vc_sig_t *s = &(ctx->sigs.items[sidx]);
       ctx->sig_val[sidx] = vc_resize(ctx->r, rhs, s->ti.width, s->ti.is_signed);
       vc_note_sig_write_range(ctx, sidx, 0, s->ti.width, true);
@@ -4601,7 +4618,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
                return vc_fail_at(ctx, "nested array ref target", target);
             sidx = vc_find_sig_idx(ctx, tree_ref(base_e));
             if (sidx < 0)
-               return vc_fail_at(ctx, "unknown sig array target", target);
+               return vc_fail_soft_at(ctx, "unknown sig array target", target);
          }
          bti = &(ctx->sigs.items[sidx].ti);
          cur_v = (ctx->sig_val[sidx] >= 0)
@@ -4704,7 +4721,7 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
                return vc_fail_at(ctx, "nested slice target", target);
             sidx = vc_find_sig_idx(ctx, tree_ref(base_e));
             if (sidx < 0)
-               return vc_fail_at(ctx, "unknown sig slice target", target);
+               return vc_fail_soft_at(ctx, "unknown sig slice target", target);
          }
          bti = &(ctx->sigs.items[sidx].ti);
          cur_v = (ctx->sig_val[sidx] >= 0)
@@ -7648,7 +7665,7 @@ static bool vc_lower_process(vc_ctx_t *ctx, tree_t proc)
 
    if (is_wait_clk) {
       if (!vc_match_clk_edge(ctx, wait_clk_cond, &em))
-         return vc_fail(ctx, "wait until non-clock condition");
+         return vc_fail_soft(ctx, "wait until non-clock condition");
       clk_container = proc;
       clk_start = body_start;
       clk_end = body_end;
@@ -10635,14 +10652,15 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
          goto cleanup;
    }
    for (unsigned ci = 0; ci < ctx.port_cutouts.count; ci++) {
-      ctx.cur_block = ctx.port_cutouts.items[ci];
-      if (!vc_register_cutout_ports(&ctx, ctx.port_cutouts.items[ci]))
+      tree_t co = ctx.port_cutouts.items[ci];
+      ctx.cur_block = hash_get(ctx.block_parent, co) ?: root;
+      if (!vc_register_cutout_ports(&ctx, co))
          goto cleanup;
    }
    for (unsigned fi = 0; fi < ctx.fused_vlog_children.count; fi++) {
-      ctx.cur_block = ctx.fused_vlog_children.items[fi];
-      if (!vc_register_cutout_ports_ex(&ctx, ctx.fused_vlog_children.items[fi],
-                                       false))
+      tree_t fc = ctx.fused_vlog_children.items[fi];
+      ctx.cur_block = hash_get(ctx.block_parent, fc) ?: root;
+      if (!vc_register_cutout_ports_ex(&ctx, fc, false))
          goto cleanup;
    }
 
@@ -11056,6 +11074,10 @@ static void vc_ast_proc_scan_cb(tree_t t, void *arg)
       if (tree_has_value(t))
          st->has_non_trail_wait = true;
       break;
+   case T_ATTR_REF:
+      if (tree_subkind(t) == ATTR_EVENT)
+         st->has_edge = true;
+      break;
    default:
       break;
    }
@@ -11070,7 +11092,8 @@ static void vc_ast_count_ff_assigns_cb(tree_t t, void *arg)
       return;
    tree_t tgt = tree_target(t);
    const tree_kind_t tk = tree_kind(tgt);
-   if (tk == T_ARRAY_SLICE) {
+   if (tk == T_ARRAY_SLICE
+       && vc_type_is_bit_vector(tree_type(tree_value(tgt)))) {
       (*sum)++;
       return;
    }
@@ -11078,6 +11101,22 @@ static void vc_ast_count_ff_assigns_cb(tree_t t, void *arg)
       type_t bt = tree_type(tree_value(tgt));
       if (vc_type_is_bit_vector(bt)) {
          (*sum)++;
+         return;
+      }
+      bool all_const = true;
+      const int np = tree_params(tgt);
+      for (int i = 0; i < np; i++) {
+         int64_t tmp = 0;
+         if (!folded_int(tree_value(tree_param(tgt, i)), &tmp)) {
+            all_const = false;
+            break;
+         }
+      }
+      if (!all_const) {
+         const unsigned bleaves = vc_ast_type_max_leaves(bt, 0);
+         *sum += (bleaves > 0u) ? bleaves : 1u;
+         if (*sum >= VHDL_CORE_AUTO_MIN_FFS)
+            *sum = VHDL_CORE_AUTO_MIN_FFS;
          return;
       }
    }

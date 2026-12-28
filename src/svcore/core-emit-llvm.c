@@ -1324,7 +1324,8 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                store_u64_at(c, c->p_state_a, woff, na);
                store_u64_at(c, c->p_state_b, woff, nb);
                c->any_out_b = u_or(c, c->any_out_b, nb);
-               c->any_out_u = u_or(c, c->any_out_u, u_and(c, u_not(c, na), nb));
+               if (c->is_vhdl)
+                  c->any_out_u = u_or(c, c->any_out_u, u_and(c, u_not(c, na), nb));
             }
             if (pub && wdiff != NULL)
                emit_wdirty_mark(c, woff, wdiff);
@@ -1363,7 +1364,8 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                wd = u_or(c, wd, xb);
                store_u64_at(c, c->p_state_b, woff, nb);
                c->any_out_b = u_or(c, c->any_out_b, nb);
-               c->any_out_u = u_or(c, c->any_out_u, u_and(c, u_not(c, na), nb));
+               if (c->is_vhdl)
+                  c->any_out_u = u_or(c, c->any_out_u, u_and(c, u_not(c, na), nb));
             }
             if (pub) emit_wdirty_mark(c, woff, wd);
          }
@@ -1454,7 +1456,8 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
                LLVMValueRef nb = c2s ? c->c0 : sv->b[w];
                store_u64_at(c, c->p_next_b, woff, nb);
                c->any_out_b = u_or(c, c->any_out_b, nb);
-               c->any_out_u = u_or(c, c->any_out_u, u_and(c, u_not(c, na), nb));
+               if (c->is_vhdl)
+                  c->any_out_u = u_or(c, c->any_out_u, u_and(c, u_not(c, na), nb));
             }
          }
       }
@@ -3400,7 +3403,8 @@ static void *emit_unit_to_obj(jit_cache_t *cache,
                wd = u_or(&c, wd, xb);
                store_u64_at(&c, c.p_state_b, woff, nb);
                c.any_out_b = u_or(&c, c.any_out_b, nb);
-               c.any_out_u = u_or(&c, c.any_out_u, u_and(&c, u_not(&c, na), nb));
+               if (c.is_vhdl)
+                  c.any_out_u = u_or(&c, c.any_out_u, u_and(&c, u_not(&c, na), nb));
             }
             if (pub) emit_wdirty_mark(&c, woff, wd);
          }
@@ -3412,7 +3416,7 @@ static void *emit_unit_to_obj(jit_cache_t *cache,
 
    // Return value
    LLVMValueRef ret_extra = c.c0;
-   if (is_4s) {
+   if (is_4s && c.is_vhdl) {
       ret_extra = u_or(&c, ret_extra,
                        u_sel(&c, u_nz(&c, c.any_out_u), c_u64(&c, (uint64_t)CBC_RET_OUT_U), c.c0));
       ret_extra = u_or(&c, ret_extra,
