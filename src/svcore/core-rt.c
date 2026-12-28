@@ -3653,16 +3653,22 @@ static bool publish_ab_to_signal_ex(rt_model_t *m, rt_signal_t *sig,
       else if (sz == 8) { memcpy(buf, &v, 8); }
       const bool diff = memcmp(sig->shared.data + (size_t)sig_off * sz,
                                buf, sz) != 0;
-      if (vhdl_sched && model_can_create_delta(m)) {
-         if (diff || !in_reset) {
+      const bool need_drv = !vhdl_sched
+         && !(sig->shared.flags & SIG_F_PACKED)
+         && rt_model_sig_needs_driving_pub(sig);
+      if ((vhdl_sched || need_drv) && model_can_create_delta(m)) {
+         if (diff || (vhdl_sched && !in_reset)) {
             sched_island_publish(m, sig, buf, sig_off, 1);
             return true;
          }
          return false;
       }
-      if (diff) {
-         deposit_signal(m, sig, buf, sig_off, 1);
-         return true;
+      if (diff || need_drv) {
+         if (need_drv)
+            deposit_signal_driving(m, sig, buf, sig_off, 1);
+         else
+            deposit_signal(m, sig, buf, sig_off, 1);
+         return diff;
       }
       return false;
    }
@@ -3709,17 +3715,23 @@ static bool publish_ab_to_signal_ex(rt_model_t *m, rt_signal_t *sig,
    uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
    encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, is_vhdl, bytes);
 
+   const bool need_drv = !vhdl_sched
+      && !(sig->shared.flags & SIG_F_PACKED)
+      && rt_model_sig_needs_driving_pub(sig);
    bool deposited = false;
    const bool diff = memcmp(sig->shared.data + sig_off, bytes, width) != 0;
-   if (vhdl_sched && model_can_create_delta(m)) {
-      if (diff || !in_reset) {
+   if ((vhdl_sched || need_drv) && model_can_create_delta(m)) {
+      if (diff || (vhdl_sched && !in_reset)) {
          sched_island_publish(m, sig, bytes, sig_off, width);
          deposited = true;
       }
    }
-   else if (diff) {
-      deposit_signal(m, sig, bytes, sig_off, width);
-      deposited = true;
+   else if (diff || need_drv) {
+      if (need_drv)
+         deposit_signal_driving(m, sig, bytes, sig_off, width);
+      else
+         deposit_signal(m, sig, bytes, sig_off, width);
+      deposited = diff;
    }
 
    if (bytes != sbuf)

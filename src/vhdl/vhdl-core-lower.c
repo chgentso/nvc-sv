@@ -6064,11 +6064,30 @@ static bool vc_connect_child_ports(vc_ctx_t *ctx, tree_t child)
 ////////////////////////////////////////////////////////////////////////////////
 // Hierarchical Subtree Region Builder (M3.2)
 
-static unsigned vc_count_subtree_procs(tree_t block, bool *has_non_vhdl)
+static bool vc_block_is_port_cutout_candidate(tree_t block);
+
+static bool vc_block_is_vlog_cutout(tree_t block)
 {
    tree_t hier = tree_decl(block, 0);
    if (hier != NULL && tree_kind(hier) == T_HIER
-       && tree_subkind(hier) == T_VERILOG) {
+       && tree_subkind(hier) == T_VERILOG)
+      return true;
+   const int nstmts = tree_stmts(block);
+   if (nstmts == 1 && tree_kind(tree_stmt(block, 0)) == T_BLOCK) {
+      tree_t ch = tree_stmt(block, 0);
+      tree_t chier = tree_decl(ch, 0);
+      if (chier != NULL && tree_kind(chier) == T_HIER
+          && tree_subkind(chier) == T_VERILOG)
+         return true;
+   }
+   return false;
+}
+
+static unsigned vc_count_subtree_procs(tree_t block, bool *has_non_vhdl)
+{
+   if (vc_block_is_vlog_cutout(block)) {
+      if (vc_block_is_port_cutout_candidate(block))
+         return 0;
       *has_non_vhdl = true;
       return 0;
    }
@@ -6415,6 +6434,19 @@ static bool vc_collect_subtree_blocks(vc_ctx_t *ctx, tree_t block, tree_t parent
       tree_t s = tree_stmt(block, i);
       if (tree_kind(s) == T_BLOCK) {
          const char *child_reason = NULL;
+         if (vc_block_is_vlog_cutout(s) && vc_block_is_port_cutout_candidate(s)) {
+            tree_t sh = tree_decl(s, 0);
+            core_cutout_t co = {
+               .block     = s,
+               .hier_name = (sh != NULL && tree_kind(sh) == T_HIER)
+                            ? tree_ident(sh) : tree_ident(s),
+            };
+            APUSH(ctx->r->cutouts, co);
+            APUSH(ctx->port_cutouts, s);
+            hash_put(ctx->block_parent, s, block);
+            vc_add_cutout_shell_chain(ctx, block);
+            continue;
+         }
          if (vc_block_is_readonly_cutout(s)) {
             tree_t sh = tree_decl(s, 0);
             core_cutout_t co = {
@@ -7355,11 +7387,10 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
                            tree_t *anc, int n_anc)
 {
    tree_t hier = tree_decl(block, 0);
-   if (hier != NULL && tree_kind(hier) == T_HIER
-       && tree_subkind(hier) == T_VERILOG)
-      return;
+   const bool is_vlog = (hier != NULL && tree_kind(hier) == T_HIER
+                         && tree_subkind(hier) == T_VERILOG);
 
-   if (tree_ports(block) > 0) {
+   if (!is_vlog && tree_ports(block) > 0) {
       core_region_t *r = vc_try_lower_subtree(block, min_procs, anc, n_anc);
       if (r != NULL) {
          if (*design_io == NULL) {
@@ -7388,14 +7419,11 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
                                   tree_t *anc, int n_anc)
 {
    tree_t hier = tree_decl(block, 0);
-   if (hier != NULL && tree_kind(hier) == T_HIER
-       && tree_subkind(hier) == T_VERILOG)
-      return false;
+   const bool is_vlog = (hier != NULL && tree_kind(hier) == T_HIER
+                         && tree_subkind(hier) == T_VERILOG);
 
-   if (vc_block_is_readonly_cutout(block))
-      return false;
-
-   if (tree_ports(block) > 0 && hier != NULL && tree_kind(hier) == T_HIER) {
+   if (!is_vlog && !vc_block_is_readonly_cutout(block)
+       && tree_ports(block) > 0 && hier != NULL && tree_kind(hier) == T_HIER) {
       bool has_non_vhdl = false;
       const unsigned n_procs = vc_count_subtree_procs(block, &has_non_vhdl);
       if (!has_non_vhdl && n_procs >= min_procs && n_procs > 0) {

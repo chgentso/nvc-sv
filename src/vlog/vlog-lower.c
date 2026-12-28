@@ -64524,6 +64524,159 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
    mir_build_return(mu, reg);
 }
 
+static void vlog_lower_vhdl_port_convs(mir_context_t *mc, mir_unit_t *mu,
+                                       ident_t qual, vlog_node_t body,
+                                       tree_t b, mir_shape_t *shape,
+                                       ident_t conv_parent, mir_value_t inst,
+                                       int vhdl_nports, int vlog_nports)
+{
+   if (vhdl_nports <= 0)
+      return;
+
+   mir_type_t t_bool = mir_bool_type(mu);
+   mir_type_t t_offset = mir_offset_type(mu);
+
+   for (int i = 0; i < vlog_nports; i++) {
+      vlog_node_t ref = vlog_port(body, i);
+      assert(vlog_kind(ref) == V_REF);
+
+      vlog_node_t port = vlog_ref(ref);
+      assert(vlog_kind(port) == V_PORT_DECL);
+
+      if (i >= vhdl_nports)
+         continue;   // Port conversion only for mixed instantiation
+      else if (tree_kind(tree_value(tree_param(b, i))) == T_OPEN)
+         continue;   // Driven by Verilog port connection, not a VHDL parent
+
+      int hops;
+      mir_value_t src = mir_search_object(mu, port, &hops);
+      assert(!mir_is_null(src));
+      assert(hops == 0);
+      assert(src.tag == MIR_TAG_NODE);
+
+      mir_value_t count = mir_const(mu, t_offset, vlog_size(vlog_type(port)));
+
+      tree_t map = tree_param(b, i);
+      tree_t value = tree_value(map), actual = value;
+
+      mir_value_t src_nets = src, src_count = count;
+
+      if (tree_kind(value) == T_CONV_FUNC)
+         actual = tree_value(value);
+
+      assert(tree_kind(actual) == T_REF);
+
+      tree_t vhdl_port = tree_ref(actual);
+      assert(tree_kind(vhdl_port) == T_PORT_DECL);
+
+      int nth = mir_find_slot(shape, tree_ident(vhdl_port));
+      assert(nth >= 0);
+
+      mir_value_t upref = mir_build_var_upref(mu, 1, nth);
+      mir_value_t dst = mir_build_load(mu, upref), dst_nets = dst;
+
+      type_t vhdl_type = tree_type(vhdl_port);
+      assert(dimension_of(vhdl_type) == 1);
+
+      mir_value_t dst_count;
+      if (mir_is(mu, dst, MIR_TYPE_UARRAY)) {
+         dst_count = mir_build_uarray_len(mu, dst, 0);
+         dst_nets = mir_build_unwrap(mu, dst);
+      }
+      else if (type_is_array(vhdl_type)) {
+         int64_t cval;
+         if (!folded_length(range_of(vhdl_type, 0), &cval))
+            should_not_reach_here();
+
+         dst_count = mir_const(mu, t_offset, cval);
+
+         mir_dim_t dims[] = {
+            { .left = mir_const(mu, t_offset, 1),
+              .right = dst_count,
+              .dir = mir_const(mu, t_bool, RANGE_TO)
+            },
+         };
+         dst = mir_build_wrap(mu, dst_nets, dims, 1);
+      }
+      else if (type_is_scalar(vhdl_type))
+         dst_count = mir_const(mu, t_offset, 1);
+      else
+         should_not_reach_here();
+
+      type_t vlog_type = tree_type(tree_port(b, i));
+      assert(dimension_of(vlog_type) == 1);
+
+      if (type_is_array(vlog_type)) {
+         mir_dim_t dims[] = {
+            { .left = mir_const(mu, t_offset, 1),
+              .right = src_count,
+              .dir = mir_const(mu, t_bool, RANGE_TO)
+            },
+         };
+         src = mir_build_wrap(mu, src_nets, dims, 1);
+      }
+
+      bool mapped = false;
+      const bool has_in_conv = tree_kind(value) == T_CONV_FUNC;
+      const bool has_out_conv = tree_subkind(map) == P_NAMED
+         && tree_kind(tree_name(map)) == T_CONV_FUNC;
+      const bool use_hub_conv = has_in_conv && has_out_conv
+         && vlog_block_has_aliases(b);
+
+      if (has_in_conv) {
+         ident_t sym = ident_sprintf("%s.%s$verilog_convert_in",
+                                     istr(qual), istr(vlog_ident(port)));
+         mir_defer(mc, sym, conv_parent, MIR_UNIT_PROCESS,
+                   use_hub_conv ? vlog_lower_convert_hub_in
+                                : vlog_lower_convert_in,
+                   tree_to_object(map));
+
+         mir_value_t args[] = { inst, dst, src };
+         mir_value_t closure = mir_build_closure(mu, sym, t_offset,
+                                                 args, ARRAY_LEN(args));
+         mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(map));
+         mir_build_process_init(mu, closure, locus);
+         mapped = true;
+      }
+
+      if (has_out_conv) {
+         ident_t sym = ident_sprintf("%s.%s$verilog_convert_out",
+                                     istr(qual), istr(vlog_ident(port)));
+         mir_defer(mc, sym, conv_parent, MIR_UNIT_PROCESS,
+                   use_hub_conv ? vlog_lower_convert_hub_out
+                                : vlog_lower_convert_out,
+                   tree_to_object(map));
+
+         mir_value_t args[] = { inst, src, dst };
+         mir_value_t closure = mir_build_closure(mu, sym, t_offset,
+                                                 args, ARRAY_LEN(args));
+         mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(map));
+         mir_build_process_init(mu, closure, locus);
+         mapped = true;
+      }
+
+      if (use_hub_conv) {
+         mir_value_t pargs[] = { dst_nets, src_nets, src_count };
+         mir_value_t r = mir_build_fcall(mu, ident_new("__nvc_pair_inout_conv"),
+                                         t_offset, MIR_NULL_STAMP,
+                                         pargs, ARRAY_LEN(pargs));
+         mir_build_consume(mu, r);
+      }
+
+      if (!mapped) {
+         if (vlog_subkind(port) == V_PORT_INPUT)
+            mir_build_map_signal(mu, dst_nets, src_nets, src_count);
+         else if (vlog_subkind(port) == V_PORT_OUTPUT)
+            mir_build_map_signal(mu, src_nets, dst_nets, src_count);
+      }
+
+      if (mir_is(mu, src, MIR_TYPE_UARRAY) == mir_is(mu, dst, MIR_TYPE_UARRAY)) {
+         mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(map));
+         mir_build_length_check(mu, src_count, dst_count, locus, MIR_NULL_VALUE);
+      }
+   }
+}
+
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -64709,8 +64862,26 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                break;
             }
          }
-         if (cp == NULL)
+         if (cp == NULL) {
+            if (vhdl_nports > 0) {
+               vlog_node_t d = vlog_ref(port);
+               switch (vlog_kind(d)) {
+               case V_NET_DECL:
+                  vlog_lower_net_signal(&g, d, hash_get(map, d), resfn, 0);
+                  break;
+               case V_VAR_DECL:
+                  vlog_lower_port_var(&g, body, port, hash_get(map, d));
+                  break;
+               default:
+                  should_not_reach_here();
+               }
+               int hops;
+               mir_value_t var = mir_search_object(mu, d, &hops);
+               assert(!mir_is_null(var) && hops == 0);
+               mir_put_object(mu, port, mir_build_load(mu, var));
+            }
             continue;
+         }
          if (cp->kind == CORE_CUTOUT_PASSTHROUGH) {
             mir_type_t t_sig = mir_signal_type(mu, t_net_value);
             mir_value_t pt_args[] = {
@@ -65051,6 +65222,12 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    core_region_t *core_r = sv_elab_only ? NULL : svcore_find_region_by_root(b);
    if (core_r != NULL) {
+      if (vhdl_nports > 0 && shape != NULL) {
+         mir_value_t dummy_inst = mir_build_null(
+            mu, mir_context_type(mu, qual));
+         vlog_lower_vhdl_port_convs(mc, mu, qual, body, b, shape, qual,
+                                    dummy_inst, vhdl_nports, vlog_nports);
+      }
       vlog_lower_core_region_root(&g, core_r, b, body, qual, resfn);
       ACLEAR(path_ports);
       vlog_lower_cleanup(&g);
@@ -65163,147 +65340,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       }
    }
 
-   mir_type_t t_bool = mir_bool_type(mu);
-
-   for (int i = 0; i < vlog_nports; i++) {
-      vlog_node_t ref = vlog_port(body, i);
-      assert(vlog_kind(ref) == V_REF);
-
-      vlog_node_t port = vlog_ref(ref);
-      assert(vlog_kind(port) == V_PORT_DECL);
-
-      if (i >= vhdl_nports)
-         continue;   // Port conversion only for mixed instantiation
-      else if (tree_kind(tree_value(tree_param(b, i))) == T_OPEN)
-         continue;   // Driven by Verilog port connection, not a VHDL parent
-
-      int hops;
-      mir_value_t src = mir_search_object(mu, port, &hops);
-      assert(!mir_is_null(src));
-      assert(hops == 0);
-      assert(src.tag == MIR_TAG_NODE);
-
-      mir_value_t count = mir_const(mu, t_offset, vlog_size(vlog_type(port)));
-
-      tree_t map = tree_param(b, i);
-      tree_t value = tree_value(map), actual = value;
-
-      mir_value_t src_nets = src, src_count = count;
-
-      if (tree_kind(value) == T_CONV_FUNC)
-         actual = tree_value(value);
-
-      assert(tree_kind(actual) == T_REF);
-
-      tree_t vhdl_port = tree_ref(actual);
-      assert(tree_kind(vhdl_port) == T_PORT_DECL);
-
-      int nth = mir_find_slot(shape, tree_ident(vhdl_port));
-      assert(nth >= 0);
-
-      mir_value_t upref = mir_build_var_upref(mu, 1, nth);
-      mir_value_t dst = mir_build_load(mu, upref), dst_nets = dst;
-
-      type_t vhdl_type = tree_type(vhdl_port);
-      assert(dimension_of(vhdl_type) == 1);
-
-      mir_value_t dst_count;
-      if (mir_is(mu, dst, MIR_TYPE_UARRAY)) {
-         dst_count = mir_build_uarray_len(mu, dst, 0);
-         dst_nets = mir_build_unwrap(mu, dst);
-      }
-      else if (type_is_array(vhdl_type)) {
-         int64_t cval;
-         if (!folded_length(range_of(vhdl_type, 0), &cval))
-            should_not_reach_here();
-
-         dst_count = mir_const(mu, t_offset, cval);
-
-         mir_dim_t dims[] = {
-            { .left = mir_const(mu, t_offset, 1),
-              .right = dst_count,
-              .dir = mir_const(mu, t_bool, RANGE_TO)
-            },
-         };
-         dst = mir_build_wrap(mu, dst_nets, dims, 1);
-      }
-      else if (type_is_scalar(vhdl_type))
-         dst_count = mir_const(mu, t_offset, 1);
-      else
-         should_not_reach_here();
-
-      type_t vlog_type = tree_type(tree_port(b, i));
-      assert(dimension_of(vlog_type) == 1);
-
-      if (type_is_array(vlog_type)) {
-         mir_dim_t dims[] = {
-            { .left = mir_const(mu, t_offset, 1),
-              .right = src_count,
-              .dir = mir_const(mu, t_bool, RANGE_TO)
-            },
-         };
-         src = mir_build_wrap(mu, src_nets, dims, 1);
-      }
-
-      bool mapped = false;
-      const bool has_in_conv = tree_kind(value) == T_CONV_FUNC;
-      const bool has_out_conv = tree_subkind(map) == P_NAMED
-         && tree_kind(tree_name(map)) == T_CONV_FUNC;
-      const bool use_hub_conv = has_in_conv && has_out_conv
-         && vlog_block_has_aliases(b);
-
-      if (has_in_conv) {
-         ident_t sym = ident_sprintf("%s.%s$verilog_convert_in",
-                                     istr(qual), istr(vlog_ident(port)));
-         mir_defer(mc, sym, vlog_ident(body), MIR_UNIT_PROCESS,
-                   use_hub_conv ? vlog_lower_convert_hub_in
-                                : vlog_lower_convert_in,
-                   tree_to_object(map));
-
-         mir_value_t args[] = { inst, dst, src };
-         mir_value_t closure = mir_build_closure(mu, sym, t_offset,
-                                                 args, ARRAY_LEN(args));
-         mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(map));
-         mir_build_process_init(mu, closure, locus);
-         mapped = true;
-      }
-
-      if (has_out_conv) {
-         ident_t sym = ident_sprintf("%s.%s$verilog_convert_out",
-                                     istr(qual), istr(vlog_ident(port)));
-         mir_defer(mc, sym, vlog_ident(body), MIR_UNIT_PROCESS,
-                   use_hub_conv ? vlog_lower_convert_hub_out
-                                : vlog_lower_convert_out,
-                   tree_to_object(map));
-
-         mir_value_t args[] = { inst, src, dst };
-         mir_value_t closure = mir_build_closure(mu, sym, t_offset,
-                                                 args, ARRAY_LEN(args));
-         mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(map));
-         mir_build_process_init(mu, closure, locus);
-         mapped = true;
-      }
-
-      if (use_hub_conv) {
-         mir_value_t pargs[] = { dst_nets, src_nets, src_count };
-         mir_value_t r = mir_build_fcall(mu, ident_new("__nvc_pair_inout_conv"),
-                                         t_offset, MIR_NULL_STAMP,
-                                         pargs, ARRAY_LEN(pargs));
-         mir_build_consume(mu, r);
-      }
-
-      if (!mapped) {
-         if (vlog_subkind(port) == V_PORT_INPUT)
-            mir_build_map_signal(mu, dst_nets, src_nets, src_count);
-         else if (vlog_subkind(port) == V_PORT_OUTPUT)
-            mir_build_map_signal(mu, src_nets, dst_nets, src_count);
-      }
-
-      if (mir_is(mu, src, MIR_TYPE_UARRAY) == mir_is(mu, dst, MIR_TYPE_UARRAY)) {
-         mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(map));
-         mir_build_length_check(mu, src_count, dst_count, locus, MIR_NULL_VALUE);
-      }
-   }
+   vlog_lower_vhdl_port_convs(mc, mu, qual, body, b, shape, vlog_ident(body),
+                              inst, vhdl_nports, vlog_nports);
 
    mir_build_return(mu, inst);
 

@@ -4347,7 +4347,11 @@ static bool child_can_cutout(build_index_t *idx, blk_node_t *bn,
    if (uses_inout_out != NULL)
       *uses_inout_out = false;
    if (ch == NULL || ch->is_gen || ch->body == NULL
-       || vlog_kind(ch->body) != V_INST_BODY || tree_ports(ch->block) > 0)
+       || vlog_kind(ch->body) != V_INST_BODY)
+      return false;
+
+   const bool is_vhdl_shim = (find_vhdl_shim_entity(ch->block) != NULL);
+   if (tree_ports(ch->block) > 0 && !is_vhdl_shim)
       return false;
 
    const vlog_flags_t cflags = vlog_flags(ch->body);
@@ -4394,6 +4398,8 @@ static bool child_can_cutout(build_index_t *idx, blk_node_t *bn,
             return false;
       }
       else if (pk == V_PORT_INOUT) {
+         if (is_vhdl_shim)
+            return false;
          blk_node_t *owner = NULL;
          vlog_node_t decl = NULL;
          uint64_t lo64 = 0, hi64 = 0;
@@ -4439,8 +4445,38 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
       blk_disqualify(bn, "primitive/udp");
       return;
    }
-   if (tree_ports(bn->block) > 0
-       || (bn->parent != NULL && bn->parent->body == NULL)) {
+   if (find_vhdl_shim_entity(bn->block) != NULL) {
+      blk_disqualify(bn, "mixed vhdl shim");
+      return;
+   }
+   if (bn->parent != NULL && bn->parent->body == NULL
+       && tree_ports(bn->block) > 0) {
+      const unsigned np = vlog_ports(bn->body);
+      for (unsigned i = 0; i < np; i++) {
+         vlog_node_t pref = vlog_port(bn->body, i);
+         vlog_node_t pd = vlog_kind(pref) == V_REF ? vlog_ref(pref) : pref;
+         if (vlog_kind(pd) != V_PORT_DECL) {
+            blk_disqualify(bn, "mixed vhdl shim");
+            return;
+         }
+         const unsigned pk = vlog_subkind(pd);
+         if (pk != V_PORT_INPUT && pk != V_PORT_OUTPUT) {
+            blk_disqualify(bn, "mixed vhdl shim");
+            return;
+         }
+         uint32_t pw = 1, pmd = 0;
+         int64_t pmlo = 0;
+         bool psg = false, pts = false, pim = false, pmu = true;
+         if (!decl_type_info(pd, &pw, &psg, &pts, &pim, &pmd, &pmlo, &pmu)
+             || pim) {
+            blk_disqualify(bn, "mixed vhdl shim");
+            return;
+         }
+      }
+      bn->must_be_root = true;
+   }
+   else if (tree_ports(bn->block) > 0
+            || (bn->parent != NULL && bn->parent->body == NULL)) {
       blk_disqualify(bn, "mixed vhdl shim");
       return;
    }
@@ -13361,6 +13397,8 @@ static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
                }
             }
 
+            if (find_vhdl_shim_entity(ch->block) != NULL)
+               pt_port = NULL;
             if (pt_port != NULL) {
                const uint32_t pt_idx = r->passthroughs.count;
                APUSH(r->passthroughs, ((core_passthrough_t){

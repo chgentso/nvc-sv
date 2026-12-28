@@ -17717,8 +17717,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
             "(use --verbose to show all)", stats.missing_port_suppressed);
 
    const int vhdl_eng = opt_get_int(OPT_VHDL_ENGINE);
-   const bool want_vhdl_core = !has_vlog_root
-      && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
+   const bool want_vhdl_core = opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
       && opt_get_int(OPT_ISLAND_FAST)
       && cover == NULL
       && !opt_get_int(OPT_DEBUG_STMTS)

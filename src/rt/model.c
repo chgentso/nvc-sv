@@ -2277,6 +2277,11 @@ static bool scope_is_cutout(rt_scope_t *s, rt_scope_t **cuts, unsigned n)
    return false;
 }
 
+static inline bool proc_is_vhdl_port_conv(tree_t where)
+{
+   return where != NULL && tree_kind(where) == T_PARAM;
+}
+
 static void attach_vhdl_mute_scope(rt_scope_t *s, uint8_t *flag,
                                    rt_scope_t **cuts, unsigned n_cuts,
                                    tree_t *obs, unsigned n_obs)
@@ -2295,7 +2300,8 @@ static void attach_vhdl_mute_scope(rt_scope_t *s, uint8_t *flag,
    }
    for (int i = 0; i < s->procs.count; i++) {
       rt_proc_t *p = s->procs.items[i];
-      bool is_obs = vhdl_core_proc_is_observer(p->where);
+      bool is_obs = vhdl_core_proc_is_observer(p->where)
+         || proc_is_vhdl_port_conv(p->where);
       for (unsigned k = 0; k < n_obs && !is_obs; k++)
          if (p->where == obs[k]) {
             is_obs = true;
@@ -5097,6 +5103,7 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
 
             if (s->vhdl_core_mute != NULL
                 && !vhdl_core_proc_is_observer(t)
+                && !proc_is_vhdl_port_conv(t)
                 && !(s->vhdl_obs_procs != NULL
                      && hset_contains(s->vhdl_obs_procs, t)))
                p->vhdl_core_mute = s->vhdl_core_mute;
@@ -10202,6 +10209,55 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
          target->flags &= ~NET_F_PENDING;
       }
 
+      vptr += valuesz;
+   }
+}
+
+bool rt_model_sig_needs_driving_pub(const rt_signal_t *s)
+{
+   if (s == NULL || (s->shared.flags & SIG_F_PACKED))
+      return false;
+   const rt_nexus_t *n = &(s->nexus);
+   for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
+      if ((n->flags & NET_F_EFFECTIVE) && !(n->flags & NET_F_INOUT)
+          && n->outputs != NULL)
+         return true;
+   }
+   return false;
+}
+
+void deposit_signal_driving(rt_model_t *m, rt_signal_t *s, const void *values,
+                            int offset, size_t count)
+{
+   if (s == NULL || count == 0)
+      return;
+   deposit_signal(m, s, values, offset, count);
+   if (s->shared.flags & SIG_F_PACKED)
+      return;
+
+   RT_LOCK(s->lock);
+   rt_nexus_t *n = split_nexus(m, s, offset, count);
+   const char *vptr = values;
+   for (; count > 0; n = n->chain) {
+      count -= n->width;
+      assert(count >= 0);
+
+      rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
+      const size_t valuesz = target->size * target->width;
+      if ((target->flags & NET_F_EFFECTIVE) && !(target->flags & NET_F_FORCED)
+          && !(target->flags & NET_F_INOUT) && target->outputs != NULL) {
+         void *drv = nexus_driving(target);
+         if (!cmp_bytes(drv, vptr, valuesz)) {
+            memcpy(drv, vptr, valuesz);
+            target->active_delta = m->iteration;
+            for (rt_source_t *o = target->outputs; o; o = o->chain_output) {
+               if (o->tag == SOURCE_ACTIVE)
+                  wakeup_one(m, o->u.wakeable);
+               else if (o->tag == SOURCE_PORT)
+                  update_driving(m, o->u.port.output, false);
+            }
+         }
+      }
       vptr += valuesz;
    }
 }
