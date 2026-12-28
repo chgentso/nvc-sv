@@ -1,5 +1,13 @@
 // always_comb sensitivity includes the receiver of a method call, skips
-// static class receivers and this, and excludes mutated queues.
+// static class receivers and this, excludes mutated queues, and skips
+// hierarchical interface task callees.
+interface compat0321_sens_if;
+  logic flag;
+  task set_flag();
+    flag = 1'b1;
+  endtask
+endinterface
+
 module compat0321_sens1;
 
   class helper_c;
@@ -17,12 +25,20 @@ module compat0321_sens1;
   int a = 0;
   int y, ys, yt, ym;
   helper_c h = new;
+  compat0321_sens_if sif ();
+  logic sel = 0;
 
   always_comb y = q.size();
 
   always_comb ys = helper_c::add_one(a);
 
   always_comb yt = (h != null) ? h.get_base() : 0;
+
+  always_comb begin
+    sif.flag = 1'b0;
+    if (sel)
+      sif.set_flag();
+  end
 
   always_comb begin
     mq.delete();
@@ -45,8 +61,10 @@ module compat0321_sens1;
     if (ym !== 1 || mq.size() != 1 || mq[0] != 5)
       $fatal(1, "ym1=%0d v=%0d", ym, mq[0]);
     q.push_back(2);
+    sel = 1'b1;
     #1;
     if (y !== 2) $fatal(1, "y2=%0d", y);
+    if (sif.flag !== 1'b1) $fatal(1, "sif.flag=%b", sif.flag);
     $display("PASSED");
     $finish;
   end

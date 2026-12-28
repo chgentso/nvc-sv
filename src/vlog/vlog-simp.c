@@ -598,7 +598,15 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          if (vlog_has_value(v)) {
             vlog_node_t recv = vlog_value(v);
             bool skip_recv = false;
-            if (vlog_kind(recv) == V_REF && vlog_has_ref(recv)) {
+            if (vlog_kind(recv) == V_HIER_REF) {
+               if ((vlog_global_flags(v) & VLOG_GF_HIER_REF)
+                   || (vlog_has_ref(recv)
+                       && (vlog_kind(vlog_ref(recv)) == V_FUNC_DECL
+                           || vlog_kind(vlog_ref(recv)) == V_TASK_DECL
+                           || vlog_kind(vlog_ref(recv)) == V_CLASS_DECL)))
+                  skip_recv = true;
+            }
+            else if (vlog_kind(recv) == V_REF && vlog_has_ref(recv)) {
                vlog_node_t d = vlog_ref(recv);
                switch (vlog_kind(d)) {
                case V_CLASS_DECL:
