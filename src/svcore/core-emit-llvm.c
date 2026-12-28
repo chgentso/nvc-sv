@@ -1253,9 +1253,12 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
       {
          const lv_val_t *cv = &c->regs[in->a];
          const bool on_x = (in->flags & CBC_F_GUARD_ON_X) != 0;
+         const bool is_warn = (in->subkind == CBC_GUARD_IEEE_WARN);
          if (!c->is_4s) {
             LLVMValueRef is1 = u_nz(c, u_and(c, cv->a[0], c->c1));
-            if (on_x) {
+            if (is_warn)
+               emit_bail_if(c, or_is_x(c, cv->is_x, is1));
+            else if (on_x) {
                emit_trap_bail_if(c, or_is_x(c, cv->is_x, is1), in->subkind);
             }
             else {
@@ -1267,7 +1270,10 @@ static void emit_bc_ins(lv_ctx_t *c, const core_bc_ins_t *in, bool is_scc)
             LLVMValueRef fire = on_x
                ? u_nz(c, u_and(c, u_or(c, cv->a[0], cv->b[0]), c->c1))
                : u_nz(c, u_and(c, u_and(c, cv->a[0], u_not(c, cv->b[0])), c->c1));
-            emit_trap_bail_if(c, fire, in->subkind);
+            if (is_warn)
+               c->any_ieee_warn = u_or(c, c->any_ieee_warn, bool_to_u64(c, fire));
+            else
+               emit_trap_bail_if(c, fire, in->subkind);
          }
       }
       break;

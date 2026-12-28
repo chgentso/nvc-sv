@@ -196,6 +196,7 @@ typedef enum {
    CORE_GUARD_INDEX_OOB = 2,
    CORE_GUARD_METAVAL   = 3,
    CORE_GUARD_ASSERT    = 4,
+   CORE_GUARD_IEEE_WARN = 5,
    CORE_GUARD_COUNT
 } core_guard_reason_t;
 

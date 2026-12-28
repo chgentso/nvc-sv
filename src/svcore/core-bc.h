@@ -28,12 +28,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SVCORE_DIRECT_ABI_VERSION 8u
+#define SVCORE_DIRECT_ABI_VERSION 9u
 #define CORE_BC_SCC_MAX_ITERS     16u
 #define CORE_BC_MAX_CHG_GROUPS    32u
 #define CORE_BC_NO_REG            UINT32_MAX
 #define CORE_BC_CHG_SCALAR        0xFEu
 #define CORE_BC_CHG_SINK          0xFFu
+#define CBC_GUARD_IEEE_WARN       5u
 #define CBC_MW_MAX_CHUNKS         58u
 #define CBC_MW_EN_MASK            ((UINT64_C(1) << CBC_MW_MAX_CHUNKS) - 1u)
 #define CBC_RET_OUT_U             (INT64_C(1) << 60)

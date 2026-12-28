@@ -105,6 +105,8 @@ entity lrm_warn_dut is
     iv_in : in  integer;
     u4    : in  unsigned(3 downto 0);
     q_tu  : out unsigned(7 downto 0);
+    q_all1: out unsigned(7 downto 0);
+    q_hi7 : out unsigned(6 downto 0);
     q_div : out unsigned(3 downto 0)
   );
 end entity;
@@ -112,16 +114,22 @@ end entity;
 architecture rtl of lrm_warn_dut is
 begin
   process(clk)
+    variable v511 : unsigned(7 downto 0);
   begin
     if rising_edge(clk) then
       if rst = '1' then
-        q_tu  <= (others => '0');
-        q_div <= (others => '0');
+        q_tu   <= (others => '0');
+        q_all1 <= (others => '0');
+        q_hi7  <= (others => '0');
+        q_div  <= (others => '0');
       elsif go = '1' then
-        -- C2: dynamic TO_UNSIGNED truncation warning
-        q_tu  <= to_unsigned(iv_in, 8);
+        -- C2: dynamic TO_UNSIGNED truncation warning (incl. all-1s & upper-bit extract)
+        q_tu   <= to_unsigned(iv_in, 8);
+        v511   := to_unsigned(iv_in + 211, 8);
+        q_all1 <= v511;
+        q_hi7  <= v511(7 downto 1);
         -- C3: INTEGER / UNSIGNED truncation warning
-        q_div <= 1000 / u4;
+        q_div  <= 1000 / u4;
       end if;
     end if;
   end process;
@@ -234,6 +242,8 @@ architecture tb of vhdl_svcore_lrm_numstd1 is
   signal qbr   : integer;
   signal qeq   : std_logic;
   signal q_tu  : unsigned(7 downto 0);
+  signal q_all1: unsigned(7 downto 0);
+  signal q_hi7 : unsigned(6 downto 0);
   signal q_div : unsigned(3 downto 0);
   signal q_ext : std_logic_vector(7 downto 0);
   signal q_sxt : std_logic_vector(7 downto 0);
@@ -262,7 +272,7 @@ begin
   U_WARN : entity work.lrm_warn_dut
     port map (
       clk => clk, rst => rst, go => go_w, iv_in => iv_in, u4 => u4,
-      q_tu => q_tu, q_div => q_div
+      q_tu => q_tu, q_all1 => q_all1, q_hi7 => q_hi7, q_div => q_div
     );
 
   U_SLA : entity work.lrm_sla_dut
@@ -296,6 +306,8 @@ begin
       write(l, string'(" qbr=") & integer'image(qbr));
       write(l, string'(" qeq=") & to_string(qeq));
       write(l, string'(" qtu=") & to_string(q_tu));
+      write(l, string'(" qa1=") & to_string(q_all1));
+      write(l, string'(" qh7=") & to_string(q_hi7));
       write(l, string'(" qdiv=") & to_string(q_div));
       write(l, string'(" qext=") & to_string(q_ext));
       write(l, string'(" qsxt=") & to_string(q_sxt));

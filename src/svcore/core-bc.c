@@ -629,13 +629,15 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
             {
                const bc_val_t *cv = &regs[in->a];
                const bool on_x = (in->flags & CBC_F_GUARD_ON_X) != 0;
+               const bool is_warn = (in->subkind == CBC_GUARD_IEEE_WARN);
                if (!is_4s) {
                   if (cv->is_x) {
-                     if (on_x) { ret = -(int64_t)(1 + in->subkind); goto done; }
+                     if (on_x && !is_warn) { ret = -(int64_t)(1 + in->subkind); goto done; }
                      ret = 1;
                      goto done;
                   }
                   if ((cv->a[0] & 1u) != 0) {
+                     if (is_warn) { ret = 1; goto done; }
                      ret = -(int64_t)(1 + in->subkind);
                      goto done;
                   }
@@ -645,8 +647,12 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      ? (((cv->a[0] | cv->b[0]) & 1u) != 0)
                      : (((cv->a[0] & ~cv->b[0]) & 1u) != 0);
                   if (fire) {
-                     ret = -(int64_t)(1 + in->subkind);
-                     goto done;
+                     if (is_warn)
+                        any_ieee_warn = 1;
+                     else {
+                        ret = -(int64_t)(1 + in->subkind);
+                        goto done;
+                     }
                   }
                }
             }
@@ -3522,7 +3528,8 @@ static uint32_t bc_finish_shape(bc_emit_t *be, bc_dedup_t *dd,
    if (be->r->two_state_mode) flags |= CBC_SHAPE_TWO_STATE_REG;
    if ((be->r->flags & CORE_REG_VHDL) != 0) flags |= CBC_SHAPE_VHDL;
    for (uint32_t i = 0; i < be->tmp.n_ins; i++) {
-      if (be->tmp.ins[i].op == CBC_BAIL_IF) {
+      if (be->tmp.ins[i].op == CBC_BAIL_IF
+          && be->tmp.ins[i].subkind != CBC_GUARD_IEEE_WARN) {
          flags |= CBC_SHAPE_HAS_TRAP | CBC_SHAPE_DEFER_STORES;
          break;
       }
