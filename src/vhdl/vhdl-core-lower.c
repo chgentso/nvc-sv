@@ -685,11 +685,18 @@ typedef struct {
    uint32_t       leaf_start;   // First leaf in ctx->sigs (or ctx->vars)
    uint32_t       n_leaves;     // >= 1 (0 if is_mem)
    bool           is_mem;
+   bool           mem_is_rec;   // element is a packed record
    int32_t        mem_nid;      // core_net_t ID if is_mem
    uint32_t       mem_depth;
    int64_t        mem_left;
    int64_t        mem_right;
    bool           mem_asc;
+   uint8_t        mem_ndims;
+   int64_t        mem_dim_left[4];
+   int64_t        mem_dim_right[4];
+   uint32_t       mem_dim_len[4];
+   bool           mem_dim_asc[4];
+   type_t         mem_rec_type;
    vc_type_info_t mem_elem_ti;
 } vc_decl_entry_t;
 
@@ -1406,6 +1413,9 @@ static bool vc_expr_type_info(vc_ctx_t *ctx, tree_t expr, vc_type_info_t *out)
 }
 
 // Count scalar/1D-vector leaves in a composite type (record or small unpacked array)
+static bool vc_eval_range(vc_ctx_t *ctx, tree_t rng,
+                          int64_t *left, int64_t *right, range_kind_t *dir);
+
 static bool vc_count_type_leaves(vc_ctx_t *ctx, type_t t, uint32_t depth,
                                  uint32_t *out)
 {
@@ -1430,21 +1440,29 @@ static bool vc_count_type_leaves(vc_ctx_t *ctx, type_t t, uint32_t depth,
       *out = tot;
       return tot > 0;
    }
-   if (type_is_array(t) && dimension_of(t) == 1 && !type_is_unconstrained(t)) {
-      tree_t r = range_of(t, 0);
-      int64_t l = 0, rr = 0;
-      if (!vc_range_is_explicit(r)
-          || !vc_eval_const_int(ctx, tree_left(r), &l)
-          || !vc_eval_const_int(ctx, tree_right(r), &rr))
+   if (type_is_array(t) && !type_is_unconstrained(t)) {
+      const unsigned nd = dimension_of(t);
+      if (nd == 0 || nd > 4)
          return false;
-      const int64_t len = (tree_subkind(r) == RANGE_TO)
-         ? (rr - l + 1) : (l - rr + 1);
-      if (len <= 0 || len > 64)
-         return false;
+      int64_t total = 1;
+      for (unsigned d = 0; d < nd; d++) {
+         tree_t r = range_of(t, d);
+         int64_t l = 0, rr = 0;
+         range_kind_t dir = RANGE_TO;
+         if (!vc_eval_range(ctx, r, &l, &rr, &dir))
+            return false;
+         const int64_t len = (dir == RANGE_TO)
+            ? (rr - l + 1) : (l - rr + 1);
+         if (len <= 0 || len > 64)
+            return false;
+         total *= len;
+         if (total > 64)
+            return false;
+      }
       uint32_t el = 0;
       if (!vc_count_type_leaves(ctx, type_elem(t), depth + 1, &el))
          return false;
-      *out = (uint32_t)len * el;
+      *out = (uint32_t)total * el;
       return *out > 0 && *out <= 512;
    }
    return false;
@@ -1536,7 +1554,8 @@ static bool vc_resolve_sig_leaf_range(vc_ctx_t *ctx, tree_t block, tree_t expr,
       }
    case T_ARRAY_REF:
       {
-         if (tree_params(expr) != 1)
+         const int np = tree_params(expr);
+         if (np < 1 || np > 4)
             return false;
          uint32_t bstart = 0, bcount = 0;
          type_t btype = NULL;
@@ -1549,21 +1568,29 @@ static bool vc_resolve_sig_leaf_range(vc_ctx_t *ctx, tree_t block, tree_t expr,
          vc_type_info_t dummy;
          if (vc_classify_type_ctx(ctx, btype, &dummy))
             return false;
-         int64_t idx = 0;
-         if (!vc_eval_const_int(ctx, tree_value(tree_param(expr, 0)), &idx))
+         if ((int)dimension_of(btype) != np)
             return false;
-         tree_t r = range_of(btype, 0);
-         int64_t l = 0, rr = 0;
-         range_kind_t dir = RANGE_TO;
-         if (!vc_eval_range(ctx, r, &l, &rr, &dir))
-            return false;
-         const bool asc = (dir == RANGE_TO);
-         const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
-         const int64_t epos = asc ? (idx - l) : (l - idx);
-         if (epos < 0 || epos >= len)
-            return false;
-         uint32_t el = bcount / (uint32_t)len;
-         *start_out = bstart + (uint32_t)epos * el;
+         int64_t total_len = 1;
+         int64_t flat_pos = 0;
+         for (int d = 0; d < np; d++) {
+            int64_t idx = 0;
+            if (!vc_eval_const_int(ctx, tree_value(tree_param(expr, d)), &idx))
+               return false;
+            tree_t r = range_of(btype, d);
+            int64_t l = 0, rr = 0;
+            range_kind_t dir = RANGE_TO;
+            if (!vc_eval_range(ctx, r, &l, &rr, &dir))
+               return false;
+            const bool asc = (dir == RANGE_TO);
+            const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
+            const int64_t epos = asc ? (idx - l) : (l - idx);
+            if (len <= 0 || epos < 0 || epos >= len)
+               return false;
+            flat_pos = flat_pos * len + epos;
+            total_len *= len;
+         }
+         uint32_t el = bcount / (uint32_t)total_len;
+         *start_out = bstart + (uint32_t)flat_pos * el;
          *count_out = el;
          if (type_out != NULL) *type_out = type_elem(btype);
          return true;
@@ -1626,7 +1653,8 @@ static bool vc_resolve_var_leaf_range(vc_ctx_t *ctx, tree_t expr,
       }
    case T_ARRAY_REF:
       {
-         if (tree_params(expr) != 1)
+         const int np = tree_params(expr);
+         if (np < 1 || np > 4)
             return false;
          uint32_t bstart = 0, bcount = 0;
          type_t btype = NULL;
@@ -1638,21 +1666,29 @@ static bool vc_resolve_var_leaf_range(vc_ctx_t *ctx, tree_t expr,
          vc_type_info_t dummy;
          if (vc_classify_type_ctx(ctx, btype, &dummy))
             return false;
-         int64_t idx = 0;
-         if (!vc_eval_const_int(ctx, tree_value(tree_param(expr, 0)), &idx))
+         if ((int)dimension_of(btype) != np)
             return false;
-         tree_t r = range_of(btype, 0);
-         int64_t l = 0, rr = 0;
-         if (!vc_eval_const_int(ctx, tree_left(r), &l)
-             || !vc_eval_const_int(ctx, tree_right(r), &rr))
-            return false;
-         const bool asc = (tree_subkind(r) == RANGE_TO);
-         const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
-         const int64_t epos = asc ? (idx - l) : (l - idx);
-         if (epos < 0 || epos >= len)
-            return false;
-         uint32_t el = bcount / (uint32_t)len;
-         *start_out = bstart + (uint32_t)epos * el;
+         int64_t total_len = 1;
+         int64_t flat_pos = 0;
+         for (int d = 0; d < np; d++) {
+            int64_t idx = 0;
+            if (!vc_eval_const_int(ctx, tree_value(tree_param(expr, d)), &idx))
+               return false;
+            tree_t r = range_of(btype, d);
+            int64_t l = 0, rr = 0;
+            range_kind_t dir = RANGE_TO;
+            if (!vc_eval_range(ctx, r, &l, &rr, &dir))
+               return false;
+            const bool asc = (dir == RANGE_TO);
+            const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
+            const int64_t epos = asc ? (idx - l) : (l - idx);
+            if (len <= 0 || epos < 0 || epos >= len)
+               return false;
+            flat_pos = flat_pos * len + epos;
+            total_len *= len;
+         }
+         uint32_t el = bcount / (uint32_t)total_len;
+         *start_out = bstart + (uint32_t)flat_pos * el;
          *count_out = el;
          if (type_out != NULL) *type_out = type_elem(btype);
          return true;
@@ -1700,19 +1736,27 @@ static bool vc_expand_var_leaves(vc_ctx_t *ctx, tree_t decl, type_t t,
       return true;
    }
 
-   if (type_is_array(t) && dimension_of(t) == 1 && !type_is_unconstrained(t)) {
-      tree_t r = range_of(t, 0);
-      int64_t l = 0, rr = 0;
-      if (!vc_range_is_explicit(r)
-          || !vc_eval_const_int(ctx, tree_left(r), &l)
-          || !vc_eval_const_int(ctx, tree_right(r), &rr))
-         return vc_fail(ctx, "unconstrained composite var array");
-      const int64_t len = (tree_subkind(r) == RANGE_TO)
-         ? (rr - l + 1) : (l - rr + 1);
-      if (len <= 0 || len > 64)
-         return vc_fail(ctx, "composite var array too large");
+   if (type_is_array(t) && !type_is_unconstrained(t)) {
+      const unsigned nd = dimension_of(t);
+      if (nd == 0 || nd > 4)
+         return vc_fail(ctx, "unsupported composite var array dims");
+      int64_t total = 1;
+      for (unsigned d = 0; d < nd; d++) {
+         tree_t r = range_of(t, d);
+         int64_t l = 0, rr = 0;
+         range_kind_t dir = RANGE_TO;
+         if (!vc_eval_range(ctx, r, &l, &rr, &dir))
+            return vc_fail(ctx, "unconstrained composite var array");
+         const int64_t len = (dir == RANGE_TO)
+            ? (rr - l + 1) : (l - rr + 1);
+         if (len <= 0 || len > 64)
+            return vc_fail(ctx, "composite var array too large");
+         total *= len;
+         if (total > 64)
+            return vc_fail(ctx, "composite var array too large");
+      }
       type_t elem = type_elem(t);
-      for (int64_t e = 0; e < len; e++) {
+      for (int64_t e = 0; e < total; e++) {
          if (!vc_expand_var_leaves(ctx, decl, elem, depth + 1, false))
             return false;
       }
@@ -1725,6 +1769,11 @@ static bool vc_expand_var_leaves(vc_ctx_t *ctx, tree_t decl, type_t t,
 ////////////////////////////////////////////////////////////////////////////////
 // VHDL Expression Lowering -> core_vert_t
 
+static bool vc_rec_field_bit_range(vc_ctx_t *ctx, type_t rec_type, tree_t fdecl,
+                                   uint32_t *bit_lo_out, uint32_t *bit_w_out,
+                                   vc_type_info_t *fti_out);
+static int32_t vc_compute_md_mem_addr(vc_ctx_t *ctx, const vc_decl_entry_t *de,
+                                      tree_t aref, bool use_ssa);
 static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa);
 static bool vc_lower_stmt_list(vc_ctx_t *ctx, tree_t container,
                                int start_idx, int end_idx, bool use_ssa);
@@ -2281,6 +2330,36 @@ static int32_t vc_shift_fill(vc_ctx_t *ctx, int32_t a, int32_t sh,
    return vc_binary(ctx->r, CORE_OP_OR, rw, rsgn, ts, shifted, fill_bits);
 }
 
+static bool vc_is_null_vec_expr(vc_ctx_t *ctx, tree_t e)
+{
+   if (e == NULL)
+      return false;
+   const tree_kind_t ek = tree_kind(e);
+   if (ek == T_STRING && tree_chars(e) == 0)
+      return true;
+   if (ek == T_ARRAY_SLICE) {
+      int64_t l = 0, r = 0;
+      range_kind_t dir = RANGE_TO;
+      if (vc_eval_range(ctx, tree_range(e, 0), &l, &r, &dir)) {
+         const int64_t len = (dir == RANGE_TO) ? (r - l + 1) : (l - r + 1);
+         if (len == 0)
+            return true;
+      }
+   }
+   type_t t = tree_type(e);
+   if (t != NULL && type_is_array(t) && dimension_of(t) == 1
+       && !type_is_unconstrained(t)) {
+      int64_t l = 0, r = 0;
+      range_kind_t dir = RANGE_TO;
+      if (vc_eval_range(ctx, range_of(t, 0), &l, &r, &dir)) {
+         const int64_t len = (dir == RANGE_TO) ? (r - l + 1) : (l - r + 1);
+         if (len == 0)
+            return true;
+      }
+   }
+   return false;
+}
+
 static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
 {
    tree_t fn = tree_ref(expr);
@@ -2455,6 +2534,14 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
    if (nparams == 2 && fname[0] == '"') {
       tree_t p0 = tree_value(tree_param(expr, 0));
       tree_t p1 = tree_value(tree_param(expr, 1));
+      if (strcmp(fname, "\"&\"") == 0) {
+         const bool n0 = vc_is_null_vec_expr(ctx, p0);
+         const bool n1 = vc_is_null_vec_expr(ctx, p1);
+         if (n0 && !n1)
+            return vc_lower_expr(ctx, p1, use_ssa);
+         if (n1 && !n0)
+            return vc_lower_expr(ctx, p0, use_ssa);
+      }
       int32_t a = vc_lower_expr(ctx, p0, use_ssa);
       int32_t b = vc_lower_expr(ctx, p1, use_ssa);
       if (a < 0 || b < 0)
@@ -2806,6 +2893,31 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
 
    case T_RECORD_REF:
       {
+         tree_t base_e = tree_value(expr);
+         // Packed record-element memory field read: mem(addr).field
+         if (tree_kind(base_e) == T_ARRAY_REF && tree_kind(tree_value(base_e)) == T_REF) {
+            vc_decl_entry_t *de = vc_find_decl_in_block(ctx, ctx->cur_block,
+                                                        tree_ref(tree_value(base_e)));
+            if (de != NULL && de->is_mem && de->mem_is_rec) {
+               uint32_t bit_lo = 0, bit_w = 0;
+               vc_type_info_t fti;
+               if (!vc_rec_field_bit_range(ctx, de->mem_rec_type, tree_ref(expr),
+                                           &bit_lo, &bit_w, &fti)) {
+                  vc_fail(ctx, "unsupported mem record field read");
+                  return -1;
+               }
+               int32_t addr_v = vc_compute_md_mem_addr(ctx, de, base_e, use_ssa);
+               if (addr_v < 0)
+                  return -1;
+               const int32_t vid = vc_add_vert(ctx->r, CORE_OP_MEM_RD,
+                                               de->mem_elem_ti.width,
+                                               de->mem_elem_ti.is_signed,
+                                               de->mem_elem_ti.is_two_state);
+               ctx->r->verts.items[vid].a = de->mem_nid;
+               ctx->r->verts.items[vid].b = addr_v;
+               return vc_extract(ctx->r, vid, bit_lo, bit_w);
+            }
+         }
          uint32_t lstart = 0, lcnt = 0;
          if (vc_resolve_var_leaf_range(ctx, expr, &lstart, &lcnt, NULL)
              && lcnt == 1) {
@@ -2827,27 +2939,22 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
 
    case T_ARRAY_REF:
       {
-         if (tree_params(expr) != 1) {
+         const int np = tree_params(expr);
+         if (np < 1 || np > 4) {
             vc_fail(ctx, "multi-dim array ref");
             return -1;
          }
          tree_t base_e = tree_value(expr);
          tree_t idx_e = tree_value(tree_param(expr, 0));
 
-         // Case 1: Inferred memory read (CORE_OP_MEM_RD)
+         // Case 1: Inferred memory read (1D or multi-dim, CORE_OP_MEM_RD)
          if (tree_kind(base_e) == T_REF) {
             vc_decl_entry_t *de = vc_find_decl_in_block(ctx, ctx->cur_block,
                                                         tree_ref(base_e));
             if (de != NULL && de->is_mem) {
-               int32_t idx_v = vc_lower_expr(ctx, idx_e, use_ssa);
-               if (idx_v < 0)
+               int32_t addr_v = vc_compute_md_mem_addr(ctx, de, expr, use_ssa);
+               if (addr_v < 0)
                   return -1;
-               idx_v = vc_resize(ctx->r, idx_v, 32, true);
-               int32_t l_v = vc_const_u64(ctx->r, 32, true, true,
-                                          (uint64_t)de->mem_left, 0);
-               int32_t addr_v = de->mem_asc
-                  ? vc_binary(ctx->r, CORE_OP_SUB, 32, true, true, idx_v, l_v)
-                  : vc_binary(ctx->r, CORE_OP_SUB, 32, true, true, l_v, idx_v);
                const int32_t vid = vc_add_vert(ctx->r, CORE_OP_MEM_RD,
                                                de->mem_elem_ti.width,
                                                de->mem_elem_ti.is_signed,
@@ -2856,6 +2963,29 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
                ctx->r->verts.items[vid].b = addr_v;
                return vid;
             }
+         }
+         if (np != 1) {
+            // Case 2m: Constant-index leaf of scalarized multi-dim array
+            uint32_t lstart = 0, lcnt = 0;
+            if (vc_resolve_var_leaf_range(ctx, expr, &lstart, &lcnt, NULL)
+                && lcnt == 1) {
+               if (ctx->vars.items[lstart].cur_v < 0) {
+                  vc_fail(ctx, "uninitialized var array element read");
+                  return -1;
+               }
+               return ctx->vars.items[lstart].cur_v;
+            }
+            if (vc_resolve_sig_leaf_range(ctx, ctx->cur_block, expr,
+                                          &lstart, &lcnt, NULL) && lcnt == 1) {
+               if (use_ssa && ctx->sig_val != NULL && ctx->sig_val[lstart] >= 0)
+                  return ctx->sig_val[lstart];
+               return vc_net_rd(ctx->r, ctx->sigs.items[lstart].net_id);
+            }
+            vc_fail(ctx, "multi-dim array ref");
+            return -1;
+         }
+
+         if (tree_kind(base_e) == T_REF) {
 
             // Case 1b: Constant 1D array ROM lookup (e.g. AES/SM4 S-boxes)
             tree_t cdecl = tree_ref(base_e);
@@ -3025,9 +3155,9 @@ static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
              && bcnt > 1 && btype != NULL && type_is_array(btype)) {
             tree_t rng = range_of(btype, 0);
             int64_t l = 0, rr = 0;
-            if (vc_eval_const_int(ctx, tree_left(rng), &l)
-                && vc_eval_const_int(ctx, tree_right(rng), &rr)) {
-               const bool asc = (tree_subkind(rng) == RANGE_TO);
+            range_kind_t dir = RANGE_TO;
+            if (vc_eval_range(ctx, rng, &l, &rr, &dir)) {
+               const bool asc = (dir == RANGE_TO);
                const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
                if (len > 0 && (uint32_t)len == bcnt) {
                   int32_t idx_v = vc_lower_expr(ctx, idx_e, use_ssa);
@@ -3763,11 +3893,48 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
 
       if (is_var) {
          uint32_t blstart = 0, blcount = 0;
-         if (vc_resolve_var_leaf_range(ctx, base_e, &blstart, &blcount, NULL)
-             && blcount == 1) {
-            var = &(ctx->vars.items[blstart]);
+         type_t bltype = NULL;
+         if (vc_resolve_var_leaf_range(ctx, base_e, &blstart, &blcount, &bltype)) {
+            if (blcount == 1) {
+               var = &(ctx->vars.items[blstart]);
+            }
+            else if (type_is_array(bltype) && dimension_of(bltype) == 1
+                     && !type_is_unconstrained(bltype)) {
+               // Dynamic write to a scalarized unpacked local variable array
+               tree_t brng = range_of(bltype, 0);
+               int64_t bl = 0, br = 0;
+               range_kind_t bdir = RANGE_TO;
+               if (!vc_eval_range(ctx, brng, &bl, &br, &bdir))
+                  return vc_fail_at(ctx, "unconstrained var array target", target);
+               const bool basc = (bdir == RANGE_TO);
+               const int64_t blen = basc ? (br - bl + 1) : (bl - br + 1);
+               if (blen <= 0 || blcount != (uint32_t)blen)
+                  return vc_fail_at(ctx, "nested dynamic var array target", target);
+               int32_t idx_v = vc_lower_expr(ctx, idx_e, use_ssa);
+               if (idx_v < 0)
+                  return false;
+               idx_v = vc_resize(ctx->r, idx_v, 32, true);
+               for (int64_t e = 0; e < blen; e++) {
+                  const uint32_t evidx = blstart + (uint32_t)e;
+                  vc_var_t *ev = &(ctx->vars.items[evidx]);
+                  const int64_t eidx = basc ? (bl + e) : (bl - e);
+                  int32_t ec = vc_const_u64(ctx->r, 32, true, true,
+                                            (uint64_t)eidx, 0);
+                  int32_t eq = vc_binary(ctx->r, CORE_OP_EQ, 1, false, false,
+                                         idx_v, ec);
+                  int32_t ecur = ev->cur_v;
+                  int32_t erhs = vc_resize(ctx->r, rhs, ev->ti.width,
+                                           ev->ti.is_signed);
+                  const bool ets = (ctx->r->verts.items[ecur].is_two_state != 0)
+                     && (ctx->r->verts.items[erhs].is_two_state != 0);
+                  ev->cur_v = vc_mux(ctx->r, eq, erhs, ecur,
+                                     ev->ti.width, ev->ti.is_signed, ets);
+                  ev->is_const_int = false;
+               }
+               return true;
+            }
          }
-         else {
+         if (var == NULL) {
             if (tree_kind(base_e) != T_REF)
                return vc_fail_at(ctx, "nested array ref target", target);
             tree_t decl = tree_ref(base_e);
@@ -3895,7 +4062,9 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
          return vc_fail_at(ctx, "non-constant slice target", target);
       const int64_t len = (dir == RANGE_TO)
          ? (right - left + 1) : (left - right + 1);
-      if (len <= 0)
+      if (len == 0)
+         return true;   // null slice assignment is a no-op
+      if (len < 0)
          return vc_fail_at(ctx, "null slice target", target);
 
       int32_t cur_v = -1;
@@ -4132,27 +4301,41 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
          tree_t tgt = tree_target(s);
          tree_t val_e = tree_value(wf);
 
-         // Clocked memory write: mem(addr) <= data or mem(addr)(hi downto lo) <= data
+         // Clocked memory write: mem(addr) <= data, mem(r,c) <= data,
+         // mem(addr)(hi downto lo) <= data, or mem(addr).field <= data
          if (ctx->in_clk_body) {
             tree_t mem_ref = NULL;
             uint32_t bit_lo = 0, bit_w = 0;
             bool is_slice = false;
-            if (tree_kind(tgt) == T_ARRAY_REF && tree_params(tgt) == 1
+            bool is_rec_fld = false;
+            if (tree_kind(tgt) == T_ARRAY_REF
                 && tree_kind(tree_value(tgt)) == T_REF) {
                mem_ref = tgt;
             }
             else if (tree_kind(tgt) == T_ARRAY_SLICE
                      && tree_kind(tree_value(tgt)) == T_ARRAY_REF
-                     && tree_params(tree_value(tgt)) == 1
                      && tree_kind(tree_value(tree_value(tgt))) == T_REF) {
                mem_ref = tree_value(tgt);
                is_slice = true;
+            }
+            else if (tree_kind(tgt) == T_RECORD_REF
+                     && tree_kind(tree_value(tgt)) == T_ARRAY_REF
+                     && tree_kind(tree_value(tree_value(tgt))) == T_REF) {
+               mem_ref = tree_value(tgt);
+               is_rec_fld = true;
             }
             if (mem_ref != NULL) {
                vc_decl_entry_t *de = vc_find_decl_in_block(
                   ctx, ctx->cur_block, tree_ref(tree_value(mem_ref)));
                if (de != NULL && de->is_mem) {
-                  if (is_slice) {
+                  if (is_rec_fld) {
+                     if (!de->mem_is_rec
+                         || !vc_rec_field_bit_range(ctx, de->mem_rec_type,
+                                                    tree_ref(tgt), &bit_lo,
+                                                    &bit_w, NULL))
+                        return vc_fail(ctx, "unsupported mem record field write");
+                  }
+                  else if (is_slice) {
                      tree_t rng = tree_range(tgt, 0);
                      int64_t l = 0, r = 0;
                      if (!vc_eval_range(ctx, rng, &l, &r, NULL))
@@ -4166,16 +4349,10 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                      bit_lo = 0;
                      bit_w  = de->mem_elem_ti.width;
                   }
-                  int32_t idx_v = vc_lower_expr(ctx, tree_value(tree_param(mem_ref, 0)), use_ssa);
+                  int32_t addr_v = vc_compute_md_mem_addr(ctx, de, mem_ref, use_ssa);
                   int32_t dat_v = vc_lower_expr(ctx, val_e, use_ssa);
-                  if (idx_v < 0 || dat_v < 0)
+                  if (addr_v < 0 || dat_v < 0)
                      return false;
-                  idx_v = vc_resize(ctx->r, idx_v, 32, true);
-                  int32_t l_v = vc_const_u64(ctx->r, 32, true, true,
-                                             (uint64_t)de->mem_left, 0);
-                  int32_t addr_v = de->mem_asc
-                     ? vc_binary(ctx->r, CORE_OP_SUB, 32, true, true, idx_v, l_v)
-                     : vc_binary(ctx->r, CORE_OP_SUB, 32, true, true, l_v, idx_v);
                   dat_v = vc_resize(ctx->r, dat_v, bit_w, false);
                   vc_memwr_rec_t mw = {
                      .mem_nid   = de->mem_nid,
@@ -6689,19 +6866,29 @@ static bool vc_expand_sig_leaves_ex(vc_ctx_t *ctx, tree_t block, ident_t bname,
       return true;
    }
 
-   if (type_is_array(t) && dimension_of(t) == 1 && !type_is_unconstrained(t)) {
-      tree_t r = range_of(t, 0);
-      int64_t l = 0, rr = 0;
-      if (!vc_range_is_explicit(r)
-          || !vc_eval_const_int(ctx, tree_left(r), &l)
-          || !vc_eval_const_int(ctx, tree_right(r), &rr))
-         return vc_fail_at(ctx, "unconstrained composite array", decl);
-      const int64_t len = (tree_subkind(r) == RANGE_TO)
-         ? (rr - l + 1) : (l - rr + 1);
-      if (len <= 0 || len > 64)
-         return vc_fail(ctx, "composite array too large");
+   if (type_is_array(t) && !type_is_unconstrained(t)) {
+      const unsigned nd = dimension_of(t);
+      if (nd == 0 || nd > 4)
+         return vc_fail(ctx, "unsupported composite array dims");
+      int64_t total = 1;
+      for (unsigned d = 0; d < nd; d++) {
+         tree_t r = range_of(t, d);
+         int64_t l = 0, rr = 0;
+         range_kind_t dir = RANGE_TO;
+         if (!vc_eval_range(ctx, r, &l, &rr, &dir))
+            return vc_fail_at(ctx, "unconstrained composite array", decl);
+         const int64_t len = (dir == RANGE_TO)
+            ? (rr - l + 1) : (l - rr + 1);
+         if (len == 0)
+            return true;   // null array range -> 0 leaves
+         if (len < 0 || len > 64)
+            return vc_fail(ctx, "composite array too large");
+         total *= len;
+         if (total > 64)
+            return vc_fail(ctx, "composite array too large");
+      }
       type_t elem = type_elem(t);
-      for (int64_t e = 0; e < len; e++) {
+      for (int64_t e = 0; e < total; e++) {
          path[path_len] = -(int)(e + 1);
          ident_t en = ident_sprintf("%s(%d)", istr(name_pfx), (int)e);
          if (!vc_expand_sig_leaves_ex(ctx, block, bname, decl, elem,
@@ -6761,6 +6948,435 @@ static bool vc_register_cutout_ports(vc_ctx_t *ctx, tree_t block)
    return true;
 }
 
+static bool vc_classify_packed_record(vc_ctx_t *ctx, type_t t,
+                                      vc_type_info_t *out, uint32_t depth)
+{
+   if (t == NULL || !type_is_record(t) || depth >= CORE_VHDL_BIND_MAX_DEPTH)
+      return false;
+   type_t base = type_base_recur(t);
+   const int nf = type_fields(base);
+   if (nf <= 0)
+      return false;
+   uint32_t total_w = 0;
+   bool all_2s = true;
+   bool any_std = false;
+   for (int i = 0; i < nf; i++) {
+      type_t ft = tree_type(type_field(base, i));
+      vc_type_info_t fti;
+      if (!vc_classify_type_ctx(ctx, ft, &fti)
+          && !vc_classify_packed_record(ctx, ft, &fti, depth + 1))
+         return false;
+      if (fti.width == 0 || fti.width > VC_MAX_WIDTH - total_w)
+         return false;
+      total_w += fti.width;
+      if (!fti.is_two_state)
+         all_2s = false;
+      if (fti.elem_kind == VISIG_STD_LOGIC)
+         any_std = true;
+   }
+   memset(out, 0, sizeof(*out));
+   out->elem_kind    = any_std ? VISIG_STD_LOGIC : VISIG_BIT;
+   out->is_vector    = true;
+   out->is_two_state = all_2s;
+   out->byte_size    = 1;
+   out->width        = total_w;
+   out->left         = (int64_t)total_w - 1;
+   out->right        = 0;
+   return true;
+}
+
+static bool vc_rec_field_bit_range(vc_ctx_t *ctx, type_t rec_type, tree_t fdecl,
+                                   uint32_t *bit_lo_out, uint32_t *bit_w_out,
+                                   vc_type_info_t *fti_out)
+{
+   if (rec_type == NULL || !type_is_record(rec_type))
+      return false;
+   type_t base = type_base_recur(rec_type);
+   const int nf = type_fields(base);
+   uint32_t off = 0;
+   for (int i = 0; i < nf; i++) {
+      tree_t f = type_field(base, i);
+      type_t ft = tree_type(f);
+      vc_type_info_t fti;
+      if (!vc_classify_type_ctx(ctx, ft, &fti)
+          && !vc_classify_packed_record(ctx, ft, &fti, 1))
+         return false;
+      if (f == fdecl || tree_ident(f) == tree_ident(fdecl)) {
+         *bit_lo_out = off;
+         *bit_w_out  = fti.width;
+         if (fti_out != NULL) *fti_out = fti;
+         return true;
+      }
+      off += fti.width;
+   }
+   return false;
+}
+
+static void vc_copy_bits_words(uint64_t *dst_a, uint64_t *dst_b, uint32_t dst_lo,
+                               const uint64_t *src_a, const uint64_t *src_b,
+                               uint32_t width)
+{
+   for (uint32_t b = 0; b < width; b++) {
+      const uint64_t av = (src_a[b >> 6] >> (b & 63u)) & 1u;
+      const uint64_t bv = src_b ? ((src_b[b >> 6] >> (b & 63u)) & 1u) : 0u;
+      const uint32_t db = dst_lo + b;
+      const uint64_t mask = UINT64_C(1) << (db & 63u);
+      if (av) dst_a[db >> 6] |= mask;
+      else    dst_a[db >> 6] &= ~mask;
+      if (dst_b != NULL) {
+         if (bv) dst_b[db >> 6] |= mask;
+         else    dst_b[db >> 6] &= ~mask;
+      }
+   }
+}
+
+static bool vc_eval_mem_elem_words(vc_ctx_t *ctx, tree_t expr, type_t et,
+                                   bool is_rec, uint32_t width, uint32_t nw,
+                                   uint64_t *a_out, uint64_t *b_out,
+                                   bool *clean_out)
+{
+   if (expr == NULL)
+      return false;
+   while (tree_kind(expr) == T_QUALIFIED)
+      expr = tree_value(expr);
+   if (tree_kind(expr) == T_REF && tree_kind(tree_ref(expr)) == T_CONST_DECL
+       && tree_has_value(tree_ref(expr)))
+      return vc_eval_mem_elem_words(ctx, tree_value(tree_ref(expr)), et,
+                                    is_rec, width, nw, a_out, b_out, clean_out);
+
+   memset(a_out, 0, nw * sizeof(uint64_t));
+   if (b_out != NULL)
+      memset(b_out, 0, nw * sizeof(uint64_t));
+   *clean_out = true;
+
+   if (is_rec && type_is_record(et) && tree_kind(expr) == T_AGGREGATE) {
+      type_t base = type_base_recur(et);
+      const int nf = type_fields(base);
+      bool *done = xcalloc_array(MAX(1, nf), sizeof(bool));
+      tree_t others_e = NULL;
+      uint32_t *foff = xcalloc_array(MAX(1, nf), sizeof(uint32_t));
+      uint32_t *fw = xcalloc_array(MAX(1, nf), sizeof(uint32_t));
+      vc_type_info_t *fti = xcalloc_array(MAX(1, nf), sizeof(vc_type_info_t));
+      bool *frec = xcalloc_array(MAX(1, nf), sizeof(bool));
+      uint32_t cur_off = 0;
+      for (int i = 0; i < nf; i++) {
+         type_t ft = tree_type(type_field(base, i));
+         if (!vc_classify_type_ctx(ctx, ft, &fti[i])) {
+            if (!vc_classify_packed_record(ctx, ft, &fti[i], 1)) {
+               free(done); free(foff); free(fw); free(fti); free(frec);
+               return false;
+            }
+            frec[i] = true;
+         }
+         foff[i] = cur_off;
+         fw[i] = fti[i].width;
+         cur_off += fti[i].width;
+      }
+
+      const int na = tree_assocs(expr);
+      int pos = 0;
+      bool ok = true;
+      for (int ai = 0; ai < na && ok; ai++) {
+         tree_t a = tree_assoc(expr, ai);
+         tree_t av = tree_value(a);
+         switch (tree_subkind(a)) {
+         case A_POS:
+            if (pos >= nf) { ok = false; break; }
+            {
+               const uint32_t fnw = core_nwords(fw[pos]);
+               uint64_t *fa = xcalloc_array(fnw, sizeof(uint64_t));
+               uint64_t *fb = b_out ? xcalloc_array(fnw, sizeof(uint64_t)) : NULL;
+               bool fclean = true;
+               ok = vc_eval_mem_elem_words(ctx, av, tree_type(type_field(base, pos)),
+                                           frec[pos], fw[pos], fnw, fa, fb, &fclean);
+               if (ok) {
+                  vc_copy_bits_words(a_out, b_out, foff[pos], fa, fb, fw[pos]);
+                  if (!fclean) *clean_out = false;
+                  done[pos] = true;
+               }
+               free(fa); free(fb);
+               pos++;
+            }
+            break;
+         case A_NAMED:
+            {
+               tree_t nm = tree_name(a);
+               int fi = -1;
+               if (tree_kind(nm) == T_REF) {
+                  for (int k = 0; k < nf; k++) {
+                     tree_t f = type_field(base, k);
+                     if (f == tree_ref(nm) || tree_ident(f) == tree_ident(tree_ref(nm))) {
+                        fi = k;
+                        break;
+                     }
+                  }
+               }
+               if (fi < 0) { ok = false; break; }
+               const uint32_t fnw = core_nwords(fw[fi]);
+               uint64_t *fa = xcalloc_array(fnw, sizeof(uint64_t));
+               uint64_t *fb = b_out ? xcalloc_array(fnw, sizeof(uint64_t)) : NULL;
+               bool fclean = true;
+               ok = vc_eval_mem_elem_words(ctx, av, tree_type(type_field(base, fi)),
+                                           frec[fi], fw[fi], fnw, fa, fb, &fclean);
+               if (ok) {
+                  vc_copy_bits_words(a_out, b_out, foff[fi], fa, fb, fw[fi]);
+                  if (!fclean) *clean_out = false;
+                  done[fi] = true;
+               }
+               free(fa); free(fb);
+            }
+            break;
+         case A_OTHERS:
+            others_e = av;
+            break;
+         default:
+            ok = false;
+            break;
+         }
+      }
+      if (ok) {
+         for (int k = 0; k < nf && ok; k++) {
+            if (done[k])
+               continue;
+            if (others_e == NULL) { ok = false; break; }
+            const uint32_t fnw = core_nwords(fw[k]);
+            uint64_t *fa = xcalloc_array(fnw, sizeof(uint64_t));
+            uint64_t *fb = b_out ? xcalloc_array(fnw, sizeof(uint64_t)) : NULL;
+            bool fclean = true;
+            ok = vc_eval_mem_elem_words(ctx, others_e, tree_type(type_field(base, k)),
+                                        frec[k], fw[k], fnw, fa, fb, &fclean);
+            if (ok) {
+               vc_copy_bits_words(a_out, b_out, foff[k], fa, fb, fw[k]);
+               if (!fclean) *clean_out = false;
+            }
+            free(fa); free(fb);
+         }
+      }
+      free(done); free(foff); free(fw); free(fti); free(frec);
+      return ok;
+   }
+
+   if (is_rec)
+      return false;
+
+   // Scalar or 1D vector constant element
+   const unsigned sv_verts = ctx->r->verts.count;
+   const unsigned sv_ca = ctx->r->const_a.count;
+   const unsigned sv_cb = ctx->r->const_b.count;
+   const bool sv_fail = ctx->failed;
+   const char *sv_why = ctx->fail_reason;
+   tree_t sv_node = ctx->fail_node;
+   const uint32_t sv_hint = ctx->agg_width_hint;
+   ctx->agg_width_hint = width;
+
+   int32_t ev = vc_lower_expr(ctx, expr, false);
+   bool ok = false;
+   if (ev >= 0 && !ctx->failed) {
+      const core_vert_t *cv = &(ctx->r->verts.items[ev]);
+      if (cv->op == CORE_OP_CONST) {
+         const uint32_t cnw = cv->const_nwords;
+         for (uint32_t w = 0; w < nw && w < cnw; w++) {
+            const uint64_t wm = vc_mask64(width > w * 64u ? width - w * 64u : 0);
+            a_out[w] = ctx->r->const_a.items[cv->const_off + w] & wm;
+            const uint64_t bw = ctx->r->const_b.items[cv->const_off + w] & wm;
+            if (b_out != NULL)
+               b_out[w] = bw;
+            if (bw != 0)
+               *clean_out = false;
+         }
+         ok = true;
+      }
+   }
+
+   ctx->r->verts.count = sv_verts;
+   ctx->r->const_a.count = sv_ca;
+   ctx->r->const_b.count = sv_cb;
+   ctx->failed = sv_fail;
+   ctx->fail_reason = sv_why;
+   ctx->fail_node = sv_node;
+   ctx->agg_width_hint = sv_hint;
+   return ok;
+}
+
+static bool vc_fill_mem_init_rec(vc_ctx_t *ctx, tree_t iv,
+                                 const vc_decl_entry_t *de, uint32_t dim,
+                                 uint64_t base_idx, uint64_t *init_a,
+                                 uint64_t *init_b, bool *all_clean)
+{
+   if (iv == NULL)
+      return false;
+   while (tree_kind(iv) == T_QUALIFIED)
+      iv = tree_value(iv);
+   if (tree_kind(iv) == T_REF && tree_kind(tree_ref(iv)) == T_CONST_DECL
+       && tree_has_value(tree_ref(iv)))
+      return vc_fill_mem_init_rec(ctx, tree_value(tree_ref(iv)), de, dim,
+                                  base_idx, init_a, init_b, all_clean);
+
+   const uint32_t w = de->mem_elem_ti.width;
+   const uint32_t nw = core_nwords(w);
+   if (dim == de->mem_ndims) {
+      bool eclean = true;
+      bool ok = vc_eval_mem_elem_words(ctx, iv, type_elem(de->type),
+                                       de->mem_is_rec, w, nw,
+                                       init_a + base_idx * nw,
+                                       init_b ? (init_b + base_idx * nw) : NULL,
+                                       &eclean);
+      if (ok && !eclean)
+         *all_clean = false;
+      return ok;
+   }
+
+   const uint32_t len = de->mem_dim_len[dim];
+   const int64_t l = de->mem_dim_left[dim];
+   const bool asc = de->mem_dim_asc[dim];
+   uint64_t stride = 1;
+   for (uint32_t d = dim + 1; d < de->mem_ndims; d++)
+      stride *= de->mem_dim_len[d];
+
+   if (tree_kind(iv) == T_STRING && dim + 1u == de->mem_ndims
+       && !de->mem_is_rec && w == 1) {
+      if ((uint32_t)tree_chars(iv) != len)
+         return false;
+      for (uint32_t i = 0; i < len; i++) {
+         int64_t ord = tree_pos(tree_ref(tree_char(iv, i)));
+         uint64_t a = 0, b = 0;
+         if (de->mem_elem_ti.elem_kind == VISIG_STD_LOGIC) {
+            if (!vc_std_lit_to_ab(ord, &a, &b))
+               return false;
+         }
+         else {
+            a = (ord != 0) ? 1u : 0u;
+         }
+         init_a[(base_idx + i) * nw] = a;
+         if (init_b != NULL)
+            init_b[(base_idx + i) * nw] = b;
+         if (b != 0)
+            *all_clean = false;
+      }
+      return true;
+   }
+
+   if (tree_kind(iv) != T_AGGREGATE)
+      return false;
+
+   bool *filled = xcalloc_array(len, sizeof(bool));
+   tree_t others_e = NULL;
+   const int na = tree_assocs(iv);
+   int64_t pos = 0;
+   bool ok = true;
+
+   for (int ai = 0; ai < na && ok; ai++) {
+      tree_t as = tree_assoc(iv, ai);
+      tree_t av = tree_value(as);
+      switch (tree_subkind(as)) {
+      case A_POS:
+         if (pos >= (int64_t)len) { ok = false; break; }
+         ok = vc_fill_mem_init_rec(ctx, av, de, dim + 1,
+                                   base_idx + (uint64_t)pos * stride,
+                                   init_a, init_b, all_clean);
+         if (ok) filled[pos] = true;
+         pos++;
+         break;
+      case A_NAMED:
+         {
+            int64_t idx = 0;
+            if (!vc_eval_const_int(ctx, tree_name(as), &idx)) { ok = false; break; }
+            int64_t p = asc ? (idx - l) : (l - idx);
+            if (p < 0 || p >= (int64_t)len) { ok = false; break; }
+            ok = vc_fill_mem_init_rec(ctx, av, de, dim + 1,
+                                      base_idx + (uint64_t)p * stride,
+                                      init_a, init_b, all_clean);
+            if (ok) filled[p] = true;
+         }
+         break;
+      case A_RANGE:
+         {
+            tree_t rng = tree_range(as, 0);
+            int64_t rl = 0, rr = 0;
+            if (!vc_eval_range(ctx, rng, &rl, &rr, NULL)) { ok = false; break; }
+            int64_t lo = MIN(rl, rr), hi = MAX(rl, rr);
+            for (int64_t k = lo; k <= hi && ok; k++) {
+               int64_t p = asc ? (k - l) : (l - k);
+               if (p < 0 || p >= (int64_t)len) { ok = false; break; }
+               ok = vc_fill_mem_init_rec(ctx, av, de, dim + 1,
+                                         base_idx + (uint64_t)p * stride,
+                                         init_a, init_b, all_clean);
+               if (ok) filled[p] = true;
+            }
+         }
+         break;
+      case A_OTHERS:
+         others_e = av;
+         break;
+      default:
+         ok = false;
+         break;
+      }
+   }
+
+   if (ok) {
+      bool have_o_tmpl = false;
+      uint64_t *o_a = NULL, *o_b = NULL;
+      bool o_clean = true;
+      for (uint32_t p = 0; p < len && ok; p++) {
+         if (filled[p])
+            continue;
+         if (others_e == NULL) { ok = false; break; }
+         if (!have_o_tmpl) {
+            o_a = xcalloc_array(stride * nw, sizeof(uint64_t));
+            o_b = init_b ? xcalloc_array(stride * nw, sizeof(uint64_t)) : NULL;
+            ok = vc_fill_mem_init_rec(ctx, others_e, de, dim + 1, 0,
+                                      o_a, o_b, &o_clean);
+            have_o_tmpl = ok;
+         }
+         if (ok) {
+            memcpy(init_a + (base_idx + (uint64_t)p * stride) * nw,
+                   o_a, stride * nw * sizeof(uint64_t));
+            if (init_b != NULL)
+               memcpy(init_b + (base_idx + (uint64_t)p * stride) * nw,
+                      o_b, stride * nw * sizeof(uint64_t));
+            if (!o_clean)
+               *all_clean = false;
+         }
+      }
+      free(o_a);
+      free(o_b);
+   }
+   free(filled);
+   return ok;
+}
+
+static int32_t vc_compute_md_mem_addr(vc_ctx_t *ctx, const vc_decl_entry_t *de,
+                                      tree_t aref, bool use_ssa)
+{
+   const int np = tree_params(aref);
+   if (np != (int)de->mem_ndims || np <= 0 || np > 4)
+      return -1;
+   int32_t addr = -1;
+   for (int d = 0; d < np; d++) {
+      int32_t idx_v = vc_lower_expr(ctx, tree_value(tree_param(aref, d)), use_ssa);
+      if (idx_v < 0)
+         return -1;
+      idx_v = vc_resize(ctx->r, idx_v, 32, true);
+      int32_t l_v = vc_const_u64(ctx->r, 32, true, true,
+                                 (uint64_t)de->mem_dim_left[d], 0);
+      int32_t pos_v = de->mem_dim_asc[d]
+         ? vc_binary(ctx->r, CORE_OP_SUB, 32, true, true, idx_v, l_v)
+         : vc_binary(ctx->r, CORE_OP_SUB, 32, true, true, l_v, idx_v);
+      if (addr < 0) {
+         addr = pos_v;
+      }
+      else {
+         int32_t len_v = vc_const_u64(ctx->r, 32, true, true,
+                                      (uint64_t)de->mem_dim_len[d], 0);
+         int32_t scaled = vc_binary(ctx->r, CORE_OP_MUL, 32, true, true,
+                                    addr, len_v);
+         addr = vc_binary(ctx->r, CORE_OP_ADD, 32, true, true, scaled, pos_v);
+      }
+   }
+   return addr;
+}
+
 static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
                                  tree_t d, bool is_port, bool is_root)
 {
@@ -6771,79 +7387,103 @@ static bool vc_register_one_decl(vc_ctx_t *ctx, tree_t block, ident_t bname,
    type_t dt = tree_type(d);
    ident_t hname = ident_prefix(bname, tree_ident(d), '.');
 
-   // Check for inferred 1D RAM memory (non-port signal: 8..65536 x 1..256-bit vector)
-   if (!is_port && type_is_array(dt) && dimension_of(dt) == 1
-       && !type_is_unconstrained(dt)) {
+   // Check for inferred 1D/multi-dim RAM/ROM memory (non-port signal:
+   // 65..65536 elements of scalar, enum, vector <= 4096 bits, or packed record)
+   if (!is_port && type_is_array(dt) && !type_is_unconstrained(dt)) {
+      const unsigned nd = dimension_of(dt);
       type_t elem = type_elem(dt);
       vc_type_info_t eti;
-      if (vc_classify_type_ctx(ctx, elem, &eti) && eti.is_vector
-          && eti.width <= 256) {
-         tree_t rng = range_of(dt, 0);
-         int64_t l = 0, rr = 0;
-         if (vc_range_is_explicit(rng)
-             && vc_eval_const_int(ctx, tree_left(rng), &l)
-             && vc_eval_const_int(ctx, tree_right(rng), &rr)) {
-            const bool asc = (tree_subkind(rng) == RANGE_TO);
-            const int64_t len = asc ? (rr - l + 1) : (l - rr + 1);
-            if (len > 64 && len <= 65536) {
-               if (tree_has_value(d)) {
-                  // Only allow trivial all-zero aggregate initializers on
-                  // inferred memories; impure/file-loaded ROM/RAM initializers
-                  // (e.g. init_ram(RAM_INIT_FILE)) must stay in kernel/cutout.
-                  tree_t iv = tree_value(d);
-                  bool zero_ok = false;
-                  if (tree_kind(iv) == T_AGGREGATE && tree_assocs(iv) == 1
-                      && tree_subkind(tree_assoc(iv, 0)) == A_OTHERS) {
-                     int32_t ev = vc_lower_expr(ctx, tree_value(tree_assoc(iv, 0)),
-                                                false);
-                     if (ev >= 0 && ctx->r->verts.items[ev].op == CORE_OP_CONST) {
-                        const core_vert_t *cv = &(ctx->r->verts.items[ev]);
-                        const uint32_t nw = core_nwords(cv->width);
-                        bool all_zero = true;
-                        for (uint32_t wi = 0; wi < nw; wi++) {
-                           if (ctx->r->const_a.items[cv->const_off + wi] != 0
-                               || ctx->r->const_b.items[cv->const_off + wi] != 0)
-                              all_zero = false;
-                        }
-                        if (all_zero)
-                           zero_ok = true;
-                     }
-                     ctx->failed = false;
-                     ctx->fail_reason = NULL;
-                  }
-                  if (!zero_ok) {
-                     vc_fail_at(ctx, "inferred memory with initializer", d);
-                     return false;
-                  }
-               }
-               uint32_t mfl = (!tree_has_value(d) && eti.elem_kind == VISIG_STD_LOGIC)
-                  ? CORE_NET_INIT_STD_U : 0u;
-               int32_t mnid = vc_add_net(ctx->r, eti.width, eti.is_signed,
-                                         eti.is_two_state, mfl, block, hname);
-               core_net_t *mn = &(ctx->r->nets.items[mnid]);
-               mn->is_mem    = true;
-               mn->mem_depth = (uint32_t)len;
-               mn->mem_lo    = asc ? l : rr;
-               mn->mem_up    = asc;
-               APUSH(ctx->r->memories, mnid);
-
-               vc_decl_entry_t de = {
-                  .decl        = d,
-                  .owner_block = block,
-                  .type        = dt,
-                  .is_mem      = true,
-                  .mem_nid     = mnid,
-                  .mem_depth   = (uint32_t)len,
-                  .mem_left    = l,
-                  .mem_right   = rr,
-                  .mem_asc     = asc,
-                  .mem_elem_ti = eti,
-               };
-               const uintptr_t didx = ctx->sig_decls.count;
-               APUSH(ctx->sig_decls, de);
-               vc_put_decl_in_block(ctx, block, d, didx);
-               return true;
+      bool is_rec = false;
+      bool elem_ok = vc_classify_type_ctx(ctx, elem, &eti);
+      if (!elem_ok) {
+         elem_ok = vc_classify_packed_record(ctx, elem, &eti, 0);
+         is_rec = elem_ok;
+      }
+      if (nd >= 1 && nd <= 4 && elem_ok && eti.width > 0 && eti.width <= VC_MAX_WIDTH) {
+         int64_t total_len = 1;
+         int64_t dl[4] = { 0 }, dr[4] = { 0 };
+         uint32_t dlen[4] = { 0 };
+         bool dasc[4] = { false };
+         bool dims_ok = true;
+         for (unsigned di = 0; di < nd && dims_ok; di++) {
+            tree_t rng = range_of(dt, di);
+            range_kind_t dir = RANGE_TO;
+            if (!vc_eval_range(ctx, rng, &dl[di], &dr[di], &dir)) {
+               dims_ok = false;
+               break;
             }
+            dasc[di] = (dir == RANGE_TO);
+            int64_t ln = dasc[di] ? (dr[di] - dl[di] + 1) : (dl[di] - dr[di] + 1);
+            if (ln <= 0 || ln > 65536) {
+               dims_ok = false;
+               break;
+            }
+            dlen[di] = (uint32_t)ln;
+            total_len *= ln;
+            if (total_len > 65536)
+               dims_ok = false;
+         }
+         if (dims_ok && total_len > 64 && total_len <= 65536) {
+            vc_decl_entry_t de = {
+               .decl         = d,
+               .owner_block  = block,
+               .type         = dt,
+               .is_mem       = true,
+               .mem_is_rec   = is_rec,
+               .mem_depth    = (uint32_t)total_len,
+               .mem_left     = dl[0],
+               .mem_right    = dr[0],
+               .mem_asc      = dasc[0],
+               .mem_ndims    = (uint8_t)nd,
+               .mem_rec_type = is_rec ? elem : NULL,
+               .mem_elem_ti  = eti,
+            };
+            for (unsigned di = 0; di < nd; di++) {
+               de.mem_dim_left[di]  = dl[di];
+               de.mem_dim_right[di] = dr[di];
+               de.mem_dim_len[di]   = dlen[di];
+               de.mem_dim_asc[di]   = dasc[di];
+            }
+
+            uint64_t *init_a = NULL;
+            uint64_t *init_b = NULL;
+            bool has_init = false;
+            bool all_clean = true;
+            if (tree_has_value(d)) {
+               const uint32_t nw = core_nwords(eti.width);
+               init_a = xcalloc_array((size_t)total_len * nw, sizeof(uint64_t));
+               init_b = eti.is_two_state
+                  ? NULL : xcalloc_array((size_t)total_len * nw, sizeof(uint64_t));
+               if (!vc_fill_mem_init_rec(ctx, tree_value(d), &de, 0, 0,
+                                         init_a, init_b, &all_clean)) {
+                  free(init_a);
+                  free(init_b);
+                  vc_fail_at(ctx, "inferred memory with initializer", d);
+                  return false;
+               }
+               has_init = true;
+            }
+
+            uint32_t mfl = 0u;
+            if ((!has_init || !all_clean) && eti.elem_kind == VISIG_STD_LOGIC)
+               mfl |= CORE_NET_INIT_STD_U;
+            int32_t mnid = vc_add_net(ctx->r, eti.width, eti.is_signed,
+                                      eti.is_two_state, mfl, block, hname);
+            core_net_t *mn = &(ctx->r->nets.items[mnid]);
+            mn->is_mem       = true;
+            mn->has_mem_init = has_init;
+            mn->mem_init_a   = init_a;
+            mn->mem_init_b   = init_b;
+            mn->mem_depth    = (uint32_t)total_len;
+            mn->mem_lo       = (nd == 1) ? (dasc[0] ? dl[0] : dr[0]) : 0;
+            mn->mem_up       = (nd == 1) ? dasc[0] : true;
+            APUSH(ctx->r->memories, mnid);
+
+            de.mem_nid = mnid;
+            const uintptr_t didx = ctx->sig_decls.count;
+            APUSH(ctx->sig_decls, de);
+            vc_put_decl_in_block(ctx, block, d, didx);
+            return true;
          }
       }
    }
@@ -7002,8 +7642,7 @@ static bool vc_prescan_block(tree_t block, bool is_root,
       if (tree_kind(d) != T_SIGNAL_DECL || !tree_has_value(d))
          continue;
       type_t dt = tree_type(d);
-      if (type_is_array(dt) && dimension_of(dt) == 1
-          && !type_is_unconstrained(dt)) {
+      if (type_is_array(dt) && !type_is_unconstrained(dt)) {
          tree_t rng = range_of(dt, 0);
          int64_t l = 0, rr = 0;
          if (vc_range_is_explicit(rng)
@@ -7013,8 +7652,11 @@ static bool vc_prescan_block(tree_t block, bool is_root,
                ? (rr - l + 1) : (l - rr + 1);
             if (len > 64 && len <= 65536) {
                tree_t iv = tree_value(d);
-               if (tree_kind(iv) != T_AGGREGATE || tree_assocs(iv) != 1
-                   || tree_subkind(tree_assoc(iv, 0)) != A_OTHERS) {
+               while (tree_kind(iv) == T_QUALIFIED)
+                  iv = tree_value(iv);
+               const tree_kind_t ik = tree_kind(iv);
+               if (ik != T_AGGREGATE && ik != T_STRING
+                   && !(ik == T_REF && tree_kind(tree_ref(iv)) == T_CONST_DECL)) {
                   *reason_out = "inferred memory with initializer";
                   return false;
                }
@@ -7332,9 +7974,9 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
             break;
          }
       }
-      if (found == NULL) {
+      if (found == NULL || found->mem_is_rec || found->mem_ndims != 1) {
          if (vc_dump_enabled(1))
-            printf("VHDL-CORE: unpromotable %s: unbound mem %s\n",
+            printf("VHDL-CORE: unpromotable %s: unbound/packed mem %s\n",
                    istr(r->root_name),
                    r->nets.items[core_net_find(r, nid)].hier_name
                    ? istr(r->nets.items[core_net_find(r, nid)].hier_name) : "?");
@@ -7349,7 +7991,9 @@ static core_region_t *vc_try_lower_subtree(tree_t root, unsigned min_procs,
       sb.flags = CORE_VS_MEM | vc_state_flags(eti);
       sb.net_id = -1;
       sb.mem_idx = (int32_t)mi;
-      sb.elem_stride = (uint32_t)eti->byte_size * eti->width;
+      sb.elem_stride = eti->is_scalar_int
+         ? (uint32_t)eti->byte_size
+         : (uint32_t)eti->byte_size * eti->width;
       sb.depth = found->mem_depth;
       sb.bind.decl = found->decl;
       sb.bind.owner_block = found->owner_block;

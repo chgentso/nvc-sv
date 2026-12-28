@@ -133,8 +133,11 @@ void core_region_free(core_region_t *r)
    r->desc_size = 0;
    svcore_bc_free_region(r);
 
-   for (unsigned i = 0; i < r->nets.count; i++)
+   for (unsigned i = 0; i < r->nets.count; i++) {
       ACLEAR(r->nets.items[i].slice_wrs);
+      free(r->nets.items[i].mem_init_a);
+      free(r->nets.items[i].mem_init_b);
+   }
    ACLEAR(r->blocks);
    ACLEAR(r->nets);
    ACLEAR(r->verts);

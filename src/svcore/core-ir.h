@@ -203,9 +203,12 @@ typedef struct {
    bool             is_signed;
    bool             is_two_state;
    bool             is_mem;
+   bool             has_mem_init;
    uint32_t         mem_depth;
    int64_t          mem_lo;
    bool             mem_up;
+   uint64_t        *mem_init_a;  // depth * nwords logical A plane (heap owned)
+   uint64_t        *mem_init_b;  // depth * nwords logical B plane (NULL if 2s)
    uint32_t         flags;
    tree_t           block;
    vlog_node_t      decl;

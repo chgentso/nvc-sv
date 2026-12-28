@@ -129,6 +129,7 @@ typedef enum {
    CORE_IO_INIT_STD_U = (1u << 6),   // Uninitialized std_logic ('U' at t=0)
    CORE_IO_SCALAR_INT = (1u << 7),   // Scalar integer/enum rt_signal_t
    CORE_IO_INIT_ZERO  = (1u << 8),   // Explicit all-zero memory initializer
+   CORE_IO_INIT_TABLE = (1u << 9),   // Explicit memory init table in u64_pool
 } core_desc_io_flags_t;
 
 typedef enum {
@@ -260,7 +261,7 @@ typedef struct {
    uint32_t depth;
    uint32_t x_bit;
    uint32_t flags;
-   uint32_t pad;
+   uint32_t init_u64_off; // u64_pool offset when CORE_IO_INIT_TABLE is set
 } core_desc_mem_t;
 
 typedef struct {
@@ -995,15 +996,36 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    // Memories
    for (unsigned i = 0; i < r->memories.count; i++) {
       const core_net_t *net = &(r->nets.items[r->memories.items[i]]);
+      const uint32_t nw = core_nwords(net->width);
       uint32_t mfl = net->is_two_state ? CORE_IO_TWO_STATE : 0;
-      if ((r->flags & CORE_REG_VHDL) && !(net->flags & CORE_NET_INIT_STD_U))
+      uint32_t init_off = 0;
+      if (net->has_mem_init && net->mem_init_a != NULL) {
+         mfl |= CORE_IO_INIT_TABLE;
+         init_off = u64_pool.count;
+         const size_t ntot = (size_t)net->mem_depth * nw;
+         for (size_t wi = 0; wi < ntot; wi++)
+            APUSH(u64_pool, net->mem_init_a[wi]);
+         if (!(mfl & CORE_IO_TWO_STATE)) {
+            if (net->mem_init_b != NULL) {
+               for (size_t wi = 0; wi < ntot; wi++)
+                  APUSH(u64_pool, net->mem_init_b[wi]);
+            }
+            else {
+               for (size_t wi = 0; wi < ntot; wi++)
+                  APUSH(u64_pool, UINT64_C(0));
+            }
+         }
+      }
+      else if ((r->flags & CORE_REG_VHDL) && !(net->flags & CORE_NET_INIT_STD_U)) {
          mfl |= CORE_IO_INIT_ZERO;
+      }
       core_desc_mem_t dm = {
-         .width  = net->width,
-         .nwords = core_nwords(net->width),
-         .depth  = net->mem_depth,
-         .x_bit  = s->mem_x_bit[i],
-         .flags  = mfl,
+         .width        = net->width,
+         .nwords       = nw,
+         .depth        = net->mem_depth,
+         .x_bit        = s->mem_x_bit[i],
+         .flags        = mfl,
+         .init_u64_off = init_off,
       };
       APUSH(mems, dm);
    }
@@ -6841,6 +6863,13 @@ static void vhdl_core_pack_state(rt_model_t *m, core_rt_region_t *reg)
       if (ds->flags & CORE_VS_MEM) {
          const core_desc_mem_t *dm = &(d->mems[ds->mem_idx]);
          const bool inv = (dm->flags & CORE_IO_TWO_STATE) == 0;
+         const size_t nblks = ((size_t)dm->depth + 63u) / 64u;
+         const size_t nbwords = (nblks + 63u) / 64u;
+         if (reg->mem_clean != NULL && reg->mem_clean[ds->mem_idx] != NULL)
+            memset(reg->mem_clean[ds->mem_idx], 0, MAX((size_t)1, nbwords) * sizeof(uint64_t));
+         if (reg->mem_blk_wr != NULL && reg->mem_blk_wr[ds->mem_idx] != NULL)
+            memset(reg->mem_blk_wr[ds->mem_idx], 0, MAX((size_t)1, nblks) * sizeof(uint64_t));
+         bool any_x = false;
          for (uint32_t a = 0; a < ds->depth; a++) {
             vhdl_read_words(m, sb->sig,
                             sb->offset + (int32_t)(a * ds->elem_stride),
@@ -6849,13 +6878,37 @@ static void vhdl_core_pack_state(rt_model_t *m, core_rt_region_t *reg)
                + (size_t)a * ds->nwords;
             uint64_t *mb = reg->mem_b[ds->mem_idx]
                + (size_t)a * ds->nwords;
+            bool elem_clean = true;
             for (uint32_t w = 0; w < ds->nwords; w++) {
                const uint64_t wm = word_mask(ds->width, w);
                const uint64_t xm = inv ? wm : 0;
+               const uint64_t bw = tb[w] & wm;
+               if (bw != 0) elem_clean = false;
                ma[w] = (ta[w] & wm) ^ xm;
-               mb[w] = (tb[w] & wm) ^ xm;
+               mb[w] = bw ^ xm;
+            }
+            if (elem_clean) {
+               if (reg->mem_blk_wr != NULL && reg->mem_blk_wr[ds->mem_idx] != NULL)
+                  reg->mem_blk_wr[ds->mem_idx][a >> 6] |= UINT64_C(1) << (a & 63u);
+            }
+            else
+               any_x = true;
+         }
+         if (reg->mem_clean != NULL && reg->mem_blk_wr != NULL
+             && reg->mem_clean[ds->mem_idx] != NULL
+             && reg->mem_blk_wr[ds->mem_idx] != NULL) {
+            for (size_t bk = 0; bk < nblks; bk++) {
+               const uint32_t rem = (bk + 1u == nblks && (dm->depth & 63u) != 0)
+                  ? (dm->depth & 63u) : 64u;
+               const uint64_t full = (rem == 64u) ? UINT64_MAX
+                  : ((UINT64_C(1) << rem) - 1u);
+               if ((reg->mem_blk_wr[ds->mem_idx][bk] & full) == full)
+                  reg->mem_clean[ds->mem_idx][bk >> 6] |= UINT64_C(1) << (bk & 63u);
             }
          }
+         if (any_x && dm->x_bit != CORE_NO_SLOT
+             && (!reg->x_bit_overflow || dm->x_bit < CORE_XMASK_MAX_BITS - 1u))
+            reg_xbit_set(reg, dm->x_bit);
       }
       else {
          vhdl_read_words(m, sb->sig, sb->offset, ds->width, ds->nwords,
@@ -10857,7 +10910,48 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          const core_desc_mem_t *dm = &(d->mems[i]);
          const bool inv = (dm->flags & CORE_IO_TWO_STATE) == 0;
          const bool ts = two_state || !inv;
-         if (inv && (ts || (dm->flags & CORE_IO_INIT_ZERO))) {
+         if (dm->flags & CORE_IO_INIT_TABLE) {
+            const size_t ntot = (size_t)dm->depth * dm->nwords;
+            const uint64_t *src_a = d->u64_pool + dm->init_u64_off;
+            const uint64_t *src_b = inv ? (src_a + ntot) : NULL;
+            const size_t nblks = ((size_t)dm->depth + 63u) / 64u;
+            const size_t nbwords = (nblks + 63u) / 64u;
+            memset(reg->mem_clean[i], 0, MAX((size_t)1, nbwords) * sizeof(uint64_t));
+            memset(reg->mem_blk_wr[i], 0, MAX((size_t)1, nblks) * sizeof(uint64_t));
+            bool any_x = false;
+            for (uint32_t e = 0; e < dm->depth; e++) {
+               uint64_t *ma = reg->mem_a[i] + (size_t)e * dm->nwords;
+               uint64_t *mb = reg->mem_b[i] + (size_t)e * dm->nwords;
+               const uint64_t *sa = src_a + (size_t)e * dm->nwords;
+               const uint64_t *sb = src_b ? (src_b + (size_t)e * dm->nwords) : NULL;
+               bool elem_clean = true;
+               for (uint32_t w = 0; w < dm->nwords; w++) {
+                  const uint64_t wm = word_mask(dm->width, w);
+                  const uint64_t xm = inv ? wm : 0;
+                  const uint64_t bw = (sb != NULL && !ts) ? (sb[w] & wm) : 0;
+                  if (bw != 0) elem_clean = false;
+                  ma[w] = (sa[w] & wm) ^ xm;
+                  mb[w] = bw ^ xm;
+               }
+               if (elem_clean)
+                  reg->mem_blk_wr[i][e >> 6] |= UINT64_C(1) << (e & 63u);
+               else
+                  any_x = true;
+            }
+            for (size_t bk = 0; bk < nblks; bk++) {
+               const uint32_t rem = (bk + 1u == nblks && (dm->depth & 63u) != 0)
+                  ? (dm->depth & 63u) : 64u;
+               const uint64_t full = (rem == 64u) ? UINT64_MAX
+                  : ((UINT64_C(1) << rem) - 1u);
+               if ((reg->mem_blk_wr[i][bk] & full) == full)
+                  reg->mem_clean[i][bk >> 6] |= UINT64_C(1) << (bk & 63u);
+            }
+            if (any_x && dm->x_bit != CORE_NO_SLOT
+                && (!reg->x_bit_overflow || dm->x_bit < CORE_XMASK_MAX_BITS - 1u))
+               reg_xbit_set(reg, dm->x_bit);
+            any_mem_written = true;
+         }
+         else if (inv && (ts || (dm->flags & CORE_IO_INIT_ZERO))) {
             // 4-state memory running under --2state: logical 0 => stored wm
             const size_t words = (size_t)dm->depth * dm->nwords;
             if (dm->width == dm->nwords * 64u) {
