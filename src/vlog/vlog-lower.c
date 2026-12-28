@@ -2431,6 +2431,32 @@ static vlog_node_t vlog_sampled_source(vlog_node_t d)
    return NULL;
 }
 
+static mir_value_t vlog_unpacked_slice_index(vlog_gen_t *g, vlog_node_t v,
+                                             vlog_node_t dim)
+{
+   mir_value_t lv = vlog_lower_rvalue(g, vlog_left(v));
+   if (dim == NULL || vlog_subkind(v) != V_RANGE_CONST
+       || vlog_subkind(dim) != V_DIM_UNPACKED)
+      return lv;
+
+   int64_t lval, rval;
+   if (vlog_get_const(vlog_left(v), &lval)
+       && vlog_get_const(vlog_right(v), &rval)) {
+      if (lval == rval)
+         return lv;
+      const bool pick_left = vlog_is_up(dim) ? (lval < rval) : (lval > rval);
+      return pick_left ? lv : vlog_lower_rvalue(g, vlog_right(v));
+   }
+
+   mir_value_t rv = vlog_lower_rvalue(g, vlog_right(v));
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t lo = mir_build_cast(g->mu, t_offset, lv, MIR_NULL_STAMP);
+   mir_value_t ro = mir_build_cast(g->mu, t_offset, rv, MIR_NULL_STAMP);
+   mir_value_t cmp = mir_build_cmp(
+      g->mu, vlog_is_up(dim) ? MIR_CMP_LT : MIR_CMP_GT, lo, ro);
+   return mir_build_select(g->mu, t_offset, cmp, lo, ro);
+}
+
 static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 {
    PUSH_DEBUG_INFO(g->mu, v);
@@ -3172,7 +3198,7 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 
             const bool saved_for_write = g->for_write;
             g->for_write = false;
-            index = vlog_lower_rvalue(g, vlog_left(v));
+            index = vlog_unpacked_slice_index(g, v, dim);
             g->for_write = saved_for_write;
             if (dim != NULL)
                base = vlog_lower_array_off(g, dim, index);
@@ -13527,7 +13553,7 @@ static mir_value_t vlog_array_slice_start(vlog_gen_t *g, vlog_node_t v,
    // Offset in the array of the first element of a slice in memory order
 
    mir_type_t t_offset = mir_offset_type(g->mu);
-   *index = vlog_lower_rvalue(g, vlog_left(v));
+   *index = vlog_unpacked_slice_index(g, v, dim);
    mir_value_t start = vlog_lower_array_off(g, dim, *index);
 
    const vlog_range_kind_t kind = vlog_subkind(v);

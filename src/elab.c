@@ -2839,11 +2839,16 @@ static vlog_node_t elab_unpacked_element(vlog_node_t port, vlog_node_t value,
       if (nslice != 1 || llabs(sleft - sright) + 1 != count)
          return NULL;
 
+      // An unpacked array slice is taken in the declared element order
+      const bool decl_desc = lefts[0] > rights[0];
+      const int64_t start = decl_desc ? MAX(sleft, sright)
+                                      : MIN(sleft, sright);
+      const int64_t idx = decl_desc ? start - pos : start + pos;
+
       vlog_node_t bs = vlog_new(V_BIT_SELECT);
       vlog_set_loc(bs, vlog_loc(value));
       vlog_set_value(bs, ref);
-      vlog_add_param(bs, elab_number(sleft >= sright ? sleft - pos : sleft + pos,
-                                     vlog_loc(value)));
+      vlog_add_param(bs, elab_number(idx, vlog_loc(value)));
       return bs;
    }
 

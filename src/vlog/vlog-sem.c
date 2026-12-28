@@ -7365,10 +7365,18 @@ static type_mask_t vlog_check_part_select(vlog_node_t v)
          if (dim != NULL && !vlog_expr_has_param(vlog_left(dim), 0)
              && !vlog_expr_has_param(vlog_right(dim), 0)
              && vlog_bounds(dim, &dl, &dr) && dl != dr
-             && (sl > sr) != (dl > dr))
-            error_at(vlog_loc(v), "part-select direction [%"PRIi64":%"PRIi64"] "
-                     "does not match declared range [%"PRIi64":%"PRIi64"]",
-                     sl, sr, dl, dr);
+             && (sl > sr) != (dl > dr)) {
+            if (vlog_subkind(dim) == V_DIM_UNPACKED) {
+               // An unpacked array slice is taken in declared element order
+               vlog_node_t tmp = vlog_left(v);
+               vlog_set_left(v, vlog_right(v));
+               vlog_set_right(v, tmp);
+            }
+            else
+               error_at(vlog_loc(v), "part-select direction "
+                        "[%"PRIi64":%"PRIi64"] does not match declared "
+                        "range [%"PRIi64":%"PRIi64"]", sl, sr, dl, dr);
+         }
       }
    }
 
