@@ -96,33 +96,90 @@ static bool reheat_is_instantiable(object_t *obj)
    return t != NULL && tree_kind(t) == T_ENTITY;
 }
 
+typedef struct {
+   ident_t     path;
+   lib_t       lib;
+   vlog_node_t liblist;
+} reheat_config_info_t;
+
 static vlog_node_t reheat_config = NULL;   // Configuration of the design
 static tree_t reheat_config_top = NULL;    // Design of reheat_config_paths
-static hash_t *reheat_config_paths = NULL; // Body to the path of instances
+static hash_t *reheat_config_paths = NULL; // Body to reheat_config_info_t *
 
-static void reheat_config_walk(tree_t b, ident_t parent_path)
+static lib_t reheat_body_lib(vlog_node_t body);
+
+static ident_t reheat_find_inst_cell(vlog_node_t parent_body, ident_t inst_name)
 {
-   // The path of the instances of each body as elab_config_bind forms
-   // it: the labels of the enclosing Verilog module instances and
-   // generate blocks, which restart below VHDL (whose context has no path)
+   if (parent_body == NULL)
+      return NULL;
+
+   ident_t base_name = ident_until(inst_name, '[');
+   const int nstmts = vlog_stmts(parent_body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(parent_body, i);
+      if (vlog_kind(s) != V_INST_LIST)
+         continue;
+      const int ninsts = vlog_stmts(s);
+      for (int j = 0; j < ninsts; j++) {
+         ident_t iname = vlog_ident(vlog_stmt(s, j));
+         if (iname == inst_name || iname == base_name)
+            return vlog_ident(s);
+      }
+   }
+
+   return NULL;
+}
+
+static void reheat_config_walk(tree_t b, ident_t parent_path,
+                               vlog_node_t parent_body, lib_t parent_lib,
+                               vlog_node_t parent_liblist)
+{
+   // The path, library, and active liblist of the instances of each body as
+   // elab_config_bind forms them: the labels of the enclosing Verilog module
+   // instances and generate blocks, which restart below VHDL
    tree_t hier = tree_decl(b, 0);
    ident_t path = NULL;
+   vlog_node_t body = NULL;
+   lib_t lib = parent_lib;
+   vlog_node_t liblist = parent_liblist;
+
    if (tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG
        && tree_has_ref(hier) && tree_kind(tree_ref(hier)) == T_VERILOG) {
-      vlog_node_t body = tree_vlog(tree_ref(hier));
+      body = tree_vlog(tree_ref(hier));
       path = ident_prefix(parent_path, tree_ident(b), '.');
 
+      const bool is_gen = (vlog_flags(body) & VLOG_F_GEN_BODY) != 0;
+      if (!is_gen)
+         lib = reheat_body_lib(body);
+
+      if (parent_path == NULL)
+         liblist = vlog_config_default_liblist(reheat_config);
+
+      ident_t cell = NULL;
+      if (!is_gen) {
+         cell = reheat_find_inst_cell(parent_body, tree_ident(b));
+         if (cell == NULL && vlog_has_ident2(body))
+            cell = vlog_ident2(body);
+      }
+      liblist = vlog_config_effective_liblist(reheat_config, path, cell,
+                                              liblist);
+
       // A body is analysed for its first instance and shared only by
-      // instances below which no instance clause names an instance
-      if (hash_get(reheat_config_paths, body) == NULL)
-         hash_put(reheat_config_paths, body, path);
+      // instances with the same active liblist and no instance clauses
+      if (hash_get(reheat_config_paths, body) == NULL) {
+         reheat_config_info_t *info = xmalloc(sizeof(reheat_config_info_t));
+         info->path    = path;
+         info->lib     = lib;
+         info->liblist = liblist;
+         hash_put(reheat_config_paths, body, info);
+      }
    }
 
    const int nstmts = tree_stmts(b);
    for (int i = 0; i < nstmts; i++) {
       tree_t s = tree_stmt(b, i);
       if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0)
-         reheat_config_walk(s, path);
+         reheat_config_walk(s, path, body, lib, path != NULL ? liblist : NULL);
    }
 }
 
@@ -131,8 +188,14 @@ static void reheat_config_find_paths(tree_t top)
    if (reheat_config_top == top)
       return;
 
-   if (reheat_config_paths != NULL)
+   if (reheat_config_paths != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *val;
+      while (hash_iter(reheat_config_paths, &it, &key, &val))
+         free(val);
       hash_free(reheat_config_paths);
+   }
    reheat_config_paths = hash_new(64);
    reheat_config_top = top;
 
@@ -140,12 +203,14 @@ static void reheat_config_find_paths(tree_t top)
    for (int i = 0; i < ntops; i++) {
       tree_t s = tree_stmt(top, i);
       if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0)
-         reheat_config_walk(s, NULL);
+         reheat_config_walk(s, NULL, NULL, lib_work(), NULL);
    }
 }
 
 static bool reheat_is_config(tree_t top)
 {
+   reheat_config = NULL;
+
    ident_t base = ident_runtil(tree_ident(top), '.');
    if (base == NULL)
       return false;
@@ -224,6 +289,7 @@ static vlog_node_t reheat_find_cell_slow(ident_t cell, void *arg)
       if (target_lib == NULL)
          return NULL;
 
+      ident_t cname = ident_new(dot + 1);
       LOCAL_TEXT_BUF tb = tb_new();
       tb_cat(tb, dot + 1);
       tb_upcase(tb);
@@ -233,7 +299,9 @@ static vlog_node_t reheat_find_cell_slow(ident_t cell, void *arg)
       object_t *obj = lib_get_generic(target_lib, qual, NULL);
       vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
       return (mod != NULL && (vlog_kind(mod) == V_MODULE
-                              || vlog_kind(mod) == V_PRIMITIVE)) ? mod : NULL;
+                              || vlog_kind(mod) == V_PROGRAM
+                              || vlog_kind(mod) == V_PRIMITIVE)
+              && vlog_ident2(mod) == cname) ? mod : NULL;
    }
 
    LOCAL_TEXT_BUF tb = tb_new();
@@ -246,7 +314,7 @@ static vlog_node_t reheat_find_cell_slow(ident_t cell, void *arg)
       ident_t qual = ident_prefix(lib_name(lib), unit, '.');
       obj = lib_get_generic(lib, qual, NULL);
    }
-   if (obj == NULL) {
+   if (obj == NULL && reheat_config == NULL) {
       lib_t found = NULL;
       obj = lib_search_generic(unit, reheat_is_instantiable, &found);
    }
@@ -255,7 +323,9 @@ static vlog_node_t reheat_find_cell_slow(ident_t cell, void *arg)
    // elaborated: its first terminal is its only output
    vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
    return (mod != NULL && (vlog_kind(mod) == V_MODULE
-                           || vlog_kind(mod) == V_PRIMITIVE)) ? mod : NULL;
+                           || vlog_kind(mod) == V_PROGRAM
+                           || vlog_kind(mod) == V_PRIMITIVE)
+           && vlog_ident2(mod) == cell) ? mod : NULL;
 }
 
 static vlog_node_t reheat_find_mod(vlog_node_t list, vlog_node_t inst,
@@ -271,9 +341,13 @@ static vlog_node_t reheat_config_find_mod(vlog_node_t list, vlog_node_t inst,
    // configuration, with the path of the first instance of the body
    assert(reheat_config != NULL);
    vlog_node_t body = vlog_island_find_body();
-   ident_t path = body != NULL ? hash_get(reheat_config_paths, body) : NULL;
-   return vlog_config_inst_mod(reheat_config, path != NULL ? body : NULL,
-                               path, list, inst, reheat_find_cell, arg);
+   reheat_config_info_t *info = body != NULL
+      ? hash_get(reheat_config_paths, body) : NULL;
+   return vlog_config_inst_mod(reheat_config, info != NULL ? body : NULL,
+                               info != NULL ? info->path : NULL,
+                               info != NULL ? info->liblist : NULL,
+                               list, inst, reheat_find_cell,
+                               info != NULL ? info->lib : arg);
 }
 
 static bool reheat_is_vhdl_shim(tree_t b)

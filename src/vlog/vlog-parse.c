@@ -36039,12 +36039,23 @@ static void p_config_liblist(vlog_node_t rule)
    // liblist { library_identifier }
 
    consume(tLIBLIST);
+   const loc_t loc = state.last_loc;
+   bool any = false;
    while (peek() == tID) {
       ident_t lib = p_identifier();
       vlog_node_t item = vlog_new(V_CONFIG_RULE);
       vlog_set_subkind(item, V_CONFIG_LIB);
       vlog_set_ident(item, lib);
       vlog_set_loc(item, &state.last_loc);
+      vlog_add_param(rule, item);
+      any = true;
+   }
+
+   if (!any) {
+      // Distinguish an explicit empty `liblist;` clause from no liblist
+      vlog_node_t item = vlog_new(V_CONFIG_RULE);
+      vlog_set_subkind(item, V_CONFIG_LIB_EMPTY);
+      vlog_set_loc(item, &loc);
       vlog_add_param(rule, item);
    }
 }
@@ -36191,7 +36202,13 @@ static vlog_node_t p_config_declaration(void)
 
       if (peek() == tLIBLIST) {
          p_config_liblist(rule);
-         vlog_add_stmt(v, rule);
+         if (vlog_subkind(rule) == V_CONFIG_CELL
+             && strchr(istr(vlog_ident(rule)), '.') != NULL)
+            error_at(vlog_loc(rule), "cell clause '%s' with library name "
+                     "cannot use a liblist expansion clause",
+                     istr(vlog_ident(rule)));
+         else
+            vlog_add_stmt(v, rule);
       }
       else if (peek() == tUSE) {
          p_config_use_clause(rule);

@@ -214,6 +214,7 @@ typedef struct _elab_ctx {
    const void       *dp_home;
    vlog_node_t       config;
    ident_t           cfg_path;
+   vlog_node_t       cfg_liblist;
    hset_t           *d0_nets;
    unsigned          depth;
    unsigned          errors;
@@ -2321,8 +2322,9 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->stats    = parent->stats;
    ctx->depth    = parent->depth + 1;
    ctx->dp_home  = parent->dp_home;
-   ctx->config   = parent->config;
-   ctx->model    = parent->model;
+   ctx->config      = parent->config;
+   ctx->cfg_liblist = ctx->cfg_liblist ?: parent->cfg_liblist;
+   ctx->model       = parent->model;
    ctx->errors   = error_count();
    ctx->pool     = parent->pool;
    ctx->cscope   = parent->cscope;
@@ -7838,6 +7840,19 @@ static bool elab_vlog_can_skip_lower(vlog_node_t mod, vlog_node_t body,
    return !bad;
 }
 
+static lib_t elab_vlog_mod_lib(vlog_node_t mod, lib_t fallback)
+{
+   if (mod != NULL && vlog_has_ident(mod)) {
+      ident_t libname = ident_until(vlog_ident(mod), '.');
+      if (libname != NULL) {
+         lib_t lib = lib_find(libname);
+         if (lib != NULL)
+            return lib;
+      }
+   }
+   return fallback;
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst,
                                 tree_t entity, const elab_ctx_t *ctx)
@@ -7876,6 +7891,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          ? ident_prefix(ctx->cfg_path, label, '.') : label,
    };
    elab_inherit_context(&new_ctx, ctx);
+   if (entity == NULL
+       && !(vlog_kind(mod) == V_MODULE && (vlog_flags(mod) & VLOG_F_BLACKBOX)))
+      new_ctx.library = elab_vlog_mod_lib(mod, new_ctx.library);
    new_ctx.d0_nets = NULL;
 
    tree_t b = tree_new(T_BLOCK);
@@ -7927,11 +7945,13 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    }
 
    bool cover_made = false;
-   // An instance clause of a configuration may bind the instances of
-   // this one to other modules than those of another instance, which the
-   // island analysis of the body depends on
+   // An instance clause of a configuration or an active non-default liblist
+   // may bind the instances of this body to other modules than those of
+   // another instance, which the island analysis of the body depends on
    bool own_body = ctx->config != NULL
-      && vlog_config_has_inst_rules(ctx->config, new_ctx.cfg_path);
+      && (vlog_config_has_inst_rules(ctx->config, new_ctx.cfg_path)
+          || (new_ctx.cfg_liblist != NULL
+              && vlog_subkind(new_ctx.cfg_liblist) != V_CONFIG_DEFAULT));
    const bool has_ev_actuals = elab_has_event_actuals(mod, inst);
    const bool sel_bind = vlog_kind(mod) == V_MODULE
       && vlog_bind_is_selective(mod);
@@ -8385,6 +8405,40 @@ static object_t *elab_find_unit_in_lib(lib_t lib, ident_t modname,
    return obj;
 }
 
+static vlog_node_t elab_config_vlog_cell(object_t *obj, ident_t expected_cell)
+{
+   if (obj == NULL)
+      return NULL;
+
+   vlog_node_t m = vlog_from_object(obj);
+   if (m == NULL)
+      return NULL;
+
+   if (vlog_kind(m) != V_MODULE && vlog_kind(m) != V_PROGRAM
+       && vlog_kind(m) != V_PRIMITIVE)
+      return NULL;
+
+   if (vlog_ident2(m) != expected_cell)
+      return NULL;
+
+   return m;
+}
+
+static tree_t elab_config_vhdl_entity(object_t *obj)
+{
+   if (obj == NULL)
+      return NULL;
+
+   tree_t t = tree_from_object(obj);
+   return (t != NULL && tree_kind(t) == T_ENTITY) ? t : NULL;
+}
+
+static bool elab_config_obj_matches_cell(object_t *obj, ident_t cell)
+{
+   return elab_config_vlog_cell(obj, cell) != NULL
+      || elab_config_vhdl_entity(obj) != NULL;
+}
+
 static object_t *elab_config_find_target(ident_t target, const elab_ctx_t *ctx,
                                          ident_t *qual)
 {
@@ -8397,21 +8451,16 @@ static object_t *elab_config_find_target(ident_t target, const elab_ctx_t *ctx,
       return elab_find_unit_in_lib(lib, ident_new(dot + 1), qual);
    }
 
-   return elab_find_unit_by_name(target, ctx, qual);
-}
-
-static bool elab_config_rule_has_liblist(vlog_node_t r)
-{
-   if (r == NULL)
-      return false;
-   const int n = vlog_params(r);
-   return n > 0 && vlog_kind(vlog_param(r, 0)) == V_CONFIG_RULE
-      && vlog_subkind(vlog_param(r, 0)) == V_CONFIG_LIB;
+   // IEEE 1800-2017 33.4.1.6: if library name is omitted, inherit parent cell's library
+   return elab_find_unit_in_lib(ctx->library, target, qual);
 }
 
 static object_t *elab_config_find_in_liblist(vlog_node_t rule, ident_t cell,
                                              ident_t *qual)
 {
+   if (vlog_config_rule_is_empty_liblist(rule))
+      return NULL;
+
    const int nlibs = vlog_params(rule);
    for (int i = 0; i < nlibs; i++) {
       vlog_node_t item = vlog_param(rule, i);
@@ -8420,7 +8469,7 @@ static object_t *elab_config_find_in_liblist(vlog_node_t rule, ident_t cell,
          continue;
 
       object_t *obj = elab_find_unit_in_lib(lib, cell, qual);
-      if (obj != NULL)
+      if (elab_config_obj_matches_cell(obj, cell))
          return obj;
    }
 
@@ -8451,126 +8500,143 @@ static bool elab_config_cell_matches(vlog_node_t r, ident_t cell,
 
 static bool elab_config_bind(const elab_ctx_t *ctx, vlog_node_t list,
                              vlog_node_t inst, vlog_node_t *mod,
-                             vlog_node_t *newlist)
+                             tree_t *entity, vlog_node_t *newlist,
+                             vlog_node_t *out_liblist)
 {
-   // Apply the instance, cell, and default clauses of a configuration (33.4)
+   // Apply the instance, cell, inherited, and default clauses of a
+   // configuration (IEEE 1800-2017 33.4), tracking `use` targets, parameter
+   // overrides, and `liblist` clauses separately per selection level
 
    ident_t path = ident_prefix(ctx->cfg_path, vlog_ident(inst), '.');
    ident_t cell = vlog_ident(list);
-   const char *pstr = istr(path);
-   const size_t plen = strlen(pstr);
 
-   vlog_node_t irule = NULL, crule = NULL, drule = NULL, anc_lib = NULL;
-   size_t anc_len = 0;
+   vlog_node_t inst_use = NULL, inst_lib = NULL, cell_lib = NULL;
+   A(vlog_node_t) inst_prules = AINIT;
+   A(vlog_node_t) cell_prules = AINIT;
 
    const int nrules = vlog_stmts(ctx->config);
    for (int i = 0; i < nrules; i++) {
       vlog_node_t r = vlog_stmt(ctx->config, i);
       switch (vlog_subkind(r)) {
-      case V_CONFIG_DEFAULT:
-         drule = r;
-         break;
       case V_CONFIG_INSTANCE:
-         if (vlog_ident(r) == path)
-            irule = r;
-         else if (elab_config_rule_has_liblist(r)) {
-            const char *rstr = istr(vlog_ident(r));
-            const size_t rlen = strlen(rstr);
-            if (rlen < plen && rlen >= anc_len
-                && strncmp(pstr, rstr, rlen) == 0 && pstr[rlen] == '.') {
-               anc_lib = r;
-               anc_len = rlen;
+         if (vlog_ident(r) == path) {
+            if (vlog_config_rule_has_liblist(r))
+               inst_lib = r;
+            else {
+               if (vlog_has_ident2(r))
+                  inst_use = r;
+               if (vlog_params(r) > 0)
+                  APUSH(inst_prules, r);
             }
          }
+         break;
+      case V_CONFIG_CELL:
+         if (vlog_config_rule_has_liblist(r) && vlog_ident(r) == cell)
+            cell_lib = r;
          break;
       default:
          break;
       }
    }
 
-   // Determine the library that cell clauses with a library qualifier match
-   ident_t cur_lib = NULL;
-   vlog_node_t base_liblist = anc_lib ?: (elab_config_rule_has_liblist(drule)
-                                          ? drule : NULL);
-   if (base_liblist != NULL) {
-      ident_t qual = NULL;
-      if (elab_config_find_in_liblist(base_liblist, cell, &qual) != NULL)
-         cur_lib = ident_until(qual, '.');
-   }
-   if (cur_lib == NULL && *mod != NULL)
-      cur_lib = ident_until(vlog_ident(*mod), '.');
-   if (cur_lib == NULL)
-      cur_lib = lib_name(ctx->library);
+   // Effective liblist (instance > cell > inherited > default):
+   // `use` clauses never alter the active liblist (33.4.1.6)
+   vlog_node_t eff_liblist = inst_lib ?: cell_lib ?: ctx->cfg_liblist;
+   *out_liblist = eff_liblist;
 
+   // Resolve candidate binding from eff_liblist (or parent cell's library
+   // when no liblist is selected or the selected liblist is empty, 33.4.1.5)
+   ident_t lib_qual = NULL;
+   object_t *lib_obj = NULL;
+   const bool non_empty_liblist = eff_liblist != NULL
+      && !vlog_config_rule_is_empty_liblist(eff_liblist);
+   if (non_empty_liblist)
+      lib_obj = elab_config_find_in_liblist(eff_liblist, cell, &lib_qual);
+   else {
+      object_t *cand = elab_find_unit_in_lib(ctx->library, cell, &lib_qual);
+      if (elab_config_obj_matches_cell(cand, cell))
+         lib_obj = cand;
+   }
+
+   ident_t cur_lib = lib_obj != NULL ? ident_until(lib_qual, '.')
+      : (non_empty_liblist ? NULL : lib_name(ctx->library));
+
+   vlog_node_t cell_use = NULL;
    for (int i = 0; i < nrules; i++) {
       vlog_node_t r = vlog_stmt(ctx->config, i);
-      if (vlog_subkind(r) == V_CONFIG_CELL
-          && elab_config_cell_matches(r, cell, cur_lib))
-         crule = r;
+      if (vlog_subkind(r) == V_CONFIG_CELL && !vlog_config_rule_has_liblist(r)
+          && elab_config_cell_matches(r, cell, cur_lib)) {
+         if (vlog_has_ident2(r))
+            cell_use = r;
+         if (vlog_params(r) > 0)
+            APUSH(cell_prules, r);
+      }
    }
 
-   if (irule == NULL && crule == NULL && anc_lib == NULL && drule == NULL)
-      return true;
-
-   // Precedence (IEEE 1800-2017 33.4): instance > cell > inherited > default
-   vlog_node_t bind_rule = NULL;
-   if (irule != NULL && (vlog_has_ident2(irule)
-                         || elab_config_rule_has_liblist(irule)))
-      bind_rule = irule;
-   else if (crule != NULL && (vlog_has_ident2(crule)
-                              || elab_config_rule_has_liblist(crule)))
-      bind_rule = crule;
-   else if (anc_lib != NULL)
-      bind_rule = anc_lib;
-   else if (elab_config_rule_has_liblist(drule))
-      bind_rule = drule;
-
    ident_t target = NULL;
-   if (bind_rule != NULL && vlog_has_ident2(bind_rule)) {
-      target = vlog_ident2(bind_rule);
-      ident_t qual;
+   vlog_node_t use_rule = inst_use ?: cell_use;
+   if (use_rule != NULL) {
+      target = vlog_ident2(use_rule);
+      ident_t target_cell = elab_config_cell(target);
+      ident_t qual = NULL;
       object_t *obj = elab_config_find_target(target, ctx, &qual);
-      vlog_node_t m = obj != NULL ? vlog_from_object(obj) : NULL;
-      if (m == NULL || vlog_kind(m) != V_MODULE) {
-         error_at(vlog_loc(bind_rule), "cell %pQ of configuration "
+      vlog_node_t m = elab_config_vlog_cell(obj, target_cell);
+      tree_t ent = m == NULL ? elab_config_vhdl_entity(obj) : NULL;
+      if (m == NULL && ent == NULL) {
+         error_at(vlog_loc(use_rule), "cell %pQ of configuration "
                   "'%s' not found in library %pI or any other library",
                   target, istr(vlog_ident2(ctx->config)),
                   lib_name(ctx->library));
+         ACLEAR(cell_prules);
+         ACLEAR(inst_prules);
          return false;
       }
 
       *mod = m;
+      *entity = ent;
    }
-   else if (bind_rule != NULL && elab_config_rule_has_liblist(bind_rule)) {
-      ident_t qual;
-      object_t *obj = elab_config_find_in_liblist(bind_rule, cell, &qual);
-      vlog_node_t m = obj != NULL ? vlog_from_object(obj) : NULL;
-      if (m == NULL || (vlog_kind(m) != V_MODULE && vlog_kind(m) != V_PROGRAM
-                        && vlog_kind(m) != V_PRIMITIVE)) {
-         LOCAL_TEXT_BUF tb = tb_new();
-         const int nlibs = vlog_params(bind_rule);
-         for (int k = 0; k < nlibs; k++)
-            tb_printf(tb, "%s%s", k > 0 ? ", " : "",
-                      istr(vlog_ident(vlog_param(bind_rule, k))));
-         error_at(vlog_loc(bind_rule), "cell %pQ of configuration "
-                  "'%s' not found in liblist (%s)",
-                  cell, istr(vlog_ident2(ctx->config)), tb_get(tb));
-         return false;
-      }
-
-      *mod = m;
+   else if (lib_obj != NULL) {
+      *mod = elab_config_vlog_cell(lib_obj, cell);
+      *entity = *mod == NULL ? elab_config_vhdl_entity(lib_obj) : NULL;
+   }
+   else if (non_empty_liblist) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      const int nlibs = vlog_params(eff_liblist);
+      for (int k = 0; k < nlibs; k++)
+         tb_printf(tb, "%s%s", k > 0 ? ", " : "",
+                   istr(vlog_ident(vlog_param(eff_liblist, k))));
+      error_at(vlog_loc(eff_liblist), "cell %pQ of configuration "
+               "'%s' not found in liblist (%s)",
+               cell, istr(vlog_ident2(ctx->config)), tb_get(tb));
+      ACLEAR(cell_prules);
+      ACLEAR(inst_prules);
+      return false;
+   }
+   else if (eff_liblist != NULL) {
+      // Explicit empty `liblist;` searches only the parent cell's library
+      error_at(vlog_loc(eff_liblist), "cell %pQ of configuration "
+               "'%s' not found in library %pI",
+               cell, istr(vlog_ident2(ctx->config)), lib_name(ctx->library));
+      ACLEAR(cell_prules);
+      ACLEAR(inst_prules);
+      return false;
    }
 
-   vlog_node_t rules[] = { crule, irule };
-   bool has_param_override = false;
-   for (int j = 0; j < 2; j++) {
-      if (rules[j] != NULL && !elab_config_rule_has_liblist(rules[j])
-          && vlog_params(rules[j]) > 0)
-         has_param_override = true;
-   }
-
-   if (target == NULL && !has_param_override)
+   const unsigned n_prules = cell_prules.count + inst_prules.count;
+   if (target == NULL && n_prules == 0) {
+      ACLEAR(cell_prules);
+      ACLEAR(inst_prules);
       return true;
+   }
+
+   // Combine parameter overrides in precedence order: cell rules then instance rules
+   A(vlog_node_t) prules = AINIT;
+   for (unsigned i = 0; i < cell_prules.count; i++)
+      APUSH(prules, cell_prules.items[i]);
+   for (unsigned i = 0; i < inst_prules.count; i++)
+      APUSH(prules, inst_prules.items[i]);
+   ACLEAR(cell_prules);
+   ACLEAR(inst_prules);
 
    vlog_node_t copy = vlog_new(V_INST_LIST);
    vlog_set_ident(copy, target ? elab_config_cell(target) : cell);
@@ -8582,28 +8648,39 @@ static bool elab_config_bind(const elab_ctx_t *ctx, vlog_node_t list,
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(list, i);
       bool replaced = false;
-      for (int j = 0; j < 2 && vlog_has_ident(p); j++) {
-         if (rules[j] == NULL || elab_config_rule_has_liblist(rules[j]))
-            continue;
-
-         const int ncp = vlog_params(rules[j]);
+      for (unsigned j = 0; j < prules.count && vlog_has_ident(p); j++) {
+         const int ncp = vlog_params(prules.items[j]);
          for (int k = 0; k < ncp; k++)
-            replaced |= vlog_ident(vlog_param(rules[j], k)) == vlog_ident(p);
+            replaced |= vlog_ident(vlog_param(prules.items[j], k)) == vlog_ident(p);
       }
 
       if (!replaced)
          vlog_add_param(copy, p);
    }
 
-   for (int j = 0; j < 2; j++) {
-      if (rules[j] == NULL || elab_config_rule_has_liblist(rules[j]))
-         continue;
-
-      const int ncp = vlog_params(rules[j]);
-      for (int k = 0; k < ncp; k++)
-         vlog_add_param(copy, vlog_param(rules[j], k));
+   // Keep the last override for each parameter name across cell/instance rules
+   for (unsigned j = 0; j < prules.count; j++) {
+      const int ncp = vlog_params(prules.items[j]);
+      for (int k = 0; k < ncp; k++) {
+         vlog_node_t pk = vlog_param(prules.items[j], k);
+         bool shadowed = false;
+         if (vlog_has_ident(pk)) {
+            for (unsigned j2 = j; j2 < prules.count && !shadowed; j2++) {
+               const int ncp2 = vlog_params(prules.items[j2]);
+               const int kstart = (j2 == j) ? k + 1 : 0;
+               for (int k2 = kstart; k2 < ncp2 && !shadowed; k2++) {
+                  vlog_node_t pk2 = vlog_param(prules.items[j2], k2);
+                  if (vlog_has_ident(pk2) && vlog_ident(pk2) == vlog_ident(pk))
+                     shadowed = true;
+               }
+            }
+         }
+         if (!shadowed)
+            vlog_add_param(copy, pk);
+      }
    }
 
+   ACLEAR(prules);
    *newlist = copy;
    return true;
 }
@@ -8811,20 +8888,42 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
    ident_t modname = vlog_ident(v);
    ident_t libname = lib_name(ctx->library);
 
-   ident_t qual;
-   object_t *obj = elab_find_instance_unit(v, ctx, &qual);
-
-   vlog_node_t mod = NULL;
-   bool black_box = false;
-   if (obj == NULL && ctx->config != NULL) {
+   if (ctx->config != NULL) {
+      // Consult configuration rules before default library lookup so packages,
+      // differently-cased modules, or VHDL entities in work do not shadow
+      // configuration bindings
       const int nstmts = vlog_stmts(v);
       for (int i = 0; i < nstmts; i++) {
          vlog_node_t inst = vlog_stmt(v, i);
          assert(vlog_kind(inst) == V_MOD_INST);
 
-         vlog_node_t imod = NULL, ilist = v;
-         if (!elab_config_bind(ctx, v, inst, &imod, &ilist))
+         vlog_node_t imod = NULL, ilist = v, iliblist = NULL;
+         tree_t ientity = NULL;
+         if (!elab_config_bind(ctx, v, inst, &imod, &ientity, &ilist,
+                               &iliblist))
             continue;
+
+         if (ientity != NULL) {
+            vlog_node_t vlist = ilist;
+            if (vlog_stmts(vlist) > 1) {
+               vlist = vlog_new(V_INST_LIST);
+               vlog_set_ident(vlist, vlog_ident(ilist));
+               vlog_set_loc(vlist, vlog_loc(ilist));
+               const int nparams = vlog_params(ilist);
+               for (int p = 0; p < nparams; p++)
+                  vlog_add_param(vlist, vlog_param(ilist, p));
+               vlog_add_stmt(vlist, inst);
+            }
+            elab_verilog_vhdl_instance_list(vlist, ientity, ctx);
+            continue;
+         }
+
+         if (imod == NULL && elab_black_box_vlog_allowed(ctx)) {
+            imod = elab_black_box_module(ilist, modname, ctx);
+            if (imod == NULL)
+               continue;
+            elab_black_box(vlog_loc(inst), modname, libname);
+         }
 
          if (imod == NULL) {
             error_at(vlog_loc(inst), "module %pQ not found in library %pI or "
@@ -8832,9 +8931,12 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
             continue;
          }
 
+         elab_ctx_t inst_ctx = *ctx;
+         inst_ctx.cfg_liblist = iliblist;
+
          if (vlog_ranges(inst) == 0) {
             elab_verilog_module(NULL, vlog_ident(inst), imod, ilist, inst,
-                                NULL, ctx);
+                                NULL, &inst_ctx);
             continue;
          }
 
@@ -8842,12 +8944,18 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
          for (int j = 0; j < count; j++) {
             vlog_node_t elem = elab_array_element(inst, j, count);
             elab_verilog_module(NULL, vlog_ident(elem), imod, ilist, elem,
-                                NULL, ctx);
+                                NULL, &inst_ctx);
          }
       }
       return;
    }
-   else if (obj == NULL && elab_black_box_vlog_allowed(ctx)) {
+
+   ident_t qual;
+   object_t *obj = elab_find_instance_unit(v, ctx, &qual);
+
+   vlog_node_t mod = NULL;
+   bool black_box = false;
+   if (obj == NULL && elab_black_box_vlog_allowed(ctx)) {
       mod = elab_black_box_module(v, modname, ctx);
       if (mod == NULL)
          return;
@@ -8907,12 +9015,8 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
       vlog_node_t inst = vlog_stmt(v, i);
       assert(vlog_kind(inst) == V_MOD_INST);
 
-      vlog_node_t imod = mod, ilist = v;
-      if (ctx->config != NULL && !elab_config_bind(ctx, v, inst, &imod, &ilist))
-         continue;
-
       if (vlog_ranges(inst) == 0) {
-         elab_verilog_module(NULL, vlog_ident(inst), imod, ilist, inst, NULL,
+         elab_verilog_module(NULL, vlog_ident(inst), mod, v, inst, NULL,
                              ctx);
          continue;
       }
@@ -8920,7 +9024,7 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
       const int count = elab_instance_array_count(inst);
       for (int j = 0; j < count; j++) {
          vlog_node_t elem = elab_array_element(inst, j, count);
-         elab_verilog_module(NULL, vlog_ident(elem), imod, ilist, elem, NULL,
+         elab_verilog_module(NULL, vlog_ident(elem), mod, v, elem, NULL,
                              ctx);
       }
    }
@@ -10719,8 +10823,11 @@ static void elab_verilog_gen_block(vlog_node_t tmpl, vlog_node_t genvar,
 
    // The hierarchical name of an instance in the block, which an instance
    // clause of a configuration names, goes through the block (33.4.1.6)
-   if (ctx->config != NULL)
+   if (ctx->config != NULL) {
       new_ctx.cfg_path = ident_prefix(ctx->cfg_path, id, '.');
+      new_ctx.cfg_liblist = vlog_config_effective_liblist(
+         ctx->config, new_ctx.cfg_path, NULL, ctx->cfg_liblist);
+   }
 
    new_ctx.defparams  = ctx->defparams;
    new_ctx.ndefparams = ctx->ndefparams;
@@ -10914,8 +11021,7 @@ static vlog_node_t elab_find_cell(ident_t cell, void *arg)
 {
    ident_t qual;
    object_t *obj = elab_config_find_target(cell, arg, &qual);
-   vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
-   return mod != NULL && vlog_kind(mod) == V_MODULE ? mod : NULL;
+   return elab_config_vlog_cell(obj, elab_config_cell(cell));
 }
 
 static vlog_node_t elab_island_find_mod(vlog_node_t list, vlog_node_t inst,
@@ -10930,7 +11036,8 @@ static vlog_node_t elab_island_find_mod(vlog_node_t list, vlog_node_t inst,
       return elab_gen_find_mod(list, inst, (void *)f->ctx);
 
    return vlog_config_inst_mod(f->ctx->config, f->body, f->ctx->cfg_path,
-                               list, inst, elab_find_cell, (void *)f->ctx);
+                               f->ctx->cfg_liblist, list, inst,
+                               elab_find_cell, (void *)f->ctx);
 }
 
 static bool elab_gen_share_loop(vlog_node_t v, const elab_ctx_t *ctx)
@@ -13804,7 +13911,14 @@ static void elab_verilog_root(vlog_node_t v, const elab_ctx_t *ctx)
       vlog_add_param(list, overrides.items[i]);
    ACLEAR(overrides);
 
-   elab_verilog_module(NULL, label, v, list, stmt, NULL, ctx);
+   elab_ctx_t root_ctx = *ctx;
+   if (ctx->config != NULL) {
+      vlog_node_t def = vlog_config_default_liblist(ctx->config);
+      root_ctx.cfg_liblist = vlog_config_effective_liblist(
+         ctx->config, label, label, def);
+   }
+
+   elab_verilog_module(NULL, label, v, list, stmt, NULL, &root_ctx);
 }
 
 static vlog_node_t elab_hier_ref_decl(tree_t b, ident_t id)
@@ -17687,7 +17801,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
          vlog_node_t d = vlog_param(config, i);
          const char *str = istr(vlog_ident(d)), *dot = strchr(str, '.');
 
-         lib_t lib = lib_work();
+         lib_t lib = elab_vlog_mod_lib(config, lib_work());
          if (dot != NULL) {
             char *libname LOCAL = xstrndup(str, dot - str);
             if (ident_casecmp(ident_new(libname), ident_new("work")))
@@ -17742,6 +17856,13 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    lib_t work = lib_work();
    vlog_load_binds(work, top, ntop);
 
+   lib_t top_lib = work;
+   if (config != NULL && ntop > 0) {
+      vlog_node_t tv = vlog_from_object(top[0]);
+      if (tv != NULL)
+         top_lib = elab_vlog_mod_lib(tv, work);
+   }
+
    unsigned nshims = 0;
    elab_stats_t stats = {};
    iface_conn_list_t iface_conns = AINIT;
@@ -17752,7 +17873,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .roots     = top,
       .nroots    = ntop,
       .cover     = cover,
-      .library   = work,
+      .library   = top_lib,
       .jit       = elab_jit,
       .sdf       = sdf,
       .registry  = elab_ur,

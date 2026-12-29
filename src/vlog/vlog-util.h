@@ -150,10 +150,16 @@ bool vlog_always_time0_2state(vlog_node_t v);
 bool vlog_two_state_time0(void);
 
 typedef vlog_node_t (*vlog_find_cell_fn_t)(ident_t cell, void *ctx);
+bool vlog_config_rule_has_liblist(vlog_node_t r);
+bool vlog_config_rule_is_empty_liblist(vlog_node_t r);
+vlog_node_t vlog_config_default_liblist(vlog_node_t config);
+vlog_node_t vlog_config_effective_liblist(vlog_node_t config, ident_t path,
+                                          ident_t cell,
+                                          vlog_node_t inherited_liblist);
 vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
-                                 ident_t path, vlog_node_t list,
-                                 vlog_node_t inst, vlog_find_cell_fn_t find,
-                                 void *ctx);
+                                 ident_t path, vlog_node_t inherited_liblist,
+                                 vlog_node_t list, vlog_node_t inst,
+                                 vlog_find_cell_fn_t find, void *ctx);
 bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path);
 
 bool vlog_sva_clock_eq(vlog_node_t a, vlog_node_t b);
