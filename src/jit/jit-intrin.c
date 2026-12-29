@@ -6353,6 +6353,26 @@ static void sv_event_trigger_nba(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_wait_order_begin(jit_func_t *func, jit_anchor_t *caller,
+                                jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_wait_order_begin(args[0].integer);
+   args[0].integer = 0;
+}
+
+static void sv_wait_order_add(jit_func_t *func, jit_anchor_t *caller,
+                              jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_wait_order_add(args[0].pointer);
+   args[0].integer = 0;
+}
+
+static void sv_wait_order_poll(jit_func_t *func, jit_anchor_t *caller,
+                               jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].integer = x_sv_wait_order_poll();
+}
+
 static void sv_spawn(jit_func_t *func, jit_anchor_t *caller,
                      jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7926,6 +7946,9 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_event_triggered", sv_event_triggered },
    { "__sv_event_trigger", sv_event_trigger },
    { "__sv_event_trigger_nba", sv_event_trigger_nba },
+   { "__sv_wait_order_begin", sv_wait_order_begin },
+   { "__sv_wait_order_add", sv_wait_order_add },
+   { "__sv_wait_order_poll", sv_wait_order_poll },
    { "__sv_spawn", sv_spawn },
    { "__sv_sched_postponed", sv_sched_postponed },
    { "__sv_fork_begin", sv_fork_begin },

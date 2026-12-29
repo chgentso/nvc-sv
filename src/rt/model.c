@@ -15405,6 +15405,22 @@ static void sv_group_free(sv_group_t *g)
    free(g);
 }
 
+typedef struct _sv_wait_order {
+   struct _sv_wait_order *next;
+   rt_proc_t             *proc;
+   void                 **events;
+   unsigned               nevents;
+   unsigned               cap;
+   unsigned               pos;
+   int8_t                 state;   // 0 = waiting, 1 = passed, -1 = failed
+   bool                   started;
+   bool                   active;
+} sv_wait_order_t;
+
+static sv_wait_order_t *sv_wait_orders = NULL;
+
+static void sv_wait_order_free(sv_task_t *t);
+
 struct _sv_task {
    rt_proc_t       *proc;
    struct _sv_task *parent;
@@ -15420,6 +15436,7 @@ struct _sv_task {
    bool             detached;      // Clocking drive process ignored by disable/wait fork
    unsigned         handle;        // Identifier given out by process::self
    void            *wait_event;    // Event or queue it is blocked on
+   sv_wait_order_t *wait_order;    // Active wait_order state
    int64_t         *wait_count;    // Blocked getters of a mailbox it is in
    int64_t         *sem_serving;   // Semaphore queue it holds a ticket in
    int64_t         *sem_wanted;    // Keys wanted by the oldest request
@@ -15472,9 +15489,41 @@ static bool sv_task_hold(rt_proc_t *p)
    return true;
 }
 
+static void sv_task_detach_groups(sv_task_t *t)
+{
+   for (int i = 0; i < sv_all_groups.count; ) {
+      sv_group_t *g = sv_all_groups.items[i];
+      if (g->parent != t) {
+         i++;
+         continue;
+      }
+
+      g->ended = true;
+      g->waiter = NULL;
+
+      for (int j = 0; j < sv_named_groups.count; ) {
+         if (sv_named_groups.items[j].group == g)
+            sv_named_groups.items[j] =
+               sv_named_groups.items[--sv_named_groups.count];
+         else
+            j++;
+      }
+
+      if (g->live == 0)
+         sv_group_free(g);
+      else {
+         g->parent = NULL;
+         i++;
+      }
+   }
+}
+
 static void sv_task_destroy(rt_model_t *m, rt_proc_t *p)
 {
    sv_task_t *t = p->task;
+
+   sv_task_detach_groups(t);
+   sv_wait_order_free(t);
 
    if (t->suspended) {
       t->suspended = false;
@@ -15685,11 +15734,37 @@ typedef struct _sv_waiter {
 
 static hash_t *sv_events = NULL;
 
+static void sv_wait_order_free(sv_task_t *t)
+{
+   sv_wait_order_t *wo = t->wait_order;
+   if (wo == NULL)
+      return;
+
+   if (wo->active) {
+      for (sv_wait_order_t **link = &sv_wait_orders; *link != NULL;
+           link = &((*link)->next)) {
+         if (*link == wo) {
+            *link = wo->next;
+            break;
+         }
+      }
+      wo->active = false;
+      proc_unpin(&(t->proc->wakeable));
+   }
+
+   free(wo->events);
+   free(wo);
+   t->wait_order = NULL;
+}
+
 static void sv_event_forget(rt_proc_t *proc, void *event)
 {
    // Removes a process that was stopped while blocked on an event
 
-   sv_waiter_t *head = sv_events != NULL ? hash_get(sv_events, event) : NULL;
+   if (event == NULL || sv_events == NULL)
+      return;
+
+   sv_waiter_t *head = hash_get(sv_events, event);
    for (sv_waiter_t **link = &head; *link != NULL; link = &((*link)->next)) {
       sv_waiter_t *w = *link;
       if (w->proc == proc) {
@@ -15711,6 +15786,11 @@ void x_sv_queue_wait(void *event)
 
    rt_proc_t *proc = get_active_proc();
    assert(proc != NULL);
+
+   if (event == NULL) {
+      note_wait(get_model(), proc);
+      return;
+   }
 
    if (sv_events == NULL)
       sv_events = hash_new(64);
@@ -17900,6 +17980,9 @@ void x_sv_event_trigger_nba(void *event, int64_t after)
 {
    // The event is triggered in the NBA region of this or a later time step
 
+   if (event == NULL)
+      return;
+
    rt_model_t *m = get_model();
 
    sv_nba_t *n = xmalloc(sizeof(sv_nba_t));
@@ -18298,6 +18381,13 @@ static void sv_poll_free(rt_model_t *m)
 {
    sv_sem_skip_free();
 
+   for (sv_wait_order_t *wo = sv_wait_orders, *next; wo != NULL; wo = next) {
+      next = wo->next;
+      wo->active = false;
+      wo->next = NULL;
+   }
+   sv_wait_orders = NULL;
+
    for (sv_nba_t *it = sv_nba_pending, *tmp; it != NULL; it = tmp) {
       tmp = it->next;
       mptr_free(m->mspace, &it->root);
@@ -18363,16 +18453,134 @@ static void sv_poll_free(rt_model_t *m)
 
 int64_t x_sv_event_triggered(void *event)
 {
+   if (event == NULL)
+      return 0;
+
    rt_model_t *m = get_model();
    return *(int64_t *)event == m->now + 1;
 }
 
+void x_sv_wait_order_begin(int64_t nevents)
+{
+   rt_proc_t *proc = get_active_proc();
+   assert(proc != NULL);
+
+   sv_task_t *t = sv_task_for(proc);
+   sv_wait_order_free(t);
+
+   sv_wait_order_t *wo = xcalloc(sizeof(sv_wait_order_t));
+   wo->proc = proc;
+   wo->cap = nevents > 0 ? (unsigned)nevents : 0;
+   if (wo->cap > 0)
+      wo->events = xmalloc_array(wo->cap, sizeof(void *));
+   t->wait_order = wo;
+}
+
+void x_sv_wait_order_add(void *event)
+{
+   rt_proc_t *proc = get_active_proc();
+   assert(proc != NULL);
+
+   sv_task_t *t = sv_task_for(proc);
+   sv_wait_order_t *wo = t->wait_order;
+   assert(wo != NULL);
+
+   if (wo->nevents == wo->cap) {
+      wo->cap = MAX(wo->cap * 2, 4);
+      wo->events = xrealloc_array(wo->events, wo->cap, sizeof(void *));
+   }
+   wo->events[wo->nevents++] = event;
+}
+
+int64_t x_sv_wait_order_poll(void)
+{
+   // Returns 0 while still waiting, 1 on failure, 2 on success
+
+   rt_proc_t *proc = get_active_proc();
+   assert(proc != NULL);
+
+   rt_model_t *m = get_model();
+   sv_task_t *t = sv_task_for(proc);
+   sv_wait_order_t *wo = t->wait_order;
+   if (wo == NULL)
+      return 1;
+
+   if (!wo->started) {
+      wo->started = true;
+      // IEEE 1800-2017 15.5.4: only the first event may match its persistent
+      // triggered state from the current time step
+      if (wo->nevents > 0 && x_sv_event_triggered(wo->events[0]))
+         wo->pos = 1;
+
+      if (wo->pos >= wo->nevents)
+         wo->state = 1;
+      else {
+         wo->next = sv_wait_orders;
+         sv_wait_orders = wo;
+         wo->active = true;
+         proc_pin(&(proc->wakeable));
+      }
+   }
+
+   if (wo->state != 0) {
+      const int64_t res = wo->state > 0 ? 2 : 1;
+      sv_wait_order_free(t);
+      return res;
+   }
+
+   note_wait(m, proc);
+   return 0;
+}
+
 void x_sv_event_trigger(void *event)
 {
+   if (event == NULL)
+      return;
+
    rt_model_t *m = get_model();
 
    // The state of the event until the end of this time step
    *(int64_t *)event = m->now + 1;
+
+   // Advance any active wait_order statements observing this event
+   for (sv_wait_order_t **link = &sv_wait_orders; *link != NULL; ) {
+      sv_wait_order_t *wo = *link;
+      if (wo->proc->task->suspended) {
+         link = &wo->next;
+         continue;
+      }
+
+      if (wo->events[wo->pos] == event) {
+         wo->pos++;
+         if (wo->pos == wo->nevents)
+            wo->state = 1;
+         else {
+            link = &wo->next;
+            continue;
+         }
+      }
+      else {
+         bool later = false;
+         for (unsigned j = wo->pos + 1; j < wo->nevents; j++) {
+            if (wo->events[j] == event) {
+               later = true;
+               break;
+            }
+         }
+         if (later)
+            wo->state = -1;
+         else {
+            link = &wo->next;
+            continue;
+         }
+      }
+
+      *link = wo->next;
+      wo->next = NULL;
+      wo->active = false;
+      deltaq_insert_proc(m, 0, wo->proc);
+      proc_unpin(&(wo->proc->wakeable));
+   }
 
    if (sv_events == NULL)
       return;
@@ -18481,6 +18689,8 @@ static void sv_task_kill(rt_model_t *m, sv_task_t *t)
       t->wait_event = NULL;
    }
 
+   sv_wait_order_free(t);
+
    if (t->wait_count != NULL) {
       (*t->wait_count)--;   // No longer waiting for a message
       t->wait_count = NULL;
@@ -18501,12 +18711,15 @@ static void sv_task_kill(rt_model_t *m, sv_task_t *t)
       t->proc->tlab = NULL;
    }
 
-   for (sv_task_t *c = t->first_child; c != NULL; c = c->next_sibling) {
+   for (sv_task_t *c = t->first_child; c != NULL; ) {
+      sv_task_t *next = c->next_sibling;
       if (!c->detached)
          sv_task_kill_tree(m, c);
+      c = next;
    }
 
    sv_task_finish(m, t, false);
+   sv_task_detach_groups(t);
 }
 
 static void sv_task_kill_tree(rt_model_t *m, sv_task_t *t)
@@ -18640,6 +18853,8 @@ void x_sv_fork_name(void *arg, int64_t label)
 static void sv_task_interrupt(rt_model_t *m, sv_task_t *t);
 static bool sv_task_in_block(const sv_task_t *t, int64_t label);
 static void sv_task_defer_disable(sv_task_t *t, int64_t label);
+static void sv_task_kill_block_children(rt_model_t *m, sv_task_t *owner,
+                                        int64_t label);
 
 static rt_scope_t *sv_find_scope_by_hash(rt_scope_t *s, int64_t scope_hash)
 {
@@ -18670,10 +18885,13 @@ static int64_t sv_fork_disable_in_scope(rt_proc_t *proc, rt_scope_t *scope,
 
       sv_group_t *g = n->group;
       sv_task_t *parent = g->parent;
-      for (sv_task_t *c = parent->first_child; c != NULL;
-           c = c->next_sibling) {
-         if (c->group == g && !c->done)
-            sv_task_kill_tree(m, c);
+      if (parent != NULL) {
+         for (sv_task_t *c = parent->first_child; c != NULL; ) {
+            sv_task_t *next = c->next_sibling;
+            if (c->group == g && !c->done)
+               sv_task_kill_tree(m, c);
+            c = next;
+         }
       }
 
       return sv_task_for(proc)->killed;
@@ -18701,6 +18919,7 @@ static int64_t sv_fork_disable_in_scope(rt_proc_t *proc, rt_scope_t *scope,
 
       t->disabled = label;
       sv_task_defer_disable(t, label);
+      sv_task_kill_block_children(m, t, label);
       sv_task_interrupt(m, t);
    }
 
@@ -18747,6 +18966,20 @@ static bool sv_group_in_block(const sv_group_t *g, int64_t label)
    return false;
 }
 
+static void sv_task_kill_block_children(rt_model_t *m, sv_task_t *owner,
+                                        int64_t label)
+{
+   if (owner == NULL || label == 0)
+      return;
+
+   for (sv_task_t *c = owner->first_child; c != NULL; ) {
+      sv_task_t *next = c->next_sibling;
+      if (!c->detached && !c->killed && sv_group_in_block(c->group, label))
+         sv_task_kill_tree(m, c);
+      c = next;
+   }
+}
+
 int64_t x_sv_fork_disable_block(int64_t label)
 {
    // Stop forked children launched by the caller inside the named block
@@ -18754,15 +18987,7 @@ int64_t x_sv_fork_disable_block(int64_t label)
    if (proc == NULL)
       return 0;
 
-   rt_model_t *m = get_model();
-   sv_task_t *self = sv_task_for(proc);
-   for (sv_task_t *c = self->first_child; c != NULL; ) {
-      sv_task_t *next = c->next_sibling;
-      if (!c->done && !c->killed && sv_group_in_block(c->group, label))
-         sv_task_kill_tree(m, c);
-      c = next;
-   }
-
+   sv_task_kill_block_children(get_model(), sv_task_for(proc), label);
    return 0;
 }
 
@@ -18781,8 +19006,19 @@ int64_t x_sv_fork_wait(void *arg, int64_t mode)
    rt_proc_t *proc = get_active_proc();
    assert(proc != NULL);
 
+   sv_task_t *t = sv_task_for(proc);
+   if (t->disabled != 0) {
+      if (mode == 2)
+         t->waiter = NULL;
+      else if (arg != NULL) {
+         sv_group_t *g = arg;
+         if (g->waiter == proc)
+            g->waiter = NULL;
+      }
+      return 0;
+   }
+
    if (mode == 2) {
-      sv_task_t *t = sv_task_for(proc);
       if (t->live_children == 0)
          return 0;
 
@@ -18844,6 +19080,7 @@ static void sv_task_interrupt(rt_model_t *m, sv_task_t *t)
    }
 
    sv_poller_remove(proc);
+   sv_wait_order_free(t);
 
    if (sv_events != NULL) {
       const void *key;
@@ -18944,6 +19181,9 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
       c = next;
    }
 
+   if (label != 0)
+      sv_task_kill_block_children(m, parent, label);
+
    // IEEE 1800-2023 9.6.2: disabling a named fork inside an automatic task
    // disables all concurrent invocations of that fork in the same scope
    if (label == 0 && fname != 0 && proc->scope != NULL
@@ -18970,6 +19210,8 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
          if (!alive)
             continue;
          sv_task_t *op = og->parent;
+         if (op == NULL)
+            continue;
          for (sv_task_t *c = op->first_child; c != NULL; ) {
             sv_task_t *next = c->next_sibling;
             if (c->group == og && !c->done && !c->killed)

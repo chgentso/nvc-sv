@@ -14125,8 +14125,25 @@ static vlog_node_t p_wait_order_statement(void)
    vlog_node_t pass_stmt = NULL, fail_stmt = NULL;
    if (peek() != tELSE)
       pass_stmt = p_statement_or_null();
-   if (optional(tELSE))
+   const bool has_else = optional(tELSE);
+   if (has_else)
       fail_stmt = p_statement_or_null();
+   else {
+      // IEEE 1800-2017 15.5.4: if the fail statement is not specified, a
+      // failure generates a run-time error
+      vlog_node_t err = vlog_new(V_SYS_TCALL);
+      vlog_set_ident(err, ident_new("$error"));
+      vlog_set_subkind(err, V_SYSTF_NONE);
+      vlog_set_ival(err, time_ival());
+      vlog_set_loc(err, &wloc);
+
+      vlog_node_t msg = vlog_new(V_STRING);
+      vlog_set_number(msg, number_from_string("wait_order failed", 17));
+      vlog_set_loc(msg, &wloc);
+      vlog_add_param(err, msg);
+
+      fail_stmt = err;
+   }
 
    vlog_node_t blk = vlog_new(V_SEQ_BLOCK);
    vlog_set_ident(blk, default_label("wait_order"));
@@ -14136,94 +14153,30 @@ static vlog_node_t p_wait_order_statement(void)
    vlog_set_subkind(bt, DT_BIT);
    vlog_set_loc(bt, &wloc);
 
-   vlog_node_t one = vlog_new(V_NUMBER);
-   vlog_set_number(one, number_from_int(1));
-   vlog_set_loc(one, &wloc);
-
-   vlog_node_t zero = vlog_new(V_NUMBER);
-   vlog_set_number(zero, number_from_int(0));
-   vlog_set_loc(zero, &wloc);
-
    vlog_node_t ok = vlog_new(V_LOCAL_DECL);
    vlog_set_ident(ok, ident_uniq("wo_ok"));
    vlog_set_type(ok, bt);
-   vlog_set_value(ok, one);
    vlog_set_loc(ok, &wloc);
    vlog_add_decl(blk, ok);
 
-   for (unsigned k = 0; k < events.count; k++) {
-      vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
-      vlog_set_loc(ctrl, &wloc);
-      for (unsigned j = k; j < events.count; j++) {
-         vlog_node_t ev = vlog_new(V_EVENT);
-         vlog_set_subkind(ev, V_EVENT_LEVEL);
-         vlog_set_value(ev, j == k ? events.items[j]
-                        : clone_disable_expr(events.items[j]));
-         vlog_set_loc(ev, vlog_loc(events.items[j]));
-         vlog_add_param(ctrl, ev);
-      }
+   vlog_node_t call = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(call, ident_new("$__wait_order"));
+   vlog_set_subkind(call, V_SYSTF_NONE);
+   vlog_set_ival(call, time_ival());
+   vlog_set_loc(call, &wloc);
+   for (unsigned k = 0; k < events.count; k++)
+      vlog_add_param(call, events.items[k]);
 
-      vlog_node_t timing = vlog_new(V_TIMING);
-      vlog_set_value(timing, ctrl);
-      vlog_set_loc(timing, &wloc);
+   vlog_node_t ok_lhs = vlog_new(V_REF);
+   vlog_set_ident(ok_lhs, vlog_ident(ok));
+   vlog_set_ref(ok_lhs, ok);
+   vlog_set_loc(ok_lhs, &wloc);
 
-      vlog_node_t step = vlog_new(V_SEQ_BLOCK);
-      vlog_set_ident(step, default_label("wo_step"));
-      vlog_set_loc(step, &wloc);
-      vlog_add_stmt(step, timing);
-
-      if (k + 1 < events.count) {
-         vlog_node_t trig = vlog_new(V_METHOD_CALL);
-         vlog_set_value(trig, clone_disable_expr(events.items[k]));
-         vlog_set_ident(trig, ident_new("triggered"));
-         vlog_set_subkind(trig, V_METHOD_EVENT_TRIGGERED);
-         vlog_set_loc(trig, vlog_loc(events.items[k]));
-
-         vlog_node_t not_trig = vlog_new(V_UNARY);
-         vlog_set_subkind(not_trig, V_UNARY_NOT);
-         vlog_set_value(not_trig, trig);
-         vlog_set_loc(not_trig, &wloc);
-
-         vlog_node_t ok_lhs = vlog_new(V_REF);
-         vlog_set_ident(ok_lhs, vlog_ident(ok));
-         vlog_set_ref(ok_lhs, ok);
-         vlog_set_loc(ok_lhs, &wloc);
-
-         vlog_node_t set0 = vlog_new(V_BASSIGN);
-         vlog_set_target(set0, ok_lhs);
-         vlog_set_value(set0, clone_disable_expr(zero));
-         vlog_set_loc(set0, &wloc);
-
-         vlog_node_t c0 = vlog_new(V_COND);
-         vlog_set_value(c0, not_trig);
-         vlog_add_stmt(c0, set0);
-         vlog_set_loc(c0, &wloc);
-
-         vlog_node_t chk = vlog_new(V_IF);
-         vlog_add_cond(chk, c0);
-         vlog_set_loc(chk, &wloc);
-         vlog_add_stmt(step, chk);
-      }
-
-      if (k == 0)
-         vlog_add_stmt(blk, step);
-      else {
-         vlog_node_t ok_ref = vlog_new(V_REF);
-         vlog_set_ident(ok_ref, vlog_ident(ok));
-         vlog_set_ref(ok_ref, ok);
-         vlog_set_loc(ok_ref, &wloc);
-
-         vlog_node_t c0 = vlog_new(V_COND);
-         vlog_set_value(c0, ok_ref);
-         vlog_add_stmt(c0, step);
-         vlog_set_loc(c0, &wloc);
-
-         vlog_node_t guard = vlog_new(V_IF);
-         vlog_add_cond(guard, c0);
-         vlog_set_loc(guard, &wloc);
-         vlog_add_stmt(blk, guard);
-      }
-   }
+   vlog_node_t assign = vlog_new(V_BASSIGN);
+   vlog_set_target(assign, ok_lhs);
+   vlog_set_value(assign, call);
+   vlog_set_loc(assign, &wloc);
+   vlog_add_stmt(blk, assign);
 
    if (pass_stmt != NULL || fail_stmt != NULL) {
       vlog_node_t ok_ref = vlog_new(V_REF);

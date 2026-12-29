@@ -809,6 +809,7 @@ static int sv_class_cmp(const void *a, const void *b);
 static int sv_ident_cmp(const void *a, const void *b);
 static vlog_node_t *sv_sorted_classes(unsigned *count_out);
 static void vlog_lower_event_wait(vlog_gen_t *g, mir_value_t event);
+static mir_value_t vlog_lower_wait_order(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_event_trigger(vlog_gen_t *g, mir_value_t event);
 static void vlog_lower_queue_wait(vlog_gen_t *g, mir_value_t event);
 static mir_value_t vlog_str_arg(vlog_gen_t *g, vlog_node_t v);
@@ -13791,6 +13792,8 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
    }
    else if (vlog_ident(v) == ident_new("$__pfmt"))
       return vlog_lower_pfmt(g, v);
+   else if (vlog_ident(v) == ident_new("$__wait_order"))
+      return vlog_lower_wait_order(g, v);
    else if (vlog_ident(v) == ident_new("$__clsoid")) {
       // The serial number of this object
       mir_type_t t_id = mir_int_type(g->mu, INT64_MIN, INT64_MAX);
@@ -17732,6 +17735,64 @@ static void vlog_lower_event_wait(vlog_gen_t *g, mir_value_t event)
 
    mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
    vlog_wait_resume(g);
+}
+
+static mir_value_t vlog_lower_wait_order(vlog_gen_t *g, vlog_node_t v)
+{
+   if (mir_get_kind(g->mu) == MIR_UNIT_FUNCTION)
+      fatal_at(vlog_loc(v), "wait_order cannot be used in a function");
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const int nparams = vlog_params(v);
+
+   mir_value_t bargs[] = { mir_const(g->mu, t_offset, nparams) };
+   mir_value_t bres = mir_build_fcall(g->mu, ident_new("__sv_wait_order_begin"),
+                                      t_offset, MIR_NULL_STAMP, bargs, 1);
+   mir_build_consume(g->mu, bres);
+
+   for (int i = 0; i < nparams; i++) {
+      mir_value_t aargs[] = { vlog_lower_event_ref(g, vlog_param(v, i)) };
+      mir_value_t ares = mir_build_fcall(g->mu, ident_new("__sv_wait_order_add"),
+                                         t_offset, MIR_NULL_STAMP, aargs, 1);
+      mir_build_consume(g->mu, ares);
+   }
+
+   mir_value_t res_var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                     ident_uniq("wo_res"), 0);
+
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, test_bb);
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+
+   mir_value_t st = mir_build_fcall(g->mu, ident_new("__sv_wait_order_poll"),
+                                    t_offset, MIR_NULL_STAMP, NULL, 0);
+   mir_build_consume(g->mu, st);
+   mir_build_store(g->mu, res_var, st);
+
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_NEQ, st, zero),
+                  done_bb, wait_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+   mir_block_t resume_bb = mir_add_block(g->mu);
+   vlog_wait_mark(g);
+   mir_build_wait(g->mu, resume_bb);
+
+   mir_set_cursor(g->mu, resume_bb, MIR_APPEND);
+   vlog_wait_resume(g);
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   mir_value_t ok = mir_build_cmp(g->mu, MIR_CMP_EQ,
+                                  mir_build_load(g->mu, res_var),
+                                  mir_const(g->mu, t_offset, 2));
+   mir_type_t t_bit = mir_vec2_type(g->mu, 1, false);
+   return mir_build_select(g->mu, t_bit, ok,
+                           mir_const_vec(g->mu, t_bit, 1, 0),
+                           mir_const_vec(g->mu, t_bit, 0, 0));
 }
 
 static void vlog_lower_queue_wait(vlog_gen_t *g, mir_value_t event)
@@ -22061,7 +22122,7 @@ static bool vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          if (it->block->has_fork) {
             mir_type_t t_offset = mir_offset_type(g->mu);
             mir_value_t bargs[] = {
-               mir_const(g->mu, t_offset, vlog_label_hash(name))
+               mir_const(g->mu, t_offset, vlog_block_label(it->block))
             };
             mir_value_t bres = mir_build_fcall(
                g->mu, ident_new("__sv_fork_disable_block"),
@@ -22093,7 +22154,7 @@ static bool vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t args[] = {
             mir_const(g->mu, t_offset, depth),
-            mir_const(g->mu, t_offset, is_block ? vlog_label_hash(name) : 0)
+            mir_const(g->mu, t_offset, is_block ? vlog_label_hash(label) : 0)
          };
          mir_value_t res = mir_build_fcall(g->mu,
                                            ident_new("__sv_fork_disable_group"),
@@ -27675,6 +27736,14 @@ static mir_value_t vlog_lower_assoc_method(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
+static mir_value_t vlog_deref_checked(vlog_gen_t *g, vlog_node_t prefix,
+                                      vlog_node_t v)
+{
+   mir_value_t h = vlog_lower_rvalue(g, prefix);
+   mir_build_null_check(g->mu, h, vlog_debug_locus(g, v));
+   return mir_build_all(g->mu, h);
+}
+
 static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
 {
    // The number of keys is held where a mailbox holds its limit
@@ -27699,7 +27768,7 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
    switch ((vlog_method_t)vlog_subkind(v)) {
    case V_METHOD_SEM_PUT:
       {
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_value_t keys = mir_build_record_ref(g->mu, rec, 2);
          mir_build_store(g->mu, keys,
                          mir_build_add(g->mu, t_cell,
@@ -27723,7 +27792,7 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
          mir_block_t pass_bb = mir_add_block(g->mu);
          mir_block_t done_bb = mir_add_block(g->mu);
 
-         mir_value_t rec0 = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec0 = vlog_deref_checked(g, prefix, v);
          mir_value_t keys0 = mir_build_load(
             g->mu, mir_build_record_ref(g->mu, rec0, 2));
          mir_value_t next = mir_build_load(
@@ -27746,7 +27815,7 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
          mir_build_cond(g->mu, overtake, pass_bb, queue_bb);
 
          mir_set_cursor(g->mu, pass_bb, MIR_APPEND);
-         mir_value_t rec1 = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec1 = vlog_deref_checked(g, prefix, v);
          mir_value_t keys1 = mir_build_record_ref(g->mu, rec1, 2);
          mir_build_store(g->mu, keys1,
                          mir_build_sub(g->mu, t_cell,
@@ -27755,7 +27824,7 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, done_bb);
 
          mir_set_cursor(g->mu, queue_bb, MIR_APPEND);
-         mir_value_t rec2 = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec2 = vlog_deref_checked(g, prefix, v);
          mir_value_t tickets = mir_build_record_ref(g->mu, rec2, 3);
          mir_value_t ticket = mir_build_load(g->mu, tickets);
          mir_build_store(g->mu, mine, ticket);
@@ -27765,7 +27834,7 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, test_bb);
 
          mir_set_cursor(g->mu, test_bb, MIR_APPEND);
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_value_t keys = mir_build_record_ref(g->mu, rec, 2);
          mir_value_t serving = mir_build_record_ref(g->mu, rec, 4);
          mir_value_t oldest = mir_build_cmp(
@@ -27789,7 +27858,7 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, test_bb);
 
          mir_set_cursor(g->mu, take_bb, MIR_APPEND);
-         mir_value_t rec3 = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec3 = vlog_deref_checked(g, prefix, v);
          mir_value_t keys3 = mir_build_record_ref(g->mu, rec3, 2);
          mir_build_store(g->mu, keys3,
                          mir_build_sub(g->mu, t_cell,
@@ -27818,7 +27887,7 @@ static mir_value_t vlog_lower_semaphore(vlog_gen_t *g, vlog_node_t v)
          mir_block_t take_bb = mir_add_block(g->mu);
          mir_block_t done_bb = mir_add_block(g->mu);
 
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_value_t keys = mir_build_record_ref(g->mu, rec, 2);
          mir_value_t idle = mir_build_cmp(
             g->mu, MIR_CMP_EQ,
@@ -29296,7 +29365,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
                             vlog_subkind(v) == V_METHOD_POP_FRONT);
    case V_METHOD_MBOX_NUM:
       {
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_value_t q = mir_build_load(g->mu,
                                         mir_build_record_ref(g->mu, rec, 0));
          mir_value_t len = mir_build_uarray_len(g->mu, q, 0);
@@ -29333,7 +29402,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, test_bb);
          mir_set_cursor(g->mu, test_bb, MIR_APPEND);
 
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_build_cond(g->mu, vlog_mailbox_has_room(g, rec), room_bb, wait_bb);
 
          mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
@@ -29342,7 +29411,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, test_bb);
 
          mir_set_cursor(g->mu, room_bb, MIR_APPEND);
-         mir_value_t rec2 = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec2 = vlog_deref_checked(g, prefix, v);
          vlog_queue_push(g, mir_build_record_ref(g->mu, rec2, 0), eti,
                          mir_build_load(g->mu, saved), false);
          vlog_lower_event_trigger(g, mir_build_load(
@@ -29362,7 +29431,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_block_t room_bb = mir_add_block(g->mu);
          mir_block_t done_bb = mir_add_block(g->mu);
 
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_build_cond(g->mu, vlog_mailbox_has_room(g, rec), room_bb, done_bb);
 
          mir_set_cursor(g->mu, room_bb, MIR_APPEND);
@@ -29391,7 +29460,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, test_bb);
          mir_set_cursor(g->mu, test_bb, MIR_APPEND);
 
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_value_t q = mir_build_load(g->mu,
                                         mir_build_record_ref(g->mu, rec, 0));
          mir_value_t len = mir_build_uarray_len(g->mu, q, 0);
@@ -29405,7 +29474,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, test_bb);
 
          mir_set_cursor(g->mu, take_bb, MIR_APPEND);
-         mir_value_t rec2 = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec2 = vlog_deref_checked(g, prefix, v);
          mir_value_t q2 = mir_build_load(g->mu,
                                          mir_build_record_ref(g->mu, rec2, 0));
          mir_value_t front = mir_build_load(g->mu, mir_build_unwrap(g->mu, q2));
@@ -29421,7 +29490,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_block_t take_bb = mir_add_block(g->mu);
          mir_block_t done_bb = mir_add_block(g->mu);
 
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_value_t q = mir_build_load(g->mu,
                                         mir_build_record_ref(g->mu, rec, 0));
          mir_value_t len = mir_build_uarray_len(g->mu, q, 0);
@@ -29446,7 +29515,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_block_t take_bb = mir_add_block(g->mu);
          mir_block_t wait_bb = mir_add_block(g->mu);
 
-         mir_value_t rec0 = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec0 = vlog_deref_checked(g, prefix, v);
          mir_value_t waiting = mir_build_record_ref(g->mu, rec0, 3);
          mir_build_store(g->mu, waiting,
                          mir_build_add(g->mu, t_cell,
@@ -29456,7 +29525,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, test_bb);
          mir_set_cursor(g->mu, test_bb, MIR_APPEND);
 
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_value_t qs = mir_build_record_ref(g->mu, rec, 0);
          mir_value_t len = mir_build_uarray_len(g->mu,
                                                 mir_build_load(g->mu, qs), 0);
@@ -29471,7 +29540,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, test_bb);
 
          mir_set_cursor(g->mu, take_bb, MIR_APPEND);
-         mir_value_t rec2 = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec2 = vlog_deref_checked(g, prefix, v);
          mir_value_t waiting2 = mir_build_record_ref(g->mu, rec2, 3);
          mir_build_store(g->mu, waiting2,
                          mir_build_sub(g->mu, t_cell,
@@ -29495,7 +29564,7 @@ static mir_value_t vlog_lower_builtin_method(vlog_gen_t *g, vlog_node_t v)
          mir_block_t take_bb = mir_add_block(g->mu);
          mir_block_t done_bb = mir_add_block(g->mu);
 
-         mir_value_t rec = mir_build_all(g->mu, vlog_lower_rvalue(g, prefix));
+         mir_value_t rec = vlog_deref_checked(g, prefix, v);
          mir_value_t qs = mir_build_record_ref(g->mu, rec, 0);
          mir_value_t len = mir_build_uarray_len(g->mu,
                                                 mir_build_load(g->mu, qs), 0);
@@ -31186,6 +31255,7 @@ static void vlog_fork_wait_loop(vlog_gen_t *g, mir_value_t group_var, int mode)
    mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
 
    mir_block_t resume_bb = mir_add_block(g->mu);
+   vlog_wait_mark(g);
    mir_build_wait(g->mu, resume_bb);
 
    mir_set_cursor(g->mu, resume_bb, MIR_APPEND);
@@ -31198,8 +31268,10 @@ static void vlog_lower_fork_ctrl(vlog_gen_t *g, vlog_node_t v)
 {
    mir_type_t t_offset = mir_offset_type(g->mu);
 
-   if (vlog_subkind(v) == V_FORK_WAIT)
+   if (vlog_subkind(v) == V_FORK_WAIT) {
       vlog_fork_wait_loop(g, MIR_NULL_VALUE, 2);
+      vlog_wait_resume(g);
+   }
    else {
       mir_value_t res = mir_build_fcall(g->mu, ident_new("__sv_fork_disable"),
                                         t_offset, MIR_NULL_STAMP, NULL, 0);
@@ -31245,7 +31317,7 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    for (gen_stack_t *it = gs; it != NULL; it = it->up) {
       if (it->block != NULL) {
          mir_value_t blk_args[] = {
-            group, mir_const(g->mu, t_offset, vlog_label_hash(it->block->name))
+            group, mir_const(g->mu, t_offset, vlog_block_label(it->block))
          };
          mir_value_t br = mir_build_fcall(g->mu, ident_new("__sv_fork_block"),
                                           t_offset, MIR_NULL_STAMP,
@@ -31388,11 +31460,12 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       for (int j = 0; j < caps->count; j++) {
          vlog_node_t d = caps->decls[j];
          const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+         const int nelems = vlog_ranges(d) > 0 ? vlog_size(d) : 1;
          int hops;
          mir_value_t var = mir_search_object(g->mu, d, &hops);
          const bool is_ref = mir_points_to(g->mu, var, MIR_TYPE_POINTER);
          const bool boxed = g->fork_escape != NULL
-            && hash_get(g->fork_escape, d) != NULL;
+            && hash_get(g->fork_escape, d) != NULL && is_ref;
          if (is_ref && !caps->by_ref[j] && !boxed)
             fatal_at(vlog_loc(s), "sorry, references cannot be captured by "
                      "a process forked with join_none");
@@ -31411,6 +31484,13 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
                g->mu, frame, field, mir_pointer_type(g->mu, ti->type));
             mir_build_store(g->mu, link,
                             is_ref ? mir_build_load(g->mu, var) : var);
+         }
+         else if (nelems > 1) {
+            mir_type_t t_arr = mir_carray_type(g->mu, nelems, ti->type);
+            mir_value_t link = mir_build_link_var(g->mu, frame, field, t_arr);
+            mir_value_t src = boxed ? mir_build_load(g->mu, var) : var;
+            mir_build_copy(g->mu, link, src,
+                           mir_const(g->mu, t_offset, nelems));
          }
          else {
             mir_value_t link = mir_build_link_var(g->mu, frame, field,
@@ -31475,8 +31555,11 @@ static void vlog_lower_capture(mir_unit_t *mu, object_t *obj)
    for (int j = 0; j < caps->count; j++) {
       vlog_node_t d = caps->decls[j];
       const type_info_t *ti = vlog_type_info(&g, vlog_type(d));
+      const int nelems = vlog_ranges(d) > 0 ? vlog_size(d) : 1;
+      mir_type_t val_type = nelems > 1
+         ? mir_carray_type(mu, nelems, ti->type) : ti->type;
       mir_type_t type = caps->is_sigref[j] ? ti->signal
-         : caps->by_ref[j] ? mir_pointer_type(mu, ti->type) : ti->type;
+         : caps->by_ref[j] ? mir_pointer_type(mu, ti->type) : val_type;
       mir_value_t var =
          mir_add_var(mu, type, ti->stamp,
                      ident_sprintf("%s$%d", istr(vlog_ident(d)), j), 0);
@@ -32312,11 +32395,13 @@ static bool vlog_crv_std_salt(vlog_gen_t *g, vlog_node_t v, int *salt,
        && vlog_has_ref(vlog_value(base))) {
       *prefix = vlog_ref(vlog_value(base));
       *decl = vlog_ref(base);
-      return true;
+      return vlog_crv_assoc_type(*decl) == NULL
+         && !vlog_crv_is_dynamic_array(*decl);
    }
    else if (vlog_kind(base) == V_REF && vlog_has_ref(base)) {
       *decl = vlog_ref(base);
-      return true;
+      return vlog_crv_assoc_type(*decl) == NULL
+         && !vlog_crv_is_dynamic_array(*decl);
    }
 
    return false;
@@ -32438,8 +32523,9 @@ static void vlog_crv_state_cb(vlog_node_t v, void *context)
             vlog_node_t dt = vlog_get_type(vlog_type(decl));
             if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
                 && vlog_subkind(dt) == DT_ASSOC) {
-               if ((vlog_flags(decl) & VLOG_F_RAND)
-                   && vlog_crv_is_target(cv->gen, decl))
+               if (((vlog_flags(decl) & VLOG_F_RAND)
+                    && vlog_crv_is_target(cv->gen, decl))
+                   || vlog_crv_is_std_var(cv->gen, decl))
                   cv->found = true;
                break;
             }
@@ -44240,13 +44326,17 @@ static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
          continue;
       }
 
-      // A name which is not a variable or a member of one, or an element with
-      // constant indices, is found in the constraints by its expression
+      // A name which is not a variable or a class property of one, or a fixed
+      // array element with constant indices, is found in the constraints by
+      // its expression
       int psalt;
       vlog_node_t pdecl, pprefix;
+      vlog_node_t base_type = vlog_kind(p) == V_MEMBER_REF
+         ? vlog_get_type(vlog_value(p)) : NULL;
       if (vlog_kind(p) != V_REF
           && !(vlog_kind(p) == V_MEMBER_REF && vlog_has_ref(p)
-               && vlog_kind(vlog_value(p)) == V_REF)
+               && vlog_kind(vlog_value(p)) == V_REF
+               && base_type != NULL && vlog_kind(base_type) == V_CLASS_DECL)
           && !vlog_crv_std_salt(g, p, &psalt, &pdecl, &pprefix)
           && vlog_crv_std_root(p) != NULL) {
          mir_value_t value = vlog_lower_rvalue(g, p);
@@ -44284,6 +44374,17 @@ static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
                               vlog_crv_to_offset(g, value),
                               vlog_crv_flags(g, width, vlog_crv_signed(g, p)),
                               vlog_crv_int(g, 1));
+
+         vlog_node_t dtype = vlog_get_type(p);
+         if (dtype != NULL && vlog_kind(dtype) == V_ENUM_DECL) {
+            const int nnames = vlog_decls(dtype);
+            for (int j = 0; j < nnames; j++) {
+               vlog_node_t en = vlog_decl(dtype, j);
+               CRV3(g, CRV_OP_VAR_DOMAIN, ctx, vars[nvars - 1],
+                    vlog_crv_to_offset(
+                       g, vlog_lower_rvalue(g, vlog_value(en))));
+            }
+         }
          continue;
       }
 
@@ -46811,10 +46912,20 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       }
       break;
    case V_FORK:
-      vlog_lower_fork(g, s, gs);
+      {
+         gen_stack_t *saved = g->wait_gs;
+         g->wait_gs = gs;
+         vlog_lower_fork(g, s, gs);
+         g->wait_gs = saved;
+      }
       break;
    case V_FORK_CTRL:
-      vlog_lower_fork_ctrl(g, s);
+      {
+         gen_stack_t *saved = g->wait_gs;
+         g->wait_gs = gs;
+         vlog_lower_fork_ctrl(g, s);
+         g->wait_gs = saved;
+      }
       break;
    case V_LOOP_JUMP:
       {
@@ -55262,7 +55373,19 @@ static mir_value_t vlog_add_local_var(vlog_gen_t *g, vlog_node_t d,
       type = vlog_ref_cell_type(g->mu, ti);
 
    if (g->fork_escape != NULL && hash_get(g->fork_escape, d) != NULL
-       && nelems == 1 && !vlog_is_ref_property(d)) {
+       && !vlog_is_ref_property(d)) {
+      if (nelems > 1) {
+         mir_type_t t_offset = mir_offset_type(g->mu);
+         mir_value_t acc = mir_build_new(g->mu, ti->type, ti->stamp,
+                                         mir_const(g->mu, t_offset, nelems));
+         mir_value_t cell = mir_build_all(g->mu, acc);
+         mir_type_t t_ptr = mir_pointer_type(g->mu, ti->type);
+         mir_value_t var = mir_add_var(g->mu, t_ptr, ti->stamp, name, 0);
+         mir_build_store(g->mu, var, cell);
+         mir_put_object(g->mu, d, var);
+         return cell;
+      }
+
       mir_value_t acc = mir_build_new(g->mu, type, ti->stamp, MIR_NULL_VALUE);
       mir_value_t cell = mir_build_all(g->mu, acc);
       mir_type_t t_ptr = mir_pointer_type(g->mu, type);
@@ -55936,6 +56059,12 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
    const bool builtin = !is_ctor
       && vlog_ident(v) == ident_new("uvm_dpi_get_next_arg");
 
+   if (!g.constfunc && !builtin && !(vlog_flags(v) & VLOG_F_DPI)) {
+      fork_escape_t fe = { .subr = v };
+      vlog_visit(v, vlog_collect_fork_escapes_cb, &fe);
+      g.fork_escape = fe.set;
+   }
+
    const int nports = is_ctor ? vlog_params(v) : vlog_ports(v);
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = is_ctor ? vlog_param(v, i) : vlog_port(v, i);
@@ -55976,6 +56105,21 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
             mir_build_store(mu, up, param);
             continue;
          }
+      }
+
+      if (g.fork_escape != NULL && hash_get(g.fork_escape, port) != NULL
+          && vlog_subkind(port) == V_PORT_INPUT
+          && !vlog_is_fixed_unpacked(port) && !vlog_is_const_ref(port)
+          && mir_equals(type, pti->type)) {
+         mir_value_t acc = mir_build_new(mu, pti->type, pti->stamp,
+                                         MIR_NULL_VALUE);
+         mir_value_t cell = mir_build_all(mu, acc);
+         mir_build_store(mu, cell, param);
+         mir_type_t t_ptr = mir_pointer_type(mu, pti->type);
+         mir_value_t local = mir_add_var(mu, t_ptr, pti->stamp, name, 0);
+         mir_build_store(mu, local, cell);
+         mir_put_object(mu, port, local);
+         continue;
       }
 
       mir_value_t local = mir_add_var(mu, type, pti->stamp, name, 0);
