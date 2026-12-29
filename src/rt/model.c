@@ -1750,8 +1750,11 @@ static void resolve_ancestor_signal(rt_model_t *m, rt_scope_t *s, uint8_t hops,
       fatal_trace("corrupt .elab.mir leaf descriptor");
 
    if (unlikely(anc->body_handle == JIT_HANDLE_INVALID)) {
+      if (unlikely(tree_decls(anc->where) == 0))
+         fatal_trace("corrupt .elab.mir leaf descriptor");
       tree_t hier = tree_decl(anc->where, 0);
-      assert(tree_kind(hier) == T_HIER);
+      if (unlikely(tree_kind(hier) != T_HIER))
+         fatal_trace("corrupt .elab.mir leaf descriptor");
       anc->body_handle = jit_lazy_compile(m->jit, tree_ident2(hier));
       if (anc->body_handle == JIT_HANDLE_INVALID)
          fatal_trace("failed to compile ancestor %s", istr(tree_ident2(hier)));
@@ -2022,7 +2025,8 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
    }
 
    if (desc->flags & LEAF_F_GEN_SHARED) {
-      if (unlikely(tree_genmaps(s->where) != 1 || nargs + 2u > LEAF_MAX_ARGS))
+      const unsigned need = (desc->param_vec2_mask & 1u) ? 1u : 2u;
+      if (unlikely(tree_genmaps(s->where) != 1 || nargs + need > LEAF_MAX_ARGS))
          fatal_trace("corrupt .elab.mir leaf descriptor");
       const uint64_t index =
          (uint32_t)tree_ival(tree_value(tree_genmap(s->where, 0)));
@@ -2032,8 +2036,12 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
    }
    else if (desc->flags & LEAF_F_PARAM_SHARED) {
       const int ngm = tree_genmaps(s->where);
+      if (unlikely((ngm & 1) != 0 || ngm > 64))
+         fatal_trace("corrupt .elab.mir LEAF_F_PARAM_SHARED");
       for (int gp = 0, pidx = 0; gp < ngm; gp += 2, pidx++) {
-         if (unlikely(nargs + 2u > LEAF_MAX_ARGS))
+         const unsigned need =
+            (desc->param_vec2_mask & (1u << pidx)) ? 1u : 2u;
+         if (unlikely(nargs + need > LEAF_MAX_ARGS))
             fatal_trace("corrupt .elab.mir leaf descriptor");
          uint64_t abits =
             (uint64_t)tree_ival(tree_value(tree_genmap(s->where, gp)));

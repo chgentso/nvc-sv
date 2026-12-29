@@ -1143,7 +1143,8 @@ void *jit_get_frame_slot(jit_t *j, jit_handle_t handle, void *p, unsigned slot)
    if (unlikely(load_acquire(&(f->linktab)) == NULL))
       jit_fill_irbuf(f);
 
-   assert(slot < f->nvars);
+   if (unlikely(slot >= f->nvars))
+      fatal_trace("corrupt .elab.mir frame slot %u >= %u", slot, f->nvars);
    return (char *)p + f->linktab[slot].offset;
 }
 

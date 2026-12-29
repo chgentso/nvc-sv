@@ -2292,6 +2292,34 @@ START_TEST(test_lvn15)
 }
 END_TEST
 
+START_TEST(test_lvn16)
+{
+   jit_t *j = jit_new(NULL, NULL);
+
+   // Duplicate trapping arithmetic ops must not be CSE'd to J_MOV because
+   // that would drop the overflow flag write.
+   const char *text =
+      "    MUL.32.O    R1, R0, R2     \n"
+      "    CMP.EQ      R1, #0         \n"
+      "    MUL.32.O    R3, R0, R2     \n"
+      "    SEND        #0, R1         \n"
+      "    SEND        #1, R3         \n"
+      "    RET                        \n";
+
+   jit_handle_t h = jit_assemble(j, ident_new("myfunc16"), text);
+
+   jit_func_t *f = jit_get_func(j, h);
+   jit_do_lvn(f);
+
+   ck_assert_int_eq(f->irbuf[0].op, J_MUL);
+   ck_assert_int_eq(f->irbuf[0].cc, JIT_CC_O);
+   ck_assert_int_eq(f->irbuf[2].op, J_MUL);
+   ck_assert_int_eq(f->irbuf[2].cc, JIT_CC_O);
+
+   jit_free(j);
+}
+END_TEST
+
 static unsigned count_cache_objs(const char *dir, size_t *total_bytes,
                                  char **first_file)
 {
@@ -4491,6 +4519,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_lvn13);
    tcase_add_test(tc, test_lvn14);
    tcase_add_test(tc, test_lvn15);
+   tcase_add_test(tc, test_lvn16);
    tcase_add_test(tc, test_cache_sha256);
    tcase_add_test(tc, test_cache_eviction);
    tcase_add_test(tc, test_cache_ignores_parent_dir_objs);

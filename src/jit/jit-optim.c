@@ -490,6 +490,11 @@ static void jit_lvn_generic(jit_ir_t *ir, lvn_state_t *state, valnum_t vn)
       else if (memcmp(tuple, tab->tuple, sizeof(tuple)) == 0) {
          assert(tab->ir->result != JIT_REG_INVALID);
 
+         if (jit_writes_flags(ir)) {
+            (*lvn_reg(state, ir->result)) = VN_INVALID;
+            return;
+         }
+
          ir->op   = J_MOV;
          ir->size = JIT_SZ_UNSPEC;
          ir->cc   = JIT_CC_NONE;
