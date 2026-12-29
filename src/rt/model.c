@@ -15430,27 +15430,91 @@ void x_pair_inout_conv(sig_shared_t *vhdl_ss, uint32_t vhdl_off,
    APUSH(m->conv_pair_list, cp);
 }
 
-typedef struct {
-   int        refs;       // Reference count (parent + forked child tasks)
-   int        live;       // Children still running
-   int        finished;   // Children that ran to completion
-   bool       ended;      // Parent has finished with this group
-   bool       detached;   // Ignored by disable fork / wait fork (clocking drives)
-   int64_t    name_label; // Hash of named fork label, or 0
-   int        nblocks;    // Enclosing named begin/fork block labels
-   int64_t   *block_labels;
-   rt_proc_t *waiter;
-   sv_task_t *parent;     // Task that forked the children
-} sv_group_t;
+typedef struct _sv_group sv_group_t;
+
+struct _sv_group {
+   int         refs;        // Reference count (parent + forked child tasks)
+   int         live;        // Children still running
+   int         finished;    // Children that ran to completion
+   bool        ended;       // Parent has finished with this group
+   bool        detached;    // Ignored by disable fork / wait fork (clocking drives)
+   int64_t     name_label;  // Hash of named fork label, or 0
+   int         nblocks;     // Enclosing named begin/fork block labels
+   int64_t    *block_labels;
+   rt_proc_t  *waiter;
+   sv_task_t  *parent;      // Task that forked the children
+   sv_group_t *parent_prev; // Intrusive list on parent->first_group
+   sv_group_t *parent_next;
+   int         all_idx;     // Index in sv_all_groups, or -1
+   int         named_idx;   // Index in sv_named_groups, or -1
+};
 
 typedef struct {
    rt_scope_t *scope;
-   uint64_t    label;
+   int64_t     label;
    sv_group_t *group;
 } sv_named_t;
 
 static A(sv_named_t) sv_named_groups = AINIT;
 static A(sv_group_t *) sv_all_groups = AINIT;
+
+static void sv_task_group_unlink(sv_group_t *g);
+
+static void sv_all_groups_add(sv_group_t *g)
+{
+   assert(g->all_idx == -1);
+   g->all_idx = sv_all_groups.count;
+   APUSH(sv_all_groups, g);
+}
+
+static void sv_all_groups_remove(sv_group_t *g)
+{
+   if (g->all_idx < 0)
+      return;
+
+   assert(g->all_idx < sv_all_groups.count);
+   assert(sv_all_groups.items[g->all_idx] == g);
+
+   const int idx = g->all_idx;
+   sv_group_t *last = sv_all_groups.items[--sv_all_groups.count];
+   if (idx < sv_all_groups.count) {
+      sv_all_groups.items[idx] = last;
+      last->all_idx = idx;
+   }
+   g->all_idx = -1;
+}
+
+static void sv_named_groups_add(sv_group_t *g, rt_scope_t *scope, int64_t label)
+{
+   assert(g->named_idx == -1);
+   g->named_idx = sv_named_groups.count;
+   const sv_named_t n = { scope, label, g };
+   APUSH(sv_named_groups, n);
+}
+
+static void sv_named_groups_remove(sv_group_t *g)
+{
+   if (g->named_idx < 0)
+      return;
+
+   assert(g->named_idx < sv_named_groups.count);
+   assert(sv_named_groups.items[g->named_idx].group == g);
+
+   const int idx = g->named_idx;
+   const sv_named_t last = sv_named_groups.items[--sv_named_groups.count];
+   if (idx < sv_named_groups.count) {
+      sv_named_groups.items[idx] = last;
+      last.group->named_idx = idx;
+   }
+   g->named_idx = -1;
+}
+
+static void sv_group_deactivate(sv_group_t *g)
+{
+   g->waiter = NULL;
+   sv_named_groups_remove(g);
+   sv_task_group_unlink(g);
+}
 
 static void sv_groups_free(void)
 {
@@ -15466,19 +15530,8 @@ static void sv_groups_free(void)
 
 static void sv_group_free(sv_group_t *g)
 {
-   for (int i = 0; i < sv_all_groups.count; i++) {
-      if (sv_all_groups.items[i] == g) {
-         sv_all_groups.items[i] = sv_all_groups.items[--sv_all_groups.count];
-         break;
-      }
-   }
-
-   for (int i = 0; i < sv_named_groups.count; i++) {
-      if (sv_named_groups.items[i].group == g) {
-         sv_named_groups.items[i] = sv_named_groups.items[--sv_named_groups.count];
-         break;
-      }
-   }
+   sv_group_deactivate(g);
+   sv_all_groups_remove(g);
 
    free(g->block_labels);
    free(g);
@@ -15514,6 +15567,7 @@ struct _sv_task {
    struct _sv_task *next_sibling;
    struct _sv_task *prev_sibling;
    sv_group_t      *group;
+   sv_group_t      *first_group;
    int64_t          block_label;   // Named block this process executes
    int              live_children;
    rt_proc_t       *waiter;        // Blocked in wait fork
@@ -15575,23 +15629,45 @@ static bool sv_task_hold(rt_proc_t *p)
    return true;
 }
 
+static void sv_task_group_link(sv_task_t *parent, sv_group_t *g)
+{
+   assert(g->parent == NULL);
+   assert(g->parent_prev == NULL && g->parent_next == NULL);
+
+   g->parent = parent;
+   g->parent_prev = NULL;
+   g->parent_next = parent->first_group;
+   if (parent->first_group != NULL)
+      parent->first_group->parent_prev = g;
+   parent->first_group = g;
+}
+
+static void sv_task_group_unlink(sv_group_t *g)
+{
+   sv_task_t *parent = g->parent;
+   if (parent == NULL)
+      return;
+
+   if (g->parent_prev != NULL)
+      g->parent_prev->parent_next = g->parent_next;
+   else {
+      assert(parent->first_group == g);
+      parent->first_group = g->parent_next;
+   }
+
+   if (g->parent_next != NULL)
+      g->parent_next->parent_prev = g->parent_prev;
+
+   g->parent = NULL;
+   g->parent_prev = NULL;
+   g->parent_next = NULL;
+}
+
 static void sv_task_detach_groups(sv_task_t *t)
 {
-   for (int i = sv_all_groups.count - 1; i >= 0; i--) {
-      sv_group_t *g = sv_all_groups.items[i];
-      if (g->parent != t)
-         continue;
-
-      g->waiter = NULL;
-      g->parent = NULL;
-
-      for (int j = 0; j < sv_named_groups.count; ) {
-         if (sv_named_groups.items[j].group == g)
-            sv_named_groups.items[j] =
-               sv_named_groups.items[--sv_named_groups.count];
-         else
-            j++;
-      }
+   while (t->first_group != NULL) {
+      sv_group_t *g = t->first_group;
+      sv_group_deactivate(g);
 
       if (!g->ended) {
          g->ended = true;
@@ -18705,6 +18781,9 @@ static void sv_group_child_gone(rt_model_t *m, sv_group_t *g)
       if (!waiter->wakeable.zombie)
          deltaq_insert_proc(m, 0, waiter);
    }
+
+   if (g->ended && g->live == 0)
+      sv_group_deactivate(g);
 }
 
 static void sv_task_finish(rt_model_t *m, sv_task_t *t, bool completed)
@@ -18901,9 +18980,12 @@ void *x_sv_fork_begin(void)
 {
    sv_group_t *g = xcalloc(sizeof(sv_group_t));
    g->refs = 1;
-   APUSH(sv_all_groups, g);
+   g->all_idx = -1;
+   g->named_idx = -1;
+   sv_all_groups_add(g);
    rt_proc_t *proc = get_active_proc();
-   g->parent = proc != NULL ? sv_task_for(proc) : NULL;
+   if (proc != NULL)
+      sv_task_group_link(sv_task_for(proc), g);
    return g;
 }
 
@@ -18922,17 +19004,7 @@ void x_sv_fork_name(void *arg, int64_t label)
 
    sv_group_t *g = arg;
    g->name_label = label;
-
-   const sv_named_t n = { proc->scope, label, arg };
-   for (int i = 0; i < sv_named_groups.count; i++) {
-      if (sv_named_groups.items[i].scope == n.scope
-          && sv_named_groups.items[i].label == label) {
-         sv_named_groups.items[i] = n;
-         return;
-      }
-   }
-
-   APUSH(sv_named_groups, n);
+   sv_named_groups_add(g, proc->scope, label);
 }
 
 static void sv_task_interrupt(rt_model_t *m, sv_task_t *t);
@@ -18955,6 +19027,54 @@ static rt_scope_t *sv_find_scope_by_hash(rt_scope_t *s, int64_t scope_hash)
    return NULL;
 }
 
+static bool sv_disable_named_groups(rt_model_t *m, rt_scope_t *scope,
+                                    int64_t label, sv_group_t *skip)
+{
+   if (sv_named_groups.count == 0)
+      return false;
+
+   sv_group_t *stack_matches[8];
+   sv_group_t **matches = stack_matches;
+   int cap = ARRAY_LEN(stack_matches);
+   int nmatch = 0;
+
+   for (int i = 0; i < sv_named_groups.count; i++) {
+      const sv_named_t *n = &(sv_named_groups.items[i]);
+      if (n->scope == scope && n->label == label && n->group != skip) {
+         if (nmatch == cap) {
+            cap *= 2;
+            if (matches == stack_matches) {
+               matches = xmalloc_array(cap, sizeof(sv_group_t *));
+               memcpy(matches, stack_matches, nmatch * sizeof(sv_group_t *));
+            }
+            else
+               matches = xrealloc_array(matches, cap, sizeof(sv_group_t *));
+         }
+         n->group->refs++;
+         matches[nmatch++] = n->group;
+      }
+   }
+
+   for (int i = 0; i < nmatch; i++) {
+      sv_group_t *og = matches[i];
+      sv_task_t *op = og->parent;
+      if (op != NULL) {
+         for (sv_task_t *c = op->first_child; c != NULL; ) {
+            sv_task_t *next = c->next_sibling;
+            if (c->group == og && !c->killed)
+               sv_task_kill_tree(m, c);
+            c = next;
+         }
+      }
+      sv_group_unref(og);
+   }
+
+   if (matches != stack_matches)
+      free(matches);
+
+   return nmatch > 0;
+}
+
 static int64_t sv_fork_disable_in_scope(rt_proc_t *proc, rt_scope_t *scope,
                                         int64_t label)
 {
@@ -18963,24 +19083,8 @@ static int64_t sv_fork_disable_in_scope(rt_proc_t *proc, rt_scope_t *scope,
 
    rt_model_t *m = get_model();
 
-   for (int i = 0; i < sv_named_groups.count; i++) {
-      const sv_named_t *n = &(sv_named_groups.items[i]);
-      if (n->scope != scope || n->label != label)
-         continue;
-
-      sv_group_t *g = n->group;
-      sv_task_t *parent = g->parent;
-      if (parent != NULL) {
-         for (sv_task_t *c = parent->first_child; c != NULL; ) {
-            sv_task_t *next = c->next_sibling;
-            if (c->group == g)
-               sv_task_kill_tree(m, c);
-            c = next;
-         }
-      }
-
+   if (sv_disable_named_groups(m, scope, label, NULL))
       return sv_task_for(proc)->killed;
-   }
 
    // A named block executed by a forked process
    for (int i = scope->procs.count - 1; i >= 0; i--) {
@@ -19081,6 +19185,8 @@ void x_sv_fork_end(void *arg)
    sv_group_t *g = arg;
    if (!g->ended) {
       g->ended = true;
+      if (g->live == 0)
+         sv_group_deactivate(g);
       sv_group_unref(g);
    }
 }
@@ -19250,7 +19356,7 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
    if (g == NULL || parent == NULL)
       return 0;
 
-   // Capture before sv_task_kill_tree may free g via sv_group_child_gone
+   // Capture before sv_task_kill_tree may deactivate g via sv_group_child_gone
    const int64_t fname = g->name_label;
 
    // The parent only unwinds if it is still waiting inside the block
@@ -19272,40 +19378,8 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
 
    // IEEE 1800-2023 9.6.2: disabling a named fork inside an automatic task
    // disables all concurrent invocations of that fork in the same scope
-   if (label == 0 && fname != 0 && proc->scope != NULL
-       && sv_all_groups.count > 0) {
-      rt_scope_t *scope = proc->scope;
-      int nmatch = 0;
-      sv_group_t **matches LOCAL = xmalloc_array(sv_all_groups.count,
-                                                 sizeof(sv_group_t *));
-      for (int i = 0; i < sv_all_groups.count; i++) {
-         sv_group_t *og = sv_all_groups.items[i];
-         if (og != g && og->name_label == fname && og->parent != NULL
-             && og->parent->proc != NULL && og->parent->proc->scope == scope)
-            matches[nmatch++] = og;
-      }
-      for (int i = 0; i < nmatch; i++) {
-         sv_group_t *og = matches[i];
-         bool alive = false;
-         for (int j = 0; j < sv_all_groups.count; j++) {
-            if (sv_all_groups.items[j] == og) {
-               alive = true;
-               break;
-            }
-         }
-         if (!alive)
-            continue;
-         sv_task_t *op = og->parent;
-         if (op == NULL)
-            continue;
-         for (sv_task_t *c = op->first_child; c != NULL; ) {
-            sv_task_t *next = c->next_sibling;
-            if (c->group == og && !c->killed)
-               sv_task_kill_tree(m, c);
-            c = next;
-         }
-      }
-   }
+   if (label == 0 && fname != 0 && proc->scope != NULL)
+      sv_disable_named_groups(m, proc->scope, fname, g);
 
    if (interrupt)
       sv_task_interrupt(m, parent);
