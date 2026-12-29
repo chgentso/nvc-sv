@@ -62,72 +62,101 @@ static void to_string_real_format(jit_scalar_t *args, tlab_t *tlab,
                                   int first_arg)
 {
    double value = args[first_arg].real;
-   const void *fmt_ptr = args[first_arg + 1].pointer;
+   const char *fmt_ptr = args[first_arg + 1].pointer;
    size_t fmt_length = ffi_array_length(args[first_arg + 3].integer);
 
    if (fmt_length > 0
        && (fmt_ptr == NULL || memchr(fmt_ptr, '\0', fmt_length) != NULL))
       jit_msg(NULL, DIAG_FATAL, "invalid format string in TO_STRING");
 
-   char *fmt_cstr LOCAL = null_terminate(fmt_ptr, fmt_length);
-
-   if (fmt_cstr[0] != '%')
+   if (fmt_length == 0 || fmt_ptr[0] != '%')
       jit_msg(NULL, DIAG_FATAL, "conversion specification must "
               "start with '%%'");
 
-   const char *p = fmt_cstr + 1;
+   const int fmt_diag_len = (int)(fmt_length > 256 ? 256 : fmt_length);
+   const char *p = fmt_ptr + 1;
+   const char *end = fmt_ptr + fmt_length;
 
    // Optional C99 fprintf flags (IEEE 1076-2008 5.2.6)
-   while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0')
+   while (p < end
+          && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0'))
       p++;
 
    // Optional field width
    int64_t width = 0;
-   while (*p >= '0' && *p <= '9') {
+   while (p < end && *p >= '0' && *p <= '9') {
       width = width * 10 + (*p++ - '0');
       if (width > 1000000)
-         jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
+         jit_msg(NULL, DIAG_FATAL, "invalid format \"%.*s\"",
+                 fmt_diag_len, fmt_ptr);
    }
 
    // Optional precision
-   if (*p == '.') {
+   if (p < end && *p == '.') {
       p++;
       int64_t prec = 0;
-      while (*p >= '0' && *p <= '9') {
+      while (p < end && *p >= '0' && *p <= '9') {
          prec = prec * 10 + (*p++ - '0');
          if (prec > 1000000)
-            jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
+            jit_msg(NULL, DIAG_FATAL, "invalid format \"%.*s\"",
+                    fmt_diag_len, fmt_ptr);
       }
    }
 
    // Required single floating-point conversion specifier at end of string
+   if (p == end)
+      jit_msg(NULL, DIAG_FATAL, "invalid format \"%.*s\"",
+              fmt_diag_len, fmt_ptr);
+
    switch (*p) {
    case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
    case 'a': case 'A':
-      if (p[1] != '\0')
-         jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
+      if (p + 1 != end)
+         jit_msg(NULL, DIAG_FATAL, "invalid format \"%.*s\"",
+                 fmt_diag_len, fmt_ptr);
       break;
    default:
-      if (*p == '\0')
-         jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
-      else
-         jit_msg(NULL, DIAG_FATAL, "illegal character '%c' in format \"%s\"",
-                 *p, fmt_cstr + 1);
+      jit_msg(NULL, DIAG_FATAL, "illegal character '%c' in format \"%.*s\"",
+              *p, (int)(fmt_length - 1 > 256 ? 256 : fmt_length - 1),
+              fmt_ptr + 1);
+   }
+
+   char fmt_stack[64];
+   char *fmt_heap = NULL;
+   const char *fmt_cstr;
+   if (fmt_length < sizeof(fmt_stack)) {
+      memcpy(fmt_stack, fmt_ptr, fmt_length);
+      fmt_stack[fmt_length] = '\0';
+      fmt_cstr = fmt_stack;
+   }
+   else {
+      fmt_heap = null_terminate((const uint8_t *)fmt_ptr, fmt_length);
+      fmt_cstr = fmt_heap;
    }
 
    char buf[64];
    int len = snprintf(buf, sizeof(buf), fmt_cstr, value);
-   if (len < 0)
-      jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
-   else if ((size_t)len < sizeof(buf))
+   if (len < 0) {
+      free(fmt_heap);
+      jit_msg(NULL, DIAG_FATAL, "invalid format \"%.*s\"",
+              fmt_diag_len, fmt_ptr);
+   }
+   else if ((size_t)len < sizeof(buf)) {
+      free(fmt_heap);
       ffi_return_string(buf, args, tlab);
+   }
    else {
-      char *ext LOCAL = xmalloc((size_t)len + 1);
+      char *ext = xmalloc((size_t)len + 1);
       int len2 = snprintf(ext, (size_t)len + 1, fmt_cstr, value);
-      if (len2 < 0)
-         jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
+      free(fmt_heap);
+      if (len2 < 0) {
+         free(ext);
+         jit_msg(NULL, DIAG_FATAL, "invalid format \"%.*s\"",
+                 fmt_diag_len, fmt_ptr);
+      }
 
       ffi_return_string(ext, args, tlab);
+      free(ext);
    }
 }
 
@@ -196,18 +225,21 @@ void _std_to_string_real_digits(jit_scalar_t *args, tlab_t *tlab)
    else if ((size_t)len < sizeof(buf))
       ffi_return_string(buf, args, tlab);
    else {
-      char *ext LOCAL = xmalloc((size_t)len + 1);
+      char *ext = xmalloc((size_t)len + 1);
       int len2;
       if (digits == 0)
          len2 = snprintf(ext, (size_t)len + 1, "%.17g", value);
       else
          len2 = snprintf(ext, (size_t)len + 1, "%.*f", (int)digits, value);
 
-      if (len2 < 0)
+      if (len2 < 0) {
+         free(ext);
          jit_msg(NULL, DIAG_FATAL,
                  "TO_STRING result too long for %"PRIi64" digits", digits);
+      }
 
       ffi_return_string(ext, args, tlab);
+      free(ext);
    }
 }
 
