@@ -98,3 +98,53 @@ test "$rc" -lt 128
 ! grep -q "Fatal:" dirinc.out
 ! grep -q "mmap failed" dirinc.out
 grep -qi "is a directory" dirinc.out
+
+# --- /dev/null (and symlink to /dev/null) accepted as empty 0-byte input ---
+cat > nullinc.sv <<'SVEOF'
+`include "/dev/null"
+module nullinc;
+  initial $display("DEV_NULL_OK");
+endmodule
+SVEOF
+
+nvc --preprocess nullinc.sv > nullinc.pp 2> nullinc.err
+nvc -a nullinc.sv -e nullinc -r > nullinc.out 2>&1
+grep -q "DEV_NULL_OK" nullinc.out
+
+ln -sf /dev/null null_link.svh
+cat > nulllink.sv <<'SVEOF'
+`include "null_link.svh"
+module nulllink;
+  initial $display("DEV_NULL_LINK_OK");
+endmodule
+SVEOF
+
+nvc -a nulllink.sv -e nulllink -r > nulllink.out 2>&1
+grep -q "DEV_NULL_LINK_OK" nulllink.out
+
+# Direct /dev/null input succeeds cleanly
+nvc --preprocess /dev/null > devnull.pp 2> devnull.err
+nvc -a /dev/null > devnull_a.out 2>&1
+
+# Non-null char devices like /dev/zero remain rejected cleanly (no hang/crash)
+cat > zeroinc.sv <<'SVEOF'
+`include "/dev/zero"
+module zeroinc;
+endmodule
+SVEOF
+
+rc=0
+timeout 10 nvc --preprocess zeroinc.sv > zeroinc.out 2>&1 || rc=$?
+test "$rc" -ne 0
+test "$rc" -ne 124
+test "$rc" -lt 128
+! grep -q "Fatal:" zeroinc.out
+! grep -q "mmap failed" zeroinc.out
+grep -qi "not a regular file" zeroinc.out
+
+rc=0
+timeout 10 nvc --preprocess /dev/zero > zerofile.out 2>&1 || rc=$?
+test "$rc" -ne 0
+test "$rc" -ne 124
+test "$rc" -lt 128
+grep -qi "not a regular file" zerofile.out

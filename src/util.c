@@ -1720,6 +1720,16 @@ static bool fill_file_info(file_info_t *info, HANDLE handle)
 {
    memset(info, '\0', sizeof(file_info_t));
 
+   const DWORD ftype = GetFileType(handle);
+   if (ftype == FILE_TYPE_PIPE) {
+      info->type = FILE_FIFO;
+      return true;
+   }
+   else if (ftype == FILE_TYPE_CHAR) {
+      info->type = FILE_OTHER;
+      return true;
+   }
+
    BY_HANDLE_FILE_INFORMATION hinfo;
    if (!GetFileInformationByHandle(handle, &hinfo))
       fatal_win32("GetFileInformationByHandle");
@@ -1745,10 +1755,12 @@ static void fill_file_info(file_info_t *info, const struct stat *st)
 
    if (S_ISDIR(st->st_mode))
       info->type = FILE_DIR;
-   else if (!S_ISREG(st->st_mode))
+   else if (S_ISREG(st->st_mode))
+      info->type = FILE_REGULAR;
+   else if (S_ISFIFO(st->st_mode))
       info->type = FILE_FIFO;
    else
-      info->type = FILE_REGULAR;
+      info->type = FILE_OTHER;
 
    info->mtime = st->st_mtime * UINT64_C(1000000000);
 
@@ -1759,6 +1771,32 @@ static void fill_file_info(file_info_t *info, const struct stat *st)
 #endif
 }
 #endif  // !__MINGW32__
+
+bool is_null_device_handle(int fd, const char *path)
+{
+#ifdef __MINGW32__
+   HANDLE handle = (HANDLE)_get_osfhandle(fd);
+   if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_CHAR)
+      return false;
+
+   if (path == NULL)
+      return false;
+
+   const char *base = strrchr(path, '\\');
+   const char *fslash = strrchr(path, '/');
+   if (fslash != NULL && (base == NULL || fslash > base))
+      base = fslash;
+   base = (base != NULL) ? base + 1 : path;
+
+   return strcasecmp(base, "NUL") == 0;
+#else
+   (void)path;
+   struct stat st, null_st;
+   return fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)
+      && stat("/dev/null", &null_st) == 0 && S_ISCHR(null_st.st_mode)
+      && st.st_rdev == null_st.st_rdev;
+#endif
+}
 
 bool get_file_info(const char *path, file_info_t *info)
 {

@@ -201,40 +201,47 @@ static void input_from_file_kind(const char *file, bool force_sdf)
          fatal_errno("opening %s", file);
    }
 
-   file_info_t info;
-   if (!get_handle_info(fd, &info))
-      fatal_errno("%s: cannot get file info", file);
-
-   if (info.type == FILE_FIFO) {
-      // Read all the data from the pipe into a buffer
-      size_t bufsz = 16384, total = 0;
-      char *buf = xmalloc(bufsz);
-      int nbytes;
-      do {
-         if (bufsz - 1 - input_buf.file_sz == 0)
-            buf = xrealloc(buf, bufsz *= 2);
-
-         nbytes = read(fd, buf + total, bufsz - 1 - total);
-         if (nbytes < 0)
-            fatal_errno("read");
-
-         total += nbytes;
-         buf[total] = '\0';
-      } while (nbytes > 0);
-
-      input_from_buffer(buf, total, FILE_INVALID, kind);
+   if (is_null_device_handle(fd, file)) {
+      file_ref_t file_ref = loc_file_ref(file, NULL);
+      input_from_buffer("", 0, file_ref, kind);
    }
-   else if (info.type == FILE_REGULAR) {
-      void *map = NULL;
-      if (info.size > 0)
-         map = map_file(fd, info.size);
+   else {
+      file_info_t info;
+      if (!get_handle_info(fd, &info))
+         fatal_errno("%s: cannot get file info", file);
 
-      file_ref_t file_ref = loc_file_ref(file, map);
+      if (info.type == FILE_FIFO
+          || (fd == STDIN_FILENO && info.type == FILE_OTHER)) {
+         // Read all the data from the pipe into a buffer
+         size_t bufsz = 16384, total = 0;
+         char *buf = xmalloc(bufsz);
+         int nbytes;
+         do {
+            if (bufsz - 1 - input_buf.file_sz == 0)
+               buf = xrealloc(buf, bufsz *= 2);
 
-      input_from_buffer(map, info.size, file_ref, kind);
+            nbytes = read(fd, buf + total, bufsz - 1 - total);
+            if (nbytes < 0)
+               fatal_errno("read");
+
+            total += nbytes;
+            buf[total] = '\0';
+         } while (nbytes > 0);
+
+         input_from_buffer(buf, total, FILE_INVALID, kind);
+      }
+      else if (info.type == FILE_REGULAR) {
+         void *map = NULL;
+         if (info.size > 0)
+            map = map_file(fd, info.size);
+
+         file_ref_t file_ref = loc_file_ref(file, map);
+
+         input_from_buffer(map, info.size, file_ref, kind);
+      }
+      else
+         fatal("opening %s: not a regular file", file);
    }
-   else
-      fatal("opening %s: not a regular file", file);
 
    close(fd);
 }
@@ -389,6 +396,19 @@ void push_file(const char *file, const loc_t *srcloc)
       push_buffer("", 0, FILE_INVALID);
    }
    else {
+      if (is_null_device_handle(fd, actual)) {
+         close(fd);
+
+         file_ref_t file_ref = loc_file_ref(file, NULL);
+
+         if (record_includes)
+            note_include(actual);
+
+         push_buffer("", 0, file_ref);
+         input_buf.dir = file_directory(actual);
+         return;
+      }
+
       file_info_t info;
       if (!get_handle_info(fd, &info)) {
          close(fd);

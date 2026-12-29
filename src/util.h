@@ -379,6 +379,7 @@ typedef enum {
    FILE_REGULAR,
    FILE_DIR,
    FILE_FIFO,
+   FILE_OTHER,
 } file_type_t;
 
 typedef struct {
@@ -389,6 +390,7 @@ typedef struct {
 
 bool get_file_info(const char *path, file_info_t *info);
 bool get_handle_info(int fd, file_info_t *info);
+bool is_null_device_handle(int fd, const char *path);
 
 #define SHA_HEX_LEN (20 * 2 + 1)
 void get_hex_hash(const char *str, char out[SHA_HEX_LEN]);
