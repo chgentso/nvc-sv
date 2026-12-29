@@ -2679,10 +2679,22 @@ static const char *vlog_param_value(conn_design_t *cd, vlog_node_t d)
          tb_append(tb, '"');
          for (int i = number_width(n) / 8 - 1; i >= 0; i--) {
             const uint8_t c = number_byte(n, i);
-            if (c == '"' || c == '\\')
-               tb_append(tb, '\\');
-            if (c >= ' ' && c != 0x7f)
-               tb_append(tb, c);
+            switch (c) {
+            case '"':  tb_cat(tb, "\\\""); break;
+            case '\\': tb_cat(tb, "\\\\"); break;
+            case '\n': tb_cat(tb, "\\n");  break;
+            case '\t': tb_cat(tb, "\\t");  break;
+            case '\r': tb_cat(tb, "\\r");  break;
+            case '\v': tb_cat(tb, "\\v");  break;
+            case '\f': tb_cat(tb, "\\f");  break;
+            case '\a': tb_cat(tb, "\\a");  break;
+            default:
+               if (c < 0x20 || c == 0x7f)
+                  tb_printf(tb, "\\%03o", c);
+               else
+                  tb_append(tb, c);
+               break;
+            }
          }
          tb_append(tb, '"');
       }

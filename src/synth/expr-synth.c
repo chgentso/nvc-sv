@@ -223,6 +223,111 @@ rtlil_wire_t *synth_ctx_wire(synth_ctx_t *ctx, const char *name)
    return w;
 }
 
+static bool sv_is_simple_ident(const char *s)
+{
+   if (s == NULL || s[0] == '\0')
+      return false;
+   if (!(isalpha((unsigned char)s[0]) || s[0] == '_'))
+      return false;
+   for (const char *p = s + 1; *p != '\0'; p++) {
+      if (!(isalnum((unsigned char)*p) || *p == '_' || *p == '$'))
+         return false;
+   }
+   return true;
+}
+
+static void sv_ident_fmt_tb(text_buf_t *tb, const char *name)
+{
+   if (sv_is_simple_ident(name))
+      tb_cat(tb, name);
+   else {
+      tb_append(tb, '\\');
+      tb_cat(tb, name);
+      tb_append(tb, ' ');
+   }
+}
+
+char *synth_sv_ident_fmt(const char *name)
+{
+   if (sv_is_simple_ident(name))
+      return xstrdup(name);
+   return xasprintf("\\%s ", name);
+}
+
+static bool is_reserved_formal_name(const char *name)
+{
+   static const char *const pfx[] = {
+      "formal_fail_", "formal_cover_", "formal_live_",
+      "lv_pool_overflow_",
+   };
+   for (size_t i = 0; i < ARRAY_LEN(pfx); i++) {
+      size_t len = strlen(pfx[i]);
+      if (strncmp(name, pfx[i], len) == 0 && name[len] != '\0') {
+         bool all_digits = true;
+         for (const char *p = name + len; *p != '\0'; p++) {
+            if (!isdigit((unsigned char)*p)) {
+               all_digits = false;
+               break;
+            }
+         }
+         if (all_digits)
+            return true;
+      }
+   }
+   return false;
+}
+
+rtlil_sig_t synth_ctx_input_sv(synth_ctx_t *ctx, const char *name,
+                               const char *bind_expr, int width)
+{
+   assert(width > 0);
+   char *owned_bind = bind_expr == NULL ? synth_sv_ident_fmt(name) : NULL;
+   const char *bexpr = bind_expr != NULL ? bind_expr : owned_bind;
+
+   // Reuse an existing input wire with the exact same SV bind expression.
+   const int nw = rtlil_wire_count(ctx->mod);
+   for (int i = 0; i < nw; i++) {
+      rtlil_wire_t *ew = rtlil_wire_at(ctx->mod, i);
+      if (rtlil_wire_dir(ew) != RTLIL_PORT_INPUT)
+         continue;
+      const char *eb = rtlil_wire_bind_expr(ew);
+      if (eb != NULL && strcmp(eb, bexpr) == 0) {
+         if (rtlil_wire_width(ew) != width)
+            fatal("formal synthesis: conflicting widths for signal '%s' "
+                  "(%d vs %d)", bexpr, rtlil_wire_width(ew), width);
+         free(owned_bind);
+         return rtlil_sig_from_wire(ctx->mod, ew);
+      }
+   }
+
+   char *base = ctx->scope != NULL
+      ? xasprintf("%s.%s", ctx->scope, name)
+      : xstrdup(name);
+   char *wname = base;
+   if (is_reserved_formal_name(base))
+      wname = xasprintf("in$%s", base);
+   if (rtlil_find_wire(ctx->mod, wname) != NULL) {
+      char *prefix = xasprintf("hier$%s", base);
+      if (wname != base)
+         free(wname);
+      wname = prefix;
+      unsigned k = 2;
+      while (rtlil_find_wire(ctx->mod, wname) != NULL) {
+         char *next = xasprintf("hier$%s#%u", base, k++);
+         free(wname);
+         wname = next;
+      }
+   }
+
+   rtlil_wire_t *w = rtlil_add_wire(ctx->mod, wname, width, RTLIL_PORT_INPUT);
+   rtlil_wire_set_bind_expr(w, bexpr);
+   if (wname != base)
+      free(wname);
+   free(base);
+   free(owned_bind);
+   return rtlil_sig_from_wire(ctx->mod, w);
+}
+
 rtlil_sig_t synth_ctx_input(synth_ctx_t *ctx, const char *name, int width)
 {
    assert(width > 0);
@@ -569,7 +674,93 @@ static rtlil_sig_t sv_ref(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
       fatal_at(vlog_loc(v), "sorry, reference '%s' has undefined width and "
                "is not synthesizable for formal", istr(vlog_ident(decl)));
 
-   rtlil_sig_t s = synth_ctx_input(ctx, istr(vlog_ident(decl)), width);
+   rtlil_sig_t s = synth_ctx_input_sv(ctx, istr(vlog_ident(decl)), NULL, width);
+   bool sign = ctx_signed >= 0 ? ctx_signed : vlog_is_signed(v);
+   return sig_extend(m, s, rw, sign);
+}
+
+static void sv_hier_path(vlog_node_t v, text_buf_t *raw_tb, text_buf_t *bind_tb)
+{
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_MOD_REF:
+      {
+         const char *s = istr(vlog_ident(v));
+         tb_cat(raw_tb, s);
+         sv_ident_fmt_tb(bind_tb, s);
+      }
+      return;
+   case V_HIER_REF:
+      {
+         sv_hier_path(vlog_value(v), raw_tb, bind_tb);
+         const char *s = istr(vlog_ident(v));
+         tb_append(raw_tb, '.');
+         tb_cat(raw_tb, s);
+         tb_append(bind_tb, '.');
+         sv_ident_fmt_tb(bind_tb, s);
+      }
+      return;
+   case V_BIT_SELECT:
+      {
+         if (vlog_params(v) == 1) {
+            int64_t idx;
+            if (vlog_get_const(vlog_param(v, 0), &idx)) {
+               sv_hier_path(vlog_value(v), raw_tb, bind_tb);
+               tb_printf(raw_tb, "[%"PRIi64"]", idx);
+               tb_printf(bind_tb, "[%"PRIi64"]", idx);
+               return;
+            }
+         }
+         fatal_at(vlog_loc(v), "sorry, dynamic hierarchical reference prefix "
+                  "is not synthesizable for formal");
+      }
+   default:
+      fatal_at(vlog_loc(v), "sorry, hierarchical reference prefix kind %s is "
+               "not synthesizable for formal", vlog_kind_str(vlog_kind(v)));
+   }
+}
+
+rtlil_sig_t synth_vlog_hier_input(synth_ctx_t *ctx, vlog_node_t v, int width)
+{
+   assert(width > 0);
+   LOCAL_TEXT_BUF raw_tb = tb_new();
+   LOCAL_TEXT_BUF bind_tb = tb_new();
+   sv_hier_path(v, raw_tb, bind_tb);
+   return synth_ctx_input_sv(ctx, tb_get(raw_tb), tb_get(bind_tb), width);
+}
+
+static rtlil_sig_t sv_hier_ref(rtlil_mod_t *m, vlog_node_t v,
+                               synth_ctx_t *ctx, int rw, int ctx_signed)
+{
+   if (!vlog_has_ref(v))
+      fatal_at(vlog_loc(v), "sorry, unbound hierarchical reference is not "
+               "synthesizable for formal");
+
+   vlog_node_t decl = vlog_ref(v);
+   switch (vlog_kind(decl)) {
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_ENUM_NAME:
+      if (vlog_has_value(decl)) {
+         rtlil_sig_t s = sv_synth(m, vlog_value(decl), ctx, 0, -1);
+         unsigned natural = synth_vlog_width(v);
+         if (natural > 0)
+            s = sig_extend(m, s, natural, vlog_is_signed(decl));
+         bool sign = ctx_signed >= 0 ? ctx_signed : vlog_is_signed(v);
+         return sig_extend(m, s, rw, sign);
+      }
+      break;
+   default:
+      break;
+   }
+
+   int width = (int)synth_vlog_width(v);
+   if (width <= 0)
+      fatal_at(vlog_loc(v), "sorry, hierarchical reference '%s' has undefined "
+               "width and is not synthesizable for formal",
+               istr(vlog_ident(decl)));
+
+   rtlil_sig_t s = synth_vlog_hier_input(ctx, v, width);
    bool sign = ctx_signed >= 0 ? ctx_signed : vlog_is_signed(v);
    return sig_extend(m, s, rw, sign);
 }
@@ -1221,10 +1412,7 @@ static rtlil_sig_t sv_synth(rtlil_mod_t *m, vlog_node_t v, synth_ctx_t *ctx,
    case V_REF:
       return sv_ref(m, v, ctx, rw, ctx_signed);
    case V_HIER_REF:
-      if (vlog_has_ref(v))
-         return sv_ref(m, v, ctx, rw, ctx_signed);
-      fatal_at(vlog_loc(v), "sorry, unbound hierarchical reference is not "
-               "synthesizable for formal");
+      return sv_hier_ref(m, v, ctx, rw, ctx_signed);
    case V_MEMBER_REF:
       return sv_member_ref(m, v, ctx, rw, ctx_signed);
    case V_BINARY:
@@ -1297,8 +1485,23 @@ static int vhdl_type_width(type_t type)
    if (type_is_array(type)) {
       if (type_is_unconstrained(type))
          return 0;
-      unsigned w = type_width(type);
-      return (int)w;
+      int elem_w = vhdl_type_width(type_elem(type));
+      if (elem_w <= 0)
+         return 0;
+      const int ndims = (int)dimension_of(type);
+      uint64_t total = (uint64_t)elem_w;
+      for (int d = 0; d < ndims; d++) {
+         int64_t low, high;
+         if (!folded_bounds(range_of(type, d), &low, &high))
+            return 0;
+         if (high < low)
+            return 0;
+         uint64_t len = (uint64_t)high - (uint64_t)low + 1;
+         if (len == 0 || total > (uint64_t)INT_MAX / len)
+            return 0;
+         total *= len;
+      }
+      return (int)total;
    }
    else if (type_is_integer(type))
       return 32;
@@ -1312,8 +1515,6 @@ static int vhdl_type_width(type_t type)
          bits++;
       return bits;
    }
-   else if (type_is_scalar(type))
-      return 1;
    else
       fatal("sorry, VHDL type %s is not synthesizable for formal",
             type_kind_str(type_base_kind(type)));
@@ -1976,6 +2177,10 @@ static rtlil_sig_t vhdl_synth(rtlil_mod_t *m, tree_t t, synth_ctx_t *ctx)
    switch (tree_kind(t)) {
    case T_LITERAL:
       {
+         if (tree_subkind(t) == L_REAL || tree_subkind(t) == L_PHYSICAL)
+            fatal_at(tree_loc(t), "sorry, VHDL %s literal is not synthesizable "
+                     "for formal",
+                     tree_subkind(t) == L_REAL ? "real" : "physical");
          int width = vhdl_type_width(tree_type(t));
          int64_t val = tree_ival(t);
          if (width <= 64)

@@ -17,12 +17,16 @@
 
 #include "formal/sva-nfa.h"
 
+#include "array.h"
 #include "diag.h"
 #include "formal/buchi.h"
 #include "formal/sva-automaton.h"
 #include "formal/sva-lvar.h"
 #include "formal/temp-nfa.h"
+#include "hash.h"
 #include "ident.h"
+#include "lib.h"
+#include "object.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-util.h"
 
@@ -330,7 +334,13 @@ static rtlil_sig_t sva_vlog_cb(synth_ctx_t *ctx, vlog_node_t v, int rw,
       vlog_node_t decl = vlog_ref(v);
       for (int i = 0; i < b->nsampled; i++) {
          if (b->sampled_decl[i] == decl) {
-            rtlil_sig_t s = synth_vlog_expr(m, b->sampled_expr[i], ctx);
+            vlog_node_t expr = b->sampled_expr[i];
+            if (vlog_kind(expr) == V_HIER_REF && !vlog_has_ref(expr)) {
+               int width = (int)synth_vlog_width(decl);
+               if (width > 0)
+                  return synth_vlog_hier_input(ctx, expr, width);
+            }
+            rtlil_sig_t s = synth_vlog_expr(m, expr, ctx);
             return s;
          }
       }
@@ -363,7 +373,7 @@ static rtlil_sig_t sva_vlog_cb(synth_ctx_t *ctx, vlog_node_t v, int rw,
                }
             }
             if (width > 0)
-               return synth_ctx_input(ctx, base, width);
+               return synth_ctx_input_sv(ctx, base, NULL, width);
          }
       }
       fatal_sva(v, "unresolved sampled value reference");
@@ -417,7 +427,7 @@ static rtlil_sig_t sva_vlog_cb(synth_ctx_t *ctx, vlog_node_t v, int rw,
 static void collect_sampled_cb(vlog_node_t v, void *ctx)
 {
    sva_builder_t *b = ctx;
-   if (vlog_kind(v) != V_ASSIGN)
+   if (vlog_kind(v) != V_ASSIGN && vlog_kind(v) != V_BASSIGN)
       return;
    vlog_node_t target = vlog_target(v);
    if (vlog_kind(target) != V_REF || !vlog_has_ref(target))
@@ -765,6 +775,7 @@ typedef struct {
    vlog_node_t expr;
    vlog_node_t clk_expr;
    vlog_node_t clk_evc;
+   vlog_node_t clk_enable;
    bool        has_clk;
    bool        rising;
    vlog_kind_t kind;
@@ -777,8 +788,8 @@ typedef struct {
 
 static void imm_list_add(sva_imm_list_t *list, vlog_node_t node,
                          vlog_node_t expr, vlog_node_t clk_expr,
-                         vlog_node_t clk_evc, bool has_clk, bool rising,
-                         vlog_kind_t kind)
+                         vlog_node_t clk_evc, vlog_node_t clk_enable,
+                         bool has_clk, bool rising, vlog_kind_t kind)
 {
    if (list->n == list->cap) {
       int cap = list->cap ? list->cap * 2 : 8;
@@ -787,7 +798,8 @@ static void imm_list_add(sva_imm_list_t *list, vlog_node_t node,
    }
    list->items[list->n++] = (sva_imm_t){
       .node = node, .expr = expr, .clk_expr = clk_expr, .clk_evc = clk_evc,
-      .has_clk = has_clk, .rising = rising, .kind = kind,
+      .clk_enable = clk_enable, .has_clk = has_clk, .rising = rising,
+      .kind = kind,
    };
 }
 
@@ -801,7 +813,8 @@ static bool is_deferred_helper_always(vlog_node_t v)
 }
 
 static bool parse_timing_event(vlog_node_t timing, vlog_node_t *clk_expr,
-                               vlog_node_t *clk_evc, bool *rising)
+                               vlog_node_t *clk_evc, bool *rising,
+                               vlog_node_t *clk_enable)
 {
    if (timing == NULL || vlog_kind(timing) != V_TIMING
        || !vlog_has_value(timing))
@@ -820,27 +833,34 @@ static bool parse_timing_event(vlog_node_t timing, vlog_node_t *clk_expr,
    *clk_expr = vlog_value(ev);
    if (clk_evc != NULL)
       *clk_evc = ctrl;
+   if (clk_enable != NULL)
+      *clk_enable = vlog_has_left(ev) ? vlog_left(ev) : NULL;
    return true;
 }
 
 typedef struct {
-   const char *name;
-   vlog_node_t expr;
-   vlog_node_t clk_expr;
-   vlog_node_t clk_evc;
-   bool        has_clk;
-   bool        rising;
-   vlog_kind_t kind;
+   const char  *name;
+   vlog_node_t  expr;
+   vlog_node_t  clk_expr;
+   vlog_node_t  clk_evc;
+   vlog_node_t  clk_enable;
+   const loc_t *loc;
+   bool         has_clk;
+   bool         rising;
+   bool         unsupported_timing;
+   vlog_kind_t  kind;
 } dexpr_entry_t;
 
 typedef struct {
-   dexpr_entry_t *entries;
-   int            n, cap;
+   dexpr_entry_t  *entries;
+   int             n, cap;
    sva_imm_list_t *out;
    bool            collect;
    bool            conditional;
+   bool            unsupported_timing;
    vlog_node_t     clk_expr;
    vlog_node_t     clk_evc;
+   vlog_node_t     clk_enable;
    bool            has_clk;
    bool            rising;
 } imm_walk_t;
@@ -889,22 +909,52 @@ static void imm_walk_timing_body(imm_walk_t *w, vlog_node_t timing)
 {
    vlog_node_t saved_clk = w->clk_expr;
    vlog_node_t saved_evc = w->clk_evc;
+   vlog_node_t saved_en = w->clk_enable;
    bool saved_has = w->has_clk;
    bool saved_rising = w->rising;
-   vlog_node_t clk = NULL, evc = NULL;
+   bool saved_unsup = w->unsupported_timing;
+   vlog_node_t clk = NULL, evc = NULL, clk_en = NULL;
    bool rising = true;
-   if (parse_timing_event(timing, &clk, &evc, &rising)) {
+   vlog_node_t ctrl = vlog_has_value(timing) ? vlog_value(timing) : NULL;
+   const bool is_star_evc = ctrl != NULL
+      && vlog_kind(ctrl) == V_EVENT_CONTROL
+      && (vlog_params(ctrl) == 0
+          || (vlog_flags(ctrl) & VLOG_F_EVENT_STAR));
+   if (!w->has_clk
+       && parse_timing_event(timing, &clk, &evc, &rising, &clk_en)) {
       w->clk_expr = clk;
       w->clk_evc = evc;
+      w->clk_enable = clk_en;
       w->has_clk = true;
       w->rising = rising;
+   }
+   else if (!w->has_clk && is_star_evc) {
+      // @* / @(*) combinational event control (even after simp_timing
+      // expanded its sensitivity list)
+   }
+   else {
+      w->unsupported_timing = true;
+   }
+   if (vlog_stmts(timing) == 0) {
+      w->clk_expr = saved_clk;
+      w->clk_evc = saved_evc;
+      w->clk_enable = saved_en;
+      w->has_clk = saved_has;
+      w->rising = saved_rising;
+      // Standalone timing control (e.g. `#1;` in a begin..end block)
+      // taints subsequent statements in the enclosing block.
+      if (!(!saved_has && is_star_evc))
+         w->unsupported_timing = true;
+      return;
    }
    for (int i = 0; i < vlog_stmts(timing); i++)
       imm_walk_stmt(w, vlog_stmt(timing, i));
    w->clk_expr = saved_clk;
    w->clk_evc = saved_evc;
+   w->clk_enable = saved_en;
    w->has_clk = saved_has;
    w->rising = saved_rising;
+   w->unsupported_timing = saved_unsup;
 }
 
 static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
@@ -915,16 +965,24 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
    case V_ALWAYS:
       if (is_deferred_helper_always(v))
          return;
-      if (vlog_stmts(v) > 0)
-         imm_walk_stmt(w, vlog_stmt(v, 0));
+      {
+         bool saved_unsup = w->unsupported_timing;
+         if (vlog_stmts(v) > 0)
+            imm_walk_stmt(w, vlog_stmt(v, 0));
+         w->unsupported_timing = saved_unsup;
+      }
       return;
    case V_TIMING:
       imm_walk_timing_body(w, v);
       return;
    case V_SEQ_BLOCK:
    case V_GEN_BLOCK:
-      for (int i = 0; i < vlog_stmts(v); i++)
-         imm_walk_stmt(w, vlog_stmt(v, i));
+      {
+         bool saved_unsup = w->unsupported_timing;
+         for (int i = 0; i < vlog_stmts(v); i++)
+            imm_walk_stmt(w, vlog_stmt(v, i));
+         w->unsupported_timing = saved_unsup;
+      }
       return;
    case V_IF:
       {
@@ -974,8 +1032,11 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
             e->expr = vlog_value(v);
             e->clk_expr = w->clk_expr;
             e->clk_evc = w->clk_evc;
+            e->clk_enable = w->clk_enable;
+            e->loc = vlog_loc(v);
             e->has_clk = w->has_clk;
             e->rising = w->rising;
+            e->unsupported_timing = w->unsupported_timing;
          }
       }
       return;
@@ -995,12 +1056,16 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
             return;
          if (!w->collect)
             return;
+         if (w->unsupported_timing)
+            fatal_at(vlog_loc(v), "sorry, immediate assertions inside "
+                     "multi-event, level-sensitive, delayed, or nested timing "
+                     "controls are not synthesizable for formal yet");
          if (w->conditional)
             fatal_at(vlog_loc(v), "sorry, immediate assertions inside "
                      "conditional or looping blocks are not synthesizable "
                      "for formal yet");
-         imm_list_add(w->out, v, val, w->clk_expr, w->clk_evc, w->has_clk,
-                      w->rising, vlog_kind(v));
+         imm_list_add(w->out, v, val, w->clk_expr, w->clk_evc, w->clk_enable,
+                      w->has_clk, w->rising, vlog_kind(v));
       }
       return;
    default:
@@ -1044,8 +1109,13 @@ static void collect_imm_dirs(vlog_node_t mod, sva_imm_list_t *out)
       dexpr_entry_t *e = &w.entries[i];
       if (e->expr == NULL || e->kind == 0)
          continue;
-      imm_list_add(out, NULL, e->expr, e->clk_expr, e->clk_evc, e->has_clk,
-                   e->rising, e->kind);
+      if (e->unsupported_timing)
+         fatal_at(e->loc != NULL ? e->loc : vlog_loc(e->expr),
+                  "sorry, deferred assertions inside multi-event, "
+                  "level-sensitive, delayed, or nested timing controls are "
+                  "not synthesizable for formal yet");
+      imm_list_add(out, NULL, e->expr, e->clk_expr, e->clk_evc, e->clk_enable,
+                   e->has_clk, e->rising, e->kind);
       // Use the helper's assertion node for the location/label if available:
       // locate it once more below is unnecessary; location is not critical.
    }
@@ -1531,13 +1601,427 @@ static int sva_buchi_leaf_cb(void *user, vlog_node_t expr)
    return sva_auto_get_leaf(&((sva_builder_t *)user)->ac, expr);
 }
 
+static ident_t bind_sv_key(ident_t name)
+{
+   const char *str = istr(name), *dot = strrchr(str, '.');
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_cat(tb, dot != NULL ? dot + 1 : str);
+   tb_upcase(tb);
+   return ident_new(tb_get(tb));
+}
+
+static vlog_node_t bind_load_sv_mod(lib_t work, ident_t name)
+{
+   ident_t key = bind_sv_key(name);
+   ident_t qual = ident_prefix(lib_name(work), key, '.');
+   object_t *obj = lib_get_generic(work, qual, NULL);
+   vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
+   return (mod != NULL && vlog_kind(mod) == V_MODULE) ? mod : NULL;
+}
+
+typedef A(vlog_node_t) bind_node_list_t;
+
+static void bind_collect_units_cb(lib_t lib, ident_t name, int kind, void *ctx)
+{
+   if (strstr(istr(name), ".BIND#") == NULL)
+      return;
+   object_t *obj = lib_get_generic(lib, name, NULL);
+   vlog_node_t b = obj != NULL ? vlog_from_object(obj) : NULL;
+   if (b != NULL && vlog_kind(b) == V_BIND)
+      APUSH(*(bind_node_list_t *)ctx, b);
+}
+
+static void bind_collect_inst_lists_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_INST_LIST)
+      APUSH(*(A(ident_t) *)ctx, vlog_ident(v));
+}
+
+static void bind_reach_sv(lib_t work, vlog_node_t mod, hset_t *all_seen,
+                          hset_t *child_seen, bool is_root)
+{
+   ident_t key = bind_sv_key(vlog_ident2(mod));
+   if (hset_contains(all_seen, key))
+      return;
+   hset_insert(all_seen, key);
+   if (!is_root)
+      hset_insert(child_seen, key);
+
+   A(ident_t) insts = AINIT;
+   vlog_visit(mod, bind_collect_inst_lists_cb, &insts);
+   for (unsigned i = 0; i < insts.count; i++) {
+      vlog_node_t child = bind_load_sv_mod(work, insts.items[i]);
+      if (child != NULL)
+         bind_reach_sv(work, child, all_seen, child_seen, false);
+   }
+   ACLEAR(insts);
+}
+
+static bool bind_scope_active_sv(vlog_node_t b, hset_t *all_seen)
+{
+   const char *name = istr(vlog_ident(b));
+   const char *p = strstr(name, ".BIND#");
+   const char *s1 = p != NULL ? strchr(p + 6, '#') : NULL;
+   const char *scope = s1 != NULL ? strchr(s1 + 1, '#') : NULL;
+   if (scope == NULL)
+      return true;
+   return hset_contains(all_seen, bind_sv_key(ident_new(scope + 1)));
+}
+
+static bool bind_matches_mod_sv(vlog_node_t b, vlog_node_t mod)
+{
+   return vlog_ident2(b) == vlog_ident(mod);
+}
+
+static bool is_sva_synth_target(vlog_node_t tgt, const char *prefix)
+{
+   if (tgt == NULL || vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt))
+      return false;
+   vlog_node_t d = vlog_ref(tgt);
+   return vlog_has_ident(d)
+      && strncmp(istr(vlog_ident(d)), prefix, strlen(prefix)) == 0;
+}
+
+static bool bind_checker_stmt_has_rtl(vlog_node_t stmt)
+{
+   if (stmt == NULL)
+      return false;
+   switch (vlog_kind(stmt)) {
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+   case V_EMPTY:
+      return false;
+   case V_GEN_BLOCK:
+   case V_FOR_GENERATE:
+      for (int i = 0; i < vlog_stmts(stmt); i++) {
+         if (bind_checker_stmt_has_rtl(vlog_stmt(stmt, i)))
+            return true;
+      }
+      return false;
+   case V_IF_GENERATE:
+      for (int i = 0; i < vlog_conds(stmt); i++) {
+         vlog_node_t c = vlog_cond(stmt, i);
+         for (int j = 0; j < vlog_stmts(c); j++) {
+            if (bind_checker_stmt_has_rtl(vlog_stmt(c, j)))
+               return true;
+         }
+      }
+      return false;
+   case V_ALWAYS:
+      if (is_deferred_helper_always(stmt))
+         return false;
+      for (int i = 0; i < vlog_stmts(stmt); i++) {
+         if (bind_checker_stmt_has_rtl(vlog_stmt(stmt, i)))
+            return true;
+      }
+      return false;
+   case V_TIMING:
+   case V_SEQ_BLOCK:
+      for (int i = 0; i < vlog_stmts(stmt); i++) {
+         if (bind_checker_stmt_has_rtl(vlog_stmt(stmt, i)))
+            return true;
+      }
+      return false;
+   case V_BASSIGN:
+      return !is_sva_synth_target(vlog_target(stmt), "$dexpr")
+         && !is_sva_synth_target(vlog_target(stmt), "$sampled.");
+   case V_NBASSIGN:
+      return !is_sva_synth_target(vlog_target(stmt), "$tick")
+         && !is_sva_synth_target(vlog_target(stmt), "$disable");
+   case V_SYS_TCALL:
+      return !(vlog_has_ident(stmt)
+               && strcmp(istr(vlog_ident(stmt)), "$__sample") == 0);
+   default:
+      return true;
+   }
+}
+
+static bool bind_checker_has_rtl(vlog_node_t chk)
+{
+   for (int i = 0; i < vlog_stmts(chk); i++) {
+      if (bind_checker_stmt_has_rtl(vlog_stmt(chk, i)))
+         return true;
+   }
+   return false;
+}
+
+typedef struct {
+   vlog_node_t  mod;
+   vlog_node_t *formals;
+   vlog_node_t *actuals;
+   int          n;
+   vlog_node_t *sampled_decl;
+   vlog_node_t *sampled_expr;
+   int          nsampled;
+} bind_port_map_t;
+
+static bool bind_copy_pred(vlog_node_t v, void *ctx)
+{
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_HIER_REF:
+   case V_MOD_REF:
+   case V_PORT_CONN:
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static vlog_node_t find_mod_decl(vlog_node_t mod, ident_t id)
+{
+   for (int i = 0; i < vlog_ports(mod); i++) {
+      vlog_node_t p = vlog_port(mod, i);
+      if (vlog_kind(p) == V_REF && vlog_has_ref(p))
+         p = vlog_ref(p);
+      if (vlog_has_ident(p) && vlog_ident(p) == id)
+         return p;
+   }
+   for (int i = 0; i < vlog_decls(mod); i++) {
+      vlog_node_t d = vlog_decl(mod, i);
+      switch (vlog_kind(d)) {
+      case V_PORT_DECL:
+      case V_VAR_DECL:
+      case V_NET_DECL:
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+         if (vlog_has_ident(d) && vlog_ident(d) == id)
+            return d;
+         break;
+      default:
+         break;
+      }
+   }
+   return NULL;
+}
+
+static vlog_node_t bind_retarget_mod_ref_cb(vlog_node_t v, void *ctx)
+{
+   vlog_node_t mod = ctx;
+   if (vlog_kind(v) == V_REF && vlog_has_ident(v)) {
+      vlog_node_t d = find_mod_decl(mod, vlog_ident(v));
+      if (d != NULL)
+         vlog_set_ref(v, d);
+   }
+   return v;
+}
+
+static vlog_node_t bind_clone_rewrite(vlog_node_t node, bind_port_map_t *map);
+
+static vlog_node_t bind_subst_port_cb(vlog_node_t v, void *ctx)
+{
+   bind_port_map_t *map = ctx;
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return v;
+   vlog_node_t ref = vlog_ref(v);
+   for (int i = 0; i < map->nsampled; i++) {
+      if (map->sampled_decl[i] == ref)
+         return bind_clone_rewrite(map->sampled_expr[i], map);
+   }
+   for (int i = 0; i < map->n; i++) {
+      if (map->formals[i] == ref) {
+         if (map->actuals[i] == NULL)
+            return v;
+         vlog_node_t c = vlog_copy(map->actuals[i], bind_copy_pred, NULL);
+         vlog_rewrite(c, NULL, bind_retarget_mod_ref_cb, map->mod);
+         return c;
+      }
+   }
+   return v;
+}
+
+static vlog_node_t bind_clone_rewrite(vlog_node_t node, bind_port_map_t *map)
+{
+   if (node == NULL)
+      return NULL;
+   vlog_node_t c = vlog_copy(node, bind_copy_pred, NULL);
+   vlog_rewrite(c, NULL, bind_subst_port_cb, map);
+   return c;
+}
+
+static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
+                              sva_imm_list_t *imm, bool allow_fatal)
+{
+   lib_t work = lib_work();
+   bind_node_list_t binds = AINIT;
+   lib_walk_index(work, bind_collect_units_cb, &binds);
+   if (binds.count == 0) {
+      ACLEAR(binds);
+      return false;
+   }
+
+   hset_t *all_seen = hset_new(32);
+   hset_t *child_seen = hset_new(32);
+   bind_reach_sv(work, mod, all_seen, child_seen, true);
+
+   bool any_sva = false;
+
+   for (unsigned bi = 0; bi < binds.count; bi++) {
+      vlog_node_t b = binds.items[bi];
+      if (!bind_scope_active_sv(b, all_seen))
+         continue;
+
+      const bool targets_top = bind_matches_mod_sv(b, mod);
+      const bool targets_child = !targets_top
+         && hset_contains(child_seen, bind_sv_key(vlog_ident2(b)));
+      if (!targets_top && !targets_child)
+         continue;
+
+      for (int si = 0; si < vlog_stmts(b); si++) {
+         vlog_node_t il = vlog_stmt(b, si);
+         if (vlog_kind(il) != V_INST_LIST)
+            continue;
+
+         vlog_node_t chk = bind_load_sv_mod(work, vlog_ident(il));
+         if (chk == NULL)
+            continue;
+
+         assert_list_t clist = {};
+         sva_imm_list_t cimm = {};
+         collect_formal_asserts(chk, &clist);
+         collect_imm_dirs(chk, &cimm);
+         const bool chk_has_sva = clist.n > 0 || cimm.n > 0;
+         if (!chk_has_sva) {
+            assert_list_free(&clist);
+            free(cimm.items);
+            continue;
+         }
+
+         any_sva = true;
+         if (!allow_fatal) {
+            assert_list_free(&clist);
+            free(cimm.items);
+            continue;
+         }
+
+         if (targets_child)
+            fatal_at(vlog_loc(b), "sorry, bind-attached SVA on submodule "
+                     "'%s' is not synthesizable for formal yet",
+                     istr(vlog_ident2(b)));
+         if (vlog_params(b) > 0)
+            fatal_at(vlog_loc(b), "sorry, selective bind-attached SVA on "
+                     "'%s' is not synthesizable for formal yet",
+                     istr(vlog_ident2(b)));
+         if (vlog_params(il) > 0)
+            fatal_at(vlog_loc(b), "sorry, parameterized bind-attached SVA "
+                     "checker '%s' is not synthesizable for formal yet",
+                     istr(vlog_ident2(chk)));
+         if (bind_checker_has_rtl(chk))
+            fatal_at(vlog_loc(b), "sorry, bind-attached SVA checker '%s' "
+                     "with internal RTL is not synthesizable for formal yet",
+                     istr(vlog_ident2(chk)));
+
+         sva_builder_t csamp = {};
+         vlog_visit(chk, collect_sampled_cb, &csamp);
+
+         const int ncp = vlog_ports(chk);
+         for (int mi = 0; mi < vlog_stmts(il); mi++) {
+            vlog_node_t inst = vlog_stmt(il, mi);
+            if (vlog_kind(inst) != V_MOD_INST)
+               continue;
+
+            bind_port_map_t map = {
+               .mod = mod,
+               .formals = xcalloc_array(MAX(ncp, 1), sizeof(vlog_node_t)),
+               .actuals = xcalloc_array(MAX(ncp, 1), sizeof(vlog_node_t)),
+               .n = ncp,
+               .sampled_decl = csamp.sampled_decl,
+               .sampled_expr = csamp.sampled_expr,
+               .nsampled = csamp.nsampled,
+            };
+            for (int k = 0; k < ncp; k++) {
+               vlog_node_t cp = vlog_port(chk, k);
+               if (vlog_kind(cp) == V_REF && vlog_has_ref(cp))
+                  cp = vlog_ref(cp);
+               map.formals[k] = cp;
+            }
+
+            const int npc = vlog_params(inst);
+            for (int k = 0; k < npc; k++) {
+               vlog_node_t pc = vlog_param(inst, k);
+               if (vlog_kind(pc) != V_PORT_CONN)
+                  continue;
+               if (vlog_flags(pc) & VLOG_F_WILDCARD) {
+                  for (int p = 0; p < ncp; p++) {
+                     if (map.actuals[p] != NULL || map.formals[p] == NULL)
+                        continue;
+                     vlog_node_t md = find_mod_decl(mod,
+                                                    vlog_ident(map.formals[p]));
+                     if (md != NULL) {
+                        vlog_node_t r = vlog_new(V_REF);
+                        vlog_set_ident(r, vlog_ident(md));
+                        vlog_set_ref(r, md);
+                        vlog_set_loc(r, vlog_loc(pc));
+                        map.actuals[p] = r;
+                     }
+                  }
+               }
+               else if (vlog_has_ident(pc)) {
+                  ident_t pname = vlog_ident(pc);
+                  for (int p = 0; p < ncp; p++) {
+                     if (map.formals[p] != NULL
+                         && vlog_ident(map.formals[p]) == pname) {
+                        if (vlog_has_value(pc)
+                            && vlog_kind(vlog_value(pc)) != V_EMPTY)
+                           map.actuals[p] = vlog_value(pc);
+                        break;
+                     }
+                  }
+               }
+               else if (k < ncp) {
+                  if (vlog_has_value(pc)
+                      && vlog_kind(vlog_value(pc)) != V_EMPTY)
+                     map.actuals[k] = vlog_value(pc);
+               }
+            }
+
+            for (int ai = 0; ai < clist.n; ai++) {
+               vlog_node_t cloned = bind_clone_rewrite(clist.items[ai], &map);
+               sva_genenv_t genv = {
+                  .v = clist.envs[ai],
+                  .n = clist.nenvs[ai],
+               };
+               assert_list_add(list, cloned, &genv);
+            }
+            for (int ii = 0; ii < cimm.n; ii++) {
+               sva_imm_t *cim = &cimm.items[ii];
+               vlog_node_t cexpr = bind_clone_rewrite(cim->expr, &map);
+               vlog_node_t cclk = bind_clone_rewrite(cim->clk_expr, &map);
+               vlog_node_t cevc = bind_clone_rewrite(cim->clk_evc, &map);
+               vlog_node_t cen = bind_clone_rewrite(cim->clk_enable, &map);
+               imm_list_add(imm, cim->node, cexpr, cclk, cevc, cen,
+                            cim->has_clk, cim->rising, cim->kind);
+            }
+
+            free(map.formals);
+            free(map.actuals);
+         }
+
+         free(csamp.sampled_decl);
+         free(csamp.sampled_expr);
+         assert_list_free(&clist);
+         free(cimm.items);
+      }
+   }
+
+   hset_free(all_seen);
+   hset_free(child_seen);
+   ACLEAR(binds);
+   return any_sva;
+}
+
 bool formal_sva_present(vlog_node_t mod)
 {
    assert_list_t list = {};
    collect_formal_asserts(mod, &list);
    sva_imm_list_t imm = {};
    collect_imm_dirs(mod, &imm);
-   bool present = list.n > 0 || imm.n > 0;
+   bool bound = collect_bound_sva(mod, &list, &imm, false);
+   bool present = list.n > 0 || imm.n > 0 || bound;
    assert_list_free(&list);
    free(imm.items);
    return present;
@@ -1549,6 +2033,7 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
    collect_formal_asserts(mod, &list);
    sva_imm_list_t imm = {};
    collect_imm_dirs(mod, &imm);
+   collect_bound_sva(mod, &list, &imm, true);
    if (list.n == 0 && imm.n == 0) {
       assert_list_free(&list);
       free(imm.items);
@@ -1863,7 +2348,7 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
 
       if (im->has_clk) {
          ib.clock_expr = im->clk_expr;
-         ib.clock_enable = NULL;
+         ib.clock_enable = im->clk_enable;
          ib.clk_ready = false;
          ib.clk_rising = im->rising;
          ib.clk_sig = (rtlil_sig_t){ 0, NULL };
@@ -1887,6 +2372,11 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
          nfa->clock.kind = TEMP_EXPR_VLOG;
          nfa->clock.u.vlog = im->clk_expr;
          nfa->clock_rising = im->rising;
+         if (im->clk_enable != NULL) {
+            nfa->has_clock_enable = true;
+            nfa->clock_enable.kind = TEMP_EXPR_VLOG;
+            nfa->clock_enable.u.vlog = im->clk_enable;
+         }
          if (mod_multiclock) {
             nfa->nclocks = 1;
             nfa->root_clk = 0;
@@ -1894,6 +2384,11 @@ int formal_sva_emit(rtlil_mod_t *m, synth_ctx_t *ctx, vlog_node_t mod)
             nfa->clocks[0].expr.kind = TEMP_EXPR_VLOG;
             nfa->clocks[0].expr.u.vlog = im->clk_expr;
             nfa->clocks[0].rising = im->rising;
+            if (im->clk_enable != NULL) {
+               nfa->clocks[0].has_enable = true;
+               nfa->clocks[0].enable.kind = TEMP_EXPR_VLOG;
+               nfa->clocks[0].enable.u.vlog = im->clk_enable;
+            }
          }
          nfa->nstates = 1;
          nfa->states = xcalloc_array(1, sizeof(temp_nfa_state_t));

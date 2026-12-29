@@ -73,6 +73,8 @@ const char *rtlil_wire_name(const rtlil_wire_t *w);
 int rtlil_wire_width(const rtlil_wire_t *w);
 rtlil_port_dir_t rtlil_wire_dir(const rtlil_wire_t *w);
 void rtlil_wire_set_init(rtlil_wire_t *w, rtlil_sig_t init);
+void rtlil_wire_set_bind_expr(rtlil_wire_t *w, const char *expr);
+const char *rtlil_wire_bind_expr(const rtlil_wire_t *w);
 int rtlil_wire_count(const rtlil_mod_t *m);
 rtlil_wire_t *rtlil_wire_at(const rtlil_mod_t *m, int index);
 

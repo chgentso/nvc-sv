@@ -148,7 +148,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_DECLS | I_FLAGS),
 
    // V_EVENT_CONTROL
-   (I_PARAMS | I_VALUE),
+   (I_PARAMS | I_VALUE | I_FLAGS),
 
    // V_EMPTY
    (0),

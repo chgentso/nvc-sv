@@ -4663,3 +4663,6 @@ r30320_sv_lit_enum shell
 r30320_sv_bits verilog
 r30320_scan_json shell
 r30320_cli_deps shell
+r30320_netlist shell
+r30320_formal_sva shell
+r30320_formal_vhdl shell

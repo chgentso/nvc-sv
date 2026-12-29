@@ -143,7 +143,7 @@ static void emit_vlog_module(rtlil_mod_t *m, vlog_node_t mod)
          fatal_at(vlog_loc(p), "sorry, port direction is not synthesizable "
                   "for formal");
       }
-      rtlil_add_wire(m, simple_name(istr(vlog_ident(p))), width, dir);
+      rtlil_add_wire(m, istr(vlog_ident(p)), width, dir);
    }
 
    const int nstmts = vlog_stmts(mod);
@@ -158,7 +158,7 @@ static void emit_vlog_module(rtlil_mod_t *m, vlog_node_t mod)
                         "synthesizable for formal",
                         vlog_kind_str(vlog_kind(target)));
 
-            const char *name = simple_name(istr(vlog_ident(target)));
+            const char *name = istr(vlog_ident(target));
             rtlil_wire_t *w = rtlil_find_wire(m, name);
             int width = (int)synth_vlog_width(target);
             if (w == NULL)
@@ -216,6 +216,10 @@ static void emit_vhdl_stmt(rtlil_mod_t *m, synth_ctx_t *ctx, tree_t stmt)
          rtlil_wire_t *w = rtlil_find_wire(m, name);
          if (w == NULL) {
             int width = synth_vhdl_type_width(tree_type(target));
+            if (width <= 0)
+               fatal_at(tree_loc(stmt), "sorry, signal '%s' has unconstrained "
+                        "or zero width and is not synthesizable for formal",
+                        name);
             w = rtlil_add_wire(m, name, width, RTLIL_PORT_NONE);
          }
 
@@ -254,6 +258,10 @@ static void emit_vhdl_arch(rtlil_mod_t *m, tree_t arch)
    for (int i = 0; i < nports; i++) {
       tree_t p = tree_port(ent, i);
       int width = synth_vhdl_type_width(tree_type(p));
+      if (width <= 0)
+         fatal_at(tree_loc(p), "sorry, port '%s' has unconstrained or zero "
+                  "width and is not synthesizable for formal",
+                  istr(tree_ident(p)));
       rtlil_port_dir_t dir;
       switch (tree_subkind(p)) {
       case PORT_IN: dir = RTLIL_PORT_INPUT; break;
@@ -296,6 +304,7 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
          char modname[512];
          snprintf(modname, sizeof(modname), "%s_formal", top_name);
          rtlil_mod_t *fm = rtlil_add_module(d, modname);
+         synth_ctx_t *fctx = synth_ctx_new(fm, NULL);
          const int nports = vlog_ports(vmod);
          for (int i = 0; i < nports; i++) {
             vlog_node_t p = vlog_port(vmod, i);
@@ -305,11 +314,9 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
                 || vlog_subkind(p) == V_PORT_INOUT) {
                int width = (int)synth_vlog_width(p);
                if (width > 0)
-                  rtlil_add_wire(fm, simple_name(istr(vlog_ident(p))),
-                                 width, RTLIL_PORT_INPUT);
+                  synth_ctx_input_sv(fctx, istr(vlog_ident(p)), NULL, width);
             }
          }
-         synth_ctx_t *fctx = synth_ctx_new(fm, NULL);
          formal_sva_emit(fm, fctx, vmod);
          synth_ctx_free(fctx);
       }
@@ -428,6 +435,7 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
       char modname[512];
       snprintf(modname, sizeof(modname), "%s_formal", top_name);
       rtlil_mod_t *fm = rtlil_add_module(d, modname);
+      synth_ctx_t *fctx = synth_ctx_new(fm, NULL);
       const int nports = vlog_ports(vmod);
       for (int i = 0; i < nports; i++) {
          vlog_node_t p = vlog_port(vmod, i);
@@ -437,11 +445,9 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
              || vlog_subkind(p) == V_PORT_INOUT) {
             int width = (int)synth_vlog_width(p);
             if (width > 0)
-               rtlil_add_wire(fm, simple_name(istr(vlog_ident(p))),
-                              width, RTLIL_PORT_INPUT);
+               synth_ctx_input_sv(fctx, istr(vlog_ident(p)), NULL, width);
          }
       }
-      synth_ctx_t *fctx = synth_ctx_new(fm, NULL);
       formal_sva_emit(fm, fctx, vmod);
       synth_ctx_free(fctx);
       return 1;
@@ -534,12 +540,22 @@ int formal_emit_sv(const char *out_path, const char *top_name)
          if (dir != RTLIL_PORT_INPUT && dir != RTLIL_PORT_OUTPUT)
             continue;
          const char *name = rtlil_wire_name(w);
-         if (dir == RTLIL_PORT_INPUT)
-            fprintf(out, "  .%s(%s)%s\n", name, name,
+         if (dir == RTLIL_PORT_INPUT) {
+            char *pfmt = synth_sv_ident_fmt(name);
+            const char *bexpr = rtlil_wire_bind_expr(w);
+            char *bfmt = bexpr != NULL ? NULL : synth_sv_ident_fmt(name);
+            fprintf(out, "  .%s(%s)%s\n", pfmt,
+                    bexpr != NULL ? bexpr : bfmt,
                     ++nconn < total ? "," : "");
-         else
-            fprintf(out, "  .%s()%s\n", name,
+            free(pfmt);
+            free(bfmt);
+         }
+         else {
+            char *pfmt = synth_sv_ident_fmt(name);
+            fprintf(out, "  .%s()%s\n", pfmt,
                     ++nconn < total ? "," : "");
+            free(pfmt);
+         }
       }
       fprintf(out, ");\n");
       if (close)
@@ -569,7 +585,9 @@ int formal_emit_sv(const char *out_path, const char *top_name)
       }
       int width = synth_vhdl_type_width(tree_type(p));
       if (width <= 0)
-         width = 1;
+         fatal_at(tree_loc(p), "sorry, port '%s' has unconstrained or zero "
+                  "width and is not synthesizable for formal",
+                  istr(tree_ident(p)));
       ports[nports++] = (sv_wrap_port_t){
          .name = simple_name(istr(tree_ident(p))),
          .width = width, .dir = dir,

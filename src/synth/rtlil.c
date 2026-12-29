@@ -55,7 +55,9 @@ struct _rtlil_cell {
 };
 
 struct _rtlil_wire {
+   rtlil_design_t   *design;
    char             *name;
+   char             *bind_expr;
    int               id;
    int               width;
    rtlil_port_dir_t  dir;
@@ -201,7 +203,10 @@ rtlil_wire_t *rtlil_add_wire(rtlil_mod_t *m, const char *name, int width,
                              rtlil_port_dir_t dir)
 {
    assert(m != NULL);
-   assert(width > 0);
+   if (width <= 0)
+      fatal("sorry, wire '%s' in module '%s' has non-positive width (%d) "
+            "and is not synthesizable for formal",
+            name != NULL ? name : "<auto>", m->name, width);
 
    rtlil_design_t *d = m->design;
    char *w_name;
@@ -218,6 +223,7 @@ rtlil_wire_t *rtlil_add_wire(rtlil_mod_t *m, const char *name, int width,
    }
 
    rtlil_wire_t *w = pool_calloc(d->pool, sizeof(rtlil_wire_t));
+   w->design = d;
    w->name = w_name;
    w->id = m->next_wire_id++;
    w->width = width;
@@ -251,6 +257,18 @@ int rtlil_wire_width(const rtlil_wire_t *w)
 rtlil_port_dir_t rtlil_wire_dir(const rtlil_wire_t *w)
 {
    return w->dir;
+}
+
+void rtlil_wire_set_bind_expr(rtlil_wire_t *w, const char *expr)
+{
+   assert(w != NULL);
+   w->bind_expr = expr != NULL ? pool_strdup(w->design, expr) : NULL;
+}
+
+const char *rtlil_wire_bind_expr(const rtlil_wire_t *w)
+{
+   assert(w != NULL);
+   return w->bind_expr;
 }
 
 int rtlil_wire_count(const rtlil_mod_t *m)

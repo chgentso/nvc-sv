@@ -11800,8 +11800,10 @@ static vlog_node_t p_event_control(void)
       }
       break;
    case tLPAREN:
-      if (peek() == tATTREND)
+      if (peek() == tATTREND) {
          consume(tATTREND);   // Lexing ambiguity
+         vlog_set_flags(v, vlog_flags(v) | VLOG_F_EVENT_STAR);
+      }
       else {
          p_event_expression(v);
          consume(tRPAREN);
@@ -11809,9 +11811,11 @@ static vlog_node_t p_event_control(void)
       break;
    case tATTRBEGIN:
       consume(tRPAREN);   // "(*" and ")" separated by a newline
+      vlog_set_flags(v, vlog_flags(v) | VLOG_F_EVENT_STAR);
       break;
    case tTIMES:
    case tPARENSTAR:
+      vlog_set_flags(v, vlog_flags(v) | VLOG_F_EVENT_STAR);
       break;
    }
 

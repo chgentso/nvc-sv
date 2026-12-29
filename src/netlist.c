@@ -397,21 +397,81 @@ static char *pin_name(char *name)
    return name;
 }
 
+static char **block_port_names(const conn_block_t *b)
+{
+   if (b->nports == 0)
+      return NULL;
+
+   char **names = xmalloc_array(b->nports, sizeof(char *));
+   shash_t *seen = shash_new(MAX(b->nports * 2, 8));
+
+   for (unsigned i = 0; i < b->nports; i++) {
+      char *base = pin_name(xstrdup(b->nets[i]->name));
+      char *cand = base;
+      unsigned k = 2;
+      while (shash_get(seen, cand) != NULL) {
+         char *next = xasprintf("%s#%u", base, k++);
+         if (cand != base)
+            free(cand);
+         cand = next;
+      }
+      if (cand != base)
+         free(base);
+      shash_put(seen, cand, cand);
+      names[i] = cand;
+   }
+
+   shash_free(seen);
+   return names;
+}
+
+static void free_port_names(char **names, unsigned n)
+{
+   if (names == NULL)
+      return;
+   for (unsigned i = 0; i < n; i++)
+      free(names[i]);
+   free(names);
+}
+
+static bool pin_name_taken(const pin_list_t *pins, const char *name)
+{
+   for (unsigned i = 0; i < pins->count; i++) {
+      if (strcmp(pins->items[i].name, name) == 0)
+         return true;
+   }
+   return false;
+}
+
 static const char *add_pin(pin_list_t *pins, char *name, bool output)
 {
    pin_name(name);
 
    // A process that reads and drives the same signal has an input pin
-   // named for the signal and an output pin with a prime appended: count'
+   // named for the signal and an output pin with a prime appended: count'.
+   // Any remaining collision (e.g. \a.b vs \a/b or repeated read/write) is
+   // disambiguated with #2, #3, ... and always pushes a new pin.
    for (unsigned i = 0; i < pins->count; i++) {
       if (strcmp(pins->items[i].name, name) == 0) {
-         if (pins->items[i].output == output)
-            return pins->items[i].name;
-         char *n2 = xasprintf("%s'", name);
-         free(name);
-         name = n2;
+         if (pins->items[i].output != output) {
+            char *n2 = xasprintf("%s'", name);
+            free(name);
+            name = n2;
+         }
          break;
       }
+   }
+
+   if (pin_name_taken(pins, name)) {
+      char *base = name;
+      char *cand = NULL;
+      unsigned k = 2;
+      do {
+         free(cand);
+         cand = xasprintf("%s#%u", base, k++);
+      } while (pin_name_taken(pins, cand));
+      free(base);
+      name = cand;
    }
 
    pin_t p = { .name = name, .output = output };
@@ -895,12 +955,61 @@ static char *unquote_param(const char *s, bool vhdl)
    // backslash escapes in Verilog
    const size_t len = strlen(s);
    char *out = xmalloc(len + 1), *o = out;
-   for (const char *p = s + 1; p < s + len - 1; p++) {
-      if (vhdl && p[0] == '"' && p[1] == '"')
+   const char *end = s + len - 1;
+   for (const char *p = s + 1; p < end; p++) {
+      if (vhdl && p[0] == '"' && p[1] == '"') {
          p++;
-      else if (!vhdl && p[0] == '\\' && p + 1 < s + len - 1)
+         *o++ = *p;
+      }
+      else if (!vhdl && p[0] == '\\' && p + 1 < end) {
          p++;
-      *o++ = *p;
+         switch (*p) {
+         case 'n':  *o++ = '\n'; break;
+         case 't':  *o++ = '\t'; break;
+         case 'r':  *o++ = '\r'; break;
+         case 'v':  *o++ = '\v'; break;
+         case 'f':  *o++ = '\f'; break;
+         case 'a':  *o++ = '\a'; break;
+         case '\\': *o++ = '\\'; break;
+         case '"':  *o++ = '"';  break;
+         case 'x':
+            if (p + 1 < end && isxdigit((unsigned char)p[1])) {
+               unsigned val = 0;
+               int digits = 0;
+               while (digits < 2 && p + 1 < end
+                      && isxdigit((unsigned char)p[1])) {
+                  p++;
+                  char h = *p;
+                  val = val * 16 + (unsigned)(isdigit((unsigned char)h)
+                                              ? h - '0'
+                                              : (tolower((unsigned char)h)
+                                                 - 'a' + 10));
+                  digits++;
+               }
+               *o++ = (char)val;
+            }
+            else
+               *o++ = *p;
+            break;
+         default:
+            if (*p >= '0' && *p <= '7') {
+               unsigned val = (unsigned)(*p - '0');
+               int digits = 1;
+               while (digits < 3 && p + 1 < end
+                      && p[1] >= '0' && p[1] <= '7') {
+                  p++;
+                  val = val * 8 + (unsigned)(*p - '0');
+                  digits++;
+               }
+               *o++ = (char)(val & 0xff);
+            }
+            else
+               *o++ = *p;
+            break;
+         }
+      }
+      else
+         *o++ = *p;
    }
    *o = '\0';
    return out;
@@ -960,17 +1069,20 @@ static void write_instance(wctx_t *w, const conn_inst_t *inst,
                            unsigned *serial)
 {
    const conn_block_t *child = inst->child;
+   char **pnames = block_port_names(child);
    pin_list_t pins = AINIT;
    char *src = src_string(inst->src, inst->line);
    LOCAL_TEXT_BUF mports = tb_new();
 
    for (unsigned i = 0; i < child->nports; i++) {
       conn_net_t *formal = child->nets[i];
+      pin_t pin = { .name = xstrdup(pnames[i]),
+                    .output = formal->dir == CONN_OUT };
 
       if (is_memory(formal)) {
          // No bits: the actual, if a memory, is named in memory_ports
-         add_pin(&pins, xstrdup(formal->name), formal->dir == CONN_OUT);
-         pins.items[pins.count - 1].hidden = true;
+         pin.hidden = true;
+         APUSH(pins, pin);
 
          for (unsigned j = 0; j < inst->nconns; j++) {
             const conn_pconn_t *c = &(inst->conns[j]);
@@ -979,12 +1091,10 @@ static void write_instance(wctx_t *w, const conn_inst_t *inst,
                 || !is_memory(c->segs[0].range.net))
                continue;
 
-            char *pn = pin_name(xstrdup(formal->name));
             const char *mn = c->segs[0].range.net->name;
-            char *e = xasprintf("%s=%s", pn, mn);
+            char *e = xasprintf("%s=%s", pnames[i], mn);
             mem_note(mports, e);
             free(e);
-            free(pn);
             break;
          }
          continue;
@@ -1040,7 +1150,7 @@ static void write_instance(wctx_t *w, const conn_inst_t *inst,
             byposition[p] = w->next++;   // Not connected
       }
 
-      add_pin(&pins, xstrdup(formal->name), formal->dir == CONN_OUT);
+      APUSH(pins, pin);
 
       bit_list_t *bits = &(pins.items[pins.count - 1].bits);
       if (formal->descending) {
@@ -1111,6 +1221,7 @@ static void write_instance(wctx_t *w, const conn_inst_t *inst,
 
    free(src);
    free_pins(&pins);
+   free_port_names(pnames, child->nports);
 }
 
 static bool hidden_interface(const conn_block_t *b);
@@ -1199,11 +1310,10 @@ static void write_module(wctx_t *w, conn_block_t *b, bool is_top)
 
    key(w, "ports");
    begin_obj(w);
+   char **pnames = block_port_names(b);
    for (unsigned i = 0; i < b->nports; i++) {
       conn_net_t *n = b->nets[i];
-      char *pname = pin_name(xstrdup(n->name));
-      key(w, pname);
-      free(pname);
+      key(w, pnames[i]);
       begin_obj(w);
       write_attr_str(w, "direction", dir_string(n->dir));
       key(w, "bits");
@@ -1218,6 +1328,7 @@ static void write_module(wctx_t *w, conn_block_t *b, bool is_top)
       }
       end_obj(w);
    }
+   free_port_names(pnames, b->nports);
    end_obj(w);
 
    key(w, "cells");

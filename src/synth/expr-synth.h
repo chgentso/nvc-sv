@@ -56,7 +56,17 @@ void synth_ctx_set_scope(synth_ctx_t *ctx, const char *scope);
 
 // Return an input wire for a DUT signal, creating it on first reference.
 rtlil_sig_t synth_ctx_input(synth_ctx_t *ctx, const char *name, int width);
+// SystemVerilog variant: preserves escaped identifiers without stripping dots
+// or mangling characters, disambiguates formal_* reserved names, and tracks
+// the SV bind connection expression (defaults to escaped name if NULL).
+rtlil_sig_t synth_ctx_input_sv(synth_ctx_t *ctx, const char *name,
+                               const char *bind_expr, int width);
+// Create or reuse a monitor input wire for an SV hierarchical reference node.
+rtlil_sig_t synth_vlog_hier_input(synth_ctx_t *ctx, vlog_node_t v, int width);
 rtlil_wire_t *synth_ctx_wire(synth_ctx_t *ctx, const char *name);
+
+// Format a SystemVerilog identifier, escaping non-simple identifiers as \<name> .
+char *synth_sv_ident_fmt(const char *name);
 
 // Synthesize a SystemVerilog expression at its self-determined width.
 rtlil_sig_t synth_vlog_expr(rtlil_mod_t *m, vlog_node_t expr, synth_ctx_t *ctx);
