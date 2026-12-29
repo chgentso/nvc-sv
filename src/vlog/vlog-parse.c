@@ -963,6 +963,7 @@ static vlog_node_t specialise_class(vlog_node_t generic);
 
 #define MAX_SPEC_DEPTH 50
 static int spec_depth = 0;
+static bool spec_overflow = false;
 static void flush_deferred_bodies(bool end_of_unit);
 static void p_timeunits_declaration(void);
 static void p_parameter_value_assignment(vlog_node_t inst);
@@ -25292,6 +25293,9 @@ static vlog_node_t specialise_class(vlog_node_t generic)
    if (g == NULL)
       g = load_generic_class(generic);
 
+   vlog_node_t into = spec_into;
+   spec_into = NULL;
+
    vlog_node_t *actuals LOCAL =
       xcalloc_array(MAX(g->nparams, 1), sizeof(vlog_node_t));
 
@@ -25354,19 +25358,38 @@ static vlog_node_t specialise_class(vlog_node_t generic)
       return logic_type();
    }
 
+   if (spec_overflow)
+      return logic_type();
+
+   if (spec_depth >= MAX_SPEC_DEPTH) {
+      error_at(&state.last_loc, "specialisations of class %pQ are nested too "
+               "deeply: the parameters may be circular", g->name);
+      spec_overflow = true;
+      return logic_type();
+   }
+
+   spec_depth++;
+   vlog_node_t result = NULL;
+
    // The line number keeps classes of the same name in other packages apart
    LOCAL_TEXT_BUF key = tb_new();
    tb_istr(key, g->name);
    tb_printf(key, "@%u", g->ntokens > 0 ? g->tokens[0].loc.first_line : 0);
 
    for (int i = 0; i < g->nparams; i++) {
-      if (actuals[i] == NULL && g->params[i].has_def)
+      if (actuals[i] == NULL && g->params[i].has_def) {
          actuals[i] = replay_default(generic, g, i, actuals, container);
+         if (spec_overflow) {
+            result = logic_type();
+            goto out;
+         }
+      }
 
       if (actuals[i] == NULL) {
          error_at(&state.last_loc, "parameter %pQ of class %pQ has no default "
                   "value", g->params[i].name, g->name);
-         return logic_type();
+         result = logic_type();
+         goto out;
       }
 
       tb_append(key, '$');
@@ -25397,6 +25420,10 @@ static vlog_node_t specialise_class(vlog_node_t generic)
          if (!vlog_has_type(actuals[i])) {
             vlog_node_t pt = replay_param_type_in_scope(
                generic, g, i, actuals, container);
+            if (spec_overflow) {
+               result = logic_type();
+               goto out;
+            }
             int adepth = 0;
             for (int t = 0, depth = 0; t < g->params[i].nudim; t++) {
                const token_t tok = g->params[i].udim[t].token;
@@ -25419,6 +25446,10 @@ static vlog_node_t specialise_class(vlog_node_t generic)
          if (g->params[i].ntype > 0 || g->params[i].tname != NULL) {
             vlog_node_t pt = replay_param_type_in_scope(
                generic, g, i, actuals, container);
+            if (spec_overflow) {
+               result = logic_type();
+               goto out;
+            }
             int width;
             bool is_signed;
             if (pt != NULL && spec_type_width(pt, NULL, 0, &width, &is_signed))
@@ -25434,15 +25465,14 @@ static vlog_node_t specialise_class(vlog_node_t generic)
 
    ident_t spec_name = ident_new(tb_get(key));
 
-   vlog_node_t into = spec_into;
-   spec_into = NULL;
-
    if (into == NULL) {
       const int ndecls = vlog_decls(container);
       for (int i = 0; i < ndecls; i++) {
          vlog_node_t d = vlog_decl(container, i);
-         if (vlog_kind(d) == V_CLASS_DECL && vlog_ident(d) == spec_name)
-            return d;
+         if (vlog_kind(d) == V_CLASS_DECL && vlog_ident(d) == spec_name) {
+            result = d;
+            goto out;
+         }
       }
 
       // The package with a class from the library may already have this
@@ -25451,16 +25481,12 @@ static vlog_node_t specialise_class(vlog_node_t generic)
          const int nhome = vlog_decls(home);
          for (int i = 0; i < nhome; i++) {
             vlog_node_t d = vlog_decl(home, i);
-            if (vlog_kind(d) == V_CLASS_DECL && vlog_ident(d) == spec_name)
-               return d;
+            if (vlog_kind(d) == V_CLASS_DECL && vlog_ident(d) == spec_name) {
+               result = d;
+               goto out;
+            }
          }
       }
-   }
-
-   if (spec_depth >= MAX_SPEC_DEPTH) {
-      error_at(&state.last_loc, "specialisations of class %pQ are nested too "
-               "deeply: the parameters may be circular", g->name);
-      return logic_type();
    }
 
    vlog_node_t v = into ?: vlog_new(V_CLASS_DECL);
@@ -25504,9 +25530,7 @@ static vlog_node_t specialise_class(vlog_node_t generic)
    state.tokenq_head = state.tokenq_tail = 0;
    state.start_loc = LOC_INVALID;
 
-   spec_depth++;
    p_class_body(v, g->name, g, actuals);
-   spec_depth--;
 
    restore_parse_state(saved);
    replay_class = saved_class;
@@ -25521,17 +25545,25 @@ static vlog_node_t specialise_class(vlog_node_t generic)
    vlog_node_t saved_extern_container = spec_container;
    spec_container = container;
 
-   for (int i = 0; i < g->nexterns; i++)
-      replay_generic_extern(g->externs[i], v, g->spec_scopes[g->nspecs - 1]);
+   if (!spec_overflow) {
+      for (int i = 0; i < g->nexterns; i++)
+         replay_generic_extern(g->externs[i], v, g->spec_scopes[g->nspecs - 1]);
+   }
 
    spec_container = saved_extern_container;
    extern_definition = saved_extern_def;
 
-   if (class_depth == 0)
+   if (class_depth == 0 && !spec_overflow)
       flush_deferred_bodies(false);
 
    gen_dead = saved_gen_dead;
-   return v;
+   result = v;
+
+out:
+   spec_depth--;
+   if (spec_depth == 0)
+      spec_overflow = false;
+   return result;
 }
 
 static void replay_generic_extern(generic_class_t *ext, vlog_node_t spec,
@@ -37635,6 +37667,7 @@ void reset_verilog_parser(void)
    ACLEAR(shared_edges);
    ACLEAR(pending_disables);
    spec_depth = 0;
+   spec_overflow = false;
    ACLEAR(deferred_bodies);
    ACLEAR(forward_classes);
    ACLEAR(forward_specs);

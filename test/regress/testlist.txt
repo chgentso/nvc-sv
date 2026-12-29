@@ -4674,3 +4674,4 @@ r30320_jit_mul_ovf normal,2008
 vhdl_svcore_mixed_regdce shell
 vhdl_svcore_mixed_mat shell
 svfork_perf_pin verilog
+svclass_rec_default shell
