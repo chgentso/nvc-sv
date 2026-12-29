@@ -21,6 +21,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "lib.h"
+#include "object.h"
 #include "option.h"
 #include "phase.h"
 #include "vlog/vlog-node.h"
@@ -218,16 +219,24 @@ static char *make_elab_name(tree_t t)
    return name;
 }
 
-static void make_add_inputs_cb(tree_t unit, void *ctx)
+static void make_add_inputs_cb(object_t *unit, void *ctx)
 {
+   if (unit == NULL || (tree_from_object(unit) == NULL
+                        && vlog_from_object(unit) == NULL))
+      return;
+
    rule_t *r = ctx;
-   make_rule_add_input(r, make_product(tree_to_object(unit), MAKE_TREE));
+   make_rule_add_input(r, make_product(unit, MAKE_TREE));
 }
 
-static void make_dep_rules_cb(tree_t unit, void *ctx)
+static void make_dep_rules_cb(object_t *unit, void *ctx)
 {
+   if (unit == NULL || (tree_from_object(unit) == NULL
+                        && vlog_from_object(unit) == NULL))
+      return;
+
    rule_t **rules = ctx;
-   make_rule(tree_to_object(unit), rules);
+   make_rule(unit, rules);
 }
 
 static void make_rule(object_t *obj, rule_t **rules)
@@ -247,6 +256,9 @@ static void make_rule(object_t *obj, rule_t **rules)
 
       hash_put(rule_map, obj, r);
       make_rule_add_output(r, make_product(obj, MAKE_TREE));
+
+      arena_walk_deps(object_arena(obj), make_add_inputs_cb, r);
+      arena_walk_deps(object_arena(obj), make_dep_rules_cb, rules);
       return;
    }
 
@@ -298,7 +310,7 @@ static void make_rule(object_t *obj, rule_t **rules)
       fatal("cannot get products for %s", tree_kind_str(tree_kind(t)));
    }
 
-   tree_walk_deps(t, make_add_inputs_cb, r);
+   arena_walk_deps(object_arena(obj), make_add_inputs_cb, r);
 
    if (kind == T_ARCH)
       tree_visit_only(t, make_instance_deps, r, T_INSTANCE);
@@ -308,12 +320,12 @@ static void make_rule(object_t *obj, rule_t **rules)
       for (int i = 0; i < nctx; i++) {
          tree_t d = tree_context(t, i);
          if (tree_kind(d) == T_USE)
-            make_add_inputs_cb(d, r);
+            make_add_inputs_cb(tree_to_object(d), r);
       }
 
    }
 
-   tree_walk_deps(t, make_dep_rules_cb, rules);
+   arena_walk_deps(object_arena(obj), make_dep_rules_cb, rules);
 }
 
 static void make_header(object_t **targets, int count, FILE *out)

@@ -28987,6 +28987,8 @@ static mir_value_t vlog_lower_enum_method(vlog_gen_t *g, vlog_node_t v)
 
    const type_info_t *ti = vlog_type_info(g, type);
    const int nnames = vlog_decls(type);
+   if (nnames == 0)
+      return vlog_lower_default_value(g, ti);
 
    mir_type_t t_int = mir_vec2_type(g->mu, 32, true);
 
@@ -29008,7 +29010,9 @@ static mir_value_t vlog_lower_enum_method(vlog_gen_t *g, vlog_node_t v)
       {
          int64_t const_step = 1;
          const bool has_const =
-            vlog_params(v) == 0 || vlog_get_const(vlog_param(v, 0), &const_step);
+            vlog_params(v) == 0
+            || (vlog_get_const(vlog_param(v, 0), &const_step)
+                && const_step != INT64_MAX && const_step != INT64_MIN);
 
          mir_value_t cur = vlog_lower_rvalue(g, prefix);
          mir_value_t res = mir_add_var(g->mu, ti->type, ti->stamp,

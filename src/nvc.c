@@ -4972,7 +4972,7 @@ static size_t parse_size(const char *str)
             "or g suffix)", str);
 
    ssize_t scaled;
-   if (__builtin_mul_overflow((ssize_t)size, mult, &scaled) || scaled <= 0)
+   if (__builtin_mul_overflow(size, mult, &scaled) || scaled <= 0)
       fatal("size '%s' is too large", str);
 
    return (size_t)scaled;

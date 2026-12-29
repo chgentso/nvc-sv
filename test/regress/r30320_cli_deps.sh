@@ -49,6 +49,33 @@ nvc --work=w:wl --print-deps > deps_mixed.out 2>&1
 grep -q "top.sv" deps_mixed.out
 grep -q "ent.vhd" deps_mixed.out
 
+# BUG-5: --print-deps after -e on SV top and SV package import deps
+cat > pkg.sv <<'SVEOF'
+package sv_pkg;
+  parameter int W = 4;
+endpackage
+SVEOF
+
+cat > top_pkg.sv <<'SVEOF'
+module sv_top_pkg;
+  import sv_pkg::*;
+  logic [W-1:0] x;
+endmodule
+SVEOF
+
+nvc --work=w:wl -a pkg.sv top_pkg.sv
+nvc --work=w:wl -e sv_top
+nvc --work=w:wl --print-deps sv_top > deps_sv_elab.out 2>&1
+grep -q "SV_TOP.elab" deps_sv_elab.out
+grep -q "top.sv" deps_sv_elab.out
+
+nvc --work=w:wl -e sv_top_pkg
+nvc --work=w:wl --print-deps sv_top_pkg > deps_sv_pkg.out 2>&1
+grep -q "SV_TOP_PKG.elab" deps_sv_pkg.out
+grep -q "SV_PKG" deps_sv_pkg.out
+grep -q "pkg.sv" deps_sv_pkg.out
+grep -q "top_pkg.sv" deps_sv_pkg.out
+
 # R33-9: invalid option reports --print-deps (not make)
 rc=0
 nvc --work=w:wl --print-deps --no-such-opt > deps_opt.out 2>&1 || rc=$?

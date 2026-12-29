@@ -101,5 +101,30 @@ assert p.returncode == 0, p.stderr
 obj = json.loads(p.stdout.decode("utf-8", "strict"))
 assert obj["language"] == "vhdl", obj
 
+# 5. GAP-2: RFC 3629 negative vectors (overlong, surrogate, >U+10FFFF,
+# truncated UTF-8) and DEL (0x7f -> \u007f)
+vectors = [
+    (b"ov2_\xc0\xaf.sv",         "ov2_\u00c0\u00af.sv"),
+    (b"ov3_\xe0\x80\xaf.sv",     "ov3_\u00e0\u0080\u00af.sv"),
+    (b"ov4_\xf0\x80\x80\xaf.sv", "ov4_\u00f0\u0080\u0080\u00af.sv"),
+    (b"sur_\xed\xa0\x80.sv",     "sur_\u00ed\u00a0\u0080.sv"),
+    (b"oor_\xf4\x90\x80\x80.sv", "oor_\u00f4\u0090\u0080\u0080.sv"),
+    (b"tr1_\xc2.sv",             "tr1_\u00c2.sv"),
+    (b"tr2_\xe2\x82.sv",         "tr2_\u00e2\u0082.sv"),
+    (b"tr3_\xf0\x9f\x92.sv",     "tr3_\u00f0\u009f\u0092.sv"),
+    (b"del_\x7f.sv",             "del_\x7f.sv"),
+]
+
+for raw, expected in vectors:
+    with open(raw, "wb") as f:
+        f.write(b"module m; endmodule\n")
+    p = run(["nvc", "--scan", os.fsdecode(raw)])
+    assert p.returncode == 0, (raw, p.returncode, p.stderr)
+    raw_out = p.stdout.decode("utf-8", "strict")
+    obj = json.loads(raw_out)
+    assert obj["file"] == expected, (raw, obj, expected)
+    if b"\x7f" in raw:
+        assert "\\u007f" in raw_out, raw_out
+
 print("PASSED")
 PYEOF

@@ -3189,6 +3189,78 @@ static bool vlog_has_unknown_literal(vlog_node_t v)
    }
 }
 
+static void enum_number_mag(number_t num, bool *neg, unsigned *mag_bits,
+                            bool *is_pow2, uint64_t *low64)
+{
+   const unsigned width = number_width(num);
+   const unsigned nwords = (width + 63) / 64;
+   const uint64_t *abits, *bbits;
+   number_get(num, &abits, &bbits);
+
+   const unsigned top_bits = (width % 64) ? (width % 64) : 64;
+   const uint64_t top_mask = top_bits == 64
+      ? UINT64_MAX : ((UINT64_C(1) << top_bits) - 1);
+   const bool is_neg = number_signed(num) && width > 0
+      && ((abits[nwords - 1] >> (top_bits - 1)) & 1) != 0;
+
+   uint64_t carry = is_neg ? 1 : 0;
+   unsigned highest = 0;
+   unsigned set_bits = 0;
+   uint64_t w0 = 0;
+
+   for (unsigned i = 0; i < nwords; i++) {
+      uint64_t w = abits[i];
+      if (i == nwords - 1)
+         w &= top_mask;
+      if (is_neg) {
+         w = ~w;
+         if (i == nwords - 1)
+            w &= top_mask;
+         const unsigned __int128 sum = (unsigned __int128)w + carry;
+         w = (uint64_t)sum;
+         carry = (uint64_t)(sum >> 64);
+      }
+      if (i == 0)
+         w0 = w;
+      if (w != 0) {
+         highest = i * 64 + (64 - (unsigned)__builtin_clzll(w));
+         set_bits += (unsigned)__builtin_popcountll(w);
+      }
+   }
+
+   *neg = is_neg;
+   *mag_bits = highest;
+   *is_pow2 = (set_bits == 1);
+   *low64 = w0;
+}
+
+static void enum_range_error(const loc_t *loc, ident_t name,
+                             bool neg, unsigned mag_bits, uint64_t low64,
+                             unsigned base_bits, bool base_signed)
+{
+   const char *sign_str = base_signed ? "signed" : "unsigned";
+   if (mag_bits <= 64)
+      error_at(loc, "enumeration value %s%"PRIu64" for %pQ is out of range "
+               "for %u-bit %s base type",
+               neg ? "-" : "", low64, name, base_bits, sign_str);
+   else
+      error_at(loc, "enumeration value for %pQ is out of range for %u-bit "
+               "%s base type", name, base_bits, sign_str);
+}
+
+static bool enum_value_fits(bool neg, unsigned mag_bits, bool is_pow2,
+                            unsigned base_bits, bool base_signed)
+{
+   if (base_signed) {
+      if (neg)
+         return mag_bits < base_bits || (mag_bits == base_bits && is_pow2);
+      else
+         return mag_bits < base_bits;
+   }
+   else
+      return !neg && mag_bits <= base_bits;
+}
+
 static void vlog_check_enum_decl(vlog_node_t v)
 {
    vlog_check_decls(v);
@@ -3281,28 +3353,41 @@ static void vlog_check_enum_decl(vlog_node_t v)
           && vlog_kind(vlog_value(value)) == V_NUMBER
           && !(vlog_flags(vlog_value(value)) & VLOG_F_FILL)
           && !vlog_has_unknown_literal(vlog_value(value))
-          && base_bits > 0 && base_bits < 64) {
-         number_t unum = vlog_number(vlog_value(value));
-         const int64_t neg = -number_integer(unum);
-         if (base_signed) {
-            const int64_t min_s = -(INT64_C(1) << (base_bits - 1));
-            const int64_t max_s = (INT64_C(1) << (base_bits - 1)) - 1;
-            if (neg < min_s || neg > max_s)
-               error_at(vlog_loc(value), "enumeration value %"PRIi64" for %pQ "
-                        "is out of range for %u-bit signed base type",
-                        neg, vlog_ident(n), base_bits);
-            sval = neg;
-            uval = (uint64_t)neg & ((UINT64_C(1) << base_bits) - 1);
-            have_val = true;
-         }
-         else {
-            if (neg < 0 && ((vlog_flags(vlog_value(value)) & VLOG_F_UNSIZED)
-                            || number_width(unum) > base_bits))
-               error_at(vlog_loc(value), "enumeration value %"PRIi64" for %pQ "
-                        "is out of range for %u-bit unsigned base type",
-                        neg, vlog_ident(n), base_bits);
+          && base_bits > 0) {
+         vlog_node_t unode = vlog_value(value);
+         number_t unum = vlog_number(unode);
+         if ((vlog_flags(unode) & VLOG_F_SIZED_LIT)
+             && number_width(unum) != base_bits)
+            error_at(vlog_loc(unode), "the size of the value of enumeration "
+                     "name %pQ is %u but the base type has %u bits",
+                     vlog_ident(n), number_width(unum), base_bits);
+
+         bool neg, is_pow2;
+         unsigned mag_bits;
+         uint64_t low64;
+         enum_number_mag(unum, &neg, &mag_bits, &is_pow2, &low64);
+         if (mag_bits != 0)
+            neg = !neg;
+
+         if (!enum_value_fits(neg, mag_bits, is_pow2, base_bits, base_signed)) {
+            enum_range_error(vlog_loc(value), vlog_ident(n), neg, mag_bits,
+                             low64, base_bits, base_signed);
             have_val = false;
          }
+         else if (base_bits <= 64) {
+            uint64_t raw = neg ? (UINT64_C(0) - low64) : low64;
+            if (base_bits < 64)
+               raw &= (UINT64_C(1) << base_bits) - 1;
+            uval = raw;
+            if (base_signed && base_bits < 64
+                && (raw & (UINT64_C(1) << (base_bits - 1))))
+               sval = (int64_t)(raw | (~UINT64_C(0) << base_bits));
+            else
+               sval = (int64_t)raw;
+            have_val = true;
+         }
+         else
+            have_val = false;
          continue;
       }
 
@@ -3321,46 +3406,51 @@ static void vlog_check_enum_decl(vlog_node_t v)
             after_unknown = true;
          have_val = false;
       }
-      else if (vlog_kind(value) == V_NUMBER && base_bits > 0
-               && base_bits <= 64) {
+      else if (vlog_kind(value) == V_NUMBER && base_bits > 0) {
          if (vlog_flags(value) & VLOG_F_FILL) {
-            const uint64_t raw = number_integer(vlog_number(value)) ?
-               (base_bits == 64 ? UINT64_MAX : (UINT64_C(1) << base_bits) - 1)
-               : 0;
-            uval = raw;
-            sval = raw ? -1 : 0;
+            if (base_bits <= 64) {
+               const uint64_t raw = number_integer(vlog_number(value)) ?
+                  (base_bits == 64 ? UINT64_MAX : (UINT64_C(1) << base_bits) - 1)
+                  : 0;
+               uval = raw;
+               sval = raw ? -1 : 0;
+               have_val = true;
+            }
+            else
+               have_val = false;
          }
          else {
             number_t num = vlog_number(value);
-            const int64_t ival = number_integer(num);
-            if (base_bits < 64 && number_width(num) != base_bits) {
-               if (base_signed) {
-                  const int64_t min_s = -(INT64_C(1) << (base_bits - 1));
-                  const int64_t max_s = (INT64_C(1) << (base_bits - 1)) - 1;
-                  if (ival < min_s || ival > max_s)
-                     error_at(vlog_loc(value), "enumeration value %"PRIi64
-                              " for %pQ is out of range for %u-bit signed "
-                              "base type", ival, vlog_ident(n), base_bits);
-               }
-               else {
-                  const uint64_t max_u = (UINT64_C(1) << base_bits) - 1;
-                  if (ival >= 0 && (uint64_t)ival > max_u)
-                     error_at(vlog_loc(value), "enumeration value %"PRIi64
-                              " for %pQ is out of range for %u-bit unsigned "
-                              "base type", ival, vlog_ident(n), base_bits);
-               }
+            const bool sized_lit = !!(vlog_flags(value) & VLOG_F_SIZED_LIT);
+            bool neg, is_pow2;
+            unsigned mag_bits;
+            uint64_t low64;
+            enum_number_mag(num, &neg, &mag_bits, &is_pow2, &low64);
+
+            bool ok = true;
+            if ((!sized_lit || number_width(num) != base_bits)
+                && !enum_value_fits(neg, mag_bits, is_pow2, base_bits,
+                                    base_signed)) {
+               enum_range_error(vlog_loc(value), vlog_ident(n), neg, mag_bits,
+                                low64, base_bits, base_signed);
+               ok = false;
             }
-            uint64_t raw = (uint64_t)ival;
-            if (base_bits < 64)
-               raw &= (UINT64_C(1) << base_bits) - 1;
-            uval = raw;
-            if (base_signed && base_bits < 64
-                && (raw & (UINT64_C(1) << (base_bits - 1))))
-               sval = (int64_t)(raw | (~UINT64_C(0) << base_bits));
+
+            if (ok && base_bits <= 64) {
+               uint64_t raw = neg ? (UINT64_C(0) - low64) : low64;
+               if (base_bits < 64)
+                  raw &= (UINT64_C(1) << base_bits) - 1;
+               uval = raw;
+               if (base_signed && base_bits < 64
+                   && (raw & (UINT64_C(1) << (base_bits - 1))))
+                  sval = (int64_t)(raw | (~UINT64_C(0) << base_bits));
+               else
+                  sval = (int64_t)raw;
+               have_val = true;
+            }
             else
-               sval = (int64_t)raw;
+               have_val = false;
          }
-         have_val = true;
       }
       else
          have_val = false;
@@ -3371,8 +3461,9 @@ static void vlog_check_enum_decl(vlog_node_t v)
 
       number_t num = vlog_number(value);
 
-      // An unsized literal has the width of an integer
-      if (base_bits > 0 && !(vlog_flags(value) & VLOG_F_UNSIZED)
+      // Only an explicitly sized literal must match the base type width
+      // (IEEE 1800-2017 6.19); folded queries such as $bits(byte) are allowed
+      if (base_bits > 0 && (vlog_flags(value) & VLOG_F_SIZED_LIT)
           && number_width(num) != base_bits)
          error_at(vlog_loc(value), "the size of the value of enumeration "
                   "name %pQ is %u but the base type has %u bits",

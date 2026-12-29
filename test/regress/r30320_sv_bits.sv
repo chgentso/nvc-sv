@@ -17,16 +17,40 @@ module r30320_sv_bits;
     logic [7:0] b;
   } pu_t;
   typedef enum logic [2:0] { E0, E1 } e_t;
+  typedef struct packed {
+    int a;
+    shortint b;
+  } ps_atom_t;
   typedef struct {
     int a;
     shortint b;
   } us_t;
+  typedef union tagged packed {
+    logic [2:0] a;
+    bit [5:0] b;
+    bit [1:0] c;
+  } tp_t;
+  typedef union tagged packed {
+    void v;
+    bit [5:0] b;
+  } tp_void_t;
+  typedef union tagged packed {
+    void a;
+    void b;
+  } tp_allvoid_t;
+  typedef enum logic [3:0] { E_B = $bits(byte) } eb_t;
 
   real r;
   shortreal sr;
   int errs = 0;
+  int p_def_w, p_ovr_w;
+  logic [31:0] cat_bits;
+
+  r30320_param_bits u_def(.w(p_def_w));
+  r30320_param_bits #(.HI(15)) u_ovr(.w(p_ovr_w));
 
   initial begin
+    #1;
     if ($bits(r_t) != 64) begin errs++; $error("r_t=%0d", $bits(r_t)); end
     if ($bits(r2_t) != 64) begin errs++; $error("r2_t=%0d", $bits(r2_t)); end
     if ($bits(rt_t) != 64) begin errs++; $error("rt_t=%0d", $bits(rt_t)); end
@@ -43,6 +67,26 @@ module r30320_sv_bits;
     if ($bits(pu_t) != 8) begin errs++; $error("pu_t=%0d", $bits(pu_t)); end
     if ($bits(e_t) != 3) begin errs++; $error("e_t=%0d", $bits(e_t)); end
     if ($bits(us_t) != 48) begin errs++; $error("us_t=%0d", $bits(us_t)); end
+    if ($bits(ps_atom_t) != 48) begin errs++; $error("ps_atom_t=%0d", $bits(ps_atom_t)); end
+    if ($bits(byte) != 8) begin errs++; $error("byte=%0d", $bits(byte)); end
+    if ($bits(shortint) != 16) begin errs++; $error("shortint=%0d", $bits(shortint)); end
+    if ($bits(int) != 32) begin errs++; $error("int=%0d", $bits(int)); end
+    if ($bits(integer) != 32) begin errs++; $error("integer=%0d", $bits(integer)); end
+    if ($bits(longint) != 64) begin errs++; $error("longint=%0d", $bits(longint)); end
+    if ($bits(time) != 64) begin errs++; $error("time=%0d", $bits(time)); end
+    if ($bits(tp_t) != 8) begin errs++; $error("tp_t=%0d", $bits(tp_t)); end
+    if ($bits(tp_void_t) != 7) begin errs++; $error("tp_void_t=%0d", $bits(tp_void_t)); end
+    if ($bits(tp_allvoid_t) != 1) begin errs++; $error("tp_allvoid_t=%0d", $bits(tp_allvoid_t)); end
+    if (p_def_w != 8) begin errs++; $error("p_def_w=%0d", p_def_w); end
+    if (p_ovr_w != 16) begin errs++; $error("p_ovr_w=%0d", p_ovr_w); end
+    if (E_B !== 4'd8) begin errs++; $error("E_B=%0d", E_B); end
+    cat_bits = {$bits(byte)};
+    if (cat_bits !== 32'd8) begin errs++; $error("cat_bits=%0d", cat_bits); end
     if (errs == 0) $display("PASSED");
   end
+endmodule
+
+module r30320_param_bits #(parameter int HI = 7) (output int w);
+  typedef logic [HI:0] vec_t;
+  assign w = $bits(vec_t);
 endmodule
