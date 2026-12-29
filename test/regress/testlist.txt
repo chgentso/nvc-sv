@@ -4640,3 +4640,7 @@ svcore_rt1_fixes verilog
 crv_rt6_fixes verilog
 redteam_misc1   shell
 vhdl_rt4_traps  shell
+r20320_dpi verilog,svlib=dpi_test
+r20320_dpi_dup shell
+r20320_vpi verilog,vpi
+r20320_vhpi normal,vhpi

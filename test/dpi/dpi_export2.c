@@ -125,3 +125,61 @@ int dpi_func_calls_task(int a)
    sv_ftask(a);
    return a;
 }
+
+////////////////////////////////////////////////////////////////////////////////
+// r20320_dpi: exported packed-vector returns (R21-1) and input-aliasing
+// string/vector returns (R21-9)
+
+extern svLogicVecVal *r20320_sv_l64(int sel);
+extern svLogicVecVal *r20320_sv_l100(void);
+extern svBitVecVal   *r20320_sv_b70(void);
+
+int r20320_check_vec_exports(void)
+{
+   svLogicVecVal *p64 = r20320_sv_l64(0);
+   if (p64 == NULL)
+      return 1;
+   if (p64[0].aval != 0x55667788u || p64[0].bval != 0u
+       || p64[1].aval != 0x11223344u || p64[1].bval != 0u)
+      return 2;
+
+   // Second call exercises buffer reuse without leaking
+   svLogicVecVal *p64b = r20320_sv_l64(1);
+   if (p64b == NULL)
+      return 3;
+   if (p64b[0].aval != 0xdeadffffu || p64b[0].bval != 0x0000ffffu
+       || p64b[1].aval != 0xcaf0babeu || p64b[1].bval != 0x00ff0000u)
+      return 4;
+
+   svLogicVecVal *p100 = r20320_sv_l100();
+   if (p100 == NULL)
+      return 5;
+   if (p100[0].aval != 0x87654321u || p100[0].bval != 0u
+       || p100[1].aval != 0x0fedcba9u || p100[1].bval != 0u
+       || p100[2].aval != 0x87654321u || p100[2].bval != 0u
+       || p100[3].aval != 0x00000009u || p100[3].bval != 0u)
+      return 6;
+
+   svBitVecVal *pb70 = r20320_sv_b70();
+   if (pb70 == NULL)
+      return 7;
+   if (pb70[0] != 0x9abcdef0u || pb70[1] != 0x12345678u || pb70[2] != 0x2au)
+      return 8;
+
+   return 0;
+}
+
+const char *r20320_echo_str(const char *s)
+{
+   return s;
+}
+
+void r20320_str_alias(const char *in, const char **out)
+{
+   *out = in;
+}
+
+const svLogicVecVal *r20320_echo_lvec(const svLogicVecVal *v)
+{
+   return v;
+}

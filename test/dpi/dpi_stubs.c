@@ -165,3 +165,30 @@ __asm__(".text\n"
         "jmp *__nvc_dpi_slot_sv_inc(%rip)\n");
 #endif
 
+#ifdef _WIN32
+__declspec(dllexport) void *__nvc_dpi_slot_r20320_sv_l64;
+__asm__(".text\n"
+        ".globl r20320_sv_l64\n"
+        ".def r20320_sv_l64; .scl 2; .type 32; .endef\n"
+        "r20320_sv_l64:\n"
+        "jmp *__nvc_dpi_slot_r20320_sv_l64(%rip)\n");
+#endif
+
+#ifdef _WIN32
+__declspec(dllexport) void *__nvc_dpi_slot_r20320_sv_l100;
+__asm__(".text\n"
+        ".globl r20320_sv_l100\n"
+        ".def r20320_sv_l100; .scl 2; .type 32; .endef\n"
+        "r20320_sv_l100:\n"
+        "jmp *__nvc_dpi_slot_r20320_sv_l100(%rip)\n");
+#endif
+
+#ifdef _WIN32
+__declspec(dllexport) void *__nvc_dpi_slot_r20320_sv_b70;
+__asm__(".text\n"
+        ".globl r20320_sv_b70\n"
+        ".def r20320_sv_b70; .scl 2; .type 32; .endef\n"
+        "r20320_sv_b70:\n"
+        "jmp *__nvc_dpi_slot_r20320_sv_b70(%rip)\n");
+#endif
+

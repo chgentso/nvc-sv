@@ -1251,6 +1251,8 @@ static void init_typeDecl(c_typeDecl *d, tree_t t, type_t type,
    // TODO: use layout for this instead
    if (type_is_array(type) && d->homogeneous)
       d->elem_bytes = type_byte_width(type_elem_recur(type));
+   else if (d->IsScalar)
+      d->elem_bytes = type_byte_width(type);
 }
 
 static void init_scalarTypeDecl(c_scalarTypeDecl *d, tree_t t, type_t type,
@@ -2532,7 +2534,8 @@ static c_abstractRegion *vhpi_get_region(rt_scope_t *s)
 
 static bool vhpi_name_cmp(c_vhpiObject *obj, const char *str)
 {
-   return strcasecmp((char *)vhpi_get_name(obj), str) == 0;
+   const char *name = (const char *)vhpi_get_name(obj);
+   return name != NULL && str != NULL && strcasecmp(name, str) == 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3074,10 +3077,19 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
 {
    vhpi_clear_error();
 
-   VHPI_TRACE("name=%s scope=%s", name, handle_pp(scope));
+   VHPI_TRACE("name=%s scope=%s", name ?: "(null)", handle_pp(scope));
+
+   if (name == NULL) {
+      vhpi_error(vhpiError, NULL, "NULL name in vhpi_handle_by_name");
+      return NULL;
+   }
 
    char *copy LOCAL = xstrdup(name), *saveptr;
    char *elem = strtok_r(copy, ":.", &saveptr);
+   if (elem == NULL) {
+      vhpi_error(vhpiError, NULL, "invalid empty name in vhpi_handle_by_name");
+      return NULL;
+   }
 
    c_vhpiObject *where = NULL;
    if (scope == NULL) {
@@ -3269,7 +3281,8 @@ vhpiHandleT vhpi_handle_by_index(vhpiOneToManyT itRel,
       return NULL;
    }
 
-   if (it.single ? index : index >= it.list->count) {
+   if (it.single ? index != 0
+       : (index < 0 || index >= (int32_t)it.list->count)) {
       vhpi_error(vhpiError, obj_loc(obj), "invalid %s index %d",
                  vhpi_one_to_many_str(itRel), index);
       return NULL;
@@ -3916,6 +3929,25 @@ static void vhpi_read_ints(c_typeDecl *td, const void *data, uint32_t offset,
    }
 }
 
+static void vhpi_read_longints(c_typeDecl *td, const void *data,
+                               uint32_t offset, int count, vhpiLongIntT *out)
+{
+   c_typeDecl *base = vhpi_get_base_type(&td->decl.object);
+   assert(base != NULL);
+
+#define READ_LONGINT(type) out[i] = *((const type *)data + offset + i);
+#define READ_ULONGINT(type) out[i] = *((const u##type *)data + offset + i);
+
+   if (base->issigned) {
+      for (int i = 0; i < count; i++)
+         FOR_ALL_SIZES(base->elem_bytes, READ_LONGINT);
+   }
+   else {
+      for (int i = 0; i < count; i++)
+         FOR_ALL_SIZES(base->elem_bytes, READ_ULONGINT);
+   }
+}
+
 static int vhpi_to_string(c_typeDecl *td, int64_t scalar, int num_elems,
                           const void *ptr, uint32_t offset, vhpiValueT *value_p)
 {
@@ -4373,6 +4405,10 @@ int vhpi_get_value(vhpiHandleT expr, vhpiValueT *value_p)
       value_p->format = td->format;
    else if (value_p->format == vhpiBinStrVal && td->map_str != NULL)
       ;
+   else if (value_p->format == vhpiIntVal && td->format == vhpiLongIntVal)
+      ;
+   else if (value_p->format == vhpiLongIntVecVal && td->format == vhpiIntVecVal)
+      ;
    else if (value_p->format != td->format && value_p->format != vhpiStrVal
             && !vhpi_scalar_fits_format(value_p->format, td->elem_bytes)) {
       vhpi_error(vhpiError, obj_loc(obj), "invalid format %s for object %s: "
@@ -4393,14 +4429,12 @@ int vhpi_get_value(vhpiHandleT expr, vhpiValueT *value_p)
       FOR_ALL_SIZES(td->elem_bytes, READ_ENUM);
       break;
    case vhpiIntVal:
+   case vhpiLongIntVal:
       {
-         vhpiIntT value;
-         vhpi_read_ints(td, ptr.data, ptr.offset, 1, &value);
+         vhpiLongIntT value;
+         vhpi_read_longints(td, ptr.data, ptr.offset, 1, &value);
          scalar = value;
       }
-      break;
-   case vhpiLongIntVal:
-      scalar = ((const vhpiLongIntT *)ptr.data)[ptr.offset];
       break;
    default:
       break;
@@ -4545,6 +4579,19 @@ int vhpi_get_value(vhpiHandleT expr, vhpiValueT *value_p)
          c_typeDecl *etd = vhpi_get_elem_type(&td->decl.object);
          vhpi_read_ints(etd, ptr.data, ptr.offset, num_elems,
                         value_p->value.intgs);
+
+         return 0;
+      }
+   case vhpiLongIntVecVal:
+      {
+         if (value_p->bufSize / sizeof(vhpiLongIntT) < num_elems)
+            return num_elems * sizeof(vhpiLongIntT);
+
+         value_p->numElems = num_elems;
+
+         c_typeDecl *etd = vhpi_get_elem_type(&td->decl.object);
+         vhpi_read_longints(etd, ptr.data, ptr.offset, num_elems,
+                            value_p->value.longintgs);
 
          return 0;
       }
@@ -4731,6 +4778,7 @@ int vhpi_put_value(vhpiHandleT handle,
    }
 
    const vhpiIntT target_size = vhpi_get_size(obj);
+   size_t ext_elem_bytes = td->elem_bytes;
 
    switch (value_p->format) {
    case vhpiLogicVal:
@@ -4768,6 +4816,12 @@ int vhpi_put_value(vhpiHandleT handle,
       src = &scalar;   // Assume little endian
       break;
 
+   case vhpiLongIntVal:
+      num_elems = 1;
+      scalar.int64_t_val = value_p->value.longintg;
+      src = &scalar;   // Assume little endian
+      break;
+
    case vhpiRealVal:
       num_elems = 1;
       scalar.double_val = value_p->value.real;
@@ -4776,22 +4830,29 @@ int vhpi_put_value(vhpiHandleT handle,
 
    case vhpiLogicVecVal:
       num_elems = value_p->bufSize / sizeof(vhpiEnumT);
-      ext = src = xmalloc(num_elems);
+      ext_elem_bytes = 1;
+      ext = src = xmalloc(MAX(num_elems, 1));
       for (int i = 0; i < num_elems; i++)
          ((uint8_t *)ext)[i] = value_p->value.enumvs[i];
       break;
 
    case vhpiSmallEnumVecVal:
       num_elems = value_p->bufSize / sizeof(vhpiSmallEnumT);
-      ext = src = xmalloc(num_elems);
+      ext_elem_bytes = 1;
+      ext = src = xmalloc(MAX(num_elems, 1));
       for (int i = 0; i < num_elems; i++)
          ((uint8_t *)ext)[i] = value_p->value.smallenumvs[i];
       break;
 
    case vhpiEnumVecVal:
       {
+         if (td->elem_bytes == 0) {
+            vhpi_error(vhpiError, obj_loc(obj), "invalid element size for "
+                       "object %s", vhpi_get_name(obj));
+            return 1;
+         }
          num_elems = value_p->bufSize / sizeof(vhpiEnumT);
-         ext = src = xmalloc_array(num_elems, td->elem_bytes);
+         ext = src = xmalloc_array(MAX(num_elems, 1), td->elem_bytes);
 
 #define STORE_ENUMV(type) do {                                  \
             for (int i = 0; i < num_elems; i++)                 \
@@ -4812,9 +4873,14 @@ int vhpi_put_value(vhpiHandleT handle,
                        vhpi_get_name(obj));
             return 1;
          }
+         if (value_p->value.str == NULL) {
+            vhpi_error(vhpiError, obj_loc(obj), "invalid string value");
+            return 1;
+         }
 
          const char *str = (const char *)value_p->value.str;
          num_elems = strlen(str);
+         ext_elem_bytes = 1;
          vhpiCharT *mem = xmalloc(num_elems + 1);
          for (int i = 0; i < num_elems; i++) {
             const char *p = str[i] ? strchr(td->map_str, str[i]) : NULL;
@@ -4834,12 +4900,15 @@ int vhpi_put_value(vhpiHandleT handle,
       if ((ext = src = vhpi_from_string(td, value_p, &num_elems,
                                         target_size)) == NULL)
          return 1;
+      ext_elem_bytes = (td->format == vhpiIntVal || td->format == vhpiLongIntVal)
+         ? sizeof(vhpiLongIntT) : 1;
       break;
 
    case vhpiRealVecVal:
       {
          num_elems = value_p->bufSize / sizeof(vhpiRealT);
-         ext = src = xmalloc_array(num_elems, sizeof(double));
+         ext_elem_bytes = sizeof(double);
+         ext = src = xmalloc_array(MAX(num_elems, 1), sizeof(double));
          for (int i = 0; i < num_elems; i++)
             ((double *)ext)[i] = value_p->value.reals[i];
          break;
@@ -4847,8 +4916,13 @@ int vhpi_put_value(vhpiHandleT handle,
 
    case vhpiIntVecVal:
       {
+         if (td->elem_bytes == 0) {
+            vhpi_error(vhpiError, obj_loc(obj), "invalid element size for "
+                       "object %s", vhpi_get_name(obj));
+            return 1;
+         }
          num_elems = value_p->bufSize / sizeof(vhpiIntT);
-         ext = src = xmalloc_array(num_elems, sizeof(vhpiIntT));
+         ext = src = xmalloc_array(MAX(num_elems, 1), td->elem_bytes);
 
 #define STORE_INTGS(type) do {                                          \
             for (int i = 0; i < num_elems; i++)                         \
@@ -4856,6 +4930,25 @@ int vhpi_put_value(vhpiHandleT handle,
          } while (0)
 
          FOR_ALL_SIZES(td->elem_bytes, STORE_INTGS);
+         break;
+      }
+
+   case vhpiLongIntVecVal:
+      {
+         if (td->elem_bytes == 0) {
+            vhpi_error(vhpiError, obj_loc(obj), "invalid element size for "
+                       "object %s", vhpi_get_name(obj));
+            return 1;
+         }
+         num_elems = value_p->bufSize / sizeof(vhpiLongIntT);
+         ext = src = xmalloc_array(MAX(num_elems, 1), td->elem_bytes);
+
+#define STORE_LONGINTGS(type) do {                                      \
+            for (int i = 0; i < num_elems; i++)                         \
+               ((type *)ext)[i] = (int64_t)value_p->value.longintgs[i]; \
+         } while (0)
+
+         FOR_ALL_SIZES(td->elem_bytes, STORE_LONGINTGS);
          break;
       }
 
@@ -4929,10 +5022,41 @@ int vhpi_put_value(vhpiHandleT handle,
          case vhpiForcePropagate:
          case vhpiDeposit:
          case vhpiDepositPropagate:
-            if (td->IsScalar)
-               *(int64_t *)ptr.data = scalar.int64_t_val;
-            else
-               memcpy(ptr.data, ext, num_elems * td->elem_bytes);
+            if (td->IsScalar) {
+               if (src != &scalar) {
+                  if (num_elems != 1) {
+                     vhpi_error(vhpiError, obj_loc(obj), "expected 1 value for "
+                                "scalar %s object, got %d",
+                                vhpi_class_str(obj->kind), num_elems);
+                     return 1;
+                  }
+                  if (ext_elem_bytes < td->elem_bytes) {
+                     vhpi_error(vhpiError, obj_loc(obj), "incompatible format "
+                                "%s for scalar %s object",
+                                vhpi_format_str(value_p->format),
+                                vhpi_class_str(obj->kind));
+                     return 1;
+                  }
+                  c_typeDecl *base = vhpi_get_base_type(&td->decl.object);
+                  scalar.int64_t_val = 0;
+                  if (base != NULL && base->issigned) {
+#define LOAD_SCALAR_S(type) scalar.int64_t_val = *(const type *)src
+                     FOR_ALL_SIZES(td->elem_bytes, LOAD_SCALAR_S);
+                  }
+                  else {
+#define LOAD_SCALAR_U(type) scalar.int64_t_val = *(const u##type *)src
+                     FOR_ALL_SIZES(td->elem_bytes, LOAD_SCALAR_U);
+                  }
+               }
+               if (obj->kind == vhpiFuncDeclK)
+                  *(int64_t *)ptr.data = scalar.int64_t_val;
+               else {
+#define WRITE_SCALAR(type) *(type *)ptr.data = (type)scalar.int64_t_val
+                  FOR_ALL_SIZES(td->elem_bytes, WRITE_SCALAR);
+               }
+            }
+            else if (num_elems > 0)
+               memcpy(ptr.data, src, num_elems * td->elem_bytes);
             return 0;
          case vhpiRelease:
             return 0;   // Specified to have no effect

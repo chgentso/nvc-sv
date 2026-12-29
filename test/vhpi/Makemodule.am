@@ -69,6 +69,7 @@ lib_vhpi_test_so_SOURCES = \
 	test/vhpi/vhpi42.c \
 	test/vhpi/vhpi43.c \
 	test/vhpi/compat0321_vhpi.c \
+	test/vhpi/r20320_vhpi.c \
 	test/vhpi/vhpi_probe.c
 
 lib_vhpi_test_so_CFLAGS  = $(SHLIB_CFLAGS) -I$(top_srcdir)/src/vhpi $(AM_CFLAGS)

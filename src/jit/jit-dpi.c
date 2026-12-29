@@ -1203,52 +1203,56 @@ static void dpi_call_finish(dpi_call_t *c, bool store)
       mptr_free(c->ms, &c->root);
 #endif
 
-   for (int i = 0; i < e->nargs; i++) {
-      const dpi_arg_t *a = &(e->args[i]);
-      if (c->oas[i] != NULL) {
-         if (store && c->oas[i]->dir != 0)
-            dpi_oa_unpack(c->oas[i]);
-         dpi_oa_free(c->oas[i]);
-         if (a->kind == 'A')
-            free(c->oas[i]);
-         continue;
+   if (store) {
+      for (int i = 0; i < e->nargs; i++) {
+         const dpi_arg_t *a = &(e->args[i]);
+         if (c->oas[i] != NULL) {
+            if (c->oas[i]->dir != 0)
+               dpi_oa_unpack(c->oas[i]);
+         }
+         else if (a->dir != '<')
+            dpi_store_value(c->argv[i], a, &(c->slots[i]), i);
       }
 
-      if (store && a->dir != '<')
-         dpi_store_value(c->argv[i], a, &(c->slots[i]), i);
+      if (e->ret.kind != 'v') {
+         // Small integers are returned widened to the register size
+         dpi_slot_t narrow = {};
+         switch (e->ret.kind) {
+         case 'b':
+         case 'l':
+            narrow.u8 = c->ret.u64;
+            break;
+         case 'i':
+            switch (e->ret.width) {
+            case 8: narrow.u8 = c->ret.u64; break;
+            case 16: narrow.u16 = c->ret.u64; break;
+            case 32: narrow.u32 = c->ret.u64; break;
+            default: narrow.u64 = c->ret.u64; break;
+            }
+            break;
+         case 'r':
+            narrow.d = c->ret.d;
+            break;
+         case 'f':
+            narrow.f = c->ret.f;
+            break;
+         default:
+            narrow.p = c->ret.p;
+            break;
+         }
+
+         dpi_store_value(c->result, &e->ret, &narrow, e->nargs);
+      }
+   }
+
+   for (int i = 0; i < e->nargs; i++) {
+      if (c->oas[i] != NULL) {
+         dpi_oa_free(c->oas[i]);
+         if (e->args[i].kind == 'A')
+            free(c->oas[i]);
+      }
       free(c->owned[i]);
    }
-
-   if (!store || e->ret.kind == 'v')
-      return;
-
-   // Small integers are returned widened to the register size
-   dpi_slot_t narrow = {};
-   switch (e->ret.kind) {
-   case 'b':
-   case 'l':
-      narrow.u8 = c->ret.u64;
-      break;
-   case 'i':
-      switch (e->ret.width) {
-      case 8: narrow.u8 = c->ret.u64; break;
-      case 16: narrow.u16 = c->ret.u64; break;
-      case 32: narrow.u32 = c->ret.u64; break;
-      default: narrow.u64 = c->ret.u64; break;
-      }
-      break;
-   case 'r':
-      narrow.d = c->ret.d;
-      break;
-   case 'f':
-      narrow.f = c->ret.f;
-      break;
-   default:
-      narrow.p = c->ret.p;
-      break;
-   }
-
-   dpi_store_value(c->result, &e->ret, &narrow, e->nargs);
 }
 
 int64_t dpi_call(const char *sig, int64_t siglen, void *context,
@@ -1406,6 +1410,7 @@ typedef struct {
    ffi_type     *types[DPI_MAX_ARGS];
    ffi_closure  *closure;
    void         *code;
+   void         *ret_buf;
    dpi_target_t *targets;
    jit_t        *jit;
 } dpi_export_t;
@@ -1723,6 +1728,16 @@ static void dpi_export_trampoline(ffi_cif *cif, void *ret, void **cargs,
          }
       }
       break;
+   case 'B':
+   case 'L':
+      {
+         dpi_slot_t slot = {};
+         dpi_load_input(&slot, &e->ret, out);
+         free(e->ret_buf);
+         e->ret_buf = slot.p;
+         *(void **)ret = e->ret_buf;
+      }
+      break;
    default:
       dpi_mem_to_c(ret, &e->ret, out, e->nargs);
       break;
@@ -1908,6 +1923,8 @@ void dpi_forget_design(void)
             tnext = t->next;
             free(t);
          }
+         free(e->ret_buf);
+         e->ret_buf = NULL;
          e->targets = NULL;
          e->jit = NULL;
       }
@@ -1928,6 +1945,16 @@ void dpi_forget_design(void)
    dpi_current = NULL;
 }
 
+static bool dpi_arg_equal(const dpi_arg_t *a, const dpi_arg_t *b)
+{
+   return a->kind == b->kind
+      && a->dir == b->dir
+      && a->issigned == b->issigned
+      && a->width == b->width
+      && a->ekind == b->ekind
+      && a->count == b->count;
+}
+
 void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
                 const char *unit, int64_t unitlen)
 {
@@ -1946,8 +1973,9 @@ void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
    dpi_export_t *e = shash_get(dpi_exports, cname);
    const char *scope_name = NULL;
 
-   dpi_arg_t ret;
+   dpi_arg_t ret = {};
    dpi_arg_t args[DPI_MAX_ARGS];
+   memset(args, 0, sizeof(args));
    int nargs = 0;
 
    const char *p = dpi_parse_arg(space + 1, &ret, true);
@@ -1956,6 +1984,9 @@ void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
          scope_name = p + 2;
          break;
       }
+      if (nargs == DPI_MAX_ARGS)
+         jit_msg(NULL, DIAG_FATAL, "too many arguments in exported DPI "
+                 "subroutine '%s'", cname);
       p = dpi_parse_arg(p + 1, &(args[nargs++]), false);
    }
 
@@ -1987,11 +2018,19 @@ void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
       shash_put(dpi_exports, cname, e);
       dpi_stub_bind(cname, e->code);
    }
-   else if (e->nargs != nargs || e->is_task != is_task)
-      jit_msg(NULL, DIAG_FATAL, "exported DPI subroutines named '%s' have "
-              "different prototypes", cname);
-   else if (e->jit == NULL)
-      e->jit = j;   // After dpi_forget_design
+   else {
+      bool match = (e->nargs == nargs && e->is_task == is_task
+                    && dpi_arg_equal(&e->ret, &ret));
+      for (int i = 0; match && i < nargs; i++)
+         match = dpi_arg_equal(&e->args[i], &args[i]);
+
+      if (!match)
+         jit_msg(NULL, DIAG_FATAL, "exported DPI subroutines named '%s' have "
+                 "different prototypes", cname);
+
+      if (e->jit == NULL)
+         e->jit = j;   // After dpi_forget_design
+   }
 
    dpi_target_t *t = xcalloc(sizeof(dpi_target_t));
    t->scope = dpi_scope_get(context, scope_name);

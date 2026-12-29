@@ -80,6 +80,7 @@ static const vpi_test_t tests[] = {
    { "vlog_sparse_vpi2", vlog_sparse_vpi2_startup },
    { "vpi_packed_net1", vpi_packed_net1_startup },
    { "vpi_int_time_net1", vpi_int_time_net1_startup },
+   { "r20320_vpi", r20320_vpi_startup },
    { NULL,    NULL },
 };
 

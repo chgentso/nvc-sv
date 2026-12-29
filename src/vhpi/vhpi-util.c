@@ -286,7 +286,7 @@ vhpiFormatT vhpi_format_for_type(type_t type, const char **map_str)
       break;
 
    case T_INTEGER:
-      return vhpiIntVal;
+      return type_byte_width(base) > 4 ? vhpiLongIntVal : vhpiIntVal;
 
    case T_REAL:
       return vhpiRealVal;

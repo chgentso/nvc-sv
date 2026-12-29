@@ -233,9 +233,11 @@ void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
       break;
 
    case vpiStringVal:
-      if (is_defined) {
-         for (int i = (size - 7) & ~7; i >= 0; i -= 8) {
-            const char ch = abits[i / 64] >> (i % 64);
+      if (is_defined && size > 0) {
+         for (int i = (size - 1) & ~7; i >= 0; i -= 8) {
+            const unsigned mask = (size - i < 8)
+               ? ((1u << (size - i)) - 1u) : 0xffu;
+            const char ch = (char)((abits[i / 64] >> (i % 64)) & mask);
             if (ch != '\0')
                tb_append(tb, ch);
          }

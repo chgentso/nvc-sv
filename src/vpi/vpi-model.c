@@ -8029,6 +8029,12 @@ vpiHandle vpi_handle_by_multi_index(vpiHandle obj, PLI_INT32 num_index,
 {
    vpi_clear_error();
 
+   if (num_index < 0 || (num_index > 0 && index_array == NULL)) {
+      vpi_error(vpiError, NULL, "invalid index array in "
+                "vpi_handle_by_multi_index");
+      return NULL;
+   }
+
    c_vpiObject *o = from_handle(obj);
    for (int i = 0; o != NULL && i < num_index; i++)
       o = vpi_select_index(o, index_array[i]);
@@ -8179,13 +8185,21 @@ vpiHandle vpi_handle_by_name(PLI_BYTE8 *name, vpiHandle scope)
 {
    vpi_clear_error();
 
-   VPI_TRACE("name=%s scope=%s", name, handle_pp(scope));
+   VPI_TRACE("name=%s scope=%s", name ? (const char *)name : "(null)",
+             handle_pp(scope));
+
+   if (name == NULL) {
+      vpi_error(vpiError, NULL, "NULL name in vpi_handle_by_name");
+      return NULL;
+   }
+   else if (*name == '\0')
+      return NULL;
 
    c_vpiObject *sobj = NULL;
    if (scope != NULL && (sobj = from_handle(scope)) == NULL)
       return NULL;
 
-   c_vpiObject *obj = vpi_lookup_name(name, sobj);
+   c_vpiObject *obj = vpi_lookup_name((const char *)name, sobj);
    return obj != NULL ? user_handle_for(obj) : NULL;
 }
 
