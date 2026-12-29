@@ -5797,9 +5797,14 @@ static void tier2_try_build(core_rt_region_t *reg)
 
    for (uint32_t k = 0; k < nsbs; k++) {
       const uint32_t s0 = reg->tier2_sbs[k].start_si;
-      const uint32_t s1 = reg->tier2_sbs[k].end_si;
-      for (uint32_t si = s0; si + 1u < s1; si++)
-         reg->tier2_sb_at[si] = (int16_t)k;
+      if (reg->is_vhdl) {
+         const uint32_t s1 = reg->tier2_sbs[k].end_si;
+         for (uint32_t si = s0; si + 1u < s1; si++)
+            reg->tier2_sb_at[si] = (int16_t)k;
+      }
+      else {
+         reg->tier2_sb_at[s0] = (int16_t)k;
+      }
       mgr_llvm_enqueue_job(mgr, (core_llvm_job_t){
          .bc_reg = reg,
          .view = &d->bc,
