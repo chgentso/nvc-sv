@@ -202,11 +202,13 @@ typedef A(rt_sva_batch_item_t) sva_batch_list_t;
 typedef struct _rt_mixed_bridge {
    rt_signal_t             *sv_sig;
    rt_signal_t             *vhdl_sig;
-   uint8_t                 *last_sv_vhdl;
+   uint8_t                 *sv_sync_val[2];
+   uint64_t                 sv_sync_time[2];
+   int                      sv_sync_iter[2];
+   bool                     sv_sync_valid[2];
    mixed_bridge_kind_t      kind;
    bool                     sv_is_net;
    bool                     sv_is_signed;
-   bool                     in_sv_sync;
    uint8_t                  vhdl_size;
    struct _rt_mixed_bridge *next;
 } rt_mixed_bridge_t;
@@ -1362,7 +1364,8 @@ void model_free(rt_model_t *m)
    for (rt_mixed_bridge_t *b = m->mixed_bridges, *tmp; b; b = tmp) {
       tmp = b->next;
       cleanup_signal(m, b->vhdl_sig);   // The proxy is in no scope
-      free(b->last_sv_vhdl);
+      free(b->sv_sync_val[0]);
+      free(b->sv_sync_val[1]);
       free(b);
    }
    m->mixed_bridges = NULL;
@@ -6365,8 +6368,8 @@ void rt_model_sync_vhdl_demote_driver(rt_model_t *m, uint8_t *flag,
    rt_nexus_t *n = split_nexus(m, sig, offset, count);
    const uint8_t *vptr = values;
    for (; count > 0; n = n->chain) {
+      assert(count >= n->width);
       count -= n->width;
-      assert(count >= 0);
       const size_t valuesz = (size_t)n->size * n->width;
       if (n->n_sources == 1 && n->sources.tag == SOURCE_DRIVER
           && !n->sources.disconnected
@@ -9028,29 +9031,80 @@ static void vhdl_int_to_sv(const rt_mixed_bridge_t *b, const void *src,
    }
 }
 
+static void mixed_bridge_prune_sync(rt_model_t *m, rt_mixed_bridge_t *b)
+{
+   for (int i = 0; i < 2; i++) {
+      if (b->sv_sync_valid[i]
+          && (b->sv_sync_time[i] < m->now
+              || (b->sv_sync_time[i] == m->now
+                  && b->sv_sync_iter[i] < m->iteration)))
+         b->sv_sync_valid[i] = false;
+   }
+}
+
+static bool mixed_bridge_has_pending_sync(rt_model_t *m, rt_mixed_bridge_t *b)
+{
+   mixed_bridge_prune_sync(m, b);
+   return b->sv_sync_valid[0] || b->sv_sync_valid[1];
+}
+
+static void mixed_bridge_record_sync(rt_model_t *m, rt_mixed_bridge_t *b,
+                                     const void *val, size_t nbytes)
+{
+   mixed_bridge_prune_sync(m, b);
+   const uint64_t t = m->now;
+   const int iter = m->iteration + 1;
+   int slot = -1;
+   for (int i = 0; i < 2; i++) {
+      if (b->sv_sync_valid[i]
+          && b->sv_sync_time[i] == t && b->sv_sync_iter[i] == iter) {
+         slot = i;
+         break;
+      }
+   }
+   if (slot < 0) {
+      for (int i = 0; i < 2; i++) {
+         if (!b->sv_sync_valid[i]) {
+            slot = i;
+            break;
+         }
+      }
+   }
+   if (slot < 0) {
+      slot = (b->sv_sync_time[0] < b->sv_sync_time[1]
+              || (b->sv_sync_time[0] == b->sv_sync_time[1]
+                  && b->sv_sync_iter[0] <= b->sv_sync_iter[1])) ? 0 : 1;
+   }
+   memcpy(b->sv_sync_val[slot], val, nbytes);
+   b->sv_sync_time[slot] = t;
+   b->sv_sync_iter[slot] = iter;
+   b->sv_sync_valid[slot] = true;
+}
+
 static void mixed_bridge_sv_event(uint64_t now, rt_signal_t *signal,
                                   rt_watch_t *watch, void *user)
 {
    rt_mixed_bridge_t *b = user;
    rt_model_t *m = get_model();
 
+   if (rt_signal_has_force(m, b->vhdl_sig))
+      return;
+
    if (b->kind == MIXED_BRIDGE_INT) {
       uint8_t buf[8] = { 0 };
       sv_to_vhdl_int(b, buf);
-      if (b->in_sv_sync
+      if (mixed_bridge_has_pending_sync(m, b)
           || memcmp(buf, b->vhdl_sig->shared.data, b->vhdl_size) != 0) {
-         memcpy(b->last_sv_vhdl, buf, b->vhdl_size);
-         b->in_sv_sync = true;
+         mixed_bridge_record_sync(m, b, buf, b->vhdl_size);
          sched_deposit(m, b->vhdl_sig, buf, 0, 1, 0, false);
       }
       return;
    }
    else if (b->kind == MIXED_BRIDGE_REAL) {
-      if (b->in_sv_sync
+      if (mixed_bridge_has_pending_sync(m, b)
           || memcmp(b->sv_sig->shared.data, b->vhdl_sig->shared.data,
                     b->vhdl_size) != 0) {
-         memcpy(b->last_sv_vhdl, b->sv_sig->shared.data, b->vhdl_size);
-         b->in_sv_sync = true;
+         mixed_bridge_record_sync(m, b, b->sv_sig->shared.data, b->vhdl_size);
          sched_deposit(m, b->vhdl_sig, b->sv_sig->shared.data, 0, 1, 0, false);
       }
       return;
@@ -9067,9 +9121,9 @@ static void mixed_bridge_sv_event(uint64_t now, rt_signal_t *signal,
       buf[i] = sv_to_vhdl_byte(svb, b->sv_is_net, vhdl_is_bit);
    }
 
-   if (b->in_sv_sync || memcmp(buf, b->vhdl_sig->shared.data, width) != 0) {
-      memcpy(b->last_sv_vhdl, buf, width);
-      b->in_sv_sync = true;
+   if (mixed_bridge_has_pending_sync(m, b)
+       || memcmp(buf, b->vhdl_sig->shared.data, width) != 0) {
+      mixed_bridge_record_sync(m, b, buf, width);
       sched_deposit(m, b->vhdl_sig, buf, 0, width, 0, false);
    }
 }
@@ -9081,16 +9135,21 @@ static void mixed_bridge_vhdl_event(uint64_t now, rt_signal_t *signal,
    rt_model_t *m = get_model();
    const size_t total_bytes = b->vhdl_sig->shared.size;
 
-   if (b->in_sv_sync) {
-      const bool is_echo =
-         memcmp(b->vhdl_sig->shared.data, b->last_sv_vhdl, total_bytes) == 0;
-      b->in_sv_sync = false;
-      if (is_echo)
-         return;
+   mixed_bridge_prune_sync(m, b);
+   for (int i = 0; i < 2; i++) {
+      if (b->sv_sync_valid[i]
+          && b->sv_sync_time[i] == m->now
+          && b->sv_sync_iter[i] == m->iteration) {
+         const bool is_echo =
+            memcmp(b->vhdl_sig->shared.data, b->sv_sync_val[i], total_bytes) == 0;
+         b->sv_sync_valid[i] = false;
+         if (is_echo)
+            return;
+      }
    }
 
-   if ((b->vhdl_sig->nexus.flags & NET_F_FORCED)
-       || (b->sv_sig->nexus.flags & NET_F_FORCED))
+   if (rt_signal_has_force(m, b->vhdl_sig)
+       || rt_signal_has_force(m, b->sv_sig))
       return;
 
    if (b->sv_is_net) {
@@ -9163,6 +9222,9 @@ static void mixed_bridge_release(rt_model_t *m, rt_signal_t *s,
    for (rt_mixed_bridge_t *b = m->mixed_bridges; b != NULL; b = b->next) {
       if (b->vhdl_sig != s)
          continue;
+
+      b->sv_sync_valid[0] = false;
+      b->sv_sync_valid[1] = false;
 
       ensure_signal_driving(b->vhdl_sig);
       uint8_t *driving = b->vhdl_sig->shared.data + 2 * b->vhdl_sig->shared.size;
@@ -9250,15 +9312,16 @@ sig_shared_t *model_mixed_signal_proxy(rt_model_t *m, rt_signal_t *sv_sig,
    m->n_signals++;
 
    rt_mixed_bridge_t *b = xcalloc(sizeof(rt_mixed_bridge_t));
-   b->sv_sig       = sv_sig;
-   b->vhdl_sig     = s;
-   b->last_sv_vhdl = xmalloc(total_bytes);
-   b->kind         = kind;
-   b->sv_is_net    = sv_is_net;
-   b->sv_is_signed = sv_is_signed;
-   b->vhdl_size    = elem_size;
-   b->next         = m->mixed_bridges;
-   m->mixed_bridges = b;
+   b->sv_sig         = sv_sig;
+   b->vhdl_sig       = s;
+   b->sv_sync_val[0] = xmalloc(total_bytes);
+   b->sv_sync_val[1] = xmalloc(total_bytes);
+   b->kind           = kind;
+   b->sv_is_net      = sv_is_net;
+   b->sv_is_signed   = sv_is_signed;
+   b->vhdl_size      = elem_size;
+   b->next           = m->mixed_bridges;
+   m->mixed_bridges  = b;
 
    if (unlikely(sv_sig->shared.flags & SIG_F_ISLAND))
       rt_island_on_observer_attached(m, sv_sig);
@@ -9286,8 +9349,6 @@ sig_shared_t *model_mixed_signal_proxy(rt_model_t *m, rt_signal_t *sv_sig,
          eff[i] = last[i] = driving[i] = v;
       }
    }
-
-   memcpy(b->last_sv_vhdl, eff, total_bytes);
 
    rt_watch_t *w = watch_new(m, mixed_bridge_sv_event, b, WATCH_EVENT, 1);
    model_set_event_cb(m, sv_sig, 0, sv_width, w);

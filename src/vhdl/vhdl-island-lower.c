@@ -2269,10 +2269,8 @@ static mir_value_t vi_compute_elem_pos(vi_lower_t *l, vi_val_t base,
          if (l->spec)
             vi_spec_deopt_range(l, pos64, 0, (int64_t)elem_w - 1,
                                 RT_ISLAND_DEOPT_RANGE);
-         else {
-            mir_value_t locus = l->cur_stmt != NULL
-               ? mir_build_debug_locus(mu, tree_to_object(l->cur_stmt))
-               : MIR_NULL_VALUE;
+         else if (l->cur_stmt != NULL) {
+            mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(l->cur_stmt));
             mir_build_index_check(mu, pos64, vi_i64(mu, 0),
                                   vi_i64(mu, (int64_t)elem_w - 1),
                                   mir_const(mu, mir_bool_type(mu), RANGE_TO),
@@ -4325,6 +4323,8 @@ static bool vi_lower_builtin_fcall(vi_lower_t *l, tree_t fcall, tree_t decl,
                      return true;
                   }
                   vi_emit_deopt(l, RT_ISLAND_DEOPT_RANGE);
+                  *out = (vi_val_t){ .kind = VIVAL_INT, .val = vi_i64(mu, 0) };
+                  return true;
                }
                else if (a_k && aconst == 2)
                   vi_spec_deopt_range(l, bi, 0, 30, RT_ISLAND_DEOPT_RANGE);

@@ -214,6 +214,26 @@ static int32_t vc_const_u64(core_region_t *r, uint32_t width, bool is_signed,
    return vid;
 }
 
+static int32_t vc_const_i64(core_region_t *r, uint32_t width, bool is_signed,
+                            bool is_two_state, int64_t val)
+{
+   const uint32_t nw = core_nwords(width);
+   const int32_t vid = vc_add_vert(r, CORE_OP_CONST, width, is_signed,
+                                   is_two_state);
+   core_vert_t *v = &(r->verts.items[vid]);
+   v->const_off = r->const_a.count;
+   v->const_nwords = nw;
+   const uint64_t hi_fill = val < 0 ? ~UINT64_C(0) : 0;
+   for (uint32_t w = 0; w < nw; w++) {
+      const uint32_t bits = (w == nw - 1u) ? ((width - 1u) % 64u) + 1u : 64u;
+      const uint64_t wm = vc_mask64(bits);
+      uint64_t wa = (w == 0) ? ((uint64_t)val & wm) : (hi_fill & wm);
+      APUSH(r->const_a, wa);
+      APUSH(r->const_b, 0);
+   }
+   return vid;
+}
+
 static int32_t vc_const_words(core_region_t *r, uint32_t width, bool is_signed,
                               bool is_two_state, const uint64_t *aw,
                               const uint64_t *bw, uint32_t nw)
@@ -2350,8 +2370,12 @@ static int32_t vc_guard_int_range(vc_ctx_t *ctx, int32_t val_v,
    const uint32_t cw = (vw > 64) ? vw : 64u;
    const bool csgn = vsgn || lo < 0;
    int32_t wv = vc_resize(ctx->r, val_v, cw, vsgn);
-   int32_t lo_v = vc_const_u64(ctx->r, cw, csgn, true, (uint64_t)lo, 0);
-   int32_t hi_v = vc_const_u64(ctx->r, cw, csgn, true, (uint64_t)hi, 0);
+   int32_t lo_v = csgn
+      ? vc_const_i64(ctx->r, cw, true, true, lo)
+      : vc_const_u64(ctx->r, cw, false, true, (uint64_t)lo, 0);
+   int32_t hi_v = csgn
+      ? vc_const_i64(ctx->r, cw, true, true, hi)
+      : vc_const_u64(ctx->r, cw, false, true, (uint64_t)hi, 0);
    int32_t lt = vc_binary(ctx->r, CORE_OP_LT, 1, csgn, true, wv, lo_v);
    int32_t gt = vc_binary(ctx->r, CORE_OP_GT, 1, csgn, true, wv, hi_v);
    int32_t oob = vc_binary(ctx->r, CORE_OP_OR, 1, false, true, lt, gt);
@@ -4148,7 +4172,9 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
             int64_t blo = INT32_MIN, bhi = INT32_MAX;
             if (range_of(bt, 0) != NULL)
                folded_bounds(range_of(bt, 0), &blo, &bhi);
-            const uint32_t ww = 64u;
+            const uint32_t ww = (op == CORE_OP_MUL)
+               ? MAX(aw + bw, 64u)
+               : MAX(MAX(aw, bw) + 1u, 64u);
             int32_t wa = vc_resize(ctx->r, a_raw, ww, a_sgn);
             int32_t wb = vc_resize(ctx->r, b_raw, ww, b_sgn);
             int32_t wres = vc_binary(ctx->r, op, ww, true, true, wa, wb);
