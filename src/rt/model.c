@@ -1358,7 +1358,6 @@ void model_free(rt_model_t *m)
    }
 
    sv_poll_free(m);
-   sv_groups_free();
    crv_free_randc();
    sv_mforce_free(m);
    for (rt_mixed_bridge_t *b = m->mixed_bridges, *tmp; b; b = tmp) {
@@ -1525,6 +1524,8 @@ void model_free(rt_model_t *m)
 
    if (m->root != NULL)
       cleanup_scope(m, m->root);
+
+   sv_groups_free();
 
    if (m->alias_hubs != NULL) {
       const void *key;
@@ -15430,6 +15431,7 @@ void x_pair_inout_conv(sig_shared_t *vhdl_ss, uint32_t vhdl_off,
 }
 
 typedef struct {
+   int        refs;       // Reference count (parent + forked child tasks)
    int        live;       // Children still running
    int        finished;   // Children that ran to completion
    bool       ended;      // Parent has finished with this group
@@ -15480,6 +15482,13 @@ static void sv_group_free(sv_group_t *g)
 
    free(g->block_labels);
    free(g);
+}
+
+static void sv_group_unref(sv_group_t *g)
+{
+   assert(g->refs > 0);
+   if (--g->refs == 0)
+      sv_group_free(g);
 }
 
 typedef struct _sv_wait_order {
@@ -15568,15 +15577,13 @@ static bool sv_task_hold(rt_proc_t *p)
 
 static void sv_task_detach_groups(sv_task_t *t)
 {
-   for (int i = 0; i < sv_all_groups.count; ) {
+   for (int i = sv_all_groups.count - 1; i >= 0; i--) {
       sv_group_t *g = sv_all_groups.items[i];
-      if (g->parent != t) {
-         i++;
+      if (g->parent != t)
          continue;
-      }
 
-      g->ended = true;
       g->waiter = NULL;
+      g->parent = NULL;
 
       for (int j = 0; j < sv_named_groups.count; ) {
          if (sv_named_groups.items[j].group == g)
@@ -15586,11 +15593,9 @@ static void sv_task_detach_groups(sv_task_t *t)
             j++;
       }
 
-      if (g->live == 0)
-         sv_group_free(g);
-      else {
-         g->parent = NULL;
-         i++;
+      if (!g->ended) {
+         g->ended = true;
+         sv_group_unref(g);
       }
    }
 }
@@ -15600,6 +15605,10 @@ static void sv_task_destroy(rt_model_t *m, rt_proc_t *p)
    sv_task_t *t = p->task;
 
    sv_task_detach_groups(t);
+   if (t->group != NULL) {
+      sv_group_unref(t->group);
+      t->group = NULL;
+   }
    sv_wait_order_free(t);
 
    if (t->suspended) {
@@ -18696,8 +18705,6 @@ static void sv_group_child_gone(rt_model_t *m, sv_group_t *g)
       if (!waiter->wakeable.zombie)
          deltaq_insert_proc(m, 0, waiter);
    }
-   else if (g->ended && g->live == 0)
-      sv_group_free(g);
 }
 
 static void sv_task_finish(rt_model_t *m, sv_task_t *t, bool completed)
@@ -18893,6 +18900,7 @@ static void async_spawn_process(rt_model_t *m, void *arg)
 void *x_sv_fork_begin(void)
 {
    sv_group_t *g = xcalloc(sizeof(sv_group_t));
+   g->refs = 1;
    APUSH(sv_all_groups, g);
    rt_proc_t *proc = get_active_proc();
    g->parent = proc != NULL ? sv_task_for(proc) : NULL;
@@ -19071,9 +19079,10 @@ int64_t x_sv_fork_disable_block(int64_t label)
 void x_sv_fork_end(void *arg)
 {
    sv_group_t *g = arg;
-   g->ended = true;
-   if (g->live == 0)
-      sv_group_free(g);
+   if (!g->ended) {
+      g->ended = true;
+      sv_group_unref(g);
+   }
 }
 
 int64_t x_sv_fork_wait(void *arg, int64_t mode)
@@ -19607,6 +19616,8 @@ void x_sv_spawn(const ffi_closure_t *closure, void *group, int64_t label)
       pt->first_child->prev_sibling = task;
    pt->first_child = task;
    sv_group_t *g = group;
+   assert(g != NULL);
+   g->refs++;
    g->live++;
 
    task->detached = g->detached;
