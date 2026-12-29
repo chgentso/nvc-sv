@@ -15433,9 +15433,10 @@ void x_pair_inout_conv(sig_shared_t *vhdl_ss, uint32_t vhdl_off,
 typedef struct _sv_group sv_group_t;
 
 struct _sv_group {
-   int         refs;        // Reference count (parent + forked child tasks)
-   int         live;        // Children still running
-   int         finished;    // Children that ran to completion
+   int         refs;         // Reference count (parent + forked child tasks)
+   int         live;         // Children still running
+   int         subtree_live; // Live non-detached tasks in this group's subtree
+   int         finished;     // Children that ran to completion
    bool        ended;       // Parent has finished with this group
    bool        detached;    // Ignored by disable fork / wait fork (clocking drives)
    int64_t     name_label;  // Hash of named fork label, or 0
@@ -18781,9 +18782,6 @@ static void sv_group_child_gone(rt_model_t *m, sv_group_t *g)
       if (!waiter->wakeable.zombie)
          deltaq_insert_proc(m, 0, waiter);
    }
-
-   if (g->ended && g->live == 0)
-      sv_group_deactivate(g);
 }
 
 static void sv_task_finish(rt_model_t *m, sv_task_t *t, bool completed)
@@ -18823,6 +18821,17 @@ static void sv_task_finish(rt_model_t *m, sv_task_t *t, bool completed)
          if (!waiter->wakeable.zombie)
             deltaq_insert_proc(m, 0, waiter);
       }
+   }
+
+   for (sv_task_t *anc = t; anc != NULL; anc = anc->parent) {
+      sv_group_t *ag = anc->group;
+      if (ag != NULL) {
+         assert(ag->subtree_live > 0);
+         if (--ag->subtree_live == 0 && ag->ended)
+            sv_group_deactivate(ag);
+      }
+      if (anc->detached)
+         break;
    }
 }
 
@@ -19185,7 +19194,7 @@ void x_sv_fork_end(void *arg)
    sv_group_t *g = arg;
    if (!g->ended) {
       g->ended = true;
-      if (g->live == 0)
+      if (g->subtree_live == 0)
          sv_group_deactivate(g);
       sv_group_unref(g);
    }
@@ -19356,7 +19365,7 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
    if (g == NULL || parent == NULL)
       return 0;
 
-   // Capture before sv_task_kill_tree may deactivate g via sv_group_child_gone
+   // Capture before sv_task_kill_tree may deactivate g via sv_task_finish
    const int64_t fname = g->name_label;
 
    // The parent only unwinds if it is still waiting inside the block
@@ -19695,6 +19704,12 @@ void x_sv_spawn(const ffi_closure_t *closure, void *group, int64_t label)
    g->live++;
 
    task->detached = g->detached;
+   for (sv_task_t *anc = task; anc != NULL; anc = anc->parent) {
+      if (anc->group != NULL)
+         anc->group->subtree_live++;
+      if (anc->detached)
+         break;
+   }
    if (!g->detached)
       pt->live_children++;
 

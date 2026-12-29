@@ -8,6 +8,8 @@ module svfork_perf_pin;
   int bad = 0;
   int done_cnt = 0;
   int concurrent_bad = 0;
+  int gc_hit = 0;
+  int auto_gc_hit = 0;
 
   task automatic run_concurrent();
     fork : conc_f
@@ -18,6 +20,25 @@ module svfork_perf_pin;
       begin
         #60;
         concurrent_bad++;
+      end
+    join
+  endtask
+
+  task automatic auto_fork_gc1(int mode);
+    fork : f_auto_gc1
+      begin
+        if (mode == 0) begin
+          fork
+            begin
+              #10;
+              auto_gc_hit++;
+            end
+          join_none
+        end
+        else begin
+          #2;
+          disable f_auto_gc1;
+        end
       end
     join
   endtask
@@ -60,6 +81,36 @@ module svfork_perf_pin;
     #100;
     if (concurrent_bad !== 0)
       $fatal(1, "concurrent disable failed: concurrent_bad=%0d", concurrent_bad);
+
+    // 1-branch named fork whose direct branch finished and joined while
+    // leaving a live join_none grandchild: external disable must still kill it
+    fork : f_gc
+      begin
+        fork
+          begin
+            #10;
+            gc_hit++;
+          end
+        join_none
+      end
+    join
+    #2;
+    disable f_gc;
+    #20;
+    if (gc_hit !== 0)
+      $fatal(1, "1-branch grandchild disable failed: gc_hit=%0d", gc_hit);
+
+    // Concurrent automatic-task named-fork disable across invocations when
+    // invocation 0's 1-branch fork finished and joined with a live join_none
+    // grandchild
+    fork
+      begin auto_fork_gc1(0); end
+      begin #1; auto_fork_gc1(1); end
+    join
+    #20;
+    if (auto_gc_hit !== 0)
+      $fatal(1, "1-branch auto grandchild disable failed: auto_gc_hit=%0d",
+             auto_gc_hit);
 
     $display("PASSED");
     $finish;
