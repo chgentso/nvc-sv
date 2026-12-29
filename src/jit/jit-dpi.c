@@ -1754,15 +1754,23 @@ static void *dpi_stub_load(const char *name, void ***slot)
    // through a slot filled in later: foreign code can then be linked
    // against a function which does not exist until the design is elaborated
 
-#if defined __linux__ && defined __x86_64__
+#if defined __linux__ && (defined __x86_64__ || defined __aarch64__)
    const size_t namelen = strlen(name);
    const size_t strsz = 1 + namelen + 1 + sizeof("nvc_dpi_slot");
    const size_t hash_off = 64 + 4 * 56;
    const size_t sym_off = hash_off + 24;
    const size_t str_off = sym_off + 3 * 24;
    const size_t code_off = (str_off + strsz + 15) & ~(size_t)15;
-   const size_t text_end = code_off + 6;
-   const size_t data_off = (text_end + 4095) & ~(size_t)4095;
+#ifdef __aarch64__
+   const size_t code_size = 12;
+   const long ps = sysconf(_SC_PAGESIZE);
+   const size_t seg_align = (ps > 4096) ? (size_t)ps : 4096;
+#else
+   const size_t code_size = 6;
+   const size_t seg_align = 4096;
+#endif
+   const size_t text_end = code_off + code_size;
+   const size_t data_off = (text_end + seg_align - 1) & ~(seg_align - 1);
    const size_t dyn_size = 6 * 16;
    const size_t slot_off = data_off + dyn_size;
    const size_t total = slot_off + 8;
@@ -1772,7 +1780,11 @@ static void *dpi_stub_load(const char *name, void ***slot)
    uint8_t *eh = img;
    memcpy(eh, "\x7f" "ELF\2\1\1", 7);
    *(uint16_t *)(eh + 16) = 3;              // ET_DYN
+#ifdef __aarch64__
+   *(uint16_t *)(eh + 18) = 183;            // EM_AARCH64
+#else
    *(uint16_t *)(eh + 18) = 62;             // EM_X86_64
+#endif
    *(uint32_t *)(eh + 20) = 1;
    *(uint64_t *)(eh + 32) = 64;             // e_phoff
    *(uint16_t *)(eh + 52) = 64;
@@ -1784,8 +1796,8 @@ static void *dpi_stub_load(const char *name, void ***slot)
       uint32_t type, flags;
       uint64_t offset, vaddr, paddr, filesz, memsz, align;
    } ph[4] = {
-      { 1, 5, 0, 0, 0, text_end, text_end, 4096 },
-      { 1, 6, data_off, data_off, data_off, 8 + dyn_size, 8 + dyn_size, 4096 },
+      { 1, 5, 0, 0, 0, text_end, text_end, seg_align },
+      { 1, 6, data_off, data_off, data_off, 8 + dyn_size, 8 + dyn_size, seg_align },
       { 2, 6, data_off, data_off, data_off, dyn_size, dyn_size, 8 },
       { 0x6474e551, 6, 0, 0, 0, 0, 0, 16 },
    };
@@ -1810,14 +1822,27 @@ static void *dpi_stub_load(const char *name, void ***slot)
       uint64_t value, size;
    } sym[3] = {
       { 0 },
-      { 1, 0x12, 0, 1, code_off, 6 },
+      { 1, 0x12, 0, 1, code_off, code_size },
       { (uint32_t)(1 + namelen + 1), 0x11, 0, 1, slot_off, 8 },
    };
    memcpy(img + sym_off, sym, sizeof(sym));
 
+#ifdef __aarch64__
+   const int64_t page_diff = (int64_t)(slot_off >> 12) - (int64_t)(code_off >> 12);
+   uint32_t *insn = (uint32_t *)(img + code_off);
+   // adrp x16, page(nvc_dpi_slot)
+   insn[0] = 0x90000010u
+      | (((uint32_t)page_diff & 3u) << 29)
+      | ((((uint32_t)page_diff >> 2) & 0x7ffffu) << 5);
+   // ldr x16, [x16, #lo12(nvc_dpi_slot)]
+   insn[1] = 0xf9400210u | (uint32_t)(((slot_off & 0xfffu) >> 3) << 10);
+   // br x16
+   insn[2] = 0xd61f0200u;
+#else
    img[code_off] = 0xff;
    img[code_off + 1] = 0x25;
    *(int32_t *)(img + code_off + 2) = (int32_t)(slot_off - (code_off + 6));
+#endif
 
    uint64_t dyn[] = {
       4, hash_off, 5, str_off, 6, sym_off, 10, strsz, 11, 24, 0, 0
