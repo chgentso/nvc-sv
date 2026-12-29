@@ -39,6 +39,7 @@
 #include <llvm-c/Orc.h>
 #include <llvm-c/Support.h>
 #include <llvm-c/Target.h>
+#include <llvm/Config/llvm-config.h>
 
 struct core_loader {
    LLVMOrcLLJITRef                 lljit;
@@ -53,6 +54,18 @@ struct core_loader {
 #endif
 };
 
+static void core_loader_disable_slp(void)
+{
+#if LLVM_HAS_PASS_BUILDER && LLVM_VERSION_MAJOR >= 18
+   // LLVMPassBuilderOptionsSetSLPVectorization(false) does not stop the
+   // default<O2> pipeline from running the SLP vectorizer on LLVM 18+, which
+   // dominates cold compile time for large svcore/island functions.
+   static const char *args[] = { "nvc", "-vectorize-slp=false" };
+   LLVMParseCommandLineOptions((int)(sizeof(args) / sizeof(args[0])), args,
+                               NULL);
+#endif
+}
+
 #ifdef _WIN32
 static INIT_ONCE g_llvm_init_once = INIT_ONCE_STATIC_INIT;
 
@@ -63,6 +76,7 @@ static BOOL CALLBACK core_loader_init_target_cb(PINIT_ONCE once, PVOID param,
    LLVMInitializeNativeTarget();
    LLVMInitializeNativeAsmPrinter();
    LLVMLoadLibraryPermanently(NULL);
+   core_loader_disable_slp();
 #if defined(__MINGW32__) && defined(__x86_64__)
    extern void ___chkstk_ms(void);
    LLVMAddSymbol("___chkstk_ms", (void *)(uintptr_t)&___chkstk_ms);
@@ -103,6 +117,7 @@ static void core_loader_init_target_cb(void)
    LLVMInitializeNativeTarget();
    LLVMInitializeNativeAsmPrinter();
    LLVMLoadLibraryPermanently(NULL);
+   core_loader_disable_slp();
 #if defined(__MINGW32__) && defined(__x86_64__)
    extern void ___chkstk_ms(void);
    LLVMAddSymbol("___chkstk_ms", (void *)(uintptr_t)&___chkstk_ms);

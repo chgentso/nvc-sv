@@ -227,6 +227,8 @@ typedef struct {
    uint32_t                *restore_bytes;
    uint32_t                 n_restore;
    mir_value_t              restore_cond;   // The copies were taken
+   mir_block_t              restore_bb;     // Shared deopt restore block
+   mir_value_t              restore_kind_var;
    // Loop passes lowered one by one so far (see vi_loop_wants_unroll)
    uint32_t                 unrolled;
    struct vi_const_snap    *case_snap;
@@ -1895,22 +1897,46 @@ static mir_value_t vi_spec_opaque_bool(vi_lower_t *l, bool b)
 
 // Speculative Mode A: return deopt code KIND, after storing back the
 // signals the current process assigned when it copied them
-// (vi_emit_restore_copies)
+// (vi_emit_restore_copies).  Share one restore block per process so many
+// deopt sites do not duplicate the full copy loop.
 static void vi_emit_deopt_return(vi_lower_t *l, rt_island_deopt_t kind)
 {
    mir_unit_t *mu = l->mu;
    if (l->n_restore > 0) {
-      mir_block_t copy_bb = mir_add_block(mu);
-      mir_block_t ret_bb = mir_add_block(mu);
-      mir_build_cond(mu, l->restore_cond, copy_bb, ret_bb);
-      mir_set_cursor(mu, copy_bb, MIR_APPEND);
-      for (uint32_t i = 0; i < l->n_restore; i++)
-         mir_build_copy(mu, vi_state_ptr_at(l, l->restore_sig[i]->a_off),
-                        l->restore_ptr[i], vi_off(mu, l->restore_bytes[i]));
-      mir_build_jump(mu, ret_bb);
-      mir_set_cursor(mu, ret_bb, MIR_APPEND);
+      if (mir_is_null(l->restore_bb)) {
+         l->restore_kind_var = mir_add_var(mu, mir_offset_type(mu),
+                                           MIR_NULL_STAMP,
+                                           ident_uniq("deopt_kind"),
+                                           MIR_VAR_TEMP);
+         l->restore_bb = mir_add_block(mu);
+      }
+      mir_build_store(mu, l->restore_kind_var, vi_off(mu, kind));
+      mir_build_jump(mu, l->restore_bb);
+      return;
    }
    mir_build_return(mu, vi_off(mu, kind));
+}
+
+static void vi_emit_restore_block(vi_lower_t *l)
+{
+   if (l->n_restore == 0 || mir_is_null(l->restore_bb))
+      return;
+   mir_unit_t *mu = l->mu;
+   mir_block_t saved = mir_get_cursor(mu, NULL);
+   mir_set_cursor(mu, l->restore_bb, MIR_APPEND);
+   mir_block_t copy_bb = mir_add_block(mu);
+   mir_block_t ret_bb = mir_add_block(mu);
+   mir_build_cond(mu, l->restore_cond, copy_bb, ret_bb);
+   mir_set_cursor(mu, copy_bb, MIR_APPEND);
+   for (uint32_t i = 0; i < l->n_restore; i++)
+      mir_build_copy(mu, vi_state_ptr_at(l, l->restore_sig[i]->a_off),
+                     l->restore_ptr[i], vi_off(mu, l->restore_bytes[i]));
+   mir_build_jump(mu, ret_bb);
+   mir_set_cursor(mu, ret_bb, MIR_APPEND);
+   mir_build_return(mu, mir_build_load(mu, l->restore_kind_var));
+   mir_set_cursor(mu, saved, MIR_APPEND);
+   l->restore_bb = MIR_NULL_BLOCK;
+   l->restore_kind_var = MIR_NULL_VALUE;
 }
 
 // Speculative Mode A: return deopt code KIND from the function when OK is
@@ -9713,6 +9739,8 @@ static bool vi_emit_restore_copies(vi_lower_t *l, const vhdl_iproc_t *p)
 {
    mir_unit_t *mu = l->mu;
    l->n_restore = 0;
+   l->restore_bb = MIR_NULL_BLOCK;
+   l->restore_kind_var = MIR_NULL_VALUE;
    uint32_t total = 0;
    for (uint32_t j = 0; j < p->n_writes; j++) {
       const vhdl_isl_sig_t *isig = vhdl_island_find_sig(l->isl, p->writes[j]);
@@ -10247,6 +10275,8 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
       .spec      = spec != 0,
       .spec_checks = spec == 2,
       .spec_var  = MIR_NULL_VALUE,
+      .restore_bb = MIR_NULL_BLOCK,
+      .restore_kind_var = MIR_NULL_VALUE,
       .is_ff     = false,
       .lut_not   = MIR_NULL_VALUE,
       .lut_and   = MIR_NULL_VALUE,
@@ -10348,6 +10378,10 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
          ok = vi_lower_stmt(&l, tree_stmt(p->stmt, i));
       if (ok)
          vi_emit_set_proc_suffix(&l, ctx, p, true);
+      if (ok && !l.failed)
+         vi_emit_restore_block(&l);
+      l.restore_bb = MIR_NULL_BLOCK;
+      l.restore_kind_var = MIR_NULL_VALUE;
       l.n_restore = 0;
 
       if (ok && !l.failed && !guard && l.spec && p->has_warn) {
@@ -11600,6 +11634,8 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
       .spec         = spec != 0,
       .spec_checks  = spec == 2,
       .spec_var     = MIR_NULL_VALUE,
+      .restore_bb   = MIR_NULL_BLOCK,
+      .restore_kind_var = MIR_NULL_VALUE,
       .is_ff        = true,
       .ff_stride    = RT_ISLAND_STRIDE(isl->state_bytes),
       .ff_dom       = dm,
