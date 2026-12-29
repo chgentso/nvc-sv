@@ -371,6 +371,9 @@ void set_default_options(void)
    opt_set_int(OPT_JIT_THRESHOLD, get_int_env("NVC_JIT_THRESHOLD", 100));
    opt_set_int(OPT_JIT_REOPT_THRESHOLD,
                get_int_env("NVC_JIT_REOPT_THRESHOLD", 20000));
+   opt_set_int(OPT_JIT_HOST_CPU, get_bool_env("NVC_JIT_HOST_CPU", 1));
+   opt_set_int(OPT_JIT_BEHAV_OPT, get_int_env("NVC_JIT_BEHAV_OPT", 2));
+   opt_set_int(OPT_JIT_BEHAV_REOPT, get_int_env("NVC_JIT_BEHAV_REOPT", 1024));
    opt_set_str(OPT_ASM_VERBOSE, getenv("NVC_ASM_VERBOSE"));
    opt_set_int(OPT_JIT_ASYNC, get_int_env("NVC_JIT_ASYNC", 1));
    opt_set_int(OPT_PERF_MAP, get_int_env("NVC_PERF_MAP", 0));
@@ -435,8 +438,11 @@ void set_default_options(void)
    const int fast_compile = get_bool_env("NVC_FAST_COMPILE", 0);
    opt_set_int(OPT_FAST_COMPILE, fast_compile);
    opt_set_int(OPT_JIT_TIER2, fast_compile ? JIT_TIER2_OFF : get_jit_tier2_env());
-   if (fast_compile)
+   if (fast_compile) {
       opt_set_int(OPT_JIT_REOPT_THRESHOLD, 0);
+      opt_set_int(OPT_JIT_BEHAV_OPT, 0);
+      opt_set_int(OPT_JIT_BEHAV_REOPT, 0);
+   }
 }
 
 bool opt_black_box_allowed(const char *lib)

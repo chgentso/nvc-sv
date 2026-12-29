@@ -5,6 +5,9 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- JIT & LLVM codegen:
+  - Preserve native pointer SSA values (`LLVM_PTR`) instead of eagerly inserting `ptrtoint`/`inttoptr` round-trips in `jit-llvm.c`, emit typed static `alloca`s at the entry block for `MACRO_SALLOC`, reuse single-definition entry-block registers directly, and deduplicate multi-edge PHI predecessors — unlocking LLVM SROA and BasicAA on local stack allocations and unconstrained-array descriptors (`jit_sroa1`).
+  - Add thresholded hot behavioral `LLVM_O2` tier-up (default threshold 1024 calls via `NVC_JIT_BEHAV_REOPT`, `NVC_JIT_BEHAV_OPT=0|1|2`, eligible non-island behavioral functions with `16..8192` IRs, host CPU/features enabled by default via `NVC_JIT_HOST_CPU`, behavioral `O2` loop unrolling, `--fast-compile` opt-out, and separate `behav:O1`/`behav:O2` JIT cache keys), speeding up behavioral VHDL benchmarks (`uvvm_uart`, `gc_cordic`) by 13–15% while lowering peak RSS (`jitcache_behav1`).
 - SystemVerilog:
   - Fix streaming concatenation bounds, ordering, and targets: clamp dynamic/queue stream slices to the live length, recurse dimension-by-dimension across mixed fixed/unpacked struct array fields, handle fixed arrays of unpacked structures, reals, typedef slices, and parameterized slice types, support continuous assignment streaming targets, and preserve IEEE 1800-2017 right-padding and narrower-fixed-target diagnostics (`compat0321_stream1`, `svstreamw1`).
   - Fix wide and 64-bit `randc` occupancy keys and unsigned `dist` `$` upper bounds so widths below 64 bits sample the full range evenly instead of collapsing to `UINT64_MAX` (`compat0321_crv1`).

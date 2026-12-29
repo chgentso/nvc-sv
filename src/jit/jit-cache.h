@@ -43,6 +43,7 @@ enum {
    JIT_MIR_F_SIGNAL_ONLY    = (1u << 1),
    JIT_MIR_F_HAS_MIR_RELOCS = (1u << 2),
    JIT_MIR_F_HAS_LOCI       = (1u << 3),
+   JIT_MIR_F_BEHAV_REOPT    = (1u << 4),
 };
 
 typedef struct {
@@ -74,6 +75,7 @@ typedef struct {
    uint8_t  enable_dwarf;
    uint8_t  opaque_ptrs;
    uint8_t  elf_relocs;
+   uint8_t  host_cpu;
    uint32_t inline_limit;
 } jit_cache_cfg_t;
 
@@ -121,7 +123,7 @@ void jit_cache_svcore_sb_key(jit_cache_t *cache, uint32_t abi_ver,
                              const uint8_t desc_digest[32],
                              jit_cache_key_t *key_out);
 
-void *jit_cache_pack_mir(const jit_func_t *f, bool arm_reopt,
+void *jit_cache_pack_mir(const jit_func_t *f, uint32_t extra_flags,
                          const void *sym_relocs, size_t sym_bytes,
                          unsigned nrelocs, const void *elf, size_t elf_size,
                          size_t *out_size);

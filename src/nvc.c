@@ -617,6 +617,8 @@ static void enable_fast_compile_mode(void)
    opt_set_int(OPT_FAST_COMPILE, 1);
    opt_set_int(OPT_JIT_TIER2, JIT_TIER2_OFF);
    opt_set_int(OPT_JIT_REOPT_THRESHOLD, 0);
+   opt_set_int(OPT_JIT_BEHAV_OPT, 0);
+   opt_set_int(OPT_JIT_BEHAV_REOPT, 0);
 }
 
 static void parse_jit_cache_option(const char *arg, bool *want_clear)

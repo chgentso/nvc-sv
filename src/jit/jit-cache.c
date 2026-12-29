@@ -1201,6 +1201,8 @@ void jit_cache_prepare_slots_sym(jit_cache_t *cache, jit_func_t *f, bool huge,
    if (compute_key) {
       sha256_init(&ctx);
       hash_common_env(&ctx, cache);
+      if (cache->cfg.host_cpu)
+         hash_u8(&ctx, 0x63);
       hash_u8(&ctx, huge ? 1 : 0);
       hash_u8(&ctx, opt_level);
 
@@ -1339,6 +1341,8 @@ void jit_cache_mir_key(jit_cache_t *cache, bool is_island,
    sha256_t ctx;
    sha256_init(&ctx);
    hash_common_env(&ctx, cache);
+   if (cache->cfg.host_cpu)
+      hash_u8(&ctx, 0x63);
 
    static const char domain[] = "MIR_V5";
    sha256_update(&ctx, domain, sizeof(domain) - 1);
@@ -1417,7 +1421,7 @@ void jit_cache_svcore_sb_key(jit_cache_t *cache, uint32_t abi_ver,
    sha256_final(&ctx, key_out->bytes);
 }
 
-void *jit_cache_pack_mir(const jit_func_t *f, bool arm_reopt,
+void *jit_cache_pack_mir(const jit_func_t *f, uint32_t extra_flags,
                          const void *sym_relocs, size_t sym_bytes,
                          unsigned nrelocs, const void *elf, size_t elf_size,
                          size_t *out_size)
@@ -1436,9 +1440,7 @@ void *jit_cache_pack_mir(const jit_func_t *f, bool arm_reopt,
       }
    }
 
-   uint32_t flags = JIT_MIR_F_HAS_MIR_RELOCS;
-   if (arm_reopt)
-      flags |= JIT_MIR_F_ARM_REOPT;
+   uint32_t flags = JIT_MIR_F_HAS_MIR_RELOCS | extra_flags;
    if (f->signal_only)
       flags |= JIT_MIR_F_SIGNAL_ONLY;
    if (f->mir_has_loci)

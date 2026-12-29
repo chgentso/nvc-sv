@@ -30,6 +30,8 @@
 #include "rt/structs.h"
 #include "svsim/svsim.h"
 #include "thread.h"
+#include "tree.h"
+#include "vlog/vlog-node.h"
 
 #include <assert.h>
 #include <libgen.h>
@@ -532,7 +534,8 @@ static void llvm_verify_module(LLVMModuleRef module)
 }
 
 static void llvm_optimise(LLVMModuleRef module, LLVMTargetMachineRef target,
-                          llvm_opt_level_t olevel, bool tier2_vec)
+                          llvm_opt_level_t olevel, bool tier2_vec,
+                          bool unroll)
 {
    assert(olevel >= LLVM_O0 && olevel <= LLVM_O3);
 
@@ -542,7 +545,7 @@ static void llvm_optimise(LLVMModuleRef module, LLVMTargetMachineRef target,
    LLVMPassBuilderOptionsSetLoopVectorization(options, false);
    LLVMPassBuilderOptionsSetLoopInterleaving(options, false);
    LLVMPassBuilderOptionsSetSLPVectorization(options, tier2_vec);
-   LLVMPassBuilderOptionsSetLoopUnrolling(options, tier2_vec);
+   LLVMPassBuilderOptionsSetLoopUnrolling(options, tier2_vec || unroll);
    LLVMPassBuilderOptionsSetCallGraphProfile(options, false);
 
    const char *passes[] = {
@@ -581,7 +584,15 @@ static void llvm_optimise(LLVMModuleRef module, LLVMTargetMachineRef target,
 #endif
 }
 
-static LLVMTargetMachineRef llvm_target_machine(LLVMRelocMode reloc,
+typedef struct {
+   code_cache_t *code;
+   jit_cache_t  *cache;
+   char         *host_cpu;
+   char         *host_features;
+} llvm_jit_state_t;
+
+static LLVMTargetMachineRef llvm_target_machine(const llvm_jit_state_t *state,
+                                                LLVMRelocMode reloc,
                                                 LLVMCodeModel model,
                                                 LLVMCodeGenOptLevel opt_level)
 {
@@ -591,8 +602,13 @@ static LLVMTargetMachineRef llvm_target_machine(LLVMRelocMode reloc,
    if (LLVMGetTargetFromTriple(def_triple, &target_ref, &error))
       fatal("failed to get LLVM target for %s: %s", def_triple, error);
 
+   const char *cpu = (state != NULL && state->host_cpu != NULL)
+      ? state->host_cpu : "";
+   const char *features = (state != NULL && state->host_features != NULL)
+      ? state->host_features : "";
+
    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(target_ref, def_triple,
-                                                     "", "",
+                                                     cpu, features,
                                                      opt_level,
                                                      reloc, model);
    LLVMDisposeMessage(def_triple);
@@ -5084,11 +5100,6 @@ static void cgen_memset_body(llvm_obj_t *obj, llvm_fn_t which,
 ////////////////////////////////////////////////////////////////////////////////
 // JIT plugin interface
 
-typedef struct {
-   code_cache_t *code;
-   jit_cache_t  *cache;
-} llvm_jit_state_t;
-
 static void *jit_llvm_init(jit_t *jit)
 {
    llvm_native_setup();
@@ -5096,6 +5107,7 @@ static void *jit_llvm_init(jit_t *jit)
    char *triple = LLVMGetDefaultTargetTriple();
    char *cpu = LLVMGetHostCPUName();
    char *features = LLVMGetHostCPUFeatures();
+   const bool use_host_cpu = opt_get_int(OPT_JIT_HOST_CPU) != 0;
 
    const jit_cache_cfg_t cfg = {
       .code_model   = (uint32_t)JIT_CODE_MODEL,
@@ -5111,6 +5123,7 @@ static void *jit_llvm_init(jit_t *jit)
       .opaque_ptrs  = 1,
 #endif
       .elf_relocs   = USE_ELF_RELOCS,
+      .host_cpu     = use_host_cpu ? 1 : 0,
       .inline_limit = INLINE_LIMIT,
    };
 
@@ -5122,8 +5135,10 @@ static void *jit_llvm_init(jit_t *jit)
       ":%s", jit_cache_binary_id());
 
    llvm_jit_state_t *state = xcalloc(sizeof(llvm_jit_state_t));
-   state->code  = code_cache_new();
-   state->cache = jit_cache_new(triple, cpu, features, build_fp, &cfg);
+   state->code          = code_cache_new();
+   state->host_cpu      = xstrdup(use_host_cpu && cpu != NULL ? cpu : "");
+   state->host_features = xstrdup(use_host_cpu && features != NULL ? features : "");
+   state->cache         = jit_cache_new(triple, cpu, features, build_fp, &cfg);
 
    LLVMDisposeMessage(triple);
    LLVMDisposeMessage(cpu);
@@ -5198,6 +5213,73 @@ static unsigned jit_longest_block(const jit_func_t *f)
 // short blocks takes 1.9 s.  The compile cannot be interrupted, so a
 // simulation that ends while it runs would wait for it at exit
 #define JIT_REOPT_MAX_BLOCK 65536
+#define JIT_BEHAV_MIN_IRS   16
+#define JIT_BEHAV_MAX_IRS   8192
+
+static int jit_llvm_behav_opt_level(void)
+{
+   if (opt_get_int(OPT_FAST_COMPILE) || opt_get_int(OPT_JIT_BEHAV_REOPT) <= 0)
+      return 0;
+
+   const int opt = opt_get_int(OPT_JIT_BEHAV_OPT);
+   if (opt <= 0)
+      return 0;
+   return opt >= 2 ? 2 : 1;
+}
+
+static void jit_llvm_behav_key(const jit_cache_key_t *key, int behav_opt,
+                               jit_cache_key_t *out)
+{
+   jit_cache_derive_key(key, behav_opt >= 2 ? "behav:O2" : "behav:O1", out);
+}
+
+static bool jit_llvm_is_behav_eligible(const jit_func_t *f,
+                                       unsigned longest_block)
+{
+   if (jit_is_island_func(f) || f->is_svcore || f->cold_tier || f->c_entry
+       || f->ir_released || f->name == NULL || f->object == NULL)
+      return false;
+
+   if (f->nirs < JIT_BEHAV_MIN_IRS || f->nirs > JIT_BEHAV_MAX_IRS
+       || longest_block > JIT_BEHAV_MAX_IRS)
+      return false;
+
+   tree_t t = tree_from_object(f->object);
+   if (t != NULL) {
+      switch (tree_kind(t)) {
+      case T_BLOCK:
+      case T_ENTITY:
+      case T_ARCH:
+      case T_ELAB:
+      case T_PACKAGE:
+      case T_PACK_BODY:
+      case T_PACK_INST:
+      case T_PROT_BODY:
+         return false;
+      default:
+         return true;
+      }
+   }
+
+   vlog_node_t v = vlog_from_object(f->object);
+   if (v != NULL) {
+      switch (vlog_kind(v)) {
+      case V_INITIAL:
+      case V_FINAL:
+      case V_INST_BODY:
+      case V_MODULE:
+      case V_PACKAGE:
+      case V_NAMESPACE:
+      case V_VAR_DECL:
+      case V_PORT_DECL:
+         return false;
+      default:
+         return true;
+      }
+   }
+
+   return true;
+}
 
 static bool jit_llvm_can_reopt(const jit_func_t *f)
 {
@@ -5217,21 +5299,30 @@ static bool jit_llvm_can_reopt(const jit_func_t *f)
 static void jit_llvm_reopt_stub(jit_func_t *f, jit_anchor_t *caller,
                                 jit_scalar_t *args, tlab_t *tlab)
 {
-   // Entry point of the unoptimised code of a huge island function or of
-   // a cold function: counts calls and requests the optimised compile,
-   // which replaces this entry point when it is ready
+   // Entry point of the unoptimised code of a huge island function, a hot
+   // behavioral function, or a cold function: counts calls and requests the
+   // optimised compile, which replaces this entry point when it is ready
    if (unlikely(relaxed_add(&f->reopt_left, -1) == 0)
        && atomic_cas(&f->reopt, 0, 1)) {
-      if (opt_get_int(OPT_JIT_LOG))
-         debugf("%s is hot: recompiling with optimisation", istr(f->name));
-      f->cold_tier = 0;
+      const bool was_cold = f->cold_tier != 0;
+      if (was_cold)
+         f->cold_tier = 0;
+      if (opt_get_int(OPT_JIT_LOG)) {
+         if (!was_cold && !jit_is_island_func(f)) {
+            const int bopt = jit_llvm_behav_opt_level();
+            debugf("%s is hot: behavioral tier-up to O%d [%u irs]",
+                   istr(f->name), bopt >= 2 ? 2 : 1, f->nirs);
+         }
+         else
+            debugf("%s is hot: recompiling with optimisation", istr(f->name));
+      }
       jit_tier_recompile(f, jit_llvm_cgen);
    }
 
    (*f->reopt_entry)(f, caller, args, tlab);
 }
 
-static void jit_llvm_arm_reopt(jit_func_t *f)
+static void jit_llvm_arm_reopt(jit_func_t *f, unsigned threshold)
 {
    if (load_acquire(&f->reopt_entry) == NULL || relaxed_load(&f->reopt))
       return;
@@ -5243,8 +5334,10 @@ static void jit_llvm_arm_reopt(jit_func_t *f)
       f->reopt_left = left > 0 && left < JIT_COLD_REOPT_CALLS
          ? left : JIT_COLD_REOPT_CALLS;
    }
-   else
-      f->reopt_left = opt_get_int(OPT_JIT_REOPT_THRESHOLD);
+   else {
+      assert(threshold > 0);
+      f->reopt_left = threshold;
+   }
    store_release(&f->reopt_stub, jit_llvm_reopt_stub);
    store_release(&f->entry, jit_llvm_reopt_stub);
 }
@@ -5275,7 +5368,8 @@ static void jit_llvm_set_relocs(jit_func_t *f, void **relocs,
 static void jit_llvm_install_obj(llvm_jit_state_t *state, jit_func_t *f,
                                  const void *obj, size_t size, void **relocs,
                                  unsigned nrelocs, uint64_t start_us,
-                                 const char *note, bool arm_reopt)
+                                 const char *note, bool arm_reopt,
+                                 unsigned reopt_threshold)
 {
    if (jit_is_shutdown(f->jit)) {
       free(relocs);
@@ -5319,7 +5413,7 @@ static void jit_llvm_install_obj(llvm_jit_state_t *state, jit_func_t *f,
       loaded = blob->wptr - base;
       if (arm_reopt) {
          code_blob_finalise(blob, &(f->reopt_entry));
-         jit_llvm_arm_reopt(f);
+         jit_llvm_arm_reopt(f, reopt_threshold);
       }
       else
          code_blob_finalise(blob, &(f->entry));
@@ -5344,10 +5438,11 @@ static void jit_llvm_install_obj(llvm_jit_state_t *state, jit_func_t *f,
 static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
                                     void *obj, size_t size, void **relocs,
                                     unsigned nrelocs, uint64_t start_us,
-                                    const char *note, bool arm_reopt)
+                                    const char *note, bool arm_reopt,
+                                    unsigned reopt_threshold)
 {
    jit_llvm_install_obj(state, f, obj, size, relocs, nrelocs, start_us,
-                        note, arm_reopt);
+                        note, arm_reopt, reopt_threshold);
    free(obj);
 }
 
@@ -5523,11 +5618,19 @@ static bool unpack_and_install_mir(llvm_jit_state_t *state, jit_func_t *f,
       }
    }
 
-   const bool arm_reopt = !is_reopt
-      && (f->cold_tier
-          || ((hdr.flags & JIT_MIR_F_ARM_REOPT)
-              && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0
-              && jit_is_island_func(f) && hdr.nirs > JIT_HUGE_IRS));
+   const bool island_arm = !is_reopt && !f->cold_tier
+      && (hdr.flags & JIT_MIR_F_ARM_REOPT) != 0
+      && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0
+      && jit_is_island_func(f) && hdr.nirs > JIT_HUGE_IRS;
+   const bool behav_arm = !is_reopt && !f->cold_tier
+      && (hdr.flags & JIT_MIR_F_BEHAV_REOPT) != 0
+      && jit_llvm_behav_opt_level() > 0
+      && !jit_is_island_func(f) && !f->is_svcore && !f->ir_released
+      && hdr.nirs >= JIT_BEHAV_MIN_IRS && hdr.nirs <= JIT_BEHAV_MAX_IRS;
+   const bool arm_reopt = !is_reopt && (f->cold_tier || island_arm || behav_arm);
+   const unsigned reopt_threshold = behav_arm
+      ? (unsigned)opt_get_int(OPT_JIT_BEHAV_REOPT)
+      : (unsigned)opt_get_int(OPT_JIT_REOPT_THRESHOLD);
 
    bool ok = false;
    if (jit_func_claim_for_cache(f)) {
@@ -5560,7 +5663,7 @@ static bool unpack_and_install_mir(llvm_jit_state_t *state, jit_func_t *f,
          store_release(&f->reopt, 1);
 
       jit_llvm_install_obj(state, f, elf, hdr.elf_size, relocs, hdr.nrelocs,
-                           start_us, note, arm_reopt);
+                           start_us, note, arm_reopt, reopt_threshold);
       ok = (load_acquire(&f->entry) != jit_interp);
       jit_func_finish_cache(f, ok);
    }
@@ -5575,7 +5678,7 @@ static bool unpack_and_install_mir(llvm_jit_state_t *state, jit_func_t *f,
          if (is_reopt)
             store_release(&f->reopt, 1);
          jit_llvm_install_obj(state, f, elf, hdr.elf_size, relocs, hdr.nrelocs,
-                              start_us, note, arm_reopt);
+                              start_us, note, arm_reopt, reopt_threshold);
          ok = (load_acquire(&f->entry) != jit_interp);
       }
    }
@@ -5603,6 +5706,27 @@ static void jit_llvm_cold_key(const jit_cache_key_t *key,
                               jit_cache_key_t *out)
 {
    jit_cache_derive_key(key, "cold:O0", out);
+}
+
+static const char *jit_llvm_behav_hit_note(bool was_hot, bool use_mir,
+                                           int behav_opt)
+{
+   if (was_hot) {
+      if (use_mir)
+         return behav_opt >= 2 ? "[cache hit] [was hot] [mir] [behav O2]"
+                               : "[cache hit] [was hot] [mir] [behav O1]";
+      else
+         return behav_opt >= 2 ? "[cache hit] [was hot] [behav O2]"
+                               : "[cache hit] [was hot] [behav O1]";
+   }
+   else {
+      if (use_mir)
+         return behav_opt >= 2 ? "[cache hit] [mir] [behav O2]"
+                               : "[cache hit] [mir] [behav O1]";
+      else
+         return behav_opt >= 2 ? "[cache hit] [behav O2]"
+                               : "[cache hit] [behav O1]";
+   }
 }
 
 static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
@@ -5647,6 +5771,30 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
             }
          }
       }
+      else if (!is_island && !cold && !fast_compile) {
+         const int behav_opt = jit_llvm_behav_opt_level();
+         if (behav_opt > 0) {
+            jit_cache_mir_hdr_t mhdr;
+            if (jit_cache_unpack_mir(obj, sz, &mhdr, NULL, NULL, NULL, NULL)
+                && (mhdr.flags & JIT_MIR_F_BEHAV_REOPT)
+                && mhdr.nirs >= JIT_BEHAV_MIN_IRS
+                && mhdr.nirs <= JIT_BEHAV_MAX_IRS) {
+               jit_cache_key_t bkey;
+               jit_llvm_behav_key(&mkey, behav_opt, &bkey);
+               void *bobj = NULL;
+               size_t bsz = 0;
+               if (jit_cache_lookup(state->cache, &bkey, &bobj, &bsz)) {
+                  const char *bnote = jit_llvm_behav_hit_note(
+                     f->was_hot, true, behav_opt);
+                  if (unpack_and_install_mir(state, f, bobj, bsz, start_us,
+                                             bnote, true)) {
+                     free(obj);
+                     return true;
+                  }
+               }
+            }
+         }
+      }
       if (unpack_and_install_mir(state, f, obj, sz, start_us, note, false))
          return true;
    }
@@ -5686,6 +5834,24 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
    return false;
 }
 
+// Install a derived optimised object from the legacy IR code cache when
+// an earlier run recompiled it
+static bool jit_llvm_cached_derived(llvm_jit_state_t *state, jit_func_t *f,
+                                    const jit_cache_key_t *dkey, void **relocs,
+                                    unsigned nrelocs, uint64_t start_us,
+                                    const char *note)
+{
+   void *obj = NULL;
+   size_t size = 0;
+   if (!jit_cache_lookup(state->cache, dkey, &obj, &size))
+      return false;
+
+   store_release(&f->reopt, 1);
+   jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
+                           note, false, 0);
+   return true;
+}
+
 // Install the optimised code of a huge island function from the code
 // cache when an earlier run recompiled it
 static bool jit_llvm_cached_reopt(llvm_jit_state_t *state, jit_func_t *f,
@@ -5695,16 +5861,8 @@ static bool jit_llvm_cached_reopt(llvm_jit_state_t *state, jit_func_t *f,
 {
    jit_cache_key_t rkey;
    jit_llvm_reopt_key(key, &rkey);
-
-   void *obj = NULL;
-   size_t size = 0;
-   if (!jit_cache_lookup(state->cache, &rkey, &obj, &size))
-      return false;
-
-   store_release(&f->reopt, 1);
-   jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
-                           note, false);
-   return true;
+   return jit_llvm_cached_derived(state, f, &rkey, relocs, nrelocs, start_us,
+                                  note);
 }
 
 // Install the function from the code cache if it is there, without compiling
@@ -5736,10 +5894,29 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
 
    const char *note = f->was_hot ? "[cache hit] [was hot]" : "[cache hit]";
 
-   if (huge && jit_llvm_can_reopt(f)
+   const bool can_island = huge && jit_llvm_can_reopt(f);
+   if (can_island
        && jit_llvm_cached_reopt(state, f, &key, relocs, nrelocs, start_us,
                                 note))
       return load_acquire(&f->entry) != jit_interp;
+
+   const int behav_opt = jit_llvm_behav_opt_level();
+   bool can_behav = false;
+   if (!can_island && behav_opt > 0 && !jit_is_island_func(f)
+       && !f->is_svcore && !f->cold_tier && !f->c_entry && !f->ir_released
+       && f->nirs >= JIT_BEHAV_MIN_IRS && f->nirs <= JIT_BEHAV_MAX_IRS) {
+      can_behav = jit_llvm_is_behav_eligible(f, jit_longest_block(f));
+   }
+
+   if (can_behav) {
+      jit_cache_key_t bkey;
+      jit_llvm_behav_key(&key, behav_opt, &bkey);
+      const char *bnote = jit_llvm_behav_hit_note(
+         f->was_hot, false, behav_opt);
+      if (jit_llvm_cached_derived(state, f, &bkey, relocs, nrelocs, start_us,
+                                  bnote))
+         return load_acquire(&f->entry) != jit_interp;
+   }
 
    void *obj = NULL;
    size_t size = 0;
@@ -5748,8 +5925,12 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
       return false;
    }
 
+   const bool arm_reopt = can_island || can_behav;
+   const unsigned reopt_threshold = can_behav
+      ? (unsigned)opt_get_int(OPT_JIT_BEHAV_REOPT)
+      : (unsigned)opt_get_int(OPT_JIT_REOPT_THRESHOLD);
    jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
-                           note, huge && jit_llvm_can_reopt(f));
+                           note, arm_reopt, reopt_threshold);
    return load_acquire(&f->entry) != jit_interp;
 }
 
@@ -5821,13 +6002,27 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    if (jit_is_shutdown(j))
       return;
 
-   // Recompiling a hot huge island function with optimisation
-   const unsigned longest_block = (cache_on || (huge && is_island))
-      ? jit_longest_block(f) : 0;
-   const bool can_reopt = huge && is_island
+   // Recompiling a hot huge island or behavioral function with optimisation
+   const int behav_opt = jit_llvm_behav_opt_level();
+   const int behav_thresh = opt_get_int(OPT_JIT_BEHAV_REOPT);
+   const bool need_longest = (huge && is_island)
+      || ((!is_island && !f->is_svcore && !f->cold_tier && !f->c_entry
+           && !f->ir_released && f->nirs >= JIT_BEHAV_MIN_IRS
+           && f->nirs <= JIT_BEHAV_MAX_IRS)
+          && (cache_on || behav_opt > 0));
+   const unsigned longest_block = need_longest ? jit_longest_block(f) : 0;
+   const bool behav_eligible = jit_llvm_is_behav_eligible(f, longest_block);
+   const bool can_behav_reopt = behav_opt > 0 && behav_thresh > 0
+      && behav_eligible;
+   const bool can_island_mir_reopt = huge && is_island
       && longest_block <= JIT_REOPT_MAX_BLOCK;
-   const bool reoptable = can_reopt && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0;
+   const bool can_island_reopt = can_island_mir_reopt
+      && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0;
+   const bool reoptable = can_island_reopt || can_behav_reopt;
    const bool reopt = reoptable && relaxed_load(&f->reopt);
+   const unsigned reopt_threshold = can_behav_reopt
+      ? (unsigned)behav_thresh
+      : (unsigned)opt_get_int(OPT_JIT_REOPT_THRESHOLD);
 
    jit_cache_key_t key;
    void **relocs = NULL;
@@ -5871,11 +6066,45 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
       if (reopt) {
          jit_cache_key_t rkey;
-         jit_llvm_reopt_key(&key, &rkey);
+         if (can_behav_reopt)
+            jit_llvm_behav_key(&key, behav_opt, &rkey);
+         else
+            jit_llvm_reopt_key(&key, &rkey);
          key = rkey;
       }
       else if (reoptable) {
-         if (use_mir) {
+         if (can_behav_reopt) {
+            jit_cache_key_t bkey;
+            jit_llvm_behav_key(&key, behav_opt, &bkey);
+            const char *bnote = jit_llvm_behav_hit_note(
+               f->was_hot, use_mir, behav_opt);
+            if (use_mir) {
+               void *bobj = NULL;
+               size_t bsz = 0;
+               jit_cache_mir_hdr_t bhdr;
+               const void *belf = NULL;
+               if (jit_cache_lookup(state->cache, &bkey, &bobj, &bsz)) {
+                  if (jit_cache_unpack_mir(bobj, bsz, &bhdr, NULL, NULL, NULL,
+                                           &belf)) {
+                     store_release(&f->reopt, 1);
+                     jit_llvm_install_obj(state, f, belf, bhdr.elf_size, relocs,
+                                          nrelocs, start_us, bnote, false, 0);
+                     free(bobj);
+                     free(sym_relocs);
+                     free(slot_map);
+                     return;
+                  }
+                  free(bobj);
+               }
+            }
+            else if (jit_llvm_cached_derived(state, f, &bkey, relocs, nrelocs,
+                                             start_us, bnote)) {
+               free(sym_relocs);
+               free(slot_map);
+               return;
+            }
+         }
+         else if (use_mir) {
             jit_cache_key_t rkey;
             jit_llvm_reopt_key(&key, &rkey);
             void *robj = NULL;
@@ -5888,7 +6117,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
                   store_release(&f->reopt, 1);
                   jit_llvm_install_obj(state, f, relf, rhdr.elf_size, relocs,
                                        nrelocs, start_us, "[cache hit] [mir]",
-                                       false);
+                                       false, 0);
                   free(robj);
                   free(sym_relocs);
                   free(slot_map);
@@ -5909,14 +6138,21 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       size_t cached_sz = 0;
       if (jit_cache_lookup_or_claim(state->cache, &key, f->jit, &cached_obj,
                                     &cached_sz, &claimed)) {
+         const bool arm = (reoptable && !reopt) || cold;
+         const char *hit_note;
+         if (reopt && can_behav_reopt)
+            hit_note = jit_llvm_behav_hit_note(f->was_hot, use_mir, behav_opt);
+         else
+            hit_note = use_mir ? "[cache hit] [mir]" : "[cache hit]";
+
          if (use_mir) {
             jit_cache_mir_hdr_t chdr;
             const void *celf = NULL;
             if (jit_cache_unpack_mir(cached_obj, cached_sz, &chdr, NULL, NULL,
                                      NULL, &celf)) {
                jit_llvm_install_obj(state, f, celf, chdr.elf_size, relocs,
-                                    nrelocs, start_us, "[cache hit] [mir]",
-                                    (reoptable && !reopt) || cold);
+                                    nrelocs, start_us, hit_note, arm,
+                                    reopt_threshold);
                free(cached_obj);
                free(sym_relocs);
                free(slot_map);
@@ -5928,8 +6164,8 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
             free(sym_relocs);
             free(slot_map);
             jit_llvm_install_cached(state, f, cached_obj, cached_sz, relocs,
-                                    nrelocs, start_us, "[cache hit]",
-                                    reoptable && !reopt);
+                                    nrelocs, start_us, hit_note,
+                                    reoptable && !reopt, reopt_threshold);
             return;
          }
       }
@@ -5950,7 +6186,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    const bool unopt = (huge && !reopt) || cold || fast_compile;
    LLVMTargetMachineRef tm = llvm_target_machine(
-      LLVMRelocStatic, JIT_CODE_MODEL,
+      state, LLVMRelocStatic, JIT_CODE_MODEL,
       unopt ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault);
 
    llvm_obj_t obj = {
@@ -6021,8 +6257,11 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    llvm_verify_module(obj.module);
    const bool tier2_vec = !unopt && !fast_compile && jit_is_tier2_mega_func(f);
    const llvm_opt_level_t olevel = (unopt || fast_compile) ? LLVM_O0
+      : (reopt && can_behav_reopt) ? (behav_opt >= 2 ? LLVM_O2 : LLVM_O1)
       : (is_island ? LLVM_O2 : (obj.opt_hint > 0 ? LLVM_O1 : LLVM_O0));
-   llvm_optimise(obj.module, obj.target, olevel, tier2_vec);
+   const bool behav_unroll = !unopt && !fast_compile && reopt && can_behav_reopt
+      && olevel >= LLVM_O2;
+   llvm_optimise(obj.module, obj.target, olevel, tier2_vec, behav_unroll);
    llvm_dump_module(obj.module, f->name, "final");
 
    if (jit_is_shutdown(f->jit)) {
@@ -6048,8 +6287,14 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    if (cache_on && !jit_is_shutdown(f->jit)) {
       if (use_mir) {
+         uint32_t mir_flags = 0;
+         if (can_island_mir_reopt && !reopt && !fast_compile)
+            mir_flags |= JIT_MIR_F_ARM_REOPT;
+         if (behav_eligible && !reopt && !cold && !fast_compile)
+            mir_flags |= JIT_MIR_F_BEHAV_REOPT;
+
          size_t packed_sz = 0;
-         void *packed = jit_cache_pack_mir(f, can_reopt && !reopt && !fast_compile,
+         void *packed = jit_cache_pack_mir(f, mir_flags,
                                            sym_relocs, sym_bytes, nrelocs,
                                            objdata, objsz, &packed_sz);
          if (!jit_is_shutdown(f->jit))
@@ -6109,7 +6354,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       size = blob->wptr - base;
       if ((reoptable && !reopt) || cold) {
          code_blob_finalise(blob, &(f->reopt_entry));
-         jit_llvm_arm_reopt(f);
+         jit_llvm_arm_reopt(f, reopt_threshold);
       }
       else
          code_blob_finalise(blob, &(f->entry));
@@ -6123,10 +6368,15 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    if (installed && opt_get_int(OPT_JIT_LOG)) {
       const uint64_t end_us = get_timestamp_us();
+      const char *tier_tag = "";
+      if (unopt)
+         tier_tag = cold ? " O0 cold" : reoptable ? " O0" : " O0 only";
+      else if (reopt && can_behav_reopt)
+         tier_tag = (olevel == LLVM_O2) ? " behav O2" : " behav O1";
       debugf("%s at %p [%zu bytes in %"PRIi64" us] [%u irs%s]%s",
              f->name ? istr(f->name) : "(anon)",
              entry_addr, size, end_us - start_us, f->nirs,
-             unopt ? (cold ? " O0 cold" : reoptable ? " O0" : " O0 only") : "",
+             tier_tag,
              cache_on ? " [cache miss]" : "");
    }
 
@@ -6148,6 +6398,8 @@ static void jit_llvm_cleanup(void *context)
    llvm_jit_state_t *state = context;
    code_cache_free(state->code);
    jit_cache_free(state->cache);
+   free(state->host_cpu);
+   free(state->host_features);
    free(state);
 }
 
