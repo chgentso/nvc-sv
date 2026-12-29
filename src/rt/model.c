@@ -6326,7 +6326,7 @@ void rt_model_sync_vhdl_demote_port(rt_model_t *m, uint8_t *flag,
                   comb_drv = in->sources.u.driver.proc;
                }
                if (is_isl_comb || comb_drv != NULL) {
-                  if (in->n_sources == 1) {
+                  if (in->n_sources <= 1) {
                      memcpy(ibytes, pbytes, nbytes);
                      memcpy(ilast, pbytes, nbytes);
                   }
@@ -6343,6 +6343,38 @@ void rt_model_sync_vhdl_demote_port(rt_model_t *m, uint8_t *flag,
                break;
          }
       }
+   }
+}
+
+void rt_model_sync_vhdl_demote_driver(rt_model_t *m, uint8_t *flag,
+                                      rt_signal_t *sig, int offset,
+                                      const void *values, size_t count)
+{
+   if (m == NULL || flag == NULL || sig == NULL || count == 0
+       || (sig->shared.flags & SIG_F_PACKED) != 0)
+      return;
+   // When svcore updated a non-island VHDL state signal while the region was
+   // muted, deposit_signal() updates the effective copy but leaves the muted
+   // kernel driver's current waveform value stale.  Sync single-source muted
+   // SOURCE_DRIVERs so subsequent Mode-B assignments do not compare equal to
+   // the stale pre-promotion waveform and silently drop the update.
+   RT_LOCK(sig->lock);
+   rt_nexus_t *n = split_nexus(m, sig, offset, count);
+   const uint8_t *vptr = values;
+   for (; count > 0; n = n->chain) {
+      count -= n->width;
+      assert(count >= 0);
+      const size_t valuesz = (size_t)n->size * n->width;
+      if (n->n_sources == 1 && n->sources.tag == SOURCE_DRIVER
+          && !n->sources.disconnected
+          && n->sources.u.driver.proc != NULL
+          && n->sources.u.driver.proc->vhdl_core_mute == flag) {
+         uint8_t *dv = value_ptr(n, &(n->sources.u.driver.waveforms.value));
+         memcpy(dv, vptr, valuesz);
+         if ((n->flags & NET_F_EFFECTIVE) && !(n->flags & NET_F_FORCED))
+            memcpy(nexus_driving(n), vptr, valuesz);
+      }
+      vptr += valuesz;
    }
 }
 

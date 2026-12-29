@@ -149,6 +149,9 @@ void rt_model_wake_vhdl_muted_on_sig(rt_model_t *m, uint8_t *flag,
                                      rt_signal_t *sig);
 void rt_model_sync_vhdl_demote_port(rt_model_t *m, uint8_t *flag,
                                     rt_signal_t *sig);
+void rt_model_sync_vhdl_demote_driver(rt_model_t *m, uint8_t *flag,
+                                      rt_signal_t *sig, int offset,
+                                      const void *values, size_t count);
 bool rt_signal_has_force(rt_model_t *m, rt_signal_t *s);
 
 rt_model_t *get_model(void);

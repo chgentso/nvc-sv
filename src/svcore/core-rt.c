@@ -8183,7 +8183,8 @@ static void vhdl_core_apply_pending_commits(core_rt_region_t *reg)
    }
 }
 
-static bool vhdl_core_unpack_signal_mode(rt_model_t *m, rt_signal_t *sig,
+static bool vhdl_core_unpack_signal_mode(rt_model_t *m, uint8_t *mute_flag,
+                                         rt_signal_t *sig,
                                          int32_t off, const uint64_t *a,
                                          const uint64_t *b, uint32_t width,
                                          uint32_t nwords, uint32_t flags,
@@ -8225,6 +8226,8 @@ static bool vhdl_core_unpack_signal_mode(rt_model_t *m, rt_signal_t *sig,
             : rt_island_put_bytes_exact(m, sig, sbuf, off, 1);
          if (put)
             return changed;
+         if (mute_flag != NULL)
+            rt_model_sync_vhdl_demote_driver(m, mute_flag, sig, off, sbuf, 1);
          if (silent_kern && boff + sz <= sig->shared.size) {
             memcpy(sig->shared.data + boff, sbuf, sz);
             memcpy(sig->shared.data + sig->shared.size + boff, sbuf, sz);
@@ -8249,6 +8252,8 @@ static bool vhdl_core_unpack_signal_mode(rt_model_t *m, rt_signal_t *sig,
          : (act_mode == 0)
          ? rt_island_put_bytes(m, sig, bytes, off, width, false)
          : rt_island_put_bytes_exact(m, sig, bytes, off, width);
+      if (!put && mute_flag != NULL)
+         rt_model_sync_vhdl_demote_driver(m, mute_flag, sig, off, bytes, width);
       if (!put && silent_kern && (size_t)off + width <= sig->shared.size) {
          memcpy(sig->shared.data + off, bytes, width);
          memcpy(sig->shared.data + sig->shared.size + off, bytes, width);
@@ -8641,9 +8646,9 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
             // Mark internal Mode-B island fanout of changed FFs/mems so
             // combinational nets reading them (e.g. XOR trees) recompute on
             // resume; only push to chg_wake_sigs for current-delta changes.
-            if (vhdl_core_unpack_signal_mode(m, sb->sig, elem_off,
+            if (vhdl_core_unpack_signal_mode(m, &reg->vhdl_muted, sb->sig, elem_off,
                                              ta, tb, ds->width, ds->nwords,
-                                             ds->flags, st_dirty_delta ? 1 : (exact_state_sync ? 1 : 3)))
+                                             ds->flags, st_dirty_delta ? 0 : (exact_state_sync ? 1 : 3)))
                mem_chg = true;
          }
          if (mem_chg)
@@ -8674,11 +8679,11 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
             }
          }
          else {
-            if (vhdl_core_unpack_signal_mode(m, sb->sig, sb->offset,
+            if (vhdl_core_unpack_signal_mode(m, &reg->vhdl_muted, sb->sig, sb->offset,
                                              reg->state_a + ds->slot,
                                              reg->state_b + ds->slot,
                                              ds->width, ds->nwords,
-                                             ds->flags, st_dirty_delta ? 1 : (exact_state_sync ? 1 : 3)))
+                                             ds->flags, st_dirty_delta ? 0 : (exact_state_sync ? 1 : 3)))
                st_chg = true;
          }
          if (st_chg)
@@ -8703,7 +8708,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
             | (io->flags & CORE_IO_SV_SIG ? CORE_VS_SV_LOGIC : 0);
          const int act_mode = ((h->flags & CORE_REG_MIXED_FUSED) != 0
                                || (flags & CORE_VS_SV_LOGIC) != 0) ? 1 : 2;
-         (void)vhdl_core_unpack_signal_mode(m, sb->sig, sb->offset,
+         (void)vhdl_core_unpack_signal_mode(m, &reg->vhdl_muted, sb->sig, sb->offset,
                                             reg->state_a + io->slot,
                                             reg->state_b + io->slot,
                                             io->width, io->nwords, flags,
@@ -8720,7 +8725,7 @@ static void vhdl_core_demote(rt_model_t *m, core_rt_region_t *reg)
             | (dm->flags & CORE_MAT_SV_SIG ? CORE_VS_SV_LOGIC : 0);
          const int act_mode = ((h->flags & CORE_REG_MIXED_FUSED) != 0
                                || (flags & CORE_VS_SV_LOGIC) != 0) ? 1 : 2;
-         (void)vhdl_core_unpack_signal_mode(m, sb->sig, sb->offset,
+         (void)vhdl_core_unpack_signal_mode(m, &reg->vhdl_muted, sb->sig, sb->offset,
                                             reg->state_a + dm->slot,
                                             reg->state_b + dm->slot,
                                             dm->width, dm->nwords, flags,
