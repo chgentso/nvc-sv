@@ -34,6 +34,24 @@ module mat_mid (
   );
 endmodule
 
+module mat_outer (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic       in_valid,
+  input  logic [7:0] in_data,
+  output logic       out_valid,
+  output logic [7:0] out_data
+);
+  mat_mid u_mid (
+    .clk       (clk),
+    .rst_n     (rst_n),
+    .in_valid  (in_valid),
+    .in_data   (in_data),
+    .out_valid (out_valid),
+    .out_data  (out_data)
+  );
+endmodule
+
 module mat_tb;
   logic       clk = 1'b0;
   logic       rst_n = 1'b0;
@@ -42,7 +60,7 @@ module mat_tb;
   logic       out_valid;
   logic [7:0] out_data;
 
-  mat_mid u_mid (
+  mat_outer u_outer (
     .clk       (clk),
     .rst_n     (rst_n),
     .in_valid  (in_valid),

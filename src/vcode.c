@@ -733,9 +733,16 @@ void vcode_opt(void)
 
             switch (o->kind) {
             case VCODE_OP_FCALL:
-               if (o->result == VCODE_INVALID_REG
-                   || strncmp(istr(o->func), "__sv_island_", 12) == 0)
+               if (o->result == VCODE_INVALID_REG)
                   break;
+               else {
+                  const char *fname = istr(o->func);
+                  const size_t flen = ident_len(o->func);
+                  if (strncmp(fname, "__sv_island_", 12) == 0
+                      || strncmp(fname, "__svcore_", 9) == 0
+                      || (flen >= 9 && strcmp(fname + flen - 9, "$core_reg") == 0))
+                     break;
+               }
             case VCODE_OP_CONST:
             case VCODE_OP_CONST_REAL:
             case VCODE_OP_CONST_ARRAY:

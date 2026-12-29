@@ -1,6 +1,13 @@
 library ieee;
 use ieee.std_logic_1164.all;
 
+package regdce_pkg is
+  type slv_arr_t is array (natural range <>) of std_logic_vector(7 downto 0);
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+
 entity regdce_fifo is
   generic (DEPTH : positive := 8);
   port (
@@ -31,8 +38,12 @@ end architecture;
 
 library ieee;
 use ieee.std_logic_1164.all;
+use work.regdce_pkg.all;
 
 entity regdce_vtop is
+  port (
+    p : in slv_arr_t(1 to 0) := (others => (others => '0'))
+  );
 end entity;
 
 architecture rtl of regdce_vtop is
