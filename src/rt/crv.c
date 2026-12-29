@@ -93,7 +93,7 @@ static uint64_t rnd64(void)
    return result;
 }
 
-#define MAX_SEED_DEPTH 16
+#define MAX_SEED_INLINE 16
 
 typedef struct {
    uint64_t s[4];
@@ -101,16 +101,31 @@ typedef struct {
    bool     active;
 } seed_save_t;
 
-static __thread seed_save_t seed_stack[MAX_SEED_DEPTH];
-static __thread int seed_depth;
+static __thread seed_save_t  seed_inline[MAX_SEED_INLINE];
+static __thread seed_save_t *seed_heap;
+static __thread int          seed_cap;
+static __thread int          seed_depth;
+
+static seed_save_t *seed_slot(int idx)
+{
+   if (idx < MAX_SEED_INLINE)
+      return &seed_inline[idx];
+   return &seed_heap[idx - MAX_SEED_INLINE];
+}
 
 void crv_push_seed(uint64_t seed)
 {
    // The random stream of an object replaces the global one while its
    // constraints are solved
 
-   assert(seed_depth < MAX_SEED_DEPTH);
-   seed_save_t *e = &(seed_stack[seed_depth++]);
+   if (seed_depth >= MAX_SEED_INLINE) {
+      const int need = seed_depth - MAX_SEED_INLINE + 1;
+      if (need > seed_cap) {
+         seed_cap = seed_cap ? seed_cap * 2 : 16;
+         seed_heap = xrealloc_array(seed_heap, seed_cap, sizeof(seed_save_t));
+      }
+   }
+   seed_save_t *e = seed_slot(seed_depth++);
 
    e->active = seed != 0;
    if (e->active) {
@@ -123,14 +138,20 @@ void crv_push_seed(uint64_t seed)
 uint64_t crv_pop_seed(void)
 {
    assert(seed_depth > 0);
-   seed_save_t *e = &(seed_stack[--seed_depth]);
+   seed_save_t *e = seed_slot(--seed_depth);
 
-   if (!e->active)
-      return 0;
+   uint64_t next = 0;
+   if (e->active) {
+      next = rnd64() | 1;
+      memcpy(rng_s, e->s, sizeof(rng_s));
+      rng_ready = e->ready;
+   }
 
-   const uint64_t next = rnd64() | 1;
-   memcpy(rng_s, e->s, sizeof(rng_s));
-   rng_ready = e->ready;
+   if (seed_depth == 0 && seed_heap != NULL) {
+      free(seed_heap);
+      seed_heap = NULL;
+      seed_cap = 0;
+   }
    return next;
 }
 
@@ -905,10 +926,13 @@ void crv_foreach_at(crv_t *c, crv_array_t a, crv_node_t index,
    if (loc != NULL)
       k.loc = *loc;
    if (soft) {
-      // Each element is a separate soft constraint
+      // Each element is a separate soft constraint. For resizable arrays,
+      // reserve bounded per-element slots so overriding one element preserves
+      // sibling defaults (18.5.14.1).
       const carr_t *ar = &c->arrays[a];
       k.soft = c->nsoft;
-      k.nsoft = ar->size_rand || ar->len == 0 ? 1 : ar->len;
+      k.nsoft = ar->size_rand ? MAX(ar->len, 64)
+         : (ar->len == 0 ? 1 : ar->len);
       c->nsoft += k.nsoft;
       c->greedy |= k.nsoft > 1;
    }
@@ -5527,7 +5551,21 @@ static i128 pick_randc(prob_t *P, const pvar_t *pv)
       for (int tries = 0; tries < 32; tries++) {
          v = dom_nth(d, d->lo, d->hi, rnd_i128(total));
          if (!randc_used_value(rc, v, pv->width))
-            break;
+            return v;
+      }
+
+      // Deterministic fallback when random probing misses near cycle end
+      const i128 start = rnd_i128(total);
+      const i128 max_scan = total <= 1048576 ? total : 1048576;
+      for (i128 k = 0; k < max_scan; k++) {
+         const i128 idx = (total - start > k) ? start + k : k - (total - start);
+         v = dom_nth(d, d->lo, d->hi, idx);
+         if (!randc_used_value(rc, v, pv->width))
+            return v;
+      }
+      if (max_scan == total) {
+         randc_clear(rc);
+         return dom_nth(d, d->lo, d->hi, start);
       }
       return v;
    }
@@ -8432,6 +8470,7 @@ static sres_t sat_comp(prob_t *P, int comp, bool *answered)
    const uint64_t budget = forced ? SAT_CONFLICTS_FORCED : SAT_CONFLICTS;
    sat_res_t sr = SAT_UNSAT;
    uint8_t *invals = NULL;
+   bool pass0_unsat = false;
 
    for (int pass = has_extra ? 0 : 1; pass < 2; pass++) {
       nroots = nbase;
@@ -8489,6 +8528,8 @@ static sres_t sat_comp(prob_t *P, int comp, bool *answered)
       sr = sat_solve_aig(b, roots, nroots, budget, sat_rnd_cb, NULL, invals);
       if (sr == SAT_SAT || sr == SAT_GIVEUP)
          break;
+      if (pass == 0)
+         pass0_unsat = true;
    }
 
    if (sr == SAT_UNSAT)
@@ -8573,6 +8614,20 @@ static sres_t sat_comp(prob_t *P, int comp, bool *answered)
       }
 
       if (ok) {
+         if (pass0_unsat && !P->c->trial) {
+            // Roll over exhausted randc variables in this component (18.4.2)
+            for (int i = 0; i < nfv; i++) {
+               pvar_t *pv = &P->vars[fv[i]];
+               if (pv->rc != NULL && pv->rc->n == 0 && pv->rc->nused > 0) {
+                  const bool hit = pv->width > 64
+                     ? randc_used_wide(pv->rc, pv->wval)
+                     : randc_used(pv->rc,
+                                  randc_key((uint64_t)pv->dom.lo, pv->width));
+                  if (hit)
+                     randc_clear(pv->rc);
+               }
+            }
+         }
          rj_clear_queue(P);
          *answered = true;
          res = S_SAT;

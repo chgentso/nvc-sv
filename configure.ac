@@ -210,7 +210,7 @@ AM_CONDITIONAL([ENABLE_LLVM], [test x$enable_llvm != xno])
 
 if test "$enable_llvm" != "no"; then
   AC_DEFINE_UNQUOTED([ENABLE_LLVM], [1], [LLVM code generator enabled])
-  AX_LLVM_C([engine passes ipo linker native])
+  AX_LLVM_C([engine passes ipo linker native orcjit])
 else
   AM_CONDITIONAL([LLVM_STATIC], [false])
 fi

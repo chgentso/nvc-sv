@@ -1109,6 +1109,20 @@ static bool vcond_text(vlog_node_t e, text_buf_t *tb)
          tb_cat(tb, " )");
          return true;
       }
+   case V_COND_EXPR:
+      {
+         tb_cat(tb, "( ");
+         if (!vcond_text(vlog_value(e), tb))
+            return false;
+         tb_cat(tb, " ?");
+         if (!vcond_text(vlog_left(e), tb))
+            return false;
+         tb_cat(tb, " :");
+         if (!vcond_text(vlog_right(e), tb))
+            return false;
+         tb_cat(tb, " )");
+         return true;
+      }
    default:
       return false;
    }
@@ -1126,7 +1140,8 @@ static bool is_scalar_ident(const char *t)
       && !isdigit((unsigned char)t[0]) && t[0] != '!' && t[0] != '~'
       && strcmp(t, "&&") != 0 && strcmp(t, "||") != 0
       && strcmp(t, "==") != 0 && strcmp(t, "!=") != 0
-      && strcmp(t, "===") != 0 && strcmp(t, "!==") != 0;
+      && strcmp(t, "===") != 0 && strcmp(t, "!==") != 0
+      && strcmp(t, "?") != 0 && strcmp(t, ":") != 0;
 }
 
 static bool is_unary_op(const char *t)
@@ -1150,26 +1165,31 @@ static bool is_cmp_or_bit_op(const char *t)
       || strcmp(t, ">>") == 0;
 }
 
-static char *parse_cond_or(cond_cur_t *c);
+static char *parse_cond_ternary(cond_cur_t *c);
 
 static char *parse_cond_unary(cond_cur_t *c)
 {
    if (c->pos >= c->n)
-      return xstrdup("");
+      return NULL;
 
    const char *t = c->tok[c->pos];
    if (strcmp(t, "(") == 0) {
       c->pos++;
-      char *inner = parse_cond_or(c);
-      if (c->pos < c->n && strcmp(c->tok[c->pos], ")") == 0)
-         c->pos++;
+      char *inner = parse_cond_ternary(c);
+      if (inner == NULL || c->pos >= c->n || strcmp(c->tok[c->pos], ")") != 0) {
+         free(inner);
+         return NULL;
+      }
+      c->pos++;
       return inner;
    }
    else if (is_unary_op(t) && c->pos + 1 < c->n) {
       c->pos++;
       char *rhs LOCAL = parse_cond_unary(c);
-      return xasprintf("%s %s", t, rhs);
+      return rhs != NULL ? xasprintf("%s %s", t, rhs) : NULL;
    }
+   else if (strcmp(t, ")") == 0 || strcmp(t, "?") == 0 || strcmp(t, ":") == 0)
+      return NULL;
    else {
       c->pos++;
       return xstrdup(t);
@@ -1179,9 +1199,15 @@ static char *parse_cond_unary(cond_cur_t *c)
 static char *parse_cond_cmp(cond_cur_t *c)
 {
    char *lhs = parse_cond_unary(c);
+   if (lhs == NULL)
+      return NULL;
    while (c->pos < c->n && is_cmp_or_bit_op(c->tok[c->pos])) {
       const char *op = c->tok[c->pos++];
       char *rhs = parse_cond_unary(c);
+      if (rhs == NULL) {
+         free(lhs);
+         return NULL;
+      }
       const bool eq_op = strcmp(op, "==") == 0 || strcmp(op, "===") == 0;
       const bool ne_op = strcmp(op, "!=") == 0 || strcmp(op, "!==") == 0;
       const bool zero = strcmp(rhs, "0") == 0;
@@ -1205,9 +1231,15 @@ static char *parse_cond_cmp(cond_cur_t *c)
 static char *parse_cond_and(cond_cur_t *c)
 {
    char *lhs = parse_cond_cmp(c);
+   if (lhs == NULL)
+      return NULL;
    while (c->pos < c->n && strcmp(c->tok[c->pos], "&&") == 0) {
       c->pos++;
       char *rhs = parse_cond_cmp(c);
+      if (rhs == NULL) {
+         free(lhs);
+         return NULL;
+      }
       char *next = xasprintf("( %s && %s )", lhs, rhs);
       free(lhs);
       free(rhs);
@@ -1219,9 +1251,15 @@ static char *parse_cond_and(cond_cur_t *c)
 static char *parse_cond_or(cond_cur_t *c)
 {
    char *lhs = parse_cond_and(c);
+   if (lhs == NULL)
+      return NULL;
    while (c->pos < c->n && strcmp(c->tok[c->pos], "||") == 0) {
       c->pos++;
       char *rhs = parse_cond_and(c);
+      if (rhs == NULL) {
+         free(lhs);
+         return NULL;
+      }
       char *next = xasprintf("( %s || %s )", lhs, rhs);
       free(lhs);
       free(rhs);
@@ -1230,19 +1268,60 @@ static char *parse_cond_or(cond_cur_t *c)
    return lhs;
 }
 
+static char *parse_cond_ternary(cond_cur_t *c)
+{
+   char *cond = parse_cond_or(c);
+   if (cond == NULL)
+      return NULL;
+   if (c->pos < c->n && strcmp(c->tok[c->pos], "?") == 0) {
+      c->pos++;
+      char *lhs = parse_cond_ternary(c);
+      if (lhs == NULL || c->pos >= c->n || strcmp(c->tok[c->pos], ":") != 0) {
+         free(cond);
+         free(lhs);
+         return NULL;
+      }
+      c->pos++;
+      char *rhs = parse_cond_ternary(c);
+      if (rhs == NULL) {
+         free(cond);
+         free(lhs);
+         return NULL;
+      }
+      char *next = xasprintf("( %s ? %s : %s )", cond, lhs, rhs);
+      free(cond);
+      free(lhs);
+      free(rhs);
+      return next;
+   }
+   return cond;
+}
+
 static char *cond_normalise(const char *text)
 {
    // Canonicalise scalar comparisons and preserve explicit binary grouping
    char *copy LOCAL = xstrdup(text);
-   char *tok[128];
+   int cap = 32;
    int n = 0;
+   char **tok = xmalloc_array(cap, sizeof(char *));
    char *save = NULL;
-   for (char *p = strtok_r(copy, " ", &save); p != NULL && n < 128;
-        p = strtok_r(NULL, " ", &save))
+   for (char *p = strtok_r(copy, " ", &save); p != NULL;
+        p = strtok_r(NULL, " ", &save)) {
+      if (n == cap) {
+         cap *= 2;
+         tok = xrealloc_array(tok, cap, sizeof(char *));
+      }
       tok[n++] = p;
+   }
 
    cond_cur_t cur = { .tok = tok, .n = n, .pos = 0 };
-   return parse_cond_or(&cur);
+   char *res = parse_cond_ternary(&cur);
+   free(tok);
+   if (cur.pos != cur.n) {
+      free(res);
+      return NULL;
+   }
+   return res;
 }
 
 static bool cond_equal(vlog_node_t expr, ident_t sdf_text)
@@ -1252,7 +1331,7 @@ static bool cond_equal(vlog_node_t expr, ident_t sdf_text)
    if (expr != NULL && vcond_text(expr, tb)) {
       char *a LOCAL = cond_normalise(tb_get(tb));
       char *b LOCAL = cond_normalise(istr(sdf_text));
-      equal = strcmp(a, b) == 0;
+      equal = a != NULL && b != NULL && strcmp(a, b) == 0;
    }
    tb_free(tb);
    return equal;

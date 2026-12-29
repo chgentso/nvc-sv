@@ -23,6 +23,7 @@
 #include "mir/mir-node.h"
 #include "mir/mir-priv.h"
 #include "mir/mir-structs.h"
+#include "object.h"
 #include "option.h"
 #include "printf.h"
 #include "thread.h"
@@ -528,8 +529,18 @@ static uint32_t gvn_hash_node(mir_unit_t *mu, const node_data_t *n,
       return hash ^ mix_bits_64(FLOAT_BITS(n->dconst));
    else if (n->op == MIR_OP_CONST_VEC)
       return hash ^ mix_bits_64(n->bits[0]) ^ mix_bits_64(n->bits[1]);
-   else if (n->op == MIR_OP_DEBUG_LOCUS)
-      return hash ^ mix_bits_64(n->locus);
+   else if (n->op == MIR_OP_DEBUG_LOCUS) {
+      if (n->locus == NULL)
+         return hash;
+      const loc_t *loc = &(n->locus->loc);
+      const uint64_t lbits = ((uint64_t)loc->first_line << 44)
+         | ((uint64_t)loc->first_column << 32)
+         | ((uint64_t)loc->line_delta << 24)
+         | ((uint64_t)loc->column_delta << 16)
+         | (uint64_t)loc->file_ref;
+      return hash ^ mix_bits_64(lbits) ^ knuth_hash(n->locus->kind)
+         ^ knuth_hash((uint32_t)n->locus->tag + 1u);
+   }
    else {
       const mir_value_t *args = mir_get_args(mu, n);
       for (int i = 0; i < n->nargs; i++) {
@@ -902,6 +913,8 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
       case MIR_OP_TRAP_ADD:
       case MIR_OP_TRAP_SUB:
       case MIR_OP_TRAP_MUL:
+      case MIR_OP_TRAP_EXP:
+      case MIR_OP_TRAP_NEG:
       case MIR_OP_BIND_EXTERNAL:
          gvn_generic(mu, node, block, opt);
          break;

@@ -4633,3 +4633,10 @@ vhdl_svcore_mixed_fuse2 shell
 vhdl_svcore_has9s1 shell
 jit_sroa1 normal,2008
 jitcache_behav1 shell
+vhdl_svcore_drop2a1 shell
+vhdl_svcore_lrm_numstd1 shell
+vhdl_svcore_lrm_delta1 shell
+svcore_rt1_fixes verilog
+crv_rt6_fixes verilog
+redteam_misc1   shell
+vhdl_rt4_traps  shell

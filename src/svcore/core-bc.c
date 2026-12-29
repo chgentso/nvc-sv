@@ -561,6 +561,9 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
 
    for (uint32_t iter = 0; iter < max_iters; iter++) {
       any_out_b = 0;
+      any_out_u = 0;
+      any_ieee_warn = 0;
+      any_vhdl_trap = 0;
       any_chg = 0;
       any_b_chg = 0;
       mw_en_mask = 0;
@@ -629,15 +632,26 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
             {
                const bc_val_t *cv = &regs[in->a];
                const bool on_x = (in->flags & CBC_F_GUARD_ON_X) != 0;
+               const bool is_warn = (in->subkind == CBC_GUARD_IEEE_WARN);
                if (!is_4s) {
                   if (cv->is_x) {
-                     if (on_x) { ret = -(int64_t)(1 + in->subkind); goto done; }
+                     if (on_x && !is_warn) { ret = -(int64_t)(1 + in->subkind); goto done; }
                      ret = 1;
                      goto done;
                   }
                   if ((cv->a[0] & 1u) != 0) {
-                     ret = -(int64_t)(1 + in->subkind);
-                     goto done;
+                     if (is_warn) {
+                        if (is_vhdl)
+                           any_ieee_warn = 1;
+                        else {
+                           ret = 1;
+                           goto done;
+                        }
+                     }
+                     else {
+                        ret = -(int64_t)(1 + in->subkind);
+                        goto done;
+                     }
                   }
                }
                else {
@@ -645,8 +659,12 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                      ? (((cv->a[0] | cv->b[0]) & 1u) != 0)
                      : (((cv->a[0] & ~cv->b[0]) & 1u) != 0);
                   if (fire) {
-                     ret = -(int64_t)(1 + in->subkind);
-                     goto done;
+                     if (is_warn)
+                        any_ieee_warn = 1;
+                     else {
+                        ret = -(int64_t)(1 + in->subkind);
+                        goto done;
+                     }
                   }
                }
             }
@@ -1145,6 +1163,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                if (!is_4s) dst->is_x = av->is_x;
                else {
                   const bool u = interp_or_b(av, true) != 0;
+                  if (u && (in->flags & CBC_F_IEEE_WARN))
+                     any_ieee_warn = 1;
                   for (uint32_t w = 0; w < nw; w++) {
                      const uint64_t wm = core_bc_word_mask(width, w);
                      if (u) { dst->a[w] = wm; dst->b[w] = wm; }
@@ -1173,6 +1193,8 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                if (!is_4s) dst->is_x = av->is_x;
                else {
                   const bool u = interp_or_b(av, true) != 0;
+                  if (u && (in->flags & CBC_F_IEEE_WARN))
+                     any_ieee_warn = 1;
                   for (uint32_t w = 0; w < nw; w++) {
                      const uint64_t wm = core_bc_word_mask(width, w);
                      if (u) { dst->a[w] = wm; dst->b[w] = wm; }
@@ -2331,11 +2353,13 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
          }
       }
    }
-   if (is_4s && is_vhdl) {
+   if (is_vhdl) {
       uint64_t extra = 0;
-      if (any_out_u != 0) extra |= (uint64_t)CBC_RET_OUT_U;
+      if (is_4s) {
+         if (any_out_u != 0) extra |= (uint64_t)CBC_RET_OUT_U;
+         if (any_vhdl_trap != 0) extra |= (uint64_t)CBC_RET_VHDL_TRAP;
+      }
       if (any_ieee_warn != 0) extra |= (uint64_t)CBC_RET_IEEE_WARN;
-      if (any_vhdl_trap != 0) extra |= (uint64_t)CBC_RET_VHDL_TRAP;
       ret = (int64_t)((uint64_t)ret | extra);
    }
 
@@ -2861,7 +2885,9 @@ static uint32_t bc_emit_vert(bc_emit_t *be, int32_t vid, bool *is_2s_out)
          core_bc_ins_t in = {
             .op    = bop,
             .flags = (uint8_t)((out_2s ? CBC_F_IS_2S : 0)
-                               | ((v->op == CORE_OP_COERCE_2S
+                               | (((v->op == CORE_OP_COERCE_2S
+                                    || v->op == CORE_OP_NEG
+                                    || v->op == CORE_OP_ABS)
                                    && (v->flags & CORE_VERT_IEEE_WARN))
                                   ? CBC_F_IEEE_WARN : 0)
                                | (((v->op == CORE_OP_NOT || v->op == CORE_OP_LNOT
@@ -3516,7 +3542,8 @@ static uint32_t bc_finish_shape(bc_emit_t *be, bc_dedup_t *dd,
    if (be->r->two_state_mode) flags |= CBC_SHAPE_TWO_STATE_REG;
    if ((be->r->flags & CORE_REG_VHDL) != 0) flags |= CBC_SHAPE_VHDL;
    for (uint32_t i = 0; i < be->tmp.n_ins; i++) {
-      if (be->tmp.ins[i].op == CBC_BAIL_IF) {
+      if (be->tmp.ins[i].op == CBC_BAIL_IF
+          && be->tmp.ins[i].subkind != CBC_GUARD_IEEE_WARN) {
          flags |= CBC_SHAPE_HAS_TRAP | CBC_SHAPE_DEFER_STORES;
          break;
       }

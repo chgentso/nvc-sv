@@ -1226,7 +1226,8 @@ bool svcore_schedule_region(core_region_t *r)
       if (net->alias_to >= 0)
          continue;
       if ((net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
-                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST)) != 0
+                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
+                         | CORE_NET_GUARD_ROOT)) != 0
           && net_is_pure_comb(net)) {
          APUSH(work, net->driver_v);
       }
@@ -2203,12 +2204,14 @@ bool svcore_schedule_region(core_region_t *r)
       }
       APUSH(s->clk_domains.items[dom_id].ff_ids, (int32_t)i);
 
+      const bool ff_is_vhdl =
+         (ff->clk_t0 & (CORE_CLK_VHDL_RISING | CORE_CLK_VHDL_EVENT1)) != 0;
       if (ff->rst_net >= 0) {
          int32_t rdom_id = -1;
          for (unsigned d = 0; d < s->arst_domains.count; d++) {
             const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
             if (ad->rst_net == ff->rst_net && ad->rst_bit == ff->rst_bit
-                && ad->rst_edge == ff->rst_edge) {
+                && ad->rst_edge == ff->rst_edge && ad->is_vhdl == ff_is_vhdl) {
                rdom_id = (int32_t)d;
                break;
             }
@@ -2221,6 +2224,7 @@ bool svcore_schedule_region(core_region_t *r)
                .rst_bit    = ff->rst_bit,
                .rst_edge   = ff->rst_edge,
                .is_derived = !(r->nets.items[ff->rst_net].flags & CORE_NET_INPUT),
+               .is_vhdl    = ff_is_vhdl,
             };
             APUSH(s->arst_domains, ad);
          }
@@ -2231,7 +2235,8 @@ bool svcore_schedule_region(core_region_t *r)
          for (unsigned d = 0; d < s->arst_domains.count; d++) {
             const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
             if (ad->rst_net == ff->xedge_rst_net && ad->rst_bit == ff->xedge_rst_bit
-                && ad->rst_edge == ff->xedge_rst_edge) {
+                && ad->rst_edge == ff->xedge_rst_edge
+                && ad->is_vhdl == ff_is_vhdl) {
                rdom_id = (int32_t)d;
                break;
             }
@@ -2244,6 +2249,7 @@ bool svcore_schedule_region(core_region_t *r)
                .rst_bit    = ff->xedge_rst_bit,
                .rst_edge   = ff->xedge_rst_edge,
                .is_derived = !(r->nets.items[ff->xedge_rst_net].flags & CORE_NET_INPUT),
+               .is_vhdl    = ff_is_vhdl,
             };
             APUSH(s->arst_domains, ad);
          }
@@ -2277,12 +2283,14 @@ bool svcore_schedule_region(core_region_t *r)
       }
       APUSH(s->clk_domains.items[dom_id].memwr_ids, (int32_t)i);
 
+      const bool mw_is_vhdl =
+         (mw->clk_t0 & (CORE_CLK_VHDL_RISING | CORE_CLK_VHDL_EVENT1)) != 0;
       if (mw->rst_net >= 0) {
          int32_t rdom_id = -1;
          for (unsigned d = 0; d < s->arst_domains.count; d++) {
             const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
             if (ad->rst_net == mw->rst_net && ad->rst_bit == mw->rst_bit
-                && ad->rst_edge == mw->rst_edge) {
+                && ad->rst_edge == mw->rst_edge && ad->is_vhdl == mw_is_vhdl) {
                rdom_id = (int32_t)d;
                break;
             }
@@ -2295,6 +2303,7 @@ bool svcore_schedule_region(core_region_t *r)
                .rst_bit    = mw->rst_bit,
                .rst_edge   = mw->rst_edge,
                .is_derived = !(r->nets.items[mw->rst_net].flags & CORE_NET_INPUT),
+               .is_vhdl    = mw_is_vhdl,
             };
             APUSH(s->arst_domains, ad);
          }
@@ -2304,7 +2313,8 @@ bool svcore_schedule_region(core_region_t *r)
          for (unsigned d = 0; d < s->arst_domains.count; d++) {
             const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
             if (ad->rst_net == mw->xedge_rst_net && ad->rst_bit == mw->xedge_rst_bit
-                && ad->rst_edge == mw->xedge_rst_edge) {
+                && ad->rst_edge == mw->xedge_rst_edge
+                && ad->is_vhdl == mw_is_vhdl) {
                rdom_id = (int32_t)d;
                break;
             }
@@ -2317,6 +2327,7 @@ bool svcore_schedule_region(core_region_t *r)
                .rst_bit    = mw->xedge_rst_bit,
                .rst_edge   = mw->xedge_rst_edge,
                .is_derived = !(r->nets.items[mw->xedge_rst_net].flags & CORE_NET_INPUT),
+               .is_vhdl    = mw_is_vhdl,
             };
             APUSH(s->arst_domains, ad);
          }
@@ -2354,7 +2365,7 @@ bool svcore_schedule_region(core_region_t *r)
          for (unsigned d = 0; d < s->arst_domains.count; d++) {
             const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
             if (ad->rst_net == vl->rst_net && ad->rst_bit == vl->rst_bit
-                && ad->rst_edge == vl->rst_edge) {
+                && ad->rst_edge == vl->rst_edge && !ad->is_vhdl) {
                rdom_id = (int32_t)d;
                break;
             }
@@ -2688,7 +2699,8 @@ bool svcore_schedule_region(core_region_t *r)
       const bool need =
          ((net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
                          | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
-                         | CORE_NET_ASTAR_UNFIRED | CORE_NET_SVA_HIST)) != 0)
+                         | CORE_NET_ASTAR_UNFIRED | CORE_NET_SVA_HIST
+                         | CORE_NET_GUARD_ROOT)) != 0)
          || s->net_in_scc[nid] != 0
          || s->net_is_astar_sens[nid] != 0
          || (net->driver_v < 0 && net->rd_vert >= 0 && live[net->rd_vert]);
@@ -3727,8 +3739,9 @@ bool svcore_schedule_region(core_region_t *r)
    // (runs AFTER FF bank reordering so rd_slots capture final net_slot layout!)
    s->undriven_x_bit = alloc_x_bit(s);
 
-   // Inputs (1 bit each if <= 32, else bucket into 32 bits)
-   if (r->inputs.count <= 32) {
+   // Inputs (1 bit each if <= 32 or VHDL region to avoid aliasing weak 9-state
+   // unused ports onto live CPU/bus inputs; else bucket into 32 bits)
+   if (r->inputs.count <= 32 || (r->flags & CORE_REG_VHDL) != 0) {
       for (unsigned i = 0; i < r->inputs.count; i++)
          s->net_x_bit[r->inputs.items[i]] = alloc_x_bit(s);
    }

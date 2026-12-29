@@ -36048,6 +36048,25 @@ static mir_value_t vlog_crv_wide_dist(vlog_gen_t *g, vlog_node_t v);
 static void vlog_crv_wide_dist_parts(vlog_gen_t *g, vlog_node_t v,
                                      mir_value_t *pick, mir_value_t *impls);
 
+static bool vlog_crv_dist_is_wide(vlog_gen_t *g, vlog_node_t v)
+{
+   if (vlog_crv_width(g, vlog_value(v)) > 64)
+      return true;
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i);
+      if (vlog_kind(vlog_left(item)) != V_DOLLAR
+          && vlog_crv_width(g, vlog_left(item)) > 64)
+         return true;
+      if (vlog_has_right(item) && vlog_kind(vlog_right(item)) != V_DOLLAR
+          && vlog_crv_width(g, vlog_right(item)) > 64)
+         return true;
+   }
+
+   return false;
+}
+
 static bool vlog_crv_inside_is_wide(vlog_gen_t *g, vlog_node_t v)
 {
    if (vlog_crv_width(g, vlog_value(v)) > 64)
@@ -36131,7 +36150,7 @@ static bool vlog_crv_needs_wide(vlog_gen_t *g, vlog_node_t v)
    case V_INSIDE:
       return vlog_crv_inside_is_wide(g, v);
    case V_DIST:
-      return vlog_crv_width(g, vlog_value(v)) > 64;
+      return vlog_crv_dist_is_wide(g, v);
    case V_BIT_SELECT:
    case V_PART_SELECT:
       {
@@ -36144,8 +36163,20 @@ static bool vlog_crv_needs_wide(vlog_gen_t *g, vlog_node_t v)
              || (vlog_crv_std_arg(g, v) >= 0 && vlog_crv_width(g, v) > 64))
             return true;
 
-         return !vlog_crv_is_array_ref(base) && !vlog_crv_is_assoc_ref(base)
-            && vlog_crv_width(g, base) > 64;
+         if (!vlog_crv_is_array_ref(base) && !vlog_crv_is_assoc_ref(base)) {
+            if (vlog_crv_width(g, base) > 64)
+               return true;
+            if (vlog_kind(v) == V_BIT_SELECT) {
+               for (int i = 0; i < vlog_params(v); i++) {
+                  if (vlog_crv_width(g, vlog_param(v, i)) > 64)
+                     return true;
+               }
+            }
+            else if (vlog_subkind(v) != V_RANGE_CONST
+                     && vlog_crv_width(g, vlog_left(v)) > 64)
+               return true;
+         }
+         return false;
       }
    case V_CAST:
       return vlog_crv_width(g, vlog_value(v)) > 64;
@@ -36537,7 +36568,9 @@ static void vlog_crv_wide_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
          if (vlog_kind(v) == V_BIT_SELECT) {
             // Each index selects an element of a dimension of the base
             unsigned seg = bw, lsb_pos = 0;
-            mir_value_t var_pos = MIR_NULL_VALUE;
+            bool has_var_pos = false;
+            crv_wide_t var_pos;
+            vlog_crv_w_zero(&var_pos, 64);
             const int nidx = vlog_params(v);
             for (int i = 0; i < nidx; i++) {
                vlog_node_t dim = vlog_get_dim(base, i);
@@ -36553,42 +36586,101 @@ static void vlog_crv_wide_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
                   lsb_pos += ((dl >= dr ? index - dr : dr - index)) * unit;
                else {
                   vlog_node_t ip = vlog_param(v, i);
-                  crv_wide_t iw;
-                  vlog_crv_wide_expr(g, ip, MAX(vlog_crv_width(g, ip), 64),
-                                     false, &iw);
-                  mir_value_t pos = vlog_crv_w_mat(g, iw.c[0]);
-                  mir_value_t base_idx = vlog_crv_w_const(g, dr);
-                  pos = dl >= dr ? vlog_crv_w_bin(g, CRV_SUB, pos, base_idx)
-                     : vlog_crv_w_bin(g, CRV_SUB, base_idx, pos);
-                  if (unit != 1)
-                     pos = vlog_crv_w_bin(g, CRV_MUL, pos,
-                                          vlog_crv_w_const(g, unit));
-                  var_pos = mir_is_null(var_pos) ? pos
-                     : vlog_crv_w_bin(g, CRV_ADD, var_pos, pos);
+                  const unsigned ipw = MAX(vlog_crv_width(g, ip), 64);
+                  const unsigned aw = has_var_pos
+                     ? MAX(var_pos.width, ipw) : ipw;
+                  crv_wide_t iw, base_idx;
+                  vlog_crv_wide_expr(g, ip, aw, false, &iw);
+                  vlog_crv_w_zero(&base_idx, aw);
+                  base_idx.c[0] = vlog_crv_w_const(g, dr);
+                  if (dr < 0) {
+                     for (unsigned j = 1; j < base_idx.n; j++)
+                        base_idx.c[j] = vlog_crv_w_const(g, ~UINT64_C(0));
+                  }
+                  vlog_crv_w_resolve(g, &iw);
+                  vlog_crv_w_resolve(g, &base_idx);
+                  if (dl >= dr)
+                     vlog_crv_w_addsub(g, &iw, &base_idx, true);
+                  else {
+                     vlog_crv_w_addsub(g, &base_idx, &iw, true);
+                     vlog_crv_w_copy_chunks(&iw, &base_idx);
+                  }
+                  if (unit != 1) {
+                     crv_wide_t acc, term;
+                     vlog_crv_w_zero(&acc, aw);
+                     vlog_crv_w_copy_chunks(&term, &iw);
+                     unsigned u = unit;
+                     while (u != 0) {
+                        if (u & 1) {
+                           vlog_crv_w_resolve(g, &acc);
+                           vlog_crv_w_resolve(g, &term);
+                           vlog_crv_w_addsub(g, &acc, &term, false);
+                        }
+                        u >>= 1;
+                        if (u != 0)
+                           vlog_crv_w_shift_const(g, &term, 1, true, false);
+                     }
+                     vlog_crv_w_copy_chunks(&iw, &acc);
+                  }
+                  if (!has_var_pos) {
+                     vlog_crv_w_copy_chunks(&var_pos, &iw);
+                     has_var_pos = true;
+                  }
+                  else {
+                     vlog_crv_w_resize(g, &var_pos, aw, false);
+                     vlog_crv_w_resolve(g, &var_pos);
+                     vlog_crv_w_resolve(g, &iw);
+                     vlog_crv_w_addsub(g, &var_pos, &iw, false);
+                  }
                }
 
                seg = unit;
             }
 
-            if (mir_is_null(var_pos))
+            if (!has_var_pos)
                vlog_crv_w_shift_keep(g, out, lsb_pos, false, false, own);
             else {
-               crv_wide_t amount;
-               vlog_crv_w_zero(&amount, 64);
-               amount.c[0] = lsb_pos == 0 ? var_pos
-                  : vlog_crv_w_bin(g, CRV_ADD, var_pos,
-                                   vlog_crv_w_const(g, lsb_pos));
-               vlog_crv_w_shift_var(g, out, &amount, false, false);
+               if (lsb_pos != 0) {
+                  crv_wide_t lsb_w;
+                  vlog_crv_w_zero(&lsb_w, var_pos.width);
+                  lsb_w.c[0] = vlog_crv_w_const(g, lsb_pos);
+                  vlog_crv_w_resolve(g, &lsb_w);
+                  vlog_crv_w_resolve(g, &var_pos);
+                  vlog_crv_w_addsub(g, &var_pos, &lsb_w, false);
+               }
+               vlog_crv_w_shift_var(g, out, &var_pos, false, false);
             }
          }
          else if (vlog_subkind(v) != V_RANGE_CONST && vlog_has_right(v)
                   && vlog_get_const(vlog_right(v), &right) && right > 0) {
             // Indexed part select with a start only known to the solver
             crv_wide_t amount;
-            vlog_crv_wide_expr(g, vlog_left(v),
-                               MAX(vlog_crv_width(g, vlog_left(v)), 64), false,
-                               &amount);
-            if (vlog_subkind(v) == V_RANGE_NEG) {
+            const unsigned aw = MAX(vlog_crv_width(g, vlog_left(v)), 64);
+            vlog_crv_wide_expr(g, vlog_left(v), aw, false, &amount);
+            vlog_node_t dim = vlog_get_dim(base, 0);
+            int64_t dl = (int64_t)bw - 1, dr = 0;
+            if (dim != NULL && vlog_subkind(dim) != V_DIM_UNSIZED)
+               vlog_bounds(dim, &dl, &dr);
+            if (dl < dr || dr != 0) {
+               crv_wide_t base_idx;
+               vlog_crv_w_zero(&base_idx, amount.width);
+               base_idx.c[0] = vlog_crv_w_const(g, dr);
+               if (dr < 0) {
+                  for (unsigned j = 1; j < base_idx.n; j++)
+                     base_idx.c[j] = vlog_crv_w_const(g, ~UINT64_C(0));
+               }
+               vlog_crv_w_resolve(g, &base_idx);
+               vlog_crv_w_resolve(g, &amount);
+               if (dl >= dr)
+                  vlog_crv_w_addsub(g, &amount, &base_idx, true);
+               else {
+                  vlog_crv_w_addsub(g, &base_idx, &amount, true);
+                  vlog_crv_w_copy_chunks(&amount, &base_idx);
+               }
+            }
+            const bool need_sub = (vlog_subkind(v) == V_RANGE_NEG && dl >= dr)
+               || (vlog_subkind(v) == V_RANGE_POS && dl < dr);
+            if (need_sub) {
                crv_wide_t span;
                vlog_crv_w_zero(&span, amount.width);
                span.c[0] = vlog_crv_w_const(g, right - 1);
@@ -36733,12 +36825,15 @@ static void vlog_crv_wide_item(vlog_gen_t *g, vlog_node_t item, unsigned width,
                                mir_value_t *cond)
 {
    // One bit: the argument is in the set item
-   if (vlog_kind(item) == V_INSIDE_RANGE)
+   if (vlog_kind(item) == V_INSIDE_RANGE
+       || (vlog_kind(item) == V_DIST_ITEM && vlog_has_right(item)))
       *cond = vlog_crv_wide_range(g, vlog_left(item), vlog_right(item), width,
                                   is_signed, a);
    else {
+      vlog_node_t val = vlog_kind(item) == V_DIST_ITEM
+         ? vlog_left(item) : item;
       crv_wide_t x, y;
-      vlog_crv_wide_expr(g, item, width, is_signed, &x);
+      vlog_crv_wide_expr(g, val, width, is_signed, &x);
       vlog_crv_w_copy_chunks(&y, a);
       *cond = vlog_crv_w_cmp(g, CRV_EQ, &y, &x, is_signed);
    }
@@ -36755,11 +36850,22 @@ static void vlog_crv_inside_type(vlog_gen_t *g, vlog_node_t v, unsigned *width,
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
-      if (vlog_kind(item) == V_INSIDE_RANGE) {
-         *width = MAX(*width, vlog_crv_width(g, vlog_left(item)));
-         *width = MAX(*width, vlog_crv_width(g, vlog_right(item)));
-         *is_signed &= vlog_crv_signed(g, vlog_left(item))
-            && vlog_crv_signed(g, vlog_right(item));
+      if (vlog_kind(item) == V_INSIDE_RANGE
+          || (vlog_kind(item) == V_DIST_ITEM && vlog_has_right(item))) {
+         if (vlog_kind(vlog_left(item)) != V_DOLLAR) {
+            *width = MAX(*width, vlog_crv_width(g, vlog_left(item)));
+            *is_signed &= vlog_crv_signed(g, vlog_left(item));
+         }
+         if (vlog_kind(vlog_right(item)) != V_DOLLAR) {
+            *width = MAX(*width, vlog_crv_width(g, vlog_right(item)));
+            *is_signed &= vlog_crv_signed(g, vlog_right(item));
+         }
+      }
+      else if (vlog_kind(item) == V_DIST_ITEM) {
+         if (vlog_kind(vlog_left(item)) != V_DOLLAR) {
+            *width = MAX(*width, vlog_crv_width(g, vlog_left(item)));
+            *is_signed &= vlog_crv_signed(g, vlog_left(item));
+         }
       }
       else if (vlog_crv_is_array_ref(item))
          fatal_at(vlog_loc(item), "sorry, an array in a set with a value "
@@ -36770,6 +36876,219 @@ static void vlog_crv_inside_type(vlog_gen_t *g, vlog_node_t v, unsigned *width,
       }
    }
 }
+
+static mir_value_t vlog_crv_dist_weight(vlog_gen_t *g, vlog_node_t expr)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t value = vlog_lower_rvalue(g, expr);
+   if (mir_is_vector(g->mu, value)) {
+      mir_type_t type = mir_get_type(g->mu, value);
+      const unsigned size = mir_get_size(g->mu, type);
+      const bool sgn = mir_get_signed(g->mu, type);
+      if (size > 64) {
+         mir_value_t zero = mir_const(g->mu, t_offset, 0);
+         mir_value_t maxw = mir_const(g->mu, t_offset, INT64_MAX);
+         mir_value_t lo = vlog_crv_w_chunk(g, value, 0);
+         mir_value_t hi_any = mir_const(g->mu, mir_bool_type(g->mu), 0);
+         for (unsigned i = 1; i * 64 < size; i++) {
+            mir_value_t cw = vlog_crv_w_chunk(g, value, i);
+            mir_value_t nz = mir_build_cmp(g->mu, MIR_CMP_NEQ, cw, zero);
+            hi_any = mir_build_or(g->mu, hi_any, nz);
+         }
+         if (sgn) {
+            const unsigned top = (size - 1) / 64;
+            const unsigned sh = (size - 1) % 64;
+            mir_value_t tw = vlog_crv_w_chunk(g, value, top);
+            mir_value_t sgn_mask = mir_const(g->mu, t_offset,
+                                             (int64_t)(UINT64_C(1) << sh));
+            mir_value_t neg = mir_build_cmp(
+               g->mu, MIR_CMP_NEQ, mir_build_and(g->mu, tw, sgn_mask), zero);
+            mir_value_t pos_over = mir_build_and(
+               g->mu, mir_build_not(g->mu, neg),
+               mir_build_or(g->mu, hi_any,
+                            mir_build_cmp(g->mu, MIR_CMP_LT, lo, zero)));
+            mir_value_t res = mir_build_select(g->mu, t_offset, neg, zero, lo);
+            return mir_build_select(g->mu, t_offset, pos_over, maxw, res);
+         }
+         else {
+            mir_value_t over = mir_build_or(
+               g->mu, hi_any, mir_build_cmp(g->mu, MIR_CMP_LT, lo, zero));
+            return mir_build_select(g->mu, t_offset, over, maxw, lo);
+         }
+      }
+      else if (!sgn && size == 64) {
+         mir_value_t off = vlog_crv_to_offset(g, value);
+         mir_value_t neg = mir_build_cmp(g->mu, MIR_CMP_LT, off,
+                                         mir_const(g->mu, t_offset, 0));
+         return mir_build_select(g->mu, t_offset, neg,
+                                 mir_const(g->mu, t_offset, INT64_MAX), off);
+      }
+   }
+
+   return vlog_crv_to_offset(g, value);
+}
+
+static mir_value_t vlog_crv_sat_mul_offset(vlog_gen_t *g, mir_value_t weight,
+                                           mir_value_t span)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+   mir_value_t maxw = mir_const(g->mu, t_offset, INT64_MAX);
+
+   mir_value_t result = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                    ident_uniq("crv_smul"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, result, zero);
+
+   mir_block_t pos_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+   mir_value_t both_pos = mir_build_and(
+      g->mu, mir_build_cmp(g->mu, MIR_CMP_GT, weight, zero),
+      mir_build_cmp(g->mu, MIR_CMP_GT, span, zero));
+   mir_build_cond(g->mu, both_pos, pos_bb, done_bb);
+
+   mir_set_cursor(g->mu, pos_bb, MIR_APPEND);
+   mir_value_t safe_span = mir_build_select(
+      g->mu, t_offset, mir_build_cmp(g->mu, MIR_CMP_GT, span, zero),
+      span, one);
+   mir_value_t limit = mir_build_div(g->mu, t_offset, maxw, safe_span);
+   mir_value_t over = mir_build_cmp(g->mu, MIR_CMP_GT, weight, limit);
+   mir_value_t prod = mir_build_mul(g->mu, t_offset, weight, span);
+   mir_build_store(g->mu, result,
+                   mir_build_select(g->mu, t_offset, over, maxw, prod));
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   return mir_build_load(g->mu, result);
+}
+
+static bool vlog_crv_eval_const_words(vlog_node_t e, uint64_t *words,
+                                      unsigned max_words, bool *is_signed)
+{
+   for (int depth = 0; depth < 16; depth++) {
+      if (vlog_kind(e) == V_REF && vlog_has_ref(e)) {
+         vlog_node_t d = vlog_ref(e);
+         if ((vlog_kind(d) == V_LOCALPARAM || vlog_kind(d) == V_PARAM_DECL)
+             && vlog_has_value(d)) {
+            e = vlog_value(d);
+            continue;
+         }
+      }
+      break;
+   }
+
+   if (vlog_kind(e) == V_NUMBER) {
+      number_t n = vlog_number(e);
+      if (!number_is_defined(n))
+         return false;
+      const unsigned nw = (number_width(n) + 63) / 64;
+      if (nw > max_words)
+         return false;
+      const uint64_t *abits, *bbits;
+      number_get(n, &abits, &bbits);
+      memset(words, 0, max_words * sizeof(uint64_t));
+      memcpy(words, abits, nw * sizeof(uint64_t));
+      *is_signed = number_signed(n);
+      if (*is_signed && number_width(n) > 0) {
+         const unsigned top = (number_width(n) - 1) / 64;
+         const unsigned sh = (number_width(n) - 1) % 64;
+         if ((words[top] >> sh) & 1) {
+            if (sh < 63)
+               words[top] |= ~UINT64_C(0) << (sh + 1);
+            for (unsigned i = top + 1; i < max_words; i++)
+               words[i] = ~UINT64_C(0);
+         }
+      }
+      return true;
+   }
+
+   int64_t v;
+   if (vlog_get_const(e, &v)) {
+      memset(words, 0, max_words * sizeof(uint64_t));
+      words[0] = (uint64_t)v;
+      *is_signed = false;
+      if (v < 0) {
+         *is_signed = true;
+         for (unsigned i = 1; i < max_words; i++)
+            words[i] = ~UINT64_C(0);
+      }
+      return true;
+   }
+
+   return false;
+}
+
+static bool vlog_crv_const_range_span(vlog_node_t left, vlog_node_t right,
+                                      unsigned width, bool is_signed,
+                                      int64_t *span_out)
+{
+   const unsigned nw = MAX((width + 63) / 64, 2);
+   if (nw > CRV_WIDE_CHUNKS)
+      return false;
+
+   uint64_t lo[CRV_WIDE_CHUNKS] = { 0 };
+   uint64_t hi[CRV_WIDE_CHUNKS] = { 0 };
+   bool lo_s = false, hi_s = false;
+
+   if (vlog_kind(left) == V_DOLLAR) {
+      if (is_signed && width > 0) {
+         const unsigned top = (width - 1) / 64;
+         const unsigned sh = (width - 1) % 64;
+         lo[top] = UINT64_C(1) << sh;
+         if (sh < 63)
+            lo[top] |= ~UINT64_C(0) << (sh + 1);
+         for (unsigned i = top + 1; i < nw; i++)
+            lo[i] = ~UINT64_C(0);
+      }
+   }
+   else if (!vlog_crv_eval_const_words(left, lo, nw, &lo_s))
+      return false;
+
+   if (vlog_kind(right) == V_DOLLAR) {
+      if (width > 0) {
+         const unsigned top = (width - 1) / 64;
+         const unsigned sh = (width - 1) % 64;
+         for (unsigned i = 0; i < top; i++)
+            hi[i] = ~UINT64_C(0);
+         if (is_signed)
+            hi[top] = sh == 0 ? 0 : (UINT64_C(1) << sh) - 1;
+         else
+            hi[top] = sh == 63 ? ~UINT64_C(0) : (UINT64_C(1) << (sh + 1)) - 1;
+      }
+   }
+   else if (!vlog_crv_eval_const_words(right, hi, nw, &hi_s))
+      return false;
+
+   // Compare hi vs lo
+   int cmp = 0;
+   if (is_signed) {
+      const int64_t ha = (int64_t)hi[nw - 1], la = (int64_t)lo[nw - 1];
+      if (ha != la)
+         cmp = ha < la ? -1 : 1;
+   }
+   for (int i = (int)nw - 1; cmp == 0 && i >= 0; i--) {
+      if (hi[i] != lo[i])
+         cmp = hi[i] < lo[i] ? -1 : 1;
+   }
+   if (cmp < 0) {
+      *span_out = 0;
+      return true;
+   }
+
+   // diff = hi - lo
+   uint64_t diff[CRV_WIDE_CHUNKS] = { 0 };
+   memcpy(diff, hi, nw * sizeof(uint64_t));
+   vec2_sub((int)(nw * 64), diff, lo);
+
+   bool over = diff[0] >= (uint64_t)INT64_MAX;
+   for (unsigned i = 1; i < nw && !over; i++)
+      over |= diff[i] != 0;
+
+   *span_out = over ? INT64_MAX : (int64_t)(diff[0] + 1);
+   return true;
+}
+
+static bool vlog_crv_dist_weights_dynamic(vlog_gen_t *g, vlog_node_t v);
 
 static mir_value_t vlog_crv_wide_inside(vlog_gen_t *g, vlog_node_t v)
 {
@@ -36800,8 +37119,9 @@ static void vlog_crv_wide_dist_parts(vlog_gen_t *g, vlog_node_t v,
    // chosen implies that the argument is in it
 
    vlog_node_t arg = vlog_value(v);
-   const unsigned width = vlog_crv_width(g, arg);
-   const bool is_signed = vlog_crv_signed(g, arg);
+   unsigned width;
+   bool is_signed;
+   vlog_crv_inside_type(g, v, &width, &is_signed);
 
    const int nparams = vlog_params(v);
 
@@ -36823,19 +37143,17 @@ static void vlog_crv_wide_dist_parts(vlog_gen_t *g, vlog_node_t v,
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
 
-      mir_value_t weight =
-         vlog_crv_to_offset(g, vlog_lower_rvalue(g, vlog_delay(item)));
+      mir_value_t weight = vlog_crv_dist_weight(g, vlog_delay(item));
 
       // A weight for each value of a range needs to know how many there are
       if (vlog_subkind(item) == V_DIST_PER_VALUE && vlog_has_right(item)) {
-         int64_t lo, hi;
-         if (!vlog_get_const(vlog_left(item), &lo)
-             || !vlog_get_const(vlog_right(item), &hi))
+         int64_t span;
+         if (!vlog_crv_const_range_span(vlog_left(item), vlog_right(item),
+                                        width, is_signed, &span))
             fatal_at(vlog_loc(item), "sorry, a range of values wider than 64 "
                      "bits needs constant bounds for := in dist");
 
-         weight = mir_build_mul(g->mu, mir_offset_type(g->mu), weight,
-                                vlog_crv_int(g, hi - lo + 1));
+         weight = vlog_crv_sat_mul_offset(g, weight, vlog_crv_int(g, span));
       }
 
       CRV5(g, CRV_OP_DIST_PER_RANGE, g->crv_ctx, dist, vlog_crv_int(g, i),
@@ -36873,6 +37191,9 @@ static void vlog_crv_wide_dist_parts(vlog_gen_t *g, vlog_node_t v,
 
 static mir_value_t vlog_crv_wide_dist(vlog_gen_t *g, vlog_node_t v)
 {
+   if (vlog_crv_dist_weights_dynamic(g, v))
+      return vlog_crv_wide_inside(g, v);
+
    mir_value_t pick, impls;
    vlog_crv_wide_dist_parts(g, v, &pick, &impls);
    return vlog_crv_and(g, impls, pick);
@@ -37187,8 +37508,60 @@ static void vlog_crv_dyn_dist_parts(vlog_gen_t *g, vlog_node_t v,
    mir_value_t acc = MIR_NULL_VALUE;
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
-      mir_value_t weight =
-         vlog_crv_to_offset(g, vlog_lower_rvalue(g, vlog_delay(item)));
+      mir_value_t weight = vlog_crv_dist_weight(g, vlog_delay(item));
+
+      if (vlog_subkind(item) == V_DIST_PER_VALUE && vlog_has_right(item)) {
+         // Scale by the range cardinality when the bounds are state values
+         vlog_node_t lnode = vlog_left(item), rnode = vlog_right(item);
+         const bool l_ok = vlog_kind(lnode) == V_DOLLAR
+            || vlog_crv_is_state(g, lnode);
+         const bool r_ok = vlog_kind(rnode) == V_DOLLAR
+            || vlog_crv_is_state(g, rnode);
+         if (l_ok && r_ok) {
+            mir_type_t t_offset = mir_offset_type(g->mu);
+            mir_value_t lo_v = vlog_kind(lnode) == V_DOLLAR
+               ? vlog_crv_int(g, vlog_crv_dollar_lo(width, is_signed))
+               : vlog_crv_dist_bound(g, lnode, width, is_signed);
+            mir_value_t hi_v = vlog_kind(rnode) == V_DOLLAR
+               ? vlog_crv_int(g, vlog_crv_dollar_hi(width, is_signed))
+               : vlog_crv_dist_bound(g, rnode, width, is_signed);
+            mir_value_t maxw = mir_const(g->mu, t_offset, INT64_MAX);
+            mir_value_t zero_o = mir_const(g->mu, t_offset, 0);
+            mir_value_t one_o = mir_const(g->mu, t_offset, 1);
+            mir_value_t span;
+            if (is_signed) {
+               mir_value_t ge = mir_build_cmp(g->mu, MIR_CMP_GEQ, hi_v, lo_v);
+               mir_value_t diff = mir_build_sub(g->mu, t_offset, hi_v, lo_v);
+               mir_value_t over = mir_build_or(
+                  g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, diff, zero_o),
+                  mir_build_cmp(g->mu, MIR_CMP_GEQ, diff, maxw));
+               mir_value_t d1 = mir_build_select(
+                  g->mu, t_offset, over, maxw,
+                  mir_build_add(g->mu, t_offset, diff, one_o));
+               span = mir_build_select(g->mu, t_offset, ge, d1, zero_o);
+            }
+            else {
+               mir_value_t lo_lt0 = mir_build_cmp(g->mu, MIR_CMP_LT, lo_v,
+                                                  zero_o);
+               mir_value_t hi_lt0 = mir_build_cmp(g->mu, MIR_CMP_LT, hi_v,
+                                                  zero_o);
+               mir_value_t same_s = mir_build_cmp(g->mu, MIR_CMP_EQ, lo_lt0,
+                                                  hi_lt0);
+               mir_value_t ge = mir_build_select(
+                  g->mu, mir_bool_type(g->mu), same_s,
+                  mir_build_cmp(g->mu, MIR_CMP_GEQ, hi_v, lo_v), hi_lt0);
+               mir_value_t diff = mir_build_sub(g->mu, t_offset, hi_v, lo_v);
+               mir_value_t over = mir_build_or(
+                  g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, diff, zero_o),
+                  mir_build_cmp(g->mu, MIR_CMP_GEQ, diff, maxw));
+               mir_value_t d1 = mir_build_select(
+                  g->mu, t_offset, over, maxw,
+                  mir_build_add(g->mu, t_offset, diff, one_o));
+               span = mir_build_select(g->mu, t_offset, ge, d1, zero_o);
+            }
+            weight = vlog_crv_sat_mul_offset(g, weight, span);
+         }
+      }
 
       CRV5(g, CRV_OP_DIST_PER_RANGE, g->crv_ctx, dist, vlog_crv_int(g, i),
            vlog_crv_int(g, i), weight);
@@ -37234,7 +37607,7 @@ static void vlog_crv_dyn_dist_parts(vlog_gen_t *g, vlog_node_t v,
 
 static mir_value_t vlog_crv_dist(vlog_gen_t *g, vlog_node_t v)
 {
-   if (vlog_crv_width(g, vlog_value(v)) > 64)
+   if (vlog_crv_dist_is_wide(g, v))
       return vlog_crv_wide_node(g, v, 1, false);
 
    if (vlog_crv_dist_weights_dynamic(g, v))
@@ -37273,8 +37646,7 @@ static mir_value_t vlog_crv_dist(vlog_gen_t *g, vlog_node_t v)
       else if (vlog_has_right(item))
          hi = vlog_crv_dist_bound(g, vlog_right(item), width,
                                    is_signed);
-      mir_value_t weight =
-         vlog_crv_to_offset(g, vlog_lower_rvalue(g, vlog_delay(item)));
+      mir_value_t weight = vlog_crv_dist_weight(g, vlog_delay(item));
 
       CRV5(g, vlog_subkind(item) == V_DIST_PER_VALUE
            ? CRV_OP_DIST_PER_VALUE : CRV_OP_DIST_PER_RANGE,
@@ -38155,9 +38527,29 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
             else {
                // Bit of a scalar
                const unsigned bw = vlog_crv_width(g, base);
-               mir_value_t flags = vlog_crv_flags(g, bw, false);
+               vlog_node_t ip = vlog_param(v, 0);
+               const unsigned sw = MIN(MAX(bw, vlog_crv_width(g, ip)), 64);
+               mir_value_t flags = vlog_crv_flags(g, sw, false);
                mir_value_t value = vlog_crv_expr(g, base, bw, false);
-               mir_value_t index = vlog_crv_expr(g, vlog_param(v, 0), bw, false);
+               if (sw > bw)
+                  value = CRV3(g, CRV_OP_CAST, g->crv_ctx, value, flags);
+               mir_value_t index = vlog_crv_expr(g, ip, sw, false);
+               vlog_node_t dim = vlog_get_dim(base, 0);
+               int64_t dl = (int64_t)bw - 1, dr = 0;
+               if (dim != NULL && vlog_subkind(dim) != V_DIM_UNSIZED)
+                  vlog_bounds(dim, &dl, &dr);
+               if (dl < dr)
+                  index = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                               vlog_crv_int(g, CRV_SUB),
+                               CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                                    vlog_crv_int(g, dr), flags),
+                               index, flags);
+               else if (dr != 0)
+                  index = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                               vlog_crv_int(g, CRV_SUB), index,
+                               CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                                    vlog_crv_int(g, dr), flags),
+                               flags);
                value = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
                             vlog_crv_int(g, CRV_SHR), value, index, flags);
                node = CRV3(g, CRV_OP_CAST, g->crv_ctx, value,
@@ -38174,11 +38566,35 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
             if (vlog_subkind(v) != V_RANGE_CONST && vlog_has_right(v)
                 && vlog_get_const(vlog_right(v), &right) && right > 0) {
                // The least significant bit is only known at run time
-               const unsigned bw = MAX(vlog_crv_width(g, base), 32);
-               mir_value_t flags = vlog_crv_flags(g, bw, false);
-               mir_value_t value = vlog_crv_expr(g, base, bw, false);
-               mir_value_t lsb = vlog_crv_expr(g, vlog_left(v), bw, false);
-               if (vlog_subkind(v) == V_RANGE_NEG) {
+               const unsigned bw0 = vlog_crv_width(g, base);
+               const unsigned sw = MIN(MAX(MAX(bw0, vlog_crv_width(g,
+                                                                   vlog_left(v))),
+                                           32), 64);
+               mir_value_t flags = vlog_crv_flags(g, sw, false);
+               mir_value_t value = vlog_crv_expr(g, base, bw0, false);
+               if (sw > bw0)
+                  value = CRV3(g, CRV_OP_CAST, g->crv_ctx, value, flags);
+               mir_value_t lsb = vlog_crv_expr(g, vlog_left(v), sw, false);
+               vlog_node_t dim = vlog_get_dim(base, 0);
+               int64_t dl = (int64_t)bw0 - 1, dr = 0;
+               if (dim != NULL && vlog_subkind(dim) != V_DIM_UNSIZED)
+                  vlog_bounds(dim, &dl, &dr);
+               if (dl < dr)
+                  lsb = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                             vlog_crv_int(g, CRV_SUB),
+                             CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                                  vlog_crv_int(g, dr), flags),
+                             lsb, flags);
+               else if (dr != 0)
+                  lsb = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                             vlog_crv_int(g, CRV_SUB), lsb,
+                             CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                                  vlog_crv_int(g, dr), flags),
+                             flags);
+               const bool need_sub =
+                  (vlog_subkind(v) == V_RANGE_NEG && dl >= dr)
+                  || (vlog_subkind(v) == V_RANGE_POS && dl < dr);
+               if (need_sub) {
                   mir_value_t span = CRV3(g, CRV_OP_CONST, g->crv_ctx,
                                           vlog_crv_int(g, right - 1), flags);
                   lsb = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
@@ -39896,14 +40312,18 @@ static void vlog_crv_items(vlog_gen_t *g, vlog_node_t v, mir_value_t guard,
             mir_set_cursor(g->mu, use_bb, MIR_APPEND);
          }
 
-         if (vlog_kind(e) == V_DIST && vlog_crv_width(g, vlog_value(e)) > 64
+         if (vlog_kind(e) == V_DIST && vlog_crv_dist_is_wide(g, e)
              && !vlog_crv_is_state(g, e)) {
-            // The choice is a constraint of its own to have the weights
-            mir_value_t pick, impls;
-            vlog_crv_wide_dist_parts(g, e, &pick, &impls);
-            vlog_crv_emit(g, guard, pick, soft, sink);
-            if (!mir_is_null(impls))
-               vlog_crv_emit(g, guard, impls, soft, sink);
+            if (vlog_crv_dist_weights_dynamic(g, e))
+               vlog_crv_emit(g, guard, vlog_crv_wide_inside(g, e), soft, sink);
+            else {
+               // The choice is a constraint of its own to have the weights
+               mir_value_t pick, impls;
+               vlog_crv_wide_dist_parts(g, e, &pick, &impls);
+               vlog_crv_emit(g, guard, pick, soft, sink);
+               if (!mir_is_null(impls))
+                  vlog_crv_emit(g, guard, impls, soft, sink);
+            }
          }
          else if (vlog_kind(e) == V_DIST && vlog_crv_dist_dynamic(g, e)
                   && !vlog_crv_dist_weights_dynamic(g, e)) {
@@ -42291,6 +42711,64 @@ static void vlog_crv_build_decl(vlog_gen_t *g, mir_value_t this,
                          is_free);
       }
 
+      if (vlog_flags(d) & VLOG_F_RANDC) {
+         // Attach a single wide randc variable coupled to the chunks so the
+         // solver tracks full-width cycles across all chunks together.
+         mir_type_t t_i64 = mir_int_type(g->mu, INT64_MIN, INT64_MAX);
+         mir_type_t t_warr = mir_carray_type(g->mu, nchunks, t_i64);
+         mir_value_t wbuf = mir_add_var(g->mu, t_warr, MIR_NULL_STAMP,
+                                        ident_uniq("crv_wcur"), MIR_VAR_TEMP);
+         for (unsigned i = 0; i < nchunks; i++) {
+            mir_value_t slot = mir_build_array_ref(g->mu, wbuf,
+                                                   vlog_crv_int(g, i));
+            mir_build_store(g->mu, slot,
+                            mir_build_cast(g->mu, t_i64, ccurs[i]));
+         }
+         mir_value_t wkey = vlog_crv_chunk_key(g, d, 0, nchunks);
+         mir_value_t wptr = mir_build_array_ref(g->mu, wbuf,
+                                                vlog_crv_int(g, 0));
+         mir_value_t wflags = vlog_crv_flags(g, ti->size, false);
+         mir_value_t wvar = CRV6(g, CRV_OP_VAR_WIDE, ctx, obj, wkey, wptr,
+                                 wflags, is_free);
+         char name[256];
+         if (g->crv_path != NULL)
+            checked_sprintf(name, sizeof(name), "%s.%s$randc",
+                            istr(g->crv_path), istr(vlog_ident(d)));
+         else
+            checked_sprintf(name, sizeof(name), "%s$randc",
+                            istr(vlog_ident(d)));
+         CRV3(g, CRV_OP_VAR_RANDC, ctx, wvar, vlog_crv_hidden(g, this, name));
+
+         mir_block_t link_bb = mir_add_block(g->mu);
+         mir_block_t ldone_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_NEQ, is_free,
+                                             vlog_crv_int(g, 0)),
+                        link_bb, ldone_bb);
+         mir_set_cursor(g->mu, link_bb, MIR_APPEND);
+
+         mir_value_t wref = CRV5(g, CRV_OP_REF_WIDE, ctx, obj, wkey, wptr,
+                                 wflags);
+         mir_value_t bflags = vlog_crv_flags(g, 1, false);
+         for (unsigned i = 0; i < nchunks; i++) {
+            const unsigned cw = MIN(64, ti->size - i * 64);
+            mir_value_t sh = i == 0 ? wref
+               : CRV5(g, CRV_OP_BINARY, ctx, vlog_crv_int(g, CRV_SHR), wref,
+                      CRV3(g, CRV_OP_CONST, ctx, vlog_crv_int(g, i * 64),
+                           vlog_crv_flags(g, 32, false)), wflags);
+            mir_value_t part = CRV3(g, CRV_OP_CAST, ctx, sh,
+                                    vlog_crv_flags(g, cw, false));
+            mir_value_t cref = CRV5(g, CRV_OP_REF, ctx, obj, ckeys[i], ccurs[i],
+                                    vlog_crv_flags(g, cw, false));
+            mir_value_t eq = CRV5(g, CRV_OP_BINARY, ctx, vlog_crv_int(g, CRV_EQ),
+                                  cref, part, bflags);
+            CRV4(g, CRV_OP_REQUIRE, ctx, eq, vlog_crv_int(g, 0),
+                 vlog_crv_int(g, 0));
+         }
+
+         mir_build_jump(g->mu, ldone_bb);
+         mir_set_cursor(g->mu, ldone_bb, MIR_APPEND);
+      }
+
       vlog_node_t type = vlog_get_type(vlog_type(d));
       if (type != NULL && vlog_kind(type) == V_ENUM_DECL) {
          mir_block_t enum_bb = mir_add_block(g->mu);
@@ -42963,6 +43441,11 @@ static void vlog_crv_scan_massoc_resizable(vlog_gen_t *g, vlog_node_t class,
          }
 
          vlog_node_t dt = vlog_get_type(vlog_type(d));
+         if (dt != NULL && vlog_kind(dt) == V_STRUCT_DECL
+             && !(vlog_flags(dt) & VLOG_F_PACKED)) {
+            vlog_crv_scan_massoc_resizable(g, dt, any, nested, depth + 1);
+            continue;
+         }
          vlog_node_t sub = dt != NULL && vlog_kind(dt) == V_CLASS_DECL
             ? dt : vlog_crv_leaf_class(d, NULL);
          if (sub == NULL)
@@ -42971,7 +43454,7 @@ static void vlog_crv_scan_massoc_resizable(vlog_gen_t *g, vlog_node_t class,
             vlog_crv_scan_massoc_resizable(g, sub, any, nested, depth + 1);
       }
 
-      if (!vlog_has_ref(c))
+      if (vlog_kind(c) != V_CLASS_DECL || !vlog_has_ref(c))
          break;
    }
 }
@@ -51070,6 +51553,11 @@ static void vlog_lower_cleanup(vlog_gen_t *g)
 
    if (g->rtl_only != NULL)
       hset_free(g->rtl_only);
+
+   if (g->stream_ast != NULL && g->mir == NULL) {
+      hash_free(g->stream_ast);
+      g->stream_ast = NULL;
+   }
 }
 
 static void vlog_lower_path_cond_deferred(mir_unit_t *mu, object_t *obj);

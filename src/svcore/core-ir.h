@@ -44,6 +44,7 @@ typedef enum {
    CORE_NET_INIT_STD_U    = (1u << 15), // Uninitialized VHDL std_logic ('U' at t=0)
    CORE_NET_SCALAR_INT    = (1u << 16), // VHDL scalar integer/enum rt_signal_t
    CORE_NET_SV_SIG        = (1u << 17), // Verilog/SV signal encoding (0/1/Z/X)
+   CORE_NET_GUARD_ROOT    = (1u << 18), // Un-DCEable VHDL assert/report guard root
 } core_net_flags_t;
 
 typedef enum {
@@ -196,6 +197,7 @@ typedef enum {
    CORE_GUARD_INDEX_OOB = 2,
    CORE_GUARD_METAVAL   = 3,
    CORE_GUARD_ASSERT    = 4,
+   CORE_GUARD_IEEE_WARN = 5,
    CORE_GUARD_COUNT
 } core_guard_reason_t;
 
@@ -700,6 +702,7 @@ typedef struct {
    uint32_t    rst_bit;
    core_edge_t rst_edge;
    bool        is_derived;
+   bool        is_vhdl;
    A(int32_t)  ff_ids;
    A(uint32_t) bank_ids;
    A(uint32_t) mw_bank_ids;

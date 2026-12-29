@@ -15462,12 +15462,19 @@ static vcode_reg_t lower_get_island_leaf_sig(lower_unit_t *lu, tree_t decl,
       if (vtype_kind(vcode_reg_type(reg)) == VCODE_TYPE_UARRAY)
          reg = emit_unwrap(reg);
       if (path[i] < 0) {
+         if (vcode_reg_kind(reg) == VCODE_TYPE_POINTER
+             && vtype_kind(vtype_pointed(vcode_reg_type(reg))) == VCODE_TYPE_SIGNAL)
+            reg = emit_load_indirect(reg);
          const vcode_reg_t voffset = vtype_offset();
          const vcode_reg_t idx =
             emit_const(voffset, -(path[i] + 1));
          const vcode_reg_t stride = lower_array_stride(lu, cur_type, ureg);
          reg = emit_array_ref(reg, emit_mul(idx, stride));
-         cur_type = type_elem(cur_type);
+         type_t next_type = type_elem(cur_type);
+         if (vcode_reg_kind(ureg) == VCODE_TYPE_UARRAY
+             && type_is_array(next_type) && !type_const_bounds(next_type))
+            reg = lower_wrap_element(lu, cur_type, ureg, reg);
+         cur_type = next_type;
       }
       else {
          reg = emit_record_ref(reg, path[i]);

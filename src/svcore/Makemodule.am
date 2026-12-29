@@ -1,6 +1,7 @@
 lib_libnvc_a_SOURCES += \
 	src/svcore/core-ir.h \
 	src/svcore/core-bc.h \
+	src/svcore/core-loader.h \
 	src/svcore/core-rt.h \
 	src/svcore/core-mt.h \
 	src/svcore/core-bc.c \
@@ -8,6 +9,7 @@ lib_libnvc_a_SOURCES += \
 	src/svcore/core-opt.c \
 	src/svcore/core-sched.c \
 	src/svcore/core-emit.c \
+	src/svcore/core-loader.c \
 	src/svcore/core-mt.c \
 	src/svcore/core-rt.c
 

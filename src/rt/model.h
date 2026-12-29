@@ -105,6 +105,18 @@ void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset, int count,
 void watch_set_inline_island(rt_watch_t *w, bool enable);
 void watch_set_inline_edge(rt_watch_t *w, bool enable);
 bool rt_model_sig_only_sv_inline_watchers(const rt_signal_t *s);
+bool rt_model_sig_vhdl_bridge_safe(const rt_signal_t *s,
+                                   const uint8_t *src_mute,
+                                   const uint8_t *const *dst_mutes,
+                                   unsigned n_dsts,
+                                   uint32_t expected_inline_inputs);
+rt_signal_t *rt_model_sig_port_next_out(const rt_signal_t *s);
+bool rt_model_sig_vhdl_port_bridge_safe(rt_signal_t *const *chain,
+                                        unsigned n_chain,
+                                        const uint8_t *src_mute,
+                                        const uint8_t *const *dst_mutes,
+                                        unsigned n_dsts,
+                                        uint32_t expected_inline_inputs);
 bool rt_model_sig_has_svsim_watch(const rt_signal_t *s);
 
 // Let an island deliver the value of the single bit signal a watch is
@@ -133,6 +145,13 @@ void rt_model_attach_vhdl_mute(rt_model_t *m, rt_scope_t *root_scope,
                                unsigned n_cutouts, tree_t *obs_procs,
                                unsigned n_obs);
 void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag);
+void rt_model_wake_vhdl_muted_on_sig(rt_model_t *m, uint8_t *flag,
+                                     rt_signal_t *sig);
+void rt_model_sync_vhdl_demote_port(rt_model_t *m, uint8_t *flag,
+                                    rt_signal_t *sig);
+void rt_model_sync_vhdl_demote_driver(rt_model_t *m, uint8_t *flag,
+                                      rt_signal_t *sig, int offset,
+                                      const void *values, size_t count);
 bool rt_signal_has_force(rt_model_t *m, rt_signal_t *s);
 
 rt_model_t *get_model(void);

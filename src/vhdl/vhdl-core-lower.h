@@ -46,5 +46,6 @@ void vhdl_core_emit_reg_helper(core_region_t *r, mir_context_t *mc);
 bool vhdl_core_block_is_cutout(tree_t block);
 bool vhdl_core_block_is_dirty_cutout(tree_t block);
 bool vhdl_core_proc_is_observer(tree_t proc);
+void vhdl_core_reset_cache(void);
 
 #endif  // _VHDL_CORE_LOWER_H

@@ -239,6 +239,15 @@ START_TEST(test_glob)
 
    fail_unless(ident_glob(i, "*:a", -1));
    fail_unless(ident_glob(i, "foo:*", -1));
+   fail_unless(ident_glob(i, "foo:bar:a*", -1));
+   fail_unless(ident_glob(i, "*foo:bar:a", -1));
+   fail_unless(ident_glob(i, "foo*bar:a", 9));
+   fail_unless(ident_glob(i, "foo:bar:aEXTRA", 9));
+   fail_if(ident_glob(i, "foo:bar:a", 7));
+   fail_unless(ident_glob(ident_new("clk"), "*clk*", -1));
+   fail_unless(ident_glob(ident_new(":top:clk"), ":top:clk*", -1));
+   fail_unless(ident_glob(ident_new("a"), "*", -1));
+   fail_unless(ident_glob(ident_new("a"), "*a*", -1));
 }
 END_TEST;
 

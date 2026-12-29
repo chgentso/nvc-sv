@@ -202,6 +202,10 @@ typedef A(rt_sva_batch_item_t) sva_batch_list_t;
 typedef struct _rt_mixed_bridge {
    rt_signal_t             *sv_sig;
    rt_signal_t             *vhdl_sig;
+   uint8_t                 *sv_sync_val[2];
+   uint64_t                 sv_sync_time[2];
+   int                      sv_sync_iter[2];
+   bool                     sv_sync_valid[2];
    mixed_bridge_kind_t      kind;
    bool                     sv_is_net;
    bool                     sv_is_signed;
@@ -1360,6 +1364,8 @@ void model_free(rt_model_t *m)
    for (rt_mixed_bridge_t *b = m->mixed_bridges, *tmp; b; b = tmp) {
       tmp = b->next;
       cleanup_signal(m, b->vhdl_sig);   // The proxy is in no scope
+      free(b->sv_sync_val[0]);
+      free(b->sv_sync_val[1]);
       free(b);
    }
    m->mixed_bridges = NULL;
@@ -2276,6 +2282,47 @@ static bool scope_is_cutout(rt_scope_t *s, rt_scope_t **cuts, unsigned n)
       if (cuts[i] != NULL && cuts[i] == s)
          return true;
    return false;
+}
+
+static void proc_clk_visit_cb(tree_t t, void *ctx)
+{
+   bool *is_clk = ctx;
+   if (*is_clk)
+      return;
+   switch (tree_kind(t)) {
+   case T_ATTR_REF:
+      if (tree_subkind(t) == ATTR_EVENT)
+         *is_clk = true;
+      break;
+   case T_FCALL: {
+      if (!tree_has_ref(t))
+         break;
+      tree_t ref = tree_ref(t);
+      if (ref != NULL) {
+         ident_t id = tree_ident(ref);
+         const char *s = istr(id);
+         if (strcasecmp(s, "RISING_EDGE") == 0
+             || strcasecmp(s, "FALLING_EDGE") == 0)
+            *is_clk = true;
+      }
+      break;
+   }
+   default:
+      break;
+   }
+}
+
+static inline bool proc_is_vhdl_clocked(rt_proc_t *p)
+{
+   if (p->where == NULL || tree_kind(p->where) != T_PROCESS)
+      return false;
+   if (unlikely(!p->vhdl_clk_known)) {
+      bool is_clk = false;
+      tree_visit(p->where, proc_clk_visit_cb, &is_clk);
+      p->vhdl_is_clk = is_clk ? 1 : 0;
+      p->vhdl_clk_known = 1;
+   }
+   return p->vhdl_is_clk != 0;
 }
 
 static inline bool proc_is_vhdl_port_conv(tree_t where)
@@ -6184,6 +6231,159 @@ void rt_model_wake_vhdl_muted(rt_model_t *m, uint8_t *flag)
    m->vhdl_skipped_procs.count = dst;
 }
 
+static void wake_vhdl_muted_proc(rt_model_t *m, rt_proc_t *p)
+{
+   p->vhdl_skip_queued = 0;
+   if (p->wakeable.pending)
+      return;
+   if (p->wakeable.postponed || p->wakeable.reschedule
+       || p->wakeable.observed || p->wakeable.reactive)
+      procq_do(m, &p->wakeable, async_run_process, p);
+   else if (m->running_procq != NULL) {
+      deferq_do(m->running_procq, async_run_process, p);
+      set_pending(&p->wakeable);
+   }
+   else if (m->cycle_stage == CYCLE_POST_PROCS) {
+      deferq_do(&m->reschedq, async_run_process, p);
+      set_pending(&p->wakeable);
+   }
+   else {
+      procq_do(m, &p->wakeable, async_run_process, p);
+      if (m->process_queue_ran)
+         m->quiet.next_is_delta = true;
+   }
+}
+
+void rt_model_wake_vhdl_muted_on_sig(rt_model_t *m, uint8_t *flag,
+                                     rt_signal_t *sig)
+{
+   if (m == NULL || flag == NULL || sig == NULL)
+      return;
+   rt_nexus_t *n = &(sig->nexus);
+   for (unsigned ni = 0; ni < sig->n_nexus && n != NULL; ni++, n = n->chain) {
+      if (n->pending == NULL)
+         continue;
+      if (pointer_tag(n->pending) == 1) {
+         rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+         if (obj->kind == W_PROC && !obj->zombie) {
+            rt_proc_t *p = container_of(obj, rt_proc_t, wakeable);
+            if (p->vhdl_core_mute == flag)
+               wake_vhdl_muted_proc(m, p);
+         }
+         continue;
+      }
+      const rt_pending_t *pend = untag_pointer(n->pending, rt_pending_t);
+      for (int i = 0; i < pend->count; i++) {
+         if (pend->wake[i] == NULL)
+            continue;
+         rt_wakeable_t *obj = untag_pointer(pend->wake[i], rt_wakeable_t);
+         if (obj->kind == W_PROC && !obj->zombie) {
+            rt_proc_t *p = container_of(obj, rt_proc_t, wakeable);
+            if (p->vhdl_core_mute == flag)
+               wake_vhdl_muted_proc(m, p);
+         }
+      }
+   }
+}
+
+void rt_model_sync_vhdl_demote_port(rt_model_t *m, uint8_t *flag,
+                                    rt_signal_t *sig)
+{
+   if (m == NULL || flag == NULL || sig == NULL
+       || (sig->shared.flags & SIG_F_PACKED) != 0)
+      return;
+   // When svcore deposited onto a parent/wrapper output signal while the VHDL
+   // region was promoted, the child's internal SOURCE_PORT signal still holds
+   // its pre-promotion value.  If Mode-B later recomputes that same old value,
+   // sched_island_publish()'s memcmp sees no change and skips propagating back
+   // to the parent, leaving the parent stuck at the svcore value forever.
+   // Sync any mismatched child port signal to match the parent's currently
+   // visible value and mark its Mode-B owner dirty so a true change publishes
+   // cleanly (with 'event) while an equal value produces zero spurious events.
+   rt_nexus_t *nx = &(sig->nexus);
+   for (unsigned ni = 0; ni < sig->n_nexus && nx != NULL; ni++, nx = nx->chain) {
+      if (nx->n_sources == 0)
+         continue;
+      const size_t nbytes = (size_t)nx->width * nx->size;
+      if (nbytes == 0)
+         continue;
+      const uint8_t *pbytes = nexus_effective(nx);
+      for (rt_source_t *src = &(nx->sources); src != NULL;
+           src = src->chain_input) {
+         if (src->tag != SOURCE_PORT || src->disconnected
+             || src->u.port.input == NULL)
+            continue;
+         rt_nexus_t *in = src->u.port.input;
+         for (int depth = 0; depth < 8 && in != NULL; depth++) {
+            rt_signal_t *isig = in->signal;
+            if (isig == NULL || (isig->shared.flags & SIG_F_PACKED) != 0
+                || (size_t)in->width * in->size != nbytes)
+               break;
+            uint8_t *ibytes = nexus_effective(in);
+            uint8_t *ilast = nexus_last_value(in);
+            if (memcmp(ibytes, pbytes, nbytes) != 0) {
+               const bool is_isl_comb = (isig->shared.flags & SIG_F_ISLAND) != 0
+                  && rt_island_vhdl_sig_is_comb(m, flag, isig);
+               rt_proc_t *comb_drv = NULL;
+               if (in->n_sources == 1 && in->sources.tag == SOURCE_DRIVER
+                   && in->sources.u.driver.proc != NULL
+                   && in->sources.u.driver.proc->vhdl_core_mute == flag
+                   && !proc_is_vhdl_clocked(in->sources.u.driver.proc)) {
+                  comb_drv = in->sources.u.driver.proc;
+               }
+               if (is_isl_comb || comb_drv != NULL) {
+                  if (in->n_sources <= 1) {
+                     memcpy(ibytes, pbytes, nbytes);
+                     memcpy(ilast, pbytes, nbytes);
+                  }
+                  if (is_isl_comb)
+                     rt_island_mark_vhdl_sig_stale(m, flag, isig);
+                  if (comb_drv != NULL)
+                     wake_vhdl_muted_proc(m, comb_drv);
+               }
+            }
+            if (in->n_sources == 1 && in->sources.tag == SOURCE_PORT
+                && !in->sources.disconnected)
+               in = in->sources.u.port.input;
+            else
+               break;
+         }
+      }
+   }
+}
+
+void rt_model_sync_vhdl_demote_driver(rt_model_t *m, uint8_t *flag,
+                                      rt_signal_t *sig, int offset,
+                                      const void *values, size_t count)
+{
+   if (m == NULL || flag == NULL || sig == NULL || count == 0
+       || (sig->shared.flags & SIG_F_PACKED) != 0)
+      return;
+   // When svcore updated a non-island VHDL state signal while the region was
+   // muted, deposit_signal() updates the effective copy but leaves the muted
+   // kernel driver's current waveform value stale.  Sync single-source muted
+   // SOURCE_DRIVERs so subsequent Mode-B assignments do not compare equal to
+   // the stale pre-promotion waveform and silently drop the update.
+   RT_LOCK(sig->lock);
+   rt_nexus_t *n = split_nexus(m, sig, offset, count);
+   const uint8_t *vptr = values;
+   for (; count > 0; n = n->chain) {
+      assert(count >= n->width);
+      count -= n->width;
+      const size_t valuesz = (size_t)n->size * n->width;
+      if (n->n_sources == 1 && n->sources.tag == SOURCE_DRIVER
+          && !n->sources.disconnected
+          && n->sources.u.driver.proc != NULL
+          && n->sources.u.driver.proc->vhdl_core_mute == flag) {
+         uint8_t *dv = value_ptr(n, &(n->sources.u.driver.waveforms.value));
+         memcpy(dv, vptr, valuesz);
+         if ((n->flags & NET_F_EFFECTIVE) && !(n->flags & NET_F_FORCED))
+            memcpy(nexus_driving(n), vptr, valuesz);
+      }
+      vptr += valuesz;
+   }
+}
+
 bool rt_signal_has_force(rt_model_t *m, rt_signal_t *s)
 {
    if (s == NULL)
@@ -7909,6 +8109,7 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
    }
 
    if (unlikely(m->svcore != NULL && rt_svcore_has_pending(m->svcore))) {
+      const uint64_t demote_before = rt_svcore_vhdl_demote_seq(m->svcore);
       if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_PROCESS))
          m->force_stop = true;
       else if (!m->force_stop && m->reschedq.count > 0) {
@@ -7916,6 +8117,34 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
          deferq_run_procs(m, &m->next_procq);
          if (unlikely(m->sva_batch.count > 0))
             model_flush_sva_batch(m);
+      }
+      // If a VHDL core region demoted during this delta's post-procs slot,
+      // re-run Mode-B islands immediately in the SAME delta so demoted comb
+      // processes and clocked FFs keep exact IEEE 1076 t + d timing.
+      if (unlikely(rt_svcore_vhdl_demote_seq(m->svcore) != demote_before
+                   && m->islands != NULL && !m->force_stop)) {
+         if (!rt_island_eval_dirty(m->jit, m, m->islands,
+                                   model_thread(m)->tlab))
+            m->force_stop = true;
+         else {
+            if (unlikely(rt_island_has_report_hits(m->islands)))
+               rt_island_flush_reports(m, m->islands);
+            if (!m->force_stop && m->reschedq.count > 0) {
+               deferq_swap(&m->next_procq, &m->reschedq);
+               deferq_run_procs(m, &m->next_procq);
+               if (unlikely(m->sva_batch.count > 0))
+                  model_flush_sva_batch(m);
+            }
+         }
+         if ((!m->force_stop || m->finished || unlikely(m->checker_verify))
+             && rt_island_has_ff_sample(m->islands)) {
+            if (!rt_island_eval_ff(m->jit, m, m->islands,
+                                   model_thread(m)->tlab))
+               m->force_stop = true;
+            else if ((!m->force_stop || m->finished)
+                     && unlikely(rt_island_has_report_hits(m->islands)))
+               rt_island_flush_reports(m, m->islands);
+         }
       }
       if (rt_svcore_has_pending(m->svcore)
           || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
@@ -8102,6 +8331,24 @@ static void model_cycle_body(rt_model_t *m, cycle_stage_t resume_stage)
       sv_poll_end_cycle(m);
 
    if (!m->quiet.next_is_delta) {
+      if (unlikely(m->vhdl_skipped_procs.count > 0)) {
+         // Purge stale skipped-process entries for still-muted regions only
+         // once the whole timestamp has settled. Keep port-conversion shims
+         // (non-T_PROCESS) and combinational T_PROCESSes so promoted-cycle
+         // port transitions and interior non-materialised signals remain
+         // consistent on a later demote.
+         unsigned keep = 0;
+         for (unsigned si = 0; si < m->vhdl_skipped_procs.count; si++) {
+            rt_proc_t *sp = m->vhdl_skipped_procs.items[si];
+            if (sp->vhdl_core_mute != NULL && *sp->vhdl_core_mute != 0
+                && sp->where != NULL && tree_kind(sp->where) == T_PROCESS
+                && proc_is_vhdl_clocked(sp))
+               sp->vhdl_skip_queued = 0;
+            else
+               m->vhdl_skipped_procs.items[keep++] = sp;
+         }
+         m->vhdl_skipped_procs.count = keep;
+      }
       if (unlikely(m->checker_verify)) {
          rt_checker_verify_ccone_step_end(m);
          rt_checker_verify_sva_step_end(m);
@@ -8784,20 +9031,82 @@ static void vhdl_int_to_sv(const rt_mixed_bridge_t *b, const void *src,
    }
 }
 
+static void mixed_bridge_prune_sync(rt_model_t *m, rt_mixed_bridge_t *b)
+{
+   for (int i = 0; i < 2; i++) {
+      if (b->sv_sync_valid[i]
+          && (b->sv_sync_time[i] < m->now
+              || (b->sv_sync_time[i] == m->now
+                  && b->sv_sync_iter[i] < m->iteration)))
+         b->sv_sync_valid[i] = false;
+   }
+}
+
+static bool mixed_bridge_has_pending_sync(rt_model_t *m, rt_mixed_bridge_t *b)
+{
+   mixed_bridge_prune_sync(m, b);
+   return b->sv_sync_valid[0] || b->sv_sync_valid[1];
+}
+
+static void mixed_bridge_record_sync(rt_model_t *m, rt_mixed_bridge_t *b,
+                                     const void *val, size_t nbytes)
+{
+   mixed_bridge_prune_sync(m, b);
+   const uint64_t t = m->now;
+   const int iter = m->iteration + 1;
+   int slot = -1;
+   for (int i = 0; i < 2; i++) {
+      if (b->sv_sync_valid[i]
+          && b->sv_sync_time[i] == t && b->sv_sync_iter[i] == iter) {
+         slot = i;
+         break;
+      }
+   }
+   if (slot < 0) {
+      for (int i = 0; i < 2; i++) {
+         if (!b->sv_sync_valid[i]) {
+            slot = i;
+            break;
+         }
+      }
+   }
+   if (slot < 0) {
+      slot = (b->sv_sync_time[0] < b->sv_sync_time[1]
+              || (b->sv_sync_time[0] == b->sv_sync_time[1]
+                  && b->sv_sync_iter[0] <= b->sv_sync_iter[1])) ? 0 : 1;
+   }
+   memcpy(b->sv_sync_val[slot], val, nbytes);
+   b->sv_sync_time[slot] = t;
+   b->sv_sync_iter[slot] = iter;
+   b->sv_sync_valid[slot] = true;
+}
+
 static void mixed_bridge_sv_event(uint64_t now, rt_signal_t *signal,
                                   rt_watch_t *watch, void *user)
 {
    rt_mixed_bridge_t *b = user;
    rt_model_t *m = get_model();
 
+   if (rt_signal_has_force(m, b->vhdl_sig))
+      return;
+
    if (b->kind == MIXED_BRIDGE_INT) {
       uint8_t buf[8] = { 0 };
       sv_to_vhdl_int(b, buf);
-      sched_deposit(m, b->vhdl_sig, buf, 0, 1, 0, false);
+      if (mixed_bridge_has_pending_sync(m, b)
+          || memcmp(buf, b->vhdl_sig->shared.data, b->vhdl_size) != 0) {
+         mixed_bridge_record_sync(m, b, buf, b->vhdl_size);
+         sched_deposit(m, b->vhdl_sig, buf, 0, 1, 0, false);
+      }
       return;
    }
    else if (b->kind == MIXED_BRIDGE_REAL) {
-      sched_deposit(m, b->vhdl_sig, b->sv_sig->shared.data, 0, 1, 0, false);
+      if (mixed_bridge_has_pending_sync(m, b)
+          || memcmp(b->sv_sig->shared.data, b->vhdl_sig->shared.data,
+                    b->vhdl_size) != 0) {
+         mixed_bridge_record_sync(m, b, b->sv_sig->shared.data, b->vhdl_size);
+         sched_deposit(m, b->vhdl_sig, b->sv_sig->shared.data, 0, 1, 0, false);
+      }
       return;
    }
 
@@ -8812,7 +9121,69 @@ static void mixed_bridge_sv_event(uint64_t now, rt_signal_t *signal,
       buf[i] = sv_to_vhdl_byte(svb, b->sv_is_net, vhdl_is_bit);
    }
 
-   sched_deposit(m, b->vhdl_sig, buf, 0, width, 0, false);
+   if (mixed_bridge_has_pending_sync(m, b)
+       || memcmp(buf, b->vhdl_sig->shared.data, width) != 0) {
+      mixed_bridge_record_sync(m, b, buf, width);
+      sched_deposit(m, b->vhdl_sig, buf, 0, width, 0, false);
+   }
+}
+
+static void mixed_bridge_vhdl_event(uint64_t now, rt_signal_t *signal,
+                                    rt_watch_t *watch, void *user)
+{
+   rt_mixed_bridge_t *b = user;
+   rt_model_t *m = get_model();
+   const size_t total_bytes = b->vhdl_sig->shared.size;
+
+   mixed_bridge_prune_sync(m, b);
+   for (int i = 0; i < 2; i++) {
+      if (b->sv_sync_valid[i]
+          && b->sv_sync_time[i] == m->now
+          && b->sv_sync_iter[i] == m->iteration) {
+         const bool is_echo =
+            memcmp(b->vhdl_sig->shared.data, b->sv_sync_val[i], total_bytes) == 0;
+         b->sv_sync_valid[i] = false;
+         if (is_echo)
+            return;
+      }
+   }
+
+   if (rt_signal_has_force(m, b->vhdl_sig)
+       || rt_signal_has_force(m, b->sv_sig))
+      return;
+
+   if (b->sv_is_net) {
+      rt_nexus_t *n = &b->sv_sig->nexus;
+      for (uint32_t i = 0; i < b->sv_sig->n_nexus && n != NULL;
+           i++, n = n->chain) {
+         if (n->n_sources > 1)
+            jit_msg(tree_loc(b->vhdl_sig->where), DIAG_FATAL,
+                    "sorry, VHDL signal assignment through external name "
+                    "to multi-driver Verilog net %s is not supported",
+                    istr(tree_ident(b->sv_sig->where)));
+      }
+   }
+
+   if (b->kind == MIXED_BRIDGE_INT) {
+      const uint32_t width = signal_width(b->sv_sig);
+      uint8_t *buf LOCAL = xmalloc(width);
+      vhdl_int_to_sv(b, b->vhdl_sig->shared.data, buf);
+      sched_deposit(m, b->sv_sig, buf, 0, width, 0, false);
+      return;
+   }
+   else if (b->kind == MIXED_BRIDGE_REAL) {
+      sched_deposit(m, b->sv_sig, b->vhdl_sig->shared.data, 0, 1, 0, false);
+      return;
+   }
+
+   const uint32_t width = signal_width(b->sv_sig);
+   const bool vhdl_is_bit = (b->kind == MIXED_BRIDGE_BIT);
+   const uint8_t *src = b->vhdl_sig->shared.data;
+   uint8_t *buf LOCAL = xmalloc(width);
+   for (uint32_t i = 0; i < width; i++)
+      buf[i] = vhdl_to_sv_byte(src[i], b->sv_is_net, vhdl_is_bit);
+
+   sched_deposit(m, b->sv_sig, buf, 0, width, 0, false);
 }
 
 static void mixed_bridge_force(rt_model_t *m, rt_signal_t *s,
@@ -8851,6 +9222,9 @@ static void mixed_bridge_release(rt_model_t *m, rt_signal_t *s,
    for (rt_mixed_bridge_t *b = m->mixed_bridges; b != NULL; b = b->next) {
       if (b->vhdl_sig != s)
          continue;
+
+      b->sv_sync_valid[0] = false;
+      b->sv_sync_valid[1] = false;
 
       ensure_signal_driving(b->vhdl_sig);
       uint8_t *driving = b->vhdl_sig->shared.data + 2 * b->vhdl_sig->shared.size;
@@ -8938,14 +9312,16 @@ sig_shared_t *model_mixed_signal_proxy(rt_model_t *m, rt_signal_t *sv_sig,
    m->n_signals++;
 
    rt_mixed_bridge_t *b = xcalloc(sizeof(rt_mixed_bridge_t));
-   b->sv_sig       = sv_sig;
-   b->vhdl_sig     = s;
-   b->kind         = kind;
-   b->sv_is_net    = sv_is_net;
-   b->sv_is_signed = sv_is_signed;
-   b->vhdl_size    = elem_size;
-   b->next         = m->mixed_bridges;
-   m->mixed_bridges = b;
+   b->sv_sig         = sv_sig;
+   b->vhdl_sig       = s;
+   b->sv_sync_val[0] = xmalloc(total_bytes);
+   b->sv_sync_val[1] = xmalloc(total_bytes);
+   b->kind           = kind;
+   b->sv_is_net      = sv_is_net;
+   b->sv_is_signed   = sv_is_signed;
+   b->vhdl_size      = elem_size;
+   b->next           = m->mixed_bridges;
+   m->mixed_bridges  = b;
 
    if (unlikely(sv_sig->shared.flags & SIG_F_ISLAND))
       rt_island_on_observer_attached(m, sv_sig);
@@ -8976,6 +9352,9 @@ sig_shared_t *model_mixed_signal_proxy(rt_model_t *m, rt_signal_t *sv_sig,
 
    rt_watch_t *w = watch_new(m, mixed_bridge_sv_event, b, WATCH_EVENT, 1);
    model_set_event_cb(m, sv_sig, 0, sv_width, w);
+
+   rt_watch_t *vw = watch_new(m, mixed_bridge_vhdl_event, b, WATCH_EVENT, 1);
+   model_set_event_cb(m, s, 0, vhdl_width, vw);
 
    return &(s->shared);
 }
@@ -9548,6 +9927,8 @@ static void sched_deposit_packed(rt_model_t *m, rt_signal_t *s,
    if (after == 0) {
       if (nonblock)
          s->shared.flags |= SIG_F_NB_DEFERQ;
+      else
+         m->quiet.next_is_delta = true;
       deferq_do(nonblock ? &m->nonblockq : &m->driverq,
                 async_packed_deposit, ps);
    }
@@ -10863,6 +11244,234 @@ bool rt_model_sig_only_sv_inline_watchers(const rt_signal_t *s)
       const rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
       if (!w->inline_svcore_input && !w->inline_svsim_input)
          return false;
+   }
+   return true;
+}
+
+static bool vhdl_bridge_mute_allowed(const uint8_t *f,
+                                     const uint8_t *src_mute,
+                                     const uint8_t *const *dst_mutes,
+                                     unsigned n_dsts)
+{
+   if (f == NULL)
+      return false;
+   if (src_mute != NULL && f == src_mute)
+      return true;
+   for (unsigned i = 0; i < n_dsts; i++) {
+      if (dst_mutes[i] != NULL && f == dst_mutes[i])
+         return true;
+   }
+   return false;
+}
+
+static bool vhdl_bridge_check_wakeable(const rt_wakeable_t *obj,
+                                       const uint8_t *src_mute,
+                                       const uint8_t *const *dst_mutes,
+                                       unsigned n_dsts,
+                                       uint32_t *n_inline)
+{
+   if (obj->zombie)
+      return true;
+   if (obj->kind == W_WATCH) {
+      const rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
+      if (w->inline_svcore_input) {
+         (*n_inline)++;
+         return true;
+      }
+      return rt_vhdl_island_watch_owned_by_mutes(w, src_mute, dst_mutes,
+                                                 n_dsts);
+   }
+   if (obj->kind == W_PROC) {
+      const rt_proc_t *p = container_of(obj, rt_proc_t, wakeable);
+      return vhdl_bridge_mute_allowed(p->vhdl_core_mute, src_mute, dst_mutes,
+                                      n_dsts);
+   }
+   return false;
+}
+
+bool rt_model_sig_vhdl_bridge_safe(const rt_signal_t *s,
+                                   const uint8_t *src_mute,
+                                   const uint8_t *const *dst_mutes,
+                                   unsigned n_dsts,
+                                   uint32_t expected_inline_inputs)
+{
+   if (s == NULL || s->n_nexus != 1)
+      return false;
+   // Note: SIG_F_OBSERVED is set on SIG_F_ISLAND signals whenever an
+   // inline_svcore_input watch attaches; we verify every real source, output,
+   // and pending watcher below instead of rejecting SIG_F_OBSERVED blindly.
+   const uint32_t bad = SIG_F_WDIRECT | SIG_F_VPI_HELD | SIG_F_VPI_PUT
+      | SIG_F_POLL_WATCHED | SIG_F_NB_DEFERQ
+      | SIG_F_CORE_BRIDGE | SIG_F_PACKED_DRIVEN | SIG_F_CACHE_EVENT
+      | SIG_F_EXT_NONCORE | SIG_F_SVSIM;
+   if (s->shared.flags & bad)
+      return false;
+   const rt_nexus_t *n = &(s->nexus);
+   if (s->resolution != NULL && (n->flags & NET_F_R_IDENT) == 0)
+      return false;
+   if (n->outputs != NULL
+       || (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_INOUT
+                       | NET_F_CACHE_EVENT)))
+      return false;
+   if (src_mute == NULL) {
+      if (n->n_sources != 0)
+         return false;
+   }
+   else {
+      const rt_source_t *src = &(n->sources);
+      for (unsigned i = 0; i < n->n_sources; i++, src = src->chain_input) {
+         if (src == NULL || src->tag != SOURCE_DRIVER
+             || src->u.driver.proc == NULL
+             || src->u.driver.proc->vhdl_core_mute != src_mute)
+            return false;
+      }
+   }
+   uint32_t n_inline = 0;
+   if (n->pending != NULL) {
+      if (pointer_tag(n->pending) == 1) {
+         const rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+         if (!vhdl_bridge_check_wakeable(obj, src_mute, dst_mutes, n_dsts,
+                                         &n_inline))
+            return false;
+      }
+      else {
+         const rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
+         for (int i = 0; i < p->count; i++) {
+            if (p->wake[i] == NULL)
+               continue;
+            const rt_wakeable_t *obj = untag_pointer(p->wake[i], rt_wakeable_t);
+            if (!vhdl_bridge_check_wakeable(obj, src_mute, dst_mutes, n_dsts,
+                                            &n_inline))
+               return false;
+         }
+      }
+   }
+   return n_inline == expected_inline_inputs;
+}
+
+static bool vhdl_bridge_check_pending_all(const rt_nexus_t *n,
+                                          const uint8_t *src_mute,
+                                          const uint8_t *const *dst_mutes,
+                                          unsigned n_dsts,
+                                          uint32_t *n_inline)
+{
+   if (n->pending == NULL)
+      return true;
+   if (pointer_tag(n->pending) == 1) {
+      const rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+      return vhdl_bridge_check_wakeable(obj, src_mute, dst_mutes, n_dsts,
+                                        n_inline);
+   }
+   const rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
+   for (int i = 0; i < p->count; i++) {
+      if (p->wake[i] == NULL)
+         continue;
+      const rt_wakeable_t *obj = untag_pointer(p->wake[i], rt_wakeable_t);
+      if (!vhdl_bridge_check_wakeable(obj, src_mute, dst_mutes, n_dsts,
+                                      n_inline))
+         return false;
+   }
+   return true;
+}
+
+static bool vhdl_bridge_sig_flags_ok(const rt_signal_t *s)
+{
+   if (s == NULL || s->n_nexus != 1)
+      return false;
+   const uint32_t bad = SIG_F_WDIRECT | SIG_F_VPI_HELD | SIG_F_VPI_PUT
+      | SIG_F_POLL_WATCHED | SIG_F_NB_DEFERQ
+      | SIG_F_CORE_BRIDGE | SIG_F_PACKED_DRIVEN | SIG_F_CACHE_EVENT
+      | SIG_F_EXT_NONCORE | SIG_F_SVSIM;
+   if (s->shared.flags & bad)
+      return false;
+   const rt_nexus_t *n = &(s->nexus);
+   if (s->resolution != NULL && (n->flags & NET_F_R_IDENT) == 0)
+      return false;
+   if (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_INOUT
+                   | NET_F_CACHE_EVENT))
+      return false;
+   return true;
+}
+
+rt_signal_t *rt_model_sig_port_next_out(const rt_signal_t *s)
+{
+   if (!vhdl_bridge_sig_flags_ok(s))
+      return NULL;
+   const rt_nexus_t *n = &(s->nexus);
+   const rt_source_t *o = n->outputs;
+   if (o == NULL || o->chain_output != NULL || o->tag != SOURCE_PORT
+       || o->disconnected || o->u.port.output == NULL)
+      return NULL;
+   rt_nexus_t *dn = o->u.port.output;
+   rt_signal_t *ds = dn->signal;
+   if (ds == NULL || ds == s || !vhdl_bridge_sig_flags_ok(ds))
+      return NULL;
+   if (dn->width != n->width || dn->size != n->size
+       || ds->shared.size != s->shared.size)
+      return NULL;
+   if (dn->n_sources != 1 || dn->sources.tag != SOURCE_PORT
+       || dn->sources.disconnected || dn->sources.u.port.input != n)
+      return NULL;
+   return ds;
+}
+
+bool rt_model_sig_vhdl_port_bridge_safe(rt_signal_t *const *chain,
+                                        unsigned n_chain,
+                                        const uint8_t *src_mute,
+                                        const uint8_t *const *dst_mutes,
+                                        unsigned n_dsts,
+                                        uint32_t expected_inline_inputs)
+{
+   if (n_chain == 0)
+      return false;
+   if (n_chain == 1)
+      return rt_model_sig_vhdl_bridge_safe(chain[0], src_mute, dst_mutes,
+                                           n_dsts, expected_inline_inputs);
+   for (unsigned i = 0; i < n_chain; i++) {
+      if (!vhdl_bridge_sig_flags_ok(chain[i]))
+         return false;
+      const rt_nexus_t *n = &(chain[i]->nexus);
+      if (i == 0) {
+         if (src_mute == NULL) {
+            if (n->n_sources != 0)
+               return false;
+         }
+         else {
+            const rt_source_t *src = &(n->sources);
+            for (unsigned s = 0; s < n->n_sources; s++, src = src->chain_input) {
+               if (src == NULL || src->tag != SOURCE_DRIVER
+                   || src->u.driver.proc == NULL
+                   || src->u.driver.proc->vhdl_core_mute != src_mute)
+                  return false;
+            }
+         }
+      }
+      else {
+         const rt_nexus_t *pn = &(chain[i - 1]->nexus);
+         if (n->n_sources != 1 || n->sources.tag != SOURCE_PORT
+             || n->sources.disconnected || n->sources.u.port.input != pn)
+            return false;
+      }
+      if (i + 1u < n_chain) {
+         const rt_source_t *o = n->outputs;
+         const rt_nexus_t *dn = &(chain[i + 1]->nexus);
+         if (o == NULL || o->chain_output != NULL || o->tag != SOURCE_PORT
+             || o->disconnected || o->u.port.output != dn)
+            return false;
+         uint32_t ni = 0;
+         if (!vhdl_bridge_check_pending_all(n, src_mute, dst_mutes, n_dsts, &ni)
+             || ni != 0)
+            return false;
+      }
+      else {
+         if (n->outputs != NULL)
+            return false;
+         uint32_t n_inline = 0;
+         if (!vhdl_bridge_check_pending_all(n, src_mute, dst_mutes, n_dsts,
+                                            &n_inline)
+             || n_inline != expected_inline_inputs)
+            return false;
+      }
    }
    return true;
 }

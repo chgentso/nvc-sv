@@ -17725,6 +17725,8 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       && ((vhdl_eng == VHDL_ENGINE_CORE && stats.vhdl_procs > 0)
           || (vhdl_eng == VHDL_ENGINE_AUTO && stats.vhdl_procs >= 64))
       && vhdl_core_has_eligible_subtree(e);
+   if (!want_vhdl_core)
+      vhdl_core_reset_cache();
 
    if (!has_vlog_root && !want_vhdl_core) {
       ident_t b0_name = tree_ident(tree_stmt(e, 0));

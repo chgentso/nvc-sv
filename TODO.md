@@ -57,8 +57,7 @@ with a small example.
 - Conditional compilation with an expression (`` `ifdef (A && B) ``, IEEE 1800-2023 22.6) is a sorry.
 - `--sv-engine=core` compile reuse: partition boundaries and state offsets are global, so a one-line edit in one module changes the cache key of about 40% of the units on C906 (583 of 917 keep their key) although 915 keep their shape; stable partitioning and a stable state layout are needed for incremental recompiles. Identical repeated subtrees (C910: 59% distinct by content, 46% by shape) would need a base-pointer argument per unit.
 - `--sv-engine=core` remaining follow-ups:
-  - compile pipeline and portability: cold compilation still uses the existing per-unit MIR/LLVM pipeline and
-    has not yet been tuned for Windows targets;
+  - compile pipeline and portability: emitted `core_bc` objects are now loaded through the standalone `LLVMOrcLLJIT` loader (`src/svcore/core-loader.c`, decoupled from `jit-code.c`), while cold compilation tuning for Windows targets remains open;
   - remaining whole-cell cut-outs for vendor netlist cells with mixed `initial` blocks (`SRL16E`, `DSP48E1`), `inout` pads, or unsupported gates (`OBUF`) (see Gate level and SDF below);
   - waveform dumping of ports connected to expression actuals (such as concatenations or slices): core regions
     currently dump extra expression-port names compared with the common dumper path.
@@ -174,7 +173,7 @@ See GATE-LEVEL.md.
 
 ## VHDL
 
-- VHDL `svcore` dual-mode promotion requires every bound FF and memory bit to be strictly `'0'`/`'1'` and unforced, with no external-name interior observers attached; regions whose state contains uninitialized/unknown bits (including large uninitialized `std_logic_vector` RAMs whose full address space is never written during warmup) remain in exact 9-state Mode B (retried with bounded exponential backoff during reset warmup), because the 4-state core cannot reproduce VHDL 9-state metavalue warnings and `NUMERIC_STD` FALSE-on-metavalue results. Clocked process-local variables with persistent state, latches, and read undriven uninitialized `std_logic` nets also keep a region non-promotable.
+- VHDL `svcore` dual-mode promotion requires every bound FF and memory bit to be strictly `'0'`/`'1'` and unforced, with no external-name interior observers attached; regions whose state contains uninitialized/unknown bits (including large uninitialized `std_logic_vector` RAMs whose full address space is never written during warmup) remain in exact 9-state Mode B (retried with bounded exponential backoff during reset warmup), because the 4-state core cannot reproduce VHDL 9-state metavalue warnings and `NUMERIC_STD` FALSE-on-metavalue results. Clocked process-local variables with persistent state, latches, and read undriven uninitialized `std_logic` nets also keep a region non-promotable. `--vhdl-engine=auto` currently enables `svcore` fusion only for mixed VHDL↔SV hierarchies (keeping pure-VHDL designs on `vhdl-island`; use `--vhdl-engine=core` to opt in for pure VHDL). Direct 64-bit VHDL inter-region arena bridges and surgical port/process cutouts are supported.
 - A signal parameter of array type given by individual association of several elements inside a subprogram body, with non-static choices, with gaps in an unconstrained range, or with an unresolved `out`/`inout` actual also driven directly by the same process is not supported.
 
 - VHDL-1987 (`--std=1987`) is not supported.

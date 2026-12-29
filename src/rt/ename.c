@@ -653,22 +653,22 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
 
    rt_signal_t *sv_sig = NULL;
    int32_t sv_off = 0;
-   if (rt_svcore_lookup_block_sig(get_model(), container, var_name,
-                                  &sv_sig, &sv_off)) {
-      if (sv_off != 0)
-         jit_msg(tree_loc(name), DIAG_FATAL, "sorry, VHDL external name "
-                 "referencing offset Verilog signal %s (offset %d) is not "
-                 "supported", istr(var_name), sv_off);
-   }
-   else {
+   if (!rt_svcore_lookup_block_sig(get_model(), container, var_name,
+                                   &sv_sig, &sv_off)) {
       jit_handle_t handle = jit_compile(j, tree_ident2(h));
       void *ptr = jit_get_frame_var(j, handle, ctx, var_name);
       sig_shared_t *sv_ss = *(sig_shared_t **)ptr;
       sv_sig = container_of(sv_ss, rt_signal_t, shared);
+      sv_off = *(const int32_t *)((const char *)ptr + sizeof(void *));
    }
+   if (sv_off != 0)
+      jit_msg(tree_loc(name), DIAG_FATAL, "sorry, VHDL external name "
+              "referencing offset Verilog signal %s (offset %d) is not "
+              "supported", istr(var_name), sv_off);
 
    if (unlikely(sv_sig->shared.flags & SIG_F_CORE_BRIDGE))
       rt_svcore_bridge_teardown(get_model(), sv_sig);
+   sv_sig->shared.flags |= SIG_F_EXT_NONCORE;
    if (unlikely(sv_sig->shared.flags & SIG_F_ISLAND))
       rt_island_on_observer_attached(get_model(), sv_sig);
    if (unlikely(sv_sig->shared.flags & SIG_F_VHDL_CORE))
@@ -1089,6 +1089,7 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
             rt_model_t *m = get_model();
             if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
                rt_svcore_bridge_teardown(m, sig);
+            ss->flags |= SIG_F_EXT_NONCORE;
             if (unlikely(ss->flags & SIG_F_ISLAND))
                rt_island_on_observer_attached(m, sig);
             if (unlikely(ss->flags & SIG_F_VHDL_CORE))
@@ -1105,6 +1106,7 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
                if (sig->where == where) {
                   if (unlikely(sig->shared.flags & SIG_F_CORE_BRIDGE))
                      rt_svcore_bridge_teardown(m, sig);
+                  sig->shared.flags |= SIG_F_EXT_NONCORE;
                   if (unlikely(sig->shared.flags & SIG_F_ISLAND))
                      rt_island_on_observer_attached(m, sig);
                   if (unlikely(sig->shared.flags & SIG_F_VHDL_CORE))
@@ -1141,6 +1143,7 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
                rt_signal_t *sig = container_of(ss, rt_signal_t, shared);
                if (unlikely(ss->flags & SIG_F_CORE_BRIDGE))
                   rt_svcore_bridge_teardown(m, sig);
+               ss->flags |= SIG_F_EXT_NONCORE;
                if (unlikely(ss->flags & SIG_F_ISLAND))
                   rt_island_on_observer_attached(m, sig);
                if (unlikely(ss->flags & SIG_F_VHDL_CORE))
@@ -1153,6 +1156,7 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
                if (sig->where == where) {
                   if (unlikely(sig->shared.flags & SIG_F_CORE_BRIDGE))
                      rt_svcore_bridge_teardown(m, sig);
+                  sig->shared.flags |= SIG_F_EXT_NONCORE;
                   if (unlikely(sig->shared.flags & SIG_F_ISLAND))
                      rt_island_on_observer_attached(m, sig);
                   if (unlikely(sig->shared.flags & SIG_F_VHDL_CORE))
@@ -1496,6 +1500,8 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
       if (core_ss != NULL && unlikely(core_ss->flags & SIG_F_CORE_BRIDGE))
          rt_svcore_bridge_teardown(m, container_of(core_ss, rt_signal_t,
                                                    shared));
+      if (core_ss != NULL)
+         core_ss->flags |= SIG_F_EXT_NONCORE;
       if (core_ss != NULL && unlikely(core_ss->flags & SIG_F_ISLAND))
          rt_island_on_hier_bound(m, container_of(core_ss, rt_signal_t,
                                                  shared));
@@ -1559,6 +1565,8 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
             if (ss != NULL && unlikely(ss->flags & SIG_F_CORE_BRIDGE))
                rt_svcore_bridge_teardown(m, container_of(ss, rt_signal_t,
                                                          shared));
+            if (ss != NULL)
+               ss->flags |= SIG_F_EXT_NONCORE;
             if (ss != NULL && unlikely(ss->flags & SIG_F_ISLAND))
                rt_island_on_hier_bound(m, container_of(ss, rt_signal_t,
                                                        shared));
