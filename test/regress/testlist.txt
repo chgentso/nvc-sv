@@ -4637,3 +4637,4 @@ vhdl_svcore_lrm_delta1 shell
 svcore_rt1_fixes verilog
 crv_rt6_fixes verilog
 redteam_misc1   shell
+vhdl_rt4_traps  shell

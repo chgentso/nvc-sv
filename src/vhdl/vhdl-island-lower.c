@@ -198,6 +198,7 @@ typedef struct {
    uint32_t                 cap_act_rd;
    bool                     act_track;
    const loc_t             *loc;           // Of the current statement
+   tree_t                   cur_stmt;      // Of the current statement
    unsigned                 inline_depth;  // Inlined subprogram bodies
    bool                     failed;
    const char              *reason;    // NVC_DUMP_ISLANDS: first failure
@@ -1113,6 +1114,10 @@ static bool vi_load_rec_leaf(vi_lower_t *l, const vi_rec_leaf_t *lf,
    return true;
 }
 
+static void vi_check_int_bounds(vi_lower_t *l, type_t target_type,
+                                mir_value_t val64, tree_t actual_expr,
+                                tree_t hint_decl);
+
 static bool vi_store_rec_leaf(vi_lower_t *l, const vi_rec_leaf_t *lf,
                               mir_value_t elem_idx, vi_val_t rv)
 {
@@ -1152,7 +1157,10 @@ static bool vi_store_rec_leaf(vi_lower_t *l, const vi_rec_leaf_t *lf,
    if (lf->is_int) {
       if (rv.kind != VIVAL_INT)
          return false;
-      mir_build_store(mu, lf->storage, vi_to_i64(mu, rv.val));
+      mir_value_t iv = vi_to_i64(mu, rv.val);
+      if (lf->type != NULL && type_is_integer(lf->type))
+         vi_check_int_bounds(l, lf->type, iv, NULL, l->cur_stmt);
+      mir_build_store(mu, lf->storage, iv);
       return true;
    }
    if (rv.kind != VIVAL_BIT)
@@ -2248,14 +2256,33 @@ static mir_value_t vi_compute_elem_pos(vi_lower_t *l, vi_val_t base,
 {
    mir_unit_t *mu = l->mu;
    mir_value_t idx = vi_to_i64(mu, idx_val);
-   mir_value_t pos;
+   mir_value_t pos64;
    if (base.dir == RANGE_TO)
-      pos = mir_build_sub(mu, vi_i64_type(mu), idx, vi_i64(mu, base.left));
+      pos64 = mir_build_sub(mu, vi_i64_type(mu), idx, vi_i64(mu, base.left));
    else
-      pos = mir_build_sub(mu, vi_i64_type(mu), vi_i64(mu, base.left), idx);
-   pos = vi_to_off(mu, pos);
+      pos64 = mir_build_sub(mu, vi_i64_type(mu), vi_i64(mu, base.left), idx);
    if (elem_w > 0) {
-      // Clamp out-of-range index cleanly in runtime
+      int64_t pconst = 0;
+      const bool known_ok = mir_get_const(mu, pos64, &pconst)
+         && pconst >= 0 && pconst < (int64_t)elem_w;
+      if (!known_ok) {
+         if (l->spec)
+            vi_spec_deopt_range(l, pos64, 0, (int64_t)elem_w - 1,
+                                RT_ISLAND_DEOPT_RANGE);
+         else {
+            mir_value_t locus = l->cur_stmt != NULL
+               ? mir_build_debug_locus(mu, tree_to_object(l->cur_stmt))
+               : MIR_NULL_VALUE;
+            mir_build_index_check(mu, pos64, vi_i64(mu, 0),
+                                  vi_i64(mu, (int64_t)elem_w - 1),
+                                  mir_const(mu, mir_bool_type(mu), RANGE_TO),
+                                  locus, locus);
+         }
+      }
+   }
+   mir_value_t pos = vi_to_off(mu, pos64);
+   if (elem_w > 0 && l->spec) {
+      // Keep deopt path safe before returning the deopt code
       mir_value_t ok_lo = mir_build_cmp(mu, MIR_CMP_GEQ, pos, vi_off(mu, 0));
       mir_value_t ok_hi = mir_build_cmp(mu, MIR_CMP_LT, pos, vi_off(mu, elem_w));
       mir_value_t in_bounds = mir_build_and(mu, ok_lo, ok_hi);
@@ -2513,6 +2540,10 @@ static void vi_check_int_bounds(vi_lower_t *l, type_t target_type,
    if (fr == NULL || !folded_bounds(fr, &f_lo, &f_hi))
       return;
 
+   int64_t mcv;
+   if (mir_get_const(l->mu, val64, &mcv) && mcv >= f_lo && mcv <= f_hi)
+      return;
+
    if (actual_expr != NULL) {
       int64_t cv;
       if (vi_eval_const_int(l, actual_expr, &cv)
@@ -2540,8 +2571,10 @@ static void vi_check_int_bounds(vi_lower_t *l, type_t target_type,
    mir_value_t left = mir_const(mu, it, f_lo);
    mir_value_t right = mir_const(mu, it, f_hi);
    mir_value_t dir = mir_const(mu, mir_bool_type(mu), RANGE_TO);
-   tree_t loc_tree = (actual_expr != NULL) ? actual_expr : hint_decl;
-   mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(loc_tree));
+   tree_t loc_tree = (actual_expr != NULL) ? actual_expr
+      : (hint_decl != NULL) ? hint_decl : l->cur_stmt;
+   mir_value_t locus = (loc_tree != NULL)
+      ? mir_build_debug_locus(mu, tree_to_object(loc_tree)) : MIR_NULL_VALUE;
    mir_value_t hint = (hint_decl != NULL)
       ? mir_build_debug_locus(mu, tree_to_object(hint_decl)) : locus;
    mir_build_range_check(mu, val64, left, right, dir, locus, hint);
@@ -3979,18 +4012,68 @@ static bool vi_lower_builtin_fcall(vi_lower_t *l, tree_t fcall, tree_t decl,
       case S_NEGATE:
          if (a.kind != VIVAL_INT)
             return false;
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_neg(mu, vi_i64_type(mu), vi_to_i64(mu, a.val)),
-         };
+         {
+            mir_type_t it = vi_i64_type(mu);
+            mir_value_t ai = vi_to_i64(mu, a.val);
+            type_t rt = tree_type(fcall);
+            mir_value_t res;
+            if (rt != NULL && type_is_integer(rt)) {
+               int64_t aconst = 0;
+               int64_t rconst = 0;
+               if (mir_get_const(mu, ai, &aconst) && aconst != INT64_MIN) {
+                  rconst = -aconst;
+                  res = vi_i64(mu, rconst);
+               }
+               else if (l->spec) {
+                  vi_emit_deopt_unless(
+                     l, mir_build_cmp(mu, MIR_CMP_NEQ, ai, vi_i64(mu, INT64_MIN)),
+                     RT_ISLAND_DEOPT_RANGE);
+                  res = mir_build_neg(mu, it, ai);
+               }
+               else {
+                  mir_value_t locus =
+                     mir_build_debug_locus(mu, tree_to_object(fcall));
+                  res = mir_build_trap_neg(mu, it, ai, locus);
+               }
+               vi_check_int_bounds(l, type_base_recur(rt), res, NULL, fcall);
+            }
+            else
+               res = mir_build_neg(mu, it, ai);
+            *out = (vi_val_t){ .kind = VIVAL_INT, .val = res };
+         }
          return true;
       case S_ABS:
          if (a.kind != VIVAL_INT)
             return false;
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_abs(mu, vi_i64_type(mu), vi_to_i64(mu, a.val)),
-         };
+         {
+            mir_type_t it = vi_i64_type(mu);
+            mir_value_t ai = vi_to_i64(mu, a.val);
+            type_t rt = tree_type(fcall);
+            mir_value_t res;
+            if (rt != NULL && type_is_integer(rt)) {
+               int64_t aconst = 0;
+               if (mir_get_const(mu, ai, &aconst) && aconst != INT64_MIN)
+                  res = vi_i64(mu, aconst < 0 ? -aconst : aconst);
+               else if (l->spec) {
+                  vi_emit_deopt_unless(
+                     l, mir_build_cmp(mu, MIR_CMP_NEQ, ai, vi_i64(mu, INT64_MIN)),
+                     RT_ISLAND_DEOPT_RANGE);
+                  res = mir_build_abs(mu, it, ai);
+               }
+               else {
+                  mir_value_t locus =
+                     mir_build_debug_locus(mu, tree_to_object(fcall));
+                  mir_value_t neg = mir_build_trap_neg(mu, it, ai, locus);
+                  res = mir_build_select(
+                     mu, it, mir_build_cmp(mu, MIR_CMP_LT, ai, vi_i64(mu, 0)),
+                     neg, ai);
+               }
+               vi_check_int_bounds(l, type_base_recur(rt), res, NULL, fcall);
+            }
+            else
+               res = mir_build_abs(mu, it, ai);
+            *out = (vi_val_t){ .kind = VIVAL_INT, .val = res };
+         }
          return true;
       case S_SCALAR_NOT:
          {
@@ -4125,60 +4208,144 @@ static bool vi_lower_builtin_fcall(vi_lower_t *l, tree_t fcall, tree_t decl,
       // Scalar integer & enum arithmetic/relational
       switch (sk) {
       case S_ADD:
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_add(mu, vi_i64_type(mu), vi_to_i64(mu, a.val),
-                                  vi_to_i64(mu, b.val)),
-         };
-         return true;
       case S_SUB:
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_sub(mu, vi_i64_type(mu), vi_to_i64(mu, a.val),
-                                  vi_to_i64(mu, b.val)),
-         };
-         return true;
       case S_MUL:
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_mul(mu, vi_i64_type(mu), vi_to_i64(mu, a.val),
-                                  vi_to_i64(mu, b.val)),
-         };
-         return true;
+         {
+            mir_type_t it = vi_i64_type(mu);
+            mir_value_t ai = vi_to_i64(mu, a.val);
+            mir_value_t bi = vi_to_i64(mu, b.val);
+            type_t rt = tree_type(fcall);
+            mir_value_t res;
+            if (rt != NULL && type_is_integer(rt)) {
+               int64_t ac = 0, bc = 0, rc = 0;
+               const bool both_k = mir_get_const(mu, ai, &ac)
+                  && mir_get_const(mu, bi, &bc);
+               const bool k_ok = both_k
+                  && !(sk == S_ADD ? __builtin_add_overflow(ac, bc, &rc)
+                       : sk == S_SUB ? __builtin_sub_overflow(ac, bc, &rc)
+                       : __builtin_mul_overflow(ac, bc, &rc));
+               type_t at = tree_type(tree_value(tree_param(fcall, 0)));
+               type_t bt_arg = tree_type(tree_value(tree_param(fcall, 1)));
+               int64_t alo = INT64_MIN, ahi = INT64_MAX;
+               int64_t blo = INT64_MIN, bhi = INT64_MAX;
+               type_t a_bt = at != NULL && type_is_integer(at)
+                  ? type_base_recur(at) : NULL;
+               type_t b_bt = bt_arg != NULL && type_is_integer(bt_arg)
+                  ? type_base_recur(bt_arg) : NULL;
+               const bool a32 = a_bt != NULL && range_of(a_bt, 0) != NULL
+                  && folded_bounds(range_of(a_bt, 0), &alo, &ahi)
+                  && alo >= INT32_MIN && ahi <= INT32_MAX;
+               const bool b32 = b_bt != NULL && range_of(b_bt, 0) != NULL
+                  && folded_bounds(range_of(b_bt, 0), &blo, &bhi)
+                  && blo >= INT32_MIN && bhi <= INT32_MAX;
+               if (k_ok)
+                  res = vi_i64(mu, rc);
+               else if (a32 && b32) {
+                  res = (sk == S_ADD) ? mir_build_add(mu, it, ai, bi)
+                     : (sk == S_SUB) ? mir_build_sub(mu, it, ai, bi)
+                     : mir_build_mul(mu, it, ai, bi);
+               }
+               else if (l->spec) {
+                  vi_spec_deopt_range(l, ai, INT32_MIN, INT32_MAX,
+                                      RT_ISLAND_DEOPT_RANGE);
+                  vi_spec_deopt_range(l, bi, INT32_MIN, INT32_MAX,
+                                      RT_ISLAND_DEOPT_RANGE);
+                  res = (sk == S_ADD) ? mir_build_add(mu, it, ai, bi)
+                     : (sk == S_SUB) ? mir_build_sub(mu, it, ai, bi)
+                     : mir_build_mul(mu, it, ai, bi);
+               }
+               else {
+                  mir_value_t locus =
+                     mir_build_debug_locus(mu, tree_to_object(fcall));
+                  res = (sk == S_ADD) ? mir_build_trap_add(mu, it, ai, bi, locus)
+                     : (sk == S_SUB) ? mir_build_trap_sub(mu, it, ai, bi, locus)
+                     : mir_build_trap_mul(mu, it, ai, bi, locus);
+               }
+               vi_check_int_bounds(l, type_base_recur(rt), res, NULL, fcall);
+            }
+            else {
+               res = (sk == S_ADD) ? mir_build_add(mu, it, ai, bi)
+                  : (sk == S_SUB) ? mir_build_sub(mu, it, ai, bi)
+                  : mir_build_mul(mu, it, ai, bi);
+            }
+            *out = (vi_val_t){ .kind = VIVAL_INT, .val = res };
+            return true;
+         }
       case S_DIV:
-         if (l->spec)
-            vi_spec_deopt_zero(l, b.val);
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_div(mu, vi_i64_type(mu), vi_to_i64(mu, a.val),
-                                  vi_to_i64(mu, b.val)),
-         };
-         return true;
       case S_REM:
-         if (l->spec)
-            vi_spec_deopt_zero(l, b.val);
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_rem(mu, vi_i64_type(mu), vi_to_i64(mu, a.val),
-                                  vi_to_i64(mu, b.val)),
-         };
-         return true;
       case S_MOD:
-         if (l->spec)
-            vi_spec_deopt_zero(l, b.val);
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_mod(mu, vi_i64_type(mu), vi_to_i64(mu, a.val),
-                                  vi_to_i64(mu, b.val)),
-         };
-         return true;
+         {
+            mir_type_t it = vi_i64_type(mu);
+            mir_value_t ai = vi_to_i64(mu, a.val);
+            mir_value_t bi = vi_to_i64(mu, b.val);
+            int64_t bconst = 0;
+            const bool b_nz = mir_get_const(mu, bi, &bconst) && bconst != 0;
+            if (!b_nz) {
+               if (l->spec)
+                  vi_spec_deopt_zero(l, bi);
+               else {
+                  mir_value_t locus =
+                     mir_build_debug_locus(mu, tree_to_object(fcall));
+                  mir_build_zero_check(mu, bi, locus);
+               }
+            }
+            mir_value_t res = (sk == S_DIV) ? mir_build_div(mu, it, ai, bi)
+               : (sk == S_REM) ? mir_build_rem(mu, it, ai, bi)
+               : mir_build_mod(mu, it, ai, bi);
+            *out = (vi_val_t){ .kind = VIVAL_INT, .val = res };
+            return true;
+         }
       case S_EXP:
-         *out = (vi_val_t){
-            .kind = VIVAL_INT,
-            .val  = mir_build_exp(mu, vi_i64_type(mu), vi_to_i64(mu, a.val),
-                                  vi_to_i64(mu, b.val)),
-         };
-         return true;
+         {
+            mir_type_t it = vi_i64_type(mu);
+            mir_value_t ai = vi_to_i64(mu, a.val);
+            mir_value_t bi = vi_to_i64(mu, b.val);
+            type_t rt = tree_type(fcall);
+            int64_t aconst = 0, bconst = 0;
+            const bool a_k = mir_get_const(mu, ai, &aconst);
+            const bool b_k = mir_get_const(mu, bi, &bconst);
+            if (l->spec) {
+               if (a_k && b_k && bconst >= 0) {
+                  int64_t f_lo = INT64_MIN, f_hi = INT64_MAX;
+                  if (rt != NULL && type_is_integer(rt)
+                      && range_of(type_base_recur(rt), 0) != NULL)
+                     folded_bounds(range_of(type_base_recur(rt), 0), &f_lo, &f_hi);
+                  bool ovf = false;
+                  int64_t acc = 1, base = aconst;
+                  int64_t exp = bconst;
+                  while (exp > 0 && !ovf) {
+                     if (exp & 1)
+                        ovf = __builtin_mul_overflow(acc, base, &acc);
+                     exp >>= 1;
+                     if (exp > 0 && !ovf)
+                        ovf = __builtin_mul_overflow(base, base, &base);
+                  }
+                  if (!ovf && acc >= f_lo && acc <= f_hi) {
+                     *out = (vi_val_t){ .kind = VIVAL_INT, .val = vi_i64(mu, acc) };
+                     return true;
+                  }
+                  vi_emit_deopt(l, RT_ISLAND_DEOPT_RANGE);
+               }
+               else if (a_k && aconst == 2)
+                  vi_spec_deopt_range(l, bi, 0, 30, RT_ISLAND_DEOPT_RANGE);
+               else if (a_k && (aconst == -1 || aconst == 0 || aconst == 1))
+                  vi_spec_deopt_range(l, bi, 0, INT64_MAX, RT_ISLAND_DEOPT_RANGE);
+               else
+                  vi_spec_deopt_range(l, bi, 0, 1, RT_ISLAND_DEOPT_RANGE);
+               mir_value_t res = mir_build_exp(mu, it, ai, bi);
+               if (rt != NULL && type_is_integer(rt))
+                  vi_check_int_bounds(l, type_base_recur(rt), res, NULL, fcall);
+               *out = (vi_val_t){ .kind = VIVAL_INT, .val = res };
+               return true;
+            }
+            mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(fcall));
+            mir_build_exponent_check(mu, bi, locus);
+            mir_value_t res = mir_build_trap_exp(mu, it, ai, bi, locus);
+            if (rt != NULL && type_is_integer(rt))
+               vi_check_int_bounds(l, type_base_recur(rt), res, NULL, fcall);
+            *out = (vi_val_t){ .kind = VIVAL_INT, .val = res };
+            return true;
+         }
 
       case S_MINIMUM:
       case S_MAXIMUM:
@@ -6276,10 +6443,13 @@ static bool vi_assign_leaf_sig(vi_lower_t *l, const vhdl_isig_t *s,
    if (s->elem_kind == VISIG_ENUM || s->elem_kind == VISIG_INT) {
       if (val.kind != VIVAL_INT)
          return false;
+      mir_value_t iv = vi_to_i64(mu, val.val);
+      if (s->elem_kind == VISIG_INT && s->type != NULL
+          && type_is_integer(s->type))
+         vi_check_int_bounds(l, s->type, iv, NULL, s->decl);
       if (s->byte_size == 1 && !s->is_signed) {
          mir_value_t ptr = vi_state_ptr_at(l, dst_off);
-         mir_value_t v = mir_build_cast(mu, vi_u8_type(mu),
-                                        vi_to_i64(mu, val.val));
+         mir_value_t v = mir_build_cast(mu, vi_u8_type(mu), iv);
          if (l->is_ff && l->ff_dom != NULL && !mir_is_null(l->ff_dirty_var)) {
             mir_value_t cur = mir_build_load(mu, vi_state_ptr_at(l, isig->a_off));
             vi_mark_ff_dirty_if(l, isig, mir_build_cmp(mu, MIR_CMP_NEQ, v, cur));
@@ -6288,7 +6458,7 @@ static bool vi_assign_leaf_sig(vi_lower_t *l, const vhdl_isig_t *s,
          return true;
       }
       mir_type_t vt = mir_vec2_type(mu, (int)s->byte_size * 8, s->is_signed);
-      mir_value_t v = vi_cast_vec2(mu, vt, vi_to_i64(mu, val.val));
+      mir_value_t v = vi_cast_vec2(mu, vt, iv);
       if (l->is_ff && l->ff_dom != NULL && !mir_is_null(l->ff_dirty_var)
           && s->byte_size <= 8) {
          mir_value_t cur = mir_build_island_load(
@@ -8586,6 +8756,8 @@ static void vi_unit_free_cov(vi_lower_t *l)
 static bool vi_lower_stmt(vi_lower_t *l, tree_t stmt)
 {
    const loc_t *old_loc = vi_push_loc(l, stmt);
+   tree_t old_stmt = l->cur_stmt;
+   l->cur_stmt = stmt;
    bool ok;
    if (tree_kind(stmt) == T_CASE) {
       // Each alternative starts from the values known before the case
@@ -8602,6 +8774,7 @@ static bool vi_lower_stmt(vi_lower_t *l, tree_t stmt)
       ok = vi_lower_stmt_inner(l, stmt);
    if (!ok)
       vi_generic_reason(l, "stmt", stmt);
+   l->cur_stmt = old_stmt;
    vi_pop_loc(l, old_loc);
    return ok;
 }

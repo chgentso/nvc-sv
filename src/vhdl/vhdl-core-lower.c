@@ -2319,6 +2319,68 @@ static int32_t vc_emit_slice_oob_guard(vc_ctx_t *ctx, int32_t bit_v,
    return g;
 }
 
+static int32_t vc_guard_int_range(vc_ctx_t *ctx, int32_t val_v,
+                                  int64_t lo, int64_t hi)
+{
+   if (val_v < 0)
+      return val_v;
+   const core_vert_t *vv = &(ctx->r->verts.items[val_v]);
+   if (vv->op == CORE_OP_CONST && vv->const_nwords >= 1) {
+      bool has_xz = false;
+      for (uint32_t i = 0; i < vv->const_nwords; i++) {
+         if (ctx->r->const_b.items[vv->const_off + i] != 0)
+            has_xz = true;
+      }
+      if (!has_xz && vv->width <= 64) {
+         uint64_t u = ctx->r->const_a.items[vv->const_off];
+         if (vv->is_signed && vv->width < 64 && (u & (UINT64_C(1) << (vv->width - 1))))
+            u |= (~UINT64_C(0) << vv->width);
+         const int64_t sv = (int64_t)u;
+         if (vv->is_signed) {
+            if (sv >= lo && sv <= hi)
+               return val_v;
+         }
+         else if (lo >= 0 ? (u >= (uint64_t)lo && u <= (uint64_t)hi)
+                          : (hi >= 0 && u <= (uint64_t)hi))
+            return val_v;
+      }
+   }
+   const uint32_t vw = vv->width;
+   const bool vsgn = vv->is_signed != 0;
+   const uint32_t cw = (vw > 64) ? vw : 64u;
+   const bool csgn = vsgn || lo < 0;
+   int32_t wv = vc_resize(ctx->r, val_v, cw, vsgn);
+   int32_t lo_v = vc_const_u64(ctx->r, cw, csgn, true, (uint64_t)lo, 0);
+   int32_t hi_v = vc_const_u64(ctx->r, cw, csgn, true, (uint64_t)hi, 0);
+   int32_t lt = vc_binary(ctx->r, CORE_OP_LT, 1, csgn, true, wv, lo_v);
+   int32_t gt = vc_binary(ctx->r, CORE_OP_GT, 1, csgn, true, wv, hi_v);
+   int32_t oob = vc_binary(ctx->r, CORE_OP_OR, 1, false, true, lt, gt);
+   if (ctx->path_cond >= 0) {
+      int32_t pc = ctx->path_cond;
+      if (!ctx->r->verts.items[pc].is_two_state)
+         pc = vc_unary(ctx->r, CORE_OP_COERCE_2S, 1, false, true, pc);
+      oob = vc_binary(ctx->r, CORE_OP_AND, 1, false, true, pc, oob);
+   }
+   vv = &(ctx->r->verts.items[val_v]);
+   int32_t g = vc_add_vert(ctx->r, CORE_OP_GUARD, vv->width,
+                           vv->is_signed != 0, vv->is_two_state != 0);
+   ctx->r->verts.items[g].subkind = CORE_GUARD_RANGE_OOB;
+   ctx->r->verts.items[g].a = oob;
+   ctx->r->verts.items[g].b = val_v;
+   return g;
+}
+
+static int32_t vc_guard_type_int_bounds(vc_ctx_t *ctx, type_t t, int32_t val_v)
+{
+   if (t == NULL || !type_is_integer(t))
+      return val_v;
+   tree_t r = range_of(t, 0);
+   int64_t lo, hi;
+   if (r == NULL || !folded_bounds(r, &lo, &hi))
+      return val_v;
+   return vc_guard_int_range(ctx, val_v, lo, hi);
+}
+
 static int32_t vc_lower_expr(vc_ctx_t *ctx, tree_t expr, bool use_ssa);
 static bool vc_lower_stmt_list(vc_ctx_t *ctx, tree_t container,
                                int start_idx, int end_idx, bool use_ssa);
@@ -3631,6 +3693,28 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          const bool is_neg = (fname[1] == '-');
          int32_t res = vc_unary(ctx->r, is_neg ? CORE_OP_NEG : CORE_OP_ABS,
                                 aw, true, a2s, a);
+         if (type_is_integer(tree_type(expr)) && type_is_integer(tree_type(p0))) {
+            type_t bt = type_base_recur(tree_type(expr));
+            int64_t blo = INT32_MIN, bhi = INT32_MAX;
+            if (range_of(bt, 0) != NULL)
+               folded_bounds(range_of(bt, 0), &blo, &bhi);
+            const uint32_t ww = MAX(aw + 1u, 64u);
+            int32_t wa = vc_resize(ctx->r, a, ww, asgn);
+            int32_t wres = vc_unary(ctx->r, is_neg ? CORE_OP_NEG : CORE_OP_ABS,
+                                    ww, true, a2s, wa);
+            wres = vc_guard_int_range(ctx, wres, blo, bhi);
+            if (ctx->r->verts.items[wres].op == CORE_OP_GUARD) {
+               const int32_t oob = ctx->r->verts.items[wres].a;
+               const core_vert_t *rv = &(ctx->r->verts.items[res]);
+               int32_t g = vc_add_vert(ctx->r, CORE_OP_GUARD, rv->width,
+                                       rv->is_signed != 0,
+                                       rv->is_two_state != 0);
+               ctx->r->verts.items[g].subkind = CORE_GUARD_RANGE_OOB;
+               ctx->r->verts.items[g].a = oob;
+               ctx->r->verts.items[g].b = res;
+               res = g;
+            }
+         }
          if (!a2s && vc_fn_is_std_logic_arith_pkg(fn)) {
             if (ctx->path_cond < 0)
                ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
@@ -4057,6 +4141,30 @@ static int32_t vc_lower_fcall(vc_ctx_t *ctx, tree_t expr, bool use_ssa)
          else if (strcmp(fname, "\"mod\"") == 0) op = CORE_OP_VMOD;
          else                                    op = CORE_OP_MOD;
          int32_t res = vc_binary(ctx->r, op, cw, sgn, ts && r2s, a, b);
+         if (!is_divmod && !a_is_vec && !b_is_vec
+             && type_is_integer(tree_type(expr))
+             && have_a && ati.is_scalar_int && have_b && bti.is_scalar_int) {
+            type_t bt = type_base_recur(tree_type(expr));
+            int64_t blo = INT32_MIN, bhi = INT32_MAX;
+            if (range_of(bt, 0) != NULL)
+               folded_bounds(range_of(bt, 0), &blo, &bhi);
+            const uint32_t ww = 64u;
+            int32_t wa = vc_resize(ctx->r, a_raw, ww, a_sgn);
+            int32_t wb = vc_resize(ctx->r, b_raw, ww, b_sgn);
+            int32_t wres = vc_binary(ctx->r, op, ww, true, true, wa, wb);
+            wres = vc_guard_int_range(ctx, wres, blo, bhi);
+            if (ctx->r->verts.items[wres].op == CORE_OP_GUARD) {
+               const int32_t oob = ctx->r->verts.items[wres].a;
+               const core_vert_t *rv = &(ctx->r->verts.items[res]);
+               int32_t g = vc_add_vert(ctx->r, CORE_OP_GUARD, rv->width,
+                                       rv->is_signed != 0,
+                                       rv->is_two_state != 0);
+               ctx->r->verts.items[g].subkind = CORE_GUARD_RANGE_OOB;
+               ctx->r->verts.items[g].a = oob;
+               ctx->r->verts.items[g].b = res;
+               res = g;
+            }
+         }
          const bool warn_num = !ts && vc_fn_is_numeric_pkg(fn);
          if (warn_num && ctx->path_cond < 0)
             ctx->r->verts.items[res].flags |= CORE_VERT_IEEE_WARN;
@@ -5590,6 +5698,8 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
                                     &lstart, &lcnt, NULL) && lcnt == 1) {
          const vc_sig_t *sg = &(ctx->sigs.items[lstart]);
          vc_sig_undo_save(ctx, (int32_t)lstart);
+         if (sg->ti.elem_kind == VISIG_INT)
+            rhs = vc_guard_type_int_bounds(ctx, tree_type(target), rhs);
          ctx->sig_val[lstart] = vc_resize(ctx->r, rhs, sg->ti.width, sg->ti.is_signed);
          vc_note_sig_write_range(ctx, (int32_t)lstart, 0, sg->ti.width, true);
          return true;
@@ -5604,6 +5714,8 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
          vc_var_t *v = vc_find_var(ctx, decl);
          if (v == NULL)
             return vc_fail(ctx, "unknown var target");
+         if (v->ti.elem_kind == VISIG_INT)
+            rhs = vc_guard_type_int_bounds(ctx, tree_type(target), rhs);
          v->cur_v = vc_resize(ctx->r, rhs, v->ti.width, v->ti.is_signed);
          v->is_const_int = false;
          return true;
@@ -5613,6 +5725,8 @@ static bool vc_lower_target_assign(vc_ctx_t *ctx, tree_t target, int32_t rhs,
          return vc_fail_soft(ctx, "unknown signal target");
       const vc_sig_t *s = &(ctx->sigs.items[sidx]);
       vc_sig_undo_save(ctx, sidx);
+      if (s->ti.elem_kind == VISIG_INT)
+         rhs = vc_guard_type_int_bounds(ctx, tree_type(target), rhs);
       ctx->sig_val[sidx] = vc_resize(ctx->r, rhs, s->ti.width, s->ti.is_signed);
       vc_note_sig_write_range(ctx, sidx, 0, s->ti.width, true);
       return true;
