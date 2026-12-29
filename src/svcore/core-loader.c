@@ -21,6 +21,7 @@
 
 #include "svcore/core-loader.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,16 +50,21 @@
 #define CORE_SLAB_HUGE_ALIGN  ((size_t)2u * 1024u * 1024u)
 #define CORE_SLAB_CODE_MIN    ((size_t)4u * 1024u * 1024u)
 #define CORE_SLAB_CODE_ALIGN  ((size_t)64u)
+#define CORE_SLAB_INIT_OFFSET ((size_t)0x8000u)
 
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
+// Permanent RWX slabs keep each object's code, rodata, data, and stubs inside
+// one contiguous 2 MB-aligned region (avoiding R_X86_64_PC32 / ADRP cross-slab
+// splits and concurrent mprotect races while previously loaded kernels run).
 typedef struct core_slab {
    struct core_slab *next;
    uint8_t          *base;
    size_t            cap;
    size_t            used;
+   size_t            flushed;
 } core_slab_t;
 
 typedef struct {
@@ -179,16 +185,32 @@ static void core_loader_report_error(void *ctx, LLVMErrorRef err)
 }
 
 #ifdef CORE_LOADER_USE_SLAB
-static size_t core_slab_align_up(size_t val, size_t align)
+static bool core_slab_align_up(size_t val, size_t align, size_t *out)
 {
-   if (align <= 1u)
-      return val;
-   return (val + align - 1u) & ~(align - 1u);
+   if (align == 0u)
+      align = 1u;
+   // Round non-power-of-two alignments up to the next power of two.
+   if ((align & (align - 1u)) != 0u) {
+      size_t p = 1u;
+      while (p < align) {
+         if (p > SIZE_MAX / 2u)
+            return false;
+         p *= 2u;
+      }
+      align = p;
+   }
+   const size_t mask = align - 1u;
+   if (val > SIZE_MAX - mask)
+      return false;
+   *out = (val + mask) & ~mask;
+   return true;
 }
 
 static uint8_t *core_slab_map(size_t sz, int prot, int huge_align)
 {
    if (huge_align) {
+      if (sz > SIZE_MAX - CORE_SLAB_HUGE_ALIGN)
+         return NULL;
       const size_t total = sz + CORE_SLAB_HUGE_ALIGN;
       const int map_prot = (prot & PROT_EXEC) ? (PROT_READ | PROT_WRITE) : prot;
       void *raw = mmap(NULL, total, map_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -230,14 +252,22 @@ static uint8_t *core_slab_alloc(core_slab_t **head, size_t size, size_t align,
 
    core_slab_t *s = *head;
    if (s != NULL) {
-      const size_t off = core_slab_align_up(s->used, align);
-      if (off <= s->cap && size <= s->cap - off) {
+      size_t off = 0;
+      if (core_slab_align_up(s->used, align, &off)
+          && off <= s->cap && size <= s->cap - off) {
          s->used = off + size;
          return s->base + off;
       }
    }
 
-   const size_t need = core_slab_align_up(size, map_align);
+   size_t start_off = 0;
+   if (!core_slab_align_up(CORE_SLAB_INIT_OFFSET, align, &start_off))
+      return NULL;
+   if (size > SIZE_MAX - start_off)
+      return NULL;
+   size_t need = 0;
+   if (!core_slab_align_up(start_off + size, map_align, &need))
+      return NULL;
    const size_t cap = (need > min_slab_sz) ? need : min_slab_sz;
    uint8_t *mem = core_slab_map(cap, prot, huge_align);
    if (mem == NULL)
@@ -248,12 +278,13 @@ static uint8_t *core_slab_alloc(core_slab_t **head, size_t size, size_t align,
       munmap(mem, cap);
       return NULL;
    }
-   ns->next = *head;
-   ns->base = mem;
-   ns->cap  = cap;
-   ns->used = size;
+   ns->next    = *head;
+   ns->base    = mem;
+   ns->cap     = cap;
+   ns->used    = start_off + size;
+   ns->flushed = start_off;
    *head = ns;
-   return mem;
+   return mem + start_off;
 }
 
 static void core_slab_free_list(core_slab_t *head)
@@ -315,7 +346,7 @@ static uint8_t *core_slab_alloc_data(void *ctx, uintptr_t size,
                           PROT_READ | PROT_WRITE | PROT_EXEC, 1);
 }
 
-static void core_slab_reserve_for_obj(core_slab_pool_t *pool, size_t obj_sz)
+static bool core_slab_reserve_for_obj(core_slab_pool_t *pool, size_t obj_sz)
 {
    // Ensure the object's code, rodata, data, and stubs fit in one slab so
    // intra-object small-code-model relocations cannot cross slab boundaries.
@@ -323,27 +354,35 @@ static void core_slab_reserve_for_obj(core_slab_pool_t *pool, size_t obj_sz)
       ? obj_sz : (obj_sz * 4u + 65536u);
    core_slab_t *s = pool->slabs;
    if (s != NULL) {
-      const size_t off = core_slab_align_up(s->used, CORE_SLAB_CODE_ALIGN);
-      if (off <= s->cap && est <= s->cap - off)
-         return;
+      size_t off = 0;
+      if (core_slab_align_up(s->used, CORE_SLAB_CODE_ALIGN, &off)
+          && off <= s->cap && est <= s->cap - off)
+         return true;
    }
-   const size_t need = core_slab_align_up(est, CORE_SLAB_HUGE_ALIGN);
+   if (est > SIZE_MAX - CORE_SLAB_INIT_OFFSET)
+      return false;
+   size_t need = 0;
+   if (!core_slab_align_up(est + CORE_SLAB_INIT_OFFSET, CORE_SLAB_HUGE_ALIGN,
+                           &need))
+      return false;
    const size_t cap = (need > CORE_SLAB_CODE_MIN) ? need : CORE_SLAB_CODE_MIN;
    uint8_t *mem = core_slab_map(cap, PROT_READ | PROT_WRITE | PROT_EXEC, 1);
    if (mem == NULL)
-      return;
+      return false;
    core_slab_t *ns = calloc(1, sizeof(*ns));
    if (ns == NULL) {
       munmap(mem, cap);
-      return;
+      return false;
    }
    ns->next = pool->slabs;
    ns->base = mem;
    ns->cap  = cap;
    // Offset initial placement past offset 0 so hot svcore kernels do not
    // alias jit-code's 2MB-aligned offset-0 pages in BTB / L1i sets.
-   ns->used = (cap >= CORE_SLAB_CODE_MIN) ? (size_t)0x8000u : 0u;
+   ns->used    = CORE_SLAB_INIT_OFFSET;
+   ns->flushed = CORE_SLAB_INIT_OFFSET;
    pool->slabs = ns;
+   return true;
 }
 
 static LLVMBool core_slab_finalize(void *ctx, char **err_msg)
@@ -352,8 +391,11 @@ static LLVMBool core_slab_finalize(void *ctx, char **err_msg)
    core_loader_t *ld = (core_loader_t *)ctx;
 #if defined(__aarch64__)
    for (core_slab_t *s = ld->slabs.slabs; s != NULL; s = s->next) {
-      if (s->used > 0)
-         __builtin___clear_cache((char *)s->base, (char *)(s->base + s->used));
+      if (s->used > s->flushed) {
+         __builtin___clear_cache((char *)s->base + s->flushed,
+                                 (char *)s->base + s->used);
+         s->flushed = s->used;
+      }
    }
 #else
    (void)ld;
@@ -488,7 +530,10 @@ void *core_loader_load_obj(core_loader_t *ld, const char *name,
    core_loader_lock(ld);
 #ifdef CORE_LOADER_USE_SLAB
    ld->slabs.obj_first_code = 1;
-   core_slab_reserve_for_obj(&ld->slabs, obj_sz);
+   if (!core_slab_reserve_for_obj(&ld->slabs, obj_sz)) {
+      core_loader_unlock(ld);
+      return NULL;
+   }
 #endif
 
    char jd_name[64];
