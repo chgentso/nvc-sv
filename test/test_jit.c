@@ -2247,6 +2247,51 @@ START_TEST(test_lvn14)
 }
 END_TEST
 
+START_TEST(test_lvn15)
+{
+   jit_t *j = jit_new(NULL, NULL);
+
+   // R32-6: MUL with overflow/carry cc must not drop flags on constant/identity
+   // rewrites, and MUL with cc=NONE and constant arg1 must preserve INT64 kind.
+   // R32-7: $EXP with a register holding constant 2 must emit J_SHL #1, exp
+   // (INT64 kind), not J_SHL R1, exp (REG kind).
+   const char *text =
+      "    CMP.EQ      #1, #1         \n"
+      "    MUL.32.O    R1, R0, #0     \n"
+      "    MUL.32.O    R2, R0, #1     \n"
+      "    MUL.32.O    R3, #2, #3     \n"
+      "    MUL.32      R4, #1, #7     \n"
+      "    MOV         R5, #2         \n"
+      "    $EXP        R6, R5, R0     \n"
+      "    SEND        #0, R1         \n"
+      "    SEND        #1, R2         \n"
+      "    SEND        #2, R3         \n"
+      "    SEND        #3, R4         \n"
+      "    SEND        #4, R6         \n"
+      "    RET                        \n";
+
+   jit_handle_t h = jit_assemble(j, ident_new("myfunc15"), text);
+
+   jit_func_t *f = jit_get_func(j, h);
+   jit_do_lvn(f);
+
+   ck_assert_int_eq(f->irbuf[1].op, J_MUL);
+   ck_assert_int_eq(f->irbuf[1].cc, JIT_CC_O);
+   ck_assert_int_eq(f->irbuf[2].op, J_MUL);
+   ck_assert_int_eq(f->irbuf[2].cc, JIT_CC_O);
+   ck_assert_int_eq(f->irbuf[3].op, J_MUL);
+   ck_assert_int_eq(f->irbuf[3].cc, JIT_CC_O);
+
+   check_unary(f, 4, J_MOV, CONST(7));
+
+   ck_assert_int_eq(f->irbuf[6].op, J_SHL);
+   ck_assert_int_eq(f->irbuf[6].arg1.kind, JIT_VALUE_INT64);
+   ck_assert_int_eq(f->irbuf[6].arg1.int64, 1);
+
+   jit_free(j);
+}
+END_TEST
+
 static unsigned count_cache_objs(const char *dir, size_t *total_bytes,
                                  char **first_file)
 {
@@ -4445,6 +4490,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_lvn12);
    tcase_add_test(tc, test_lvn13);
    tcase_add_test(tc, test_lvn14);
+   tcase_add_test(tc, test_lvn15);
    tcase_add_test(tc, test_cache_sha256);
    tcase_add_test(tc, test_cache_eviction);
    tcase_add_test(tc, test_cache_ignores_parent_dir_objs);

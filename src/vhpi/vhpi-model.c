@@ -3045,12 +3045,44 @@ static const char *vhpi_verilog_name_kind(tree_t block, const char *name)
    return NULL;
 }
 
+static const loc_t *vhpi_region_protect_loc(c_vhpiObject *obj)
+{
+   if (obj == NULL)
+      return NULL;
+   const loc_t *loc = obj_loc(obj);
+   if (loc != NULL && loc_is_protected(loc))
+      return loc;
+   if (obj->tree != NULL && tree_kind(obj->tree) == T_BLOCK
+       && tree_decls(obj->tree) > 0) {
+      tree_t d0 = tree_decl(obj->tree, 0);
+      if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
+         tree_t ref = tree_ref(d0);
+         const loc_t *rl = tree_kind(ref) == T_VERILOG
+            ? vlog_loc(tree_vlog(ref)) : tree_loc(ref);
+         if (loc_is_protected(rl))
+            return rl;
+      }
+      const int ndecls = tree_decls(obj->tree);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(obj->tree, i);
+         if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL) {
+            const loc_t *dl = tree_kind(d) == T_VERILOG
+               ? vlog_loc(tree_vlog(d)) : tree_loc(d);
+            if (loc_is_protected(dl))
+               return dl;
+         }
+      }
+   }
+   return NULL;
+}
+
 static bool vhpi_obj_allowed(c_vhpiObject *obj, c_vhpiObject *scope_obj)
 {
    if (obj == NULL || obj->kind == vhpiPortDeclK)
       return true;
 
-   const loc_t *sloc = scope_obj != NULL ? obj_loc(scope_obj) : NULL;
+   const loc_t *sloc = scope_obj != NULL
+      ? vhpi_region_protect_loc(scope_obj) : NULL;
    const loc_t *oloc = obj_loc(obj);
    const loc_t *ploc = (sloc != NULL && loc_is_protected(sloc)) ? sloc
       : ((oloc != NULL && loc_is_protected(oloc)) ? oloc : NULL);
@@ -3126,8 +3158,11 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
    else if ((where = from_handle(scope)) == NULL)
       return NULL;
 
+   c_vhpiObject *parent_region = NULL;
+   bool via_allowed_prefix = false;
    for (; elem != NULL; elem = strtok_r(NULL, ":.", &saveptr)) {
       bool found = false;
+      via_allowed_prefix = false;
       c_iterator it = {};
       c_abstractRegion *region = is_abstractRegion(where);
 
@@ -3137,6 +3172,7 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
             if (vhpi_name_cmp(decls->items[i], elem)) {
                if (vhpi_child_blocked(where, decls->items[i]))
                   return NULL;
+               parent_region = where;
                where = decls->items[i];
                found = true;
                break;
@@ -3148,6 +3184,14 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
             for (int i = 0; i < stmts->count; i++) {
                c_abstractRegion *r = is_abstractRegion(stmts->items[i]);
                if (r != NULL && vhpi_name_cmp(stmts->items[i], elem)) {
+                  const loc_t *wloc = vhpi_region_protect_loc(where);
+                  if (wloc != NULL) {
+                     const protect_rights_t *pr =
+                        protect_get_rights(loc_rights_id(wloc));
+                     if (!(pr->flags & PROT_R_CHILD_VISIBLE))
+                        return NULL;
+                  }
+                  parent_region = where;
                   where = &(r->object);
                   found = true;
                   break;
@@ -3183,8 +3227,12 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
          *index = '(';
 
          if (prefix != NULL) {
+            if (vhpi_child_blocked(where, prefix))
+               return NULL;
+            parent_region = where;
             where = prefix;
             found = true;
+            via_allowed_prefix = true;
          }
 
          for (char *p = index; found && *p == '('; ) {
@@ -3256,6 +3304,10 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
          return NULL;
       }
    }
+
+   if (where != NULL && is_abstractRegion(where) == NULL
+       && !via_allowed_prefix && !vhpi_obj_allowed(where, parent_region))
+      return NULL;
 
    return user_handle_for(where);
 }

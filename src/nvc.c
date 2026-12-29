@@ -3761,6 +3761,41 @@ static int netlist_cmd(int argc, char **argv, cmd_state_t *state)
    tree_t top = tree_from_object(obj);
    assert(top != NULL);
 
+   {
+      uint32_t prid = 0;
+      bool is_prot = false;
+      if (loc_is_protected(tree_loc(top))) {
+         prid = loc_rights_id(tree_loc(top));
+         is_prot = true;
+      }
+      else if (tree_stmts(top) == 1) {
+         tree_t b = tree_stmt(top, 0);
+         if (loc_is_protected(tree_loc(b))) {
+            prid = loc_rights_id(tree_loc(b));
+            is_prot = true;
+         }
+         else if (tree_kind(b) == T_BLOCK && tree_decls(b) > 0) {
+            tree_t h = tree_decl(b, 0);
+            if (tree_kind(h) == T_HIER && tree_has_ref(h)) {
+               tree_t ref = tree_ref(h);
+               const loc_t *rl = tree_kind(ref) == T_VERILOG
+                  ? vlog_loc(tree_vlog(ref)) : tree_loc(ref);
+               if (loc_is_protected(rl)) {
+                  prid = loc_rights_id(rl);
+                  is_prot = true;
+               }
+            }
+         }
+      }
+      if (is_prot) {
+         const protect_rights_t *r = protect_get_rights(prid);
+         if ((r->flags & (PROT_R_VIS_WAVES | PROT_R_VIS_VPI))
+             != (PROT_R_VIS_WAVES | PROT_R_VIS_VPI))
+            fatal("cannot export netlist for protected design unit %s",
+                  istr(state->top_level));
+      }
+   }
+
    const conn_build_opts_t bopts = { .evidence = opts.evidence };
    conn_design_t *cd = conn_build_with(top, &bopts);
    if (cd == NULL)

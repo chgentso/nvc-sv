@@ -319,6 +319,8 @@ struct _conn_block {
    bool          interface; // SystemVerilog interface instance: all of its
                             // signals are ports and are also nets of the
                             // parent named LABEL.SIGNAL
+   bool          protected_ip; // Encrypted IEEE 1735 block
+   uint32_t      rights_id;    // Interned rights ID when protected_ip
    conn_block_t *parent;
    conn_inst_t  *inst;       // Instance in parent, NULL for a root
    const char   *src;

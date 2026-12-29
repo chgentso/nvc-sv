@@ -25,6 +25,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "phase.h"
+#include "protect.h"
 #include "tree.h"
 #include "type.h"
 #include "vlog/vlog-node.h"
@@ -3795,6 +3796,48 @@ static void scan_stmts(bctx_t *bc, tree_t blk, const char *prefix, int pass)
    }
 }
 
+static bool conn_block_protect_rid(tree_t b, vlog_node_t body,
+                                   uint32_t *rid_out)
+{
+   if (b != NULL && loc_is_protected(tree_loc(b))) {
+      *rid_out = loc_rights_id(tree_loc(b));
+      return true;
+   }
+   if (body != NULL && loc_is_protected(vlog_loc(body))) {
+      *rid_out = loc_rights_id(vlog_loc(body));
+      return true;
+   }
+   if (b != NULL && tree_kind(b) == T_BLOCK && tree_decls(b) > 0) {
+      tree_t d0 = tree_decl(b, 0);
+      if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
+         tree_t ref = tree_ref(d0);
+         const loc_t *rl = tree_kind(ref) == T_VERILOG
+            ? vlog_loc(tree_vlog(ref)) : tree_loc(ref);
+         if (loc_is_protected(rl)) {
+            *rid_out = loc_rights_id(rl);
+            return true;
+         }
+      }
+      const int ndecls = tree_decls(b);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(b, i);
+         if (tree_kind(d) == T_VERILOG) {
+            const loc_t *vl = vlog_loc(tree_vlog(d));
+            if (loc_is_protected(vl)) {
+               *rid_out = loc_rights_id(vl);
+               return true;
+            }
+         }
+         else if (tree_kind(d) == T_SIGNAL_DECL
+                  && loc_is_protected(tree_loc(d))) {
+            *rid_out = loc_rights_id(tree_loc(d));
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
 static conn_block_t *build_instance(conn_design_t *cd, tree_t b,
                                     conn_block_t *parent, const char *label,
                                     tree_t outer)
@@ -3922,23 +3965,46 @@ static conn_block_t *build_instance(conn_design_t *cd, tree_t b,
       }
    }
 
-   scan_decls(&bc, b, "");
-
-   if (blk->interface) {
-      // The signals of an interface are its ports as far as the parent is
-      // concerned: they are connected to nets of the parent
-      for (unsigned i = bc.nports; i < bc.nets.count; i++) {
-         bc.nets.items[i]->dir = CONN_INOUT;
-         bc.nets.items[i]->iface = true;
+   uint32_t prid = 0;
+   bool hide_internals = false;
+   if (conn_block_protect_rid(b, body, &prid)) {
+      blk->protected_ip = true;
+      blk->rights_id = prid;
+   }
+   else if (parent != NULL && parent->protected_ip
+            && !(protect_get_rights(parent->rights_id)->flags
+                 & PROT_R_CHILD_VISIBLE)) {
+      blk->protected_ip = true;
+      blk->rights_id = parent->rights_id;
+   }
+   if (blk->protected_ip) {
+      const protect_rights_t *pr = protect_get_rights(blk->rights_id);
+      if ((pr->flags & (PROT_R_VIS_WAVES | PROT_R_VIS_VPI))
+          != (PROT_R_VIS_WAVES | PROT_R_VIS_VPI)) {
+         blk->blackbox = true;
+         hide_internals = true;
       }
-      bc.nports = bc.nets.count;
    }
 
-   // Interface instances first as other blocks refer to their signals,
-   // then the other instances, then processes which can refer to signals
-   // of the instances through hierarchical names
-   for (int pass = 0; pass < 3; pass++)
-      scan_stmts(&bc, b, "", pass);
+   if (!hide_internals) {
+      scan_decls(&bc, b, "");
+
+      if (blk->interface) {
+         // The signals of an interface are its ports as far as the parent is
+         // concerned: they are connected to nets of the parent
+         for (unsigned i = bc.nports; i < bc.nets.count; i++) {
+            bc.nets.items[i]->dir = CONN_INOUT;
+            bc.nets.items[i]->iface = true;
+         }
+         bc.nports = bc.nets.count;
+      }
+
+      // Interface instances first as other blocks refer to their signals,
+      // then the other instances, then processes which can refer to signals
+      // of the instances through hierarchical names
+      for (int pass = 0; pass < 3; pass++)
+         scan_stmts(&bc, b, "", pass);
+   }
 
    blk->nets   = DDUP(cd, bc.nets, conn_net_t *);
    blk->nnets  = bc.nets.count;

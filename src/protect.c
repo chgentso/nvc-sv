@@ -1309,6 +1309,7 @@ static bool verify_digest(const char *method_name, const unsigned char *data,
 typedef struct {
    const char *p;
    const char *end;
+   unsigned    depth;
    bool        err;
 } rexpr_t;
 
@@ -1353,6 +1354,8 @@ static rval_t rexpr_parse_or(rexpr_t *e);
 static rval_t rexpr_parse_atom(rexpr_t *e)
 {
    rval_t v = { 0 };
+   if (e->err)
+      return v;
    rexpr_ws(e);
    if (e->p >= e->end) {
       e->err = true;
@@ -1360,8 +1363,14 @@ static rval_t rexpr_parse_atom(rexpr_t *e)
    }
 
    if (*e->p == '(') {
+      if (++e->depth > 256) {
+         e->depth--;
+         e->err = true;
+         return v;
+      }
       e->p++;
       v = rexpr_parse_or(e);
+      e->depth--;
       if (!rexpr_match(e, ")"))
          e->err = true;
       return v;
@@ -1416,9 +1425,17 @@ static rval_t rexpr_parse_atom(rexpr_t *e)
 
 static rval_t rexpr_parse_unary(rexpr_t *e)
 {
+   if (e->err)
+      return (rval_t){ 0 };
    rexpr_ws(e);
    if (rexpr_match(e, "!")) {
+      if (++e->depth > 256) {
+         e->depth--;
+         e->err = true;
+         return (rval_t){ 0 };
+      }
       rval_t v = rexpr_parse_unary(e);
+      e->depth--;
       bool b = !rval_truthy(&v);
       rval_free(&v);
       return (rval_t){ .is_str = false, .bval = b };
@@ -1495,6 +1512,9 @@ static rval_t rexpr_eval(const char *s, size_t len, bool *ok)
       v = cond ? tval : fval;
       rval_free(cond ? &fval : &tval);
    }
+   rexpr_ws(&e);
+   if (e.p != e.end)
+      e.err = true;
    *ok = !e.err;
    return v;
 }
@@ -1702,7 +1722,7 @@ static void parse_viewport_spec(const char *p, const char *end,
    free(acc);
 }
 
-static void apply_control_directive(const char *sub_kw, const char *rhs,
+static bool apply_control_directive(const char *sub_kw, const char *rhs,
                                     size_t rhs_len, bool in_toolblock,
                                     bool *toolblock_matches,
                                     protect_rights_t *rights,
@@ -1711,21 +1731,25 @@ static void apply_control_directive(const char *sub_kw, const char *rhs,
    if (str_ieq(sub_kw, "tool_name") && in_toolblock) {
       bool ok = false;
       rval_t v = rexpr_eval(rhs, rhs_len, &ok);
-      if (ok && v.is_str && !str_ieq(v.sval, "nvc-sv")
+      if (!ok) {
+         rval_free(&v);
+         return false;
+      }
+      if (v.is_str && !str_ieq(v.sval, "nvc-sv")
           && !str_ieq(v.sval, "nvc") && strcmp(v.sval, "*") != 0)
          *toolblock_matches = false;
       rval_free(&v);
-      return;
+      return true;
    }
 
    if (in_toolblock && !*toolblock_matches)
-      return;
+      return true;
 
    bool ok = false;
    rval_t v = rexpr_eval(rhs, rhs_len, &ok);
    if (!ok) {
       rval_free(&v);
-      return;
+      return false;
    }
 
    if (str_ieq(sub_kw, "decryption") || str_ieq(sub_kw, "simulation")) {
@@ -1758,6 +1782,7 @@ static void apply_control_directive(const char *sub_kw, const char *rhs,
    }
 
    rval_free(&v);
+   return true;
 }
 
 protect_status_t protect_eval_rights(const char *text, size_t len,
@@ -1835,9 +1860,16 @@ protect_status_t protect_eval_rights(const char *text, size_t len,
                // have one expression per control directive)
                size_t rhs_len = (size_t)(end - rhs);
                p = end;
-               apply_control_directive(sub, rhs, rhs_len, in_toolblock,
-                                       &toolblock_matches, rights,
-                                       &decrypt_denied);
+               if (!apply_control_directive(sub, rhs, rhs_len, in_toolblock,
+                                            &toolblock_matches, rights,
+                                            &decrypt_denied)) {
+                  set_error(err_out,
+                            "invalid IEEE 1735 control expression for '%s'",
+                            sub);
+                  free(sub);
+                  free(kw);
+                  return PROTECT_ERR_SYNTAX;
+               }
             }
             free(sub);
          }

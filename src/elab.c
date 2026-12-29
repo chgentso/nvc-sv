@@ -33,6 +33,7 @@
 #include "object.h"
 #include "option.h"
 #include "phase.h"
+#include "protect.h"
 #include "sdf/sdf-annot.h"
 #include "sdf/sdf-util.h"
 #include "printf.h"
@@ -14694,6 +14695,158 @@ static vlog_node_t elab_hier_ref_enum(tree_t b, ident_t id)
    return NULL;
 }
 
+static const loc_t *elab_tree_protect_loc(tree_t t)
+{
+   if (t == NULL)
+      return NULL;
+   if (tree_kind(t) == T_VERILOG) {
+      const loc_t *vl = vlog_loc(tree_vlog(t));
+      if (loc_is_protected(vl))
+         return vl;
+   }
+   const loc_t *loc = tree_loc(t);
+   if (loc_is_protected(loc))
+      return loc;
+   return NULL;
+}
+
+static const loc_t *elab_block_protect_loc(tree_t b, hash_t *parents)
+{
+   for (tree_t it = b; it != NULL;
+        it = parents != NULL ? hash_get(parents, it) : NULL) {
+      const loc_t *loc = elab_tree_protect_loc(it);
+      if (loc != NULL) {
+         if (it == b)
+            return loc;
+         const protect_rights_t *r = protect_get_rights(loc_rights_id(loc));
+         if (!(r->flags & PROT_R_CHILD_VISIBLE))
+            return loc;
+         return NULL;
+      }
+      if (tree_kind(it) == T_BLOCK && tree_decls(it) > 0) {
+         tree_t d0 = tree_decl(it, 0);
+         if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
+            loc = elab_tree_protect_loc(tree_ref(d0));
+            if (loc != NULL) {
+               if (it == b)
+                  return loc;
+               const protect_rights_t *r =
+                  protect_get_rights(loc_rights_id(loc));
+               if (!(r->flags & PROT_R_CHILD_VISIBLE))
+                  return loc;
+               return NULL;
+            }
+         }
+         const int ndecls = tree_decls(it);
+         for (int i = 0; i < ndecls; i++) {
+            tree_t d = tree_decl(it, i);
+            if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL) {
+               loc = elab_tree_protect_loc(d);
+               if (loc != NULL) {
+                  if (it == b)
+                     return loc;
+                  const protect_rights_t *r =
+                     protect_get_rights(loc_rights_id(loc));
+                  if (!(r->flags & PROT_R_CHILD_VISIBLE))
+                     return loc;
+                  return NULL;
+               }
+            }
+         }
+      }
+   }
+   return NULL;
+}
+
+static bool elab_crosses_into_protected(tree_t caller, tree_t target,
+                                        hash_t *parents,
+                                        const loc_t **tloc_out)
+{
+   const loc_t *tloc = elab_block_protect_loc(target, parents);
+   if (tloc == NULL)
+      return false;
+   const loc_t *cloc = elab_block_protect_loc(caller, parents);
+   if (cloc != NULL && cloc->file_ref == tloc->file_ref)
+      return false;
+   if (tloc_out != NULL)
+      *tloc_out = tloc;
+   return true;
+}
+
+static bool elab_block_is_port(tree_t b, ident_t id)
+{
+   if (b == NULL || id == NULL || tree_kind(b) != T_BLOCK)
+      return false;
+   if (vlog_hier_vhdl_port(b, id) != NULL)
+      return true;
+   const int nports = tree_ports(b);
+   for (int i = 0; i < nports; i++) {
+      if (ident_casecmp(tree_ident(tree_port(b, i)), id))
+         return true;
+   }
+   if (tree_decls(b) > 0) {
+      tree_t h = tree_decl(b, 0);
+      if (tree_kind(h) == T_HIER && tree_has_ref(h)
+          && tree_kind(tree_ref(h)) == T_VERILOG) {
+         vlog_node_t body = tree_vlog(tree_ref(h));
+         if (vlog_kind(body) == V_INST_BODY || vlog_kind(body) == V_MODULE) {
+            const int vp = vlog_ports(body);
+            for (int i = 0; i < vp; i++) {
+               vlog_node_t p = vlog_port(body, i);
+               if (vlog_has_ident(p) && vlog_ident(p) == id)
+                  return true;
+            }
+            const int vd = vlog_decls(body);
+            for (int i = 0; i < vd; i++) {
+               vlog_node_t d = vlog_decl(body, i);
+               if (vlog_kind(d) == V_PORT_DECL && vlog_ident(d) == id)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static bool elab_check_walk_protected(vlog_node_t v, tree_t caller,
+                                      tree_t target, hash_t *parents)
+{
+   if (target == NULL || parents == NULL)
+      return true;
+   const loc_t *cloc = elab_block_protect_loc(caller, parents);
+   for (tree_t it = hash_get(parents, target); it != NULL && it != caller;
+        it = hash_get(parents, it)) {
+      const loc_t *tloc = elab_block_protect_loc(it, NULL);
+      if (tloc == NULL)
+         continue;
+      if (cloc != NULL && cloc->file_ref == tloc->file_ref)
+         break;
+      const protect_rights_t *r = protect_get_rights(loc_rights_id(tloc));
+      if (!(r->flags & PROT_R_CHILD_VISIBLE)) {
+         error_at(vlog_loc(v), "cannot descend into protected scope %pI",
+                  tree_ident(it));
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool elab_check_hier_member_access(vlog_node_t v, tree_t caller,
+                                          tree_t target, ident_t id,
+                                          hash_t *parents)
+{
+   const loc_t *tloc = NULL;
+   if (!elab_crosses_into_protected(caller, target, parents, &tloc))
+      return true;
+   if (elab_block_is_port(target, id))
+      return true;
+   const protect_rights_t *r = protect_get_rights(loc_rights_id(tloc));
+   if (protect_rights_allows(r, PROT_VIS_VPI, istr(id)))
+      return true;
+   error_at(vlog_loc(v), "cannot access protected object %pQ", id);
+   return false;
+}
+
 static tree_t elab_walk_mod_refs(vlog_node_t v, tree_t where, hash_t *parents)
 {
    // A name declared in an enclosing scope of a generate block
@@ -14701,6 +14854,9 @@ static tree_t elab_walk_mod_refs(vlog_node_t v, tree_t where, hash_t *parents)
    vlog_node_t root = v;
    while (vlog_has_value(root))
       root = vlog_value(root);
+
+   tree_t res = NULL;
+   bool done = false;
 
    if (vlog_has_ref(root)) {
       const bool is_port = vlog_kind(vlog_ref(root)) == V_IFACE_PORT;
@@ -14711,8 +14867,11 @@ static tree_t elab_walk_mod_refs(vlog_node_t v, tree_t where, hash_t *parents)
                   ? vlog_iface_port_target(
                      it, vlog_ref(root), vlog_ranges(vlog_ref(root)) > 0
                      ? vlog_mod_ref_name(root) : NULL) != NULL
-                  : elab_has_child_block(it, vlog_mod_ref_name(root)))
-            return vlog_walk_mod_refs(v, it);
+                  : elab_has_child_block(it, vlog_mod_ref_name(root))) {
+            res = vlog_walk_mod_refs(v, it);
+            done = true;
+            break;
+         }
       }
    }
    else if (vlog_kind(root) == V_MOD_REF) {
@@ -14721,25 +14880,35 @@ static tree_t elab_walk_mod_refs(vlog_node_t v, tree_t where, hash_t *parents)
       for (tree_t it = where; it != NULL; it = hash_get(parents, it)) {
          if (tree_kind(it) != T_BLOCK)
             break;
-         else if (elab_has_child_block(it, name))
-            return vlog_walk_mod_refs(v, it);
+         else if (elab_has_child_block(it, name)) {
+            res = vlog_walk_mod_refs(v, it);
+            done = true;
+            break;
+         }
       }
 
       // An upwards name can also be that of an enclosing instance or of
       // its module
-      for (tree_t it = where; it != NULL; it = hash_get(parents, it)) {
+      for (tree_t it = where; !done && it != NULL; it = hash_get(parents, it)) {
          if (tree_kind(it) != T_BLOCK)
             break;
          else if (vlog_block_is_named(it, name)) {
             vlog_set_mod_ref_alias(name, it);
-            tree_t result = vlog_walk_mod_refs(v, where);
+            res = vlog_walk_mod_refs(v, where);
             vlog_set_mod_ref_alias(NULL, NULL);
-            return result;
+            done = true;
+            break;
          }
       }
    }
 
-   return vlog_walk_mod_refs(v, where);
+   if (!done)
+      res = vlog_walk_mod_refs(v, where);
+
+   if (res != NULL && !elab_check_walk_protected(v, where, res, parents))
+      return NULL;
+
+   return res;
 }
 
 static void elab_check_net_assign(vlog_node_t v)
@@ -15766,8 +15935,21 @@ static vlog_node_t elab_hier_ref_variable(vlog_node_t v,
       ident_t mname = const_idx ? vlog_mod_ref_name(mods[i]) : id;
       if (elab_has_child_block(pb, mname)
           || vlog_iface_port_target(pb, NULL, mname) != NULL
-          || elab_hier_ref_modport(pb, mname) != NULL)
+          || elab_hier_ref_modport(pb, mname) != NULL) {
+         const loc_t *tloc = NULL;
+         if (elab_crosses_into_protected(hctx->where, pb, hctx->parents, &tloc)
+             && !(protect_get_rights(loc_rights_id(tloc))->flags
+                  & PROT_R_CHILD_VISIBLE)) {
+            error_at(vlog_loc(v),
+                     "cannot access child instance %pQ inside protected scope",
+                     mname);
+            return v;
+         }
          continue;
+      }
+
+      if (!elab_check_hier_member_access(v, hctx->where, pb, id, hctx->parents))
+         return v;
 
       vlog_node_t vd = elab_hier_ref_decl(pb, id);
       if (vd == NULL) {
@@ -16350,6 +16532,14 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    if (inst_arr != NULL
        || vlog_iface_port_target(b, NULL, id) != NULL
        || elab_has_child_block(b, id)) {
+      const loc_t *tloc = NULL;
+      if (elab_crosses_into_protected(hctx->where, b, hctx->parents, &tloc)
+          && !(protect_get_rights(loc_rights_id(tloc))->flags
+               & PROT_R_CHILD_VISIBLE)) {
+         error_at(vlog_loc(v),
+                  "cannot access child instance %pQ inside protected scope", id);
+         return v;
+      }
       // An instance or interface port used as a value
       vlog_node_t next = vlog_new(V_MOD_REF);
       vlog_set_ident(next, id);
@@ -16365,6 +16555,9 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    }
 
    b = vlog_hier_target_block(b, id);
+
+   if (!elab_check_hier_member_access(v, hctx->where, b, id, hctx->parents))
+      return v;
 
    tree_t port = vlog_hier_vhdl_port(b, id);
    if (port != NULL)

@@ -24,6 +24,7 @@
 #include "ident.h"
 #include "lib.h"
 #include "object.h"
+#include "protect.h"
 #include "synth/expr-synth.h"
 #include "synth/rtlil.h"
 #include "tree.h"
@@ -297,6 +298,8 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
 
    vlog_node_t vmod = vlog_from_object(obj);
    if (vmod != NULL) {
+      if (loc_is_protected(vlog_loc(vmod)))
+         fatal("cannot export protected design unit %s", top_name);
       if (vlog_kind(vmod) != V_MODULE)
          fatal("formal synthesis: '%s' is not a SystemVerilog module",
                top_name);
@@ -329,6 +332,8 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
       tree_t unit = tree_from_object(obj);
       if (unit == NULL)
          fatal("formal synthesis: unsupported design unit '%s'", top_name);
+      if (loc_is_protected(tree_loc(unit)))
+         fatal("cannot export protected design unit %s", top_name);
 
       tree_t arch;
       if (tree_kind(unit) == T_ARCH)
@@ -338,6 +343,8 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
       else
          fatal("formal synthesis: design unit '%s' is a %s, not an entity "
                "or module", top_name, tree_kind_str(tree_kind(unit)));
+      if (loc_is_protected(tree_loc(arch)))
+         fatal("cannot export protected design unit %s", top_name);
 
       if (formal_psl_present(arch)) {
          // A PSL monitor is a standalone module tapping the DUT signals
@@ -425,6 +432,8 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
    *is_vhdl = false;
 
    if (vmod != NULL) {
+      if (loc_is_protected(vlog_loc(vmod)))
+         fatal("cannot export protected design unit %s", top_name);
       if (vlog_kind(vmod) != V_MODULE)
          fatal("formal synthesis: '%s' is not a SystemVerilog module",
                top_name);
@@ -456,6 +465,8 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
    tree_t unit = tree_from_object(obj);
    if (unit == NULL)
       fatal("formal synthesis: unsupported design unit '%s'", top_name);
+   if (loc_is_protected(tree_loc(unit)))
+      fatal("cannot export protected design unit %s", top_name);
    tree_t arch;
    if (tree_kind(unit) == T_ARCH)
       arch = unit;
@@ -464,6 +475,8 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
    else
       fatal("formal synthesis: design unit '%s' is a %s, not an entity "
             "or module", top_name, tree_kind_str(tree_kind(unit)));
+   if (loc_is_protected(tree_loc(arch)))
+      fatal("cannot export protected design unit %s", top_name);
    if (!formal_psl_present(arch))
       fatal("formal synthesis: no PSL directives found in architecture '%s'",
             top_name);

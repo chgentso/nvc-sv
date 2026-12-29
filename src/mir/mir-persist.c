@@ -3674,6 +3674,8 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
          leaf_tab->parts[i].hops       = pb_rd_u8(&tr);
          leaf_tab->parts[i].slot       = pb_rd_u16(&tr);
          leaf_tab->parts[i].bit_offset = (int32_t)pb_rd_int(&tr);
+         if (!tr.err && leaf_tab->parts[i].hops < 1)
+            tr.err = true;
       }
    }
 
@@ -3719,6 +3721,10 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
          lp->bit_offset    = (int32_t)pb_rd_int(&tr);
          lp->link_idx      = (uint32_t)pb_rd_uint(&tr);
          if (!tr.err) {
+            if (lp->kind > LEAF_PORT_LINK)
+               tr.err = true;
+            else if (lp->kind == LEAF_PORT_ALIAS && lp->hops < 1)
+               tr.err = true;
             if (lp->res_idx != LEAF_RES_NONE && lp->res_idx >= leaf_nres)
                tr.err = true;
             if (lp->kind == LEAF_PORT_LINK && lp->link_idx >= leaf_nlinks)
@@ -3819,7 +3825,8 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
          ls->dst_slot       = pb_rd_u16(&tr);
          ls->dst_bit_offset = (int32_t)pb_rd_int(&tr);
          ls->val_off        = (uint32_t)pb_rd_uint(&tr);
-         if (!tr.err && (ls->shape_idx >= leaf_nshapes
+         if (!tr.err && (ls->dst_hops < 1
+                         || ls->shape_idx >= leaf_nshapes
                          || ls->val_off >= leaf_nu32))
             tr.err = true;
       }
@@ -3844,11 +3851,29 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
          ld->nstages         = pb_rd_u16(&tr);
          ld->tcheck_off      = (uint32_t)pb_rd_uint(&tr);
          if (!tr.err && (ld->qual == NULL || ld->body_name == NULL
+                         || 1u + 2u * (uint32_t)ld->nports
+                            + ((ld->flags & LEAF_F_SDF_TCHECK) ? 1u : 0u)
+                            > LEAF_MAX_ARGS
                          || (uint64_t)ld->port_base + ld->nports > leaf_nports
                          || (uint64_t)ld->stage_base + ld->nstages > leaf_nstages
                          || ((ld->flags & LEAF_F_SDF_TCHECK)
                              && ld->tcheck_off >= leaf_ntchk)))
             tr.err = true;
+         if (!tr.err) {
+            for (uint16_t k = 0; k < ld->nstages && !tr.err; k++) {
+               const leaf_stage_t *ls = &leaf_tab->stages[ld->stage_base + k];
+               const leaf_stage_shape_t *sh =
+                  &leaf_tab->stage_shapes[ls->shape_idx];
+               if (ls->port_idx >= ld->nports)
+                  tr.err = true;
+               for (uint16_t si = 0; si < sh->nsrcs && !tr.err; si++) {
+                  const leaf_stage_src_t *src =
+                     &leaf_tab->stage_srcs[sh->src_base + si];
+                  if (src->port_idx >= ld->nports)
+                     tr.err = true;
+               }
+            }
+         }
       }
    }
 

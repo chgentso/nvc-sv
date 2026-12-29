@@ -25,6 +25,7 @@
 #include "jit/jit.h"
 #include "lib.h"
 #include "printf.h"
+#include "protect.h"
 #include "rt/island.h"
 #include "rt/model.h"
 #include "rt/mspace.h"
@@ -797,6 +798,86 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
    }
 }
 
+static const loc_t *ename_tree_protect_loc(tree_t t)
+{
+   if (t == NULL)
+      return NULL;
+   if (tree_kind(t) == T_VERILOG) {
+      const loc_t *vl = vlog_loc(tree_vlog(t));
+      if (loc_is_protected(vl))
+         return vl;
+   }
+   const loc_t *loc = tree_loc(t);
+   if (loc_is_protected(loc))
+      return loc;
+   return NULL;
+}
+
+static const loc_t *ename_block_protect_loc(tree_t b)
+{
+   if (b == NULL)
+      return NULL;
+   const loc_t *loc = ename_tree_protect_loc(b);
+   if (loc != NULL)
+      return loc;
+   if (tree_kind(b) == T_BLOCK && tree_decls(b) > 0) {
+      tree_t d0 = tree_decl(b, 0);
+      if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
+         loc = ename_tree_protect_loc(tree_ref(d0));
+         if (loc != NULL)
+            return loc;
+      }
+      const int ndecls = tree_decls(b);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(b, i);
+         if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL) {
+            loc = ename_tree_protect_loc(d);
+            if (loc != NULL)
+               return loc;
+         }
+      }
+   }
+   return NULL;
+}
+
+static bool ename_is_port(tree_t blk, tree_t target, ident_t id)
+{
+   if (tree_kind(target) == T_PORT_DECL)
+      return true;
+   if (tree_kind(target) == T_VERILOG
+       && vlog_kind(tree_vlog(target)) == V_PORT_DECL)
+      return true;
+   if (blk != NULL && tree_kind(blk) == T_BLOCK) {
+      const int nports = tree_ports(blk);
+      for (int i = 0; i < nports; i++) {
+         if (ident_casecmp(tree_ident(tree_port(blk, i)), id))
+            return true;
+      }
+      if (tree_decls(blk) > 0) {
+         tree_t h = tree_decl(blk, 0);
+         if (tree_kind(h) == T_HIER && tree_has_ref(h)
+             && tree_kind(tree_ref(h)) == T_VERILOG) {
+            vlog_node_t body = tree_vlog(tree_ref(h));
+            if (vlog_kind(body) == V_INST_BODY || vlog_kind(body) == V_MODULE) {
+               const int vp = vlog_ports(body);
+               for (int i = 0; i < vp; i++) {
+                  vlog_node_t p = vlog_port(body, i);
+                  if (vlog_has_ident(p) && vlog_ident(p) == id)
+                     return true;
+               }
+               const int vd = vlog_decls(body);
+               for (int i = 0; i < vd; i++) {
+                  vlog_node_t d = vlog_decl(body, i);
+                  if (vlog_kind(d) == V_PORT_DECL && vlog_ident(d) == id)
+                     return true;
+               }
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static void bind_external_name(tree_t name, jit_handle_t scope,
                                jit_scalar_t *args)
 {
@@ -821,6 +902,7 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
       path  = jit_get_name(j, scope);
    }
 
+   tree_t caller = where;
    tree_t container = NULL, next = NULL;
    int next_arg = 2;
 
@@ -1016,6 +1098,26 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
 
          diag_emit(d);
          jit_abort_with_status(1);
+      }
+
+      const loc_t *tloc = ename_block_protect_loc(where);
+      if (tloc != NULL) {
+         const loc_t *cloc = ename_block_protect_loc(caller);
+         if (cloc == NULL || cloc->file_ref != tloc->file_ref) {
+            const protect_rights_t *r =
+               protect_get_rights(loc_rights_id(tloc));
+            if (i + 1 < nparts) {
+               if (!(r->flags & PROT_R_CHILD_VISIBLE))
+                  jit_msg(tree_loc(pe), DIAG_FATAL,
+                          "cannot access child instance %s inside protected "
+                          "scope %s", istr(id), istr(tree_ident(where)));
+            }
+            else if (!ename_is_port(where, next, id)
+                     && !protect_rights_allows(r, PROT_VIS_VPI, istr(id)))
+               jit_msg(tree_loc(pe), DIAG_FATAL,
+                       "cannot access protected object %s inside %s",
+                       istr(id), istr(tree_ident(where)));
+         }
       }
 
       if (i + 1 < nparts)

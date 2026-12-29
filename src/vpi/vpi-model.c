@@ -6642,6 +6642,102 @@ static void vpi_describe_frame(const jit_frame_t *f, const char **kind,
    }
 }
 
+static bool vpi_loc_debug_allowed(const loc_t *loc)
+{
+   if (loc == NULL || loc_invalid_p(loc) || !loc_is_protected(loc))
+      return true;
+   return protect_rights_allows(protect_get_rights(loc_rights_id(loc)),
+                                PROT_VIS_DEBUG, NULL);
+}
+
+static bool vpi_obj_debug_allowed(object_t *obj)
+{
+   if (obj == NULL)
+      return true;
+   if (!vpi_loc_debug_allowed(&(obj->loc)))
+      return false;
+   vlog_node_t v = vlog_from_object(obj);
+   if (v != NULL && !vpi_loc_debug_allowed(vlog_loc(v)))
+      return false;
+   tree_t t = tree_from_object(obj);
+   if (t != NULL && !vpi_loc_debug_allowed(tree_loc(t)))
+      return false;
+   return true;
+}
+
+static bool vpi_rt_scope_name_allowed(rt_scope_t *s, ident_t id)
+{
+   if (s == NULL || !(s->flags & SCOPE_F_PROTECTED))
+      return true;
+   const protect_rights_t *r = protect_get_rights(s->protect_rights_id);
+   if (protect_rights_allows(r, PROT_VIS_VPI, NULL))
+      return true;
+   if (id == NULL)
+      return false;
+   if (s->where != NULL && tree_kind(s->where) == T_BLOCK) {
+      const int nports = tree_ports(s->where);
+      for (int i = 0; i < nports; i++) {
+         tree_t p = tree_port(s->where, i);
+         if (ident_casecmp(tree_ident(p), id))
+            return true;
+      }
+      if (tree_decls(s->where) > 0) {
+         tree_t h = tree_decl(s->where, 0);
+         if (tree_kind(h) == T_HIER && tree_has_ref(h)
+             && tree_kind(tree_ref(h)) == T_VERILOG) {
+            vlog_node_t body = tree_vlog(tree_ref(h));
+            if (vlog_kind(body) == V_INST_BODY || vlog_kind(body) == V_MODULE) {
+               const int vp = vlog_ports(body);
+               for (int i = 0; i < vp; i++) {
+                  vlog_node_t p = vlog_port(body, i);
+                  if (vlog_has_ident(p) && vlog_ident(p) == id)
+                     return true;
+               }
+               const int vd = vlog_decls(body);
+               for (int i = 0; i < vd; i++) {
+                  vlog_node_t d = vlog_decl(body, i);
+                  if (vlog_kind(d) == V_PORT_DECL && vlog_ident(d) == id)
+                     return true;
+               }
+            }
+         }
+      }
+   }
+   return protect_rights_allows(r, PROT_VIS_VPI, istr(id));
+}
+
+static bool vpi_rt_scope_signal_allowed(rt_scope_t *s, tree_t decl)
+{
+   if (decl != NULL && tree_kind(decl) == T_PORT_DECL)
+      return true;
+   if (decl != NULL && tree_kind(decl) == T_VERILOG
+       && vlog_kind(tree_vlog(decl)) == V_PORT_DECL)
+      return true;
+
+   ident_t id = (decl != NULL && tree_has_ident(decl)) ? tree_ident(decl) : NULL;
+   if (s != NULL && (s->flags & SCOPE_F_PROTECTED))
+      return vpi_rt_scope_name_allowed(s, id);
+
+   if (decl != NULL) {
+      const loc_t *loc = tree_kind(decl) == T_VERILOG
+         ? vlog_loc(tree_vlog(decl)) : tree_loc(decl);
+      if (loc_is_protected(loc)) {
+         const protect_rights_t *r = protect_get_rights(loc_rights_id(loc));
+         return protect_rights_allows(r, PROT_VIS_VPI,
+                                      id != NULL ? istr(id) : NULL);
+      }
+   }
+   return true;
+}
+
+static bool vpi_conn_block_allows(const conn_block_t *b, const char *member)
+{
+   if (b == NULL || !b->protected_ip)
+      return true;
+   const protect_rights_t *r = protect_get_rights(b->rights_id);
+   return protect_rights_allows(r, PROT_VIS_VPI, member);
+}
+
 DLLEXPORT
 PLI_INT32 vpi_nvc_get_frames(vpi_nvc_frame_fn_t fn, void *user_data)
 {
@@ -6667,17 +6763,21 @@ PLI_INT32 vpi_nvc_get_frames(vpi_nvc_frame_fn_t fn, void *user_data)
       // innermost frame
       const loc_t *loc = (i == 0 && have_probe) ? &probe : &(f->loc);
       const bool valid = !loc_invalid_p(loc);
-      const bool hide_loc = valid && loc_is_protected(loc)
-         && !protect_rights_allows(protect_get_rights(loc_rights_id(loc)),
-                                   PROT_VIS_DEBUG, NULL);
+      const bool hide = !vpi_loc_debug_allowed(loc)
+         || !vpi_obj_debug_allowed(f->object);
 
       vpi_nvc_frame_t out = {
          .index  = (PLI_INT32)i,
-         .symbol = istr(f->symbol),
-         .file   = (valid && !hide_loc) ? loc_file_str(loc) : NULL,
-         .line   = (valid && !hide_loc) ? loc->first_line : 0,
+         .symbol = hide ? "<protected>" : istr(f->symbol),
+         .file   = (valid && !hide) ? loc_file_str(loc) : NULL,
+         .line   = (valid && !hide) ? loc->first_line : 0,
       };
-      vpi_describe_frame(f, &out.kind, &out.name);
+      if (hide) {
+         out.kind = "protected";
+         out.name = "<protected>";
+      }
+      else
+         vpi_describe_frame(f, &out.kind, &out.name);
 
       (*fn)(&out, user_data);
    }
@@ -6711,7 +6811,8 @@ static void vpi_frame_var_cb(const frame_info_t *info, void *ctx)
       .high      = info->high,
    };
 
-   if (info->loc != NULL && !loc_invalid_p(info->loc)) {
+   if (info->loc != NULL && !loc_invalid_p(info->loc)
+       && vpi_loc_debug_allowed(info->loc)) {
       out.file = loc_file_str(info->loc);
       out.line = info->loc->first_line;
    }
@@ -6768,6 +6869,12 @@ PLI_INT32 vpi_nvc_frame_variables(PLI_INT32 frame, vpi_nvc_var_fn_t fn,
    if (f == NULL)
       return 0;
 
+   loc_t ploc = LOC_INVALID;
+   if (stmt_probe_where(&ploc) && !vpi_loc_debug_allowed(&ploc))
+      return 0;
+   if (!vpi_obj_debug_allowed(f->object))
+      return 0;
+
    frame_vars_t fv = { .fn = fn, .user = user_data };
    frame_describe(f, args, vpi_frame_var_cb, &fv);
    return fv.count;
@@ -6821,6 +6928,9 @@ static void conn_report(const rt_conn_t *c, void *arg)
             return;
 
          q->have_driver = true;
+         if (c->scope != NULL && !scope_allows(c->scope, PROT_VIS_VPI, NULL))
+            return;
+
          out.kind = vpiNvcConnProcess;
          out.proc_kind = model_proc_kind(c->proc);
 
@@ -6834,6 +6944,8 @@ static void conn_report(const rt_conn_t *c, void *arg)
 
    case RT_CONN_PORT:
       q->have_driver = true;
+      if (!vpi_rt_scope_name_allowed(c->other_scope, c->other_name))
+         return;
       out.kind = vpiNvcConnPort;
       model_item_path(c->other_scope, c->other_name, other);
       out.other = tb_get(other);
@@ -6845,10 +6957,14 @@ static void conn_report(const rt_conn_t *c, void *arg)
 
    case RT_CONN_FORCE:
       q->have_force = true;
+      if (c->scope != NULL && !scope_allows(c->scope, PROT_VIS_VPI, NULL))
+         return;
       out.kind = vpiNvcConnForce;
       break;
 
    case RT_CONN_DEPOSIT:
+      if (c->scope != NULL && !scope_allows(c->scope, PROT_VIS_VPI, NULL))
+         return;
       out.kind = vpiNvcConnDeposit;
       break;
    }
@@ -6959,6 +7075,9 @@ static void conn_load_report(const conn_end_t *e, void *arg)
    switch (e->kind) {
    case CONN_END_PROC:
       {
+         if (!vpi_conn_block_allows(e->block, NULL))
+            return;
+
          out.kind = vpiNvcConnProcess;
          conn_block_path(scope, e->block);
 
@@ -6966,6 +7085,9 @@ static void conn_load_report(const conn_end_t *e, void *arg)
          // other queries take
          rt_proc_t *rp = model_lookup_proc_at(l->ctx->model, tb_get(scope),
                                               e->proc->src, e->proc->line);
+         if (rp != NULL && rp->scope != NULL
+             && !scope_allows(rp->scope, PROT_VIS_VPI, NULL))
+            return;
          const char *name = NULL;
          if (rp != NULL) {
             tb_rewind(scope);
@@ -6999,6 +7121,9 @@ static void conn_load_report(const conn_end_t *e, void *arg)
    case CONN_END_CHILD:
    case CONN_END_EXPR:
       // The net feeds a port of an instance below
+      if (e->port->dir == CONN_LOCAL
+          && !vpi_conn_block_allows(e->port->block, e->port->name))
+         return;
       out.kind = vpiNvcConnPort;
       out.flags |= vpiNvcConnFromChild;
       conn_block_path(scope, e->port->block);
@@ -7016,6 +7141,9 @@ static void conn_load_report(const conn_end_t *e, void *arg)
       conn_block_path(scope, e->block);
       if (e->other.net != NULL) {
          const conn_block_t *pb = e->other.net->block;
+         if (e->other.net->dir == CONN_LOCAL
+             && !vpi_conn_block_allows(pb, e->other.net->name))
+            break;
          const bool pv = pb->lang == CONN_VERILOG;
          conn_block_path(other, pb);
          tb_append(other, ' ');
@@ -7096,6 +7224,9 @@ PLI_INT32 vpi_nvc_connections(const char *path, PLI_INT32 first,
    if (!model_lookup_signal(c->model, path, &found))
       return -1;
 
+   if (!vpi_rt_scope_signal_allowed(found.signal->parent, found.signal->where))
+      return -1;
+
    const uint32_t width = signal_width(found.signal);
    if (found.offset + first >= width)
       return 0;
@@ -7152,6 +7283,9 @@ static void procsig_report(rt_signal_t *s, uint32_t first, uint32_t count,
 {
    const procsig_query_t *q = ctx;
 
+   if (!vpi_rt_scope_signal_allowed(s->parent, s->where))
+      return;
+
    LOCAL_TEXT_BUF path = tb_new();
    model_item_path(s->parent, tree_ident(s->where), path);
 
@@ -7173,6 +7307,9 @@ static void conn_report_procsig_ranges(const conn_range_t *ranges,
    for (unsigned i = 0; i < nranges; i++) {
       const conn_range_t *r = &(ranges[i]);
       if (r->net == NULL || r->net->block == NULL)
+         continue;
+      if (r->net->dir == CONN_LOCAL
+          && !vpi_conn_block_allows(r->net->block, r->net->name))
          continue;
       tb_rewind(path);
       conn_block_path(path, r->net->block);
@@ -7203,6 +7340,8 @@ PLI_INT32 vpi_nvc_process_signals(const char *scope_path, const char *name,
 
    rt_proc_t *p = model_lookup_proc(c->model, scope_path, name);
    if (p != NULL) {
+      if (p->scope != NULL && !scope_allows(p->scope, PROT_VIS_VPI, NULL))
+         return -1;
       procsig_query_t q = { fn, user_data };
       model_process_signals(c->model, p, procsig_report, &q);
       return 0;
@@ -7221,6 +7360,8 @@ PLI_INT32 vpi_nvc_process_signals(const char *scope_path, const char *name,
    if (b != NULL && b->component && b->ninsts == 1)
       b = b->insts[0]->child;
    if (b == NULL)
+      return -1;
+   if (!vpi_conn_block_allows(b, NULL))
       return -1;
 
    LOCAL_TEXT_BUF pname = tb_new();

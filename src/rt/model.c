@@ -1734,16 +1734,20 @@ static void resolve_ancestor_signal(rt_model_t *m, rt_scope_t *s, uint8_t hops,
                                     uint16_t slot, int32_t bit_offset,
                                     sig_shared_t **ss_out, int32_t *off_out)
 {
-   assert(hops >= 1);
+   if (unlikely(hops < 1))
+      fatal_trace("corrupt .elab.mir leaf descriptor");
    rt_scope_t *anc = s->parent;
    for (uint8_t h = 1; h < hops; h++) {
-      assert(anc != NULL);
+      if (unlikely(anc == NULL))
+         fatal_trace("corrupt .elab.mir leaf descriptor");
       anc = anc->parent;
    }
-   assert(anc != NULL && anc->kind != SCOPE_ROOT);
+   if (unlikely(anc == NULL || anc->kind == SCOPE_ROOT))
+      fatal_trace("corrupt .elab.mir leaf descriptor");
 
    void *ctx = *mptr_get(anc->privdata);
-   assert(ctx != NULL);
+   if (unlikely(ctx == NULL))
+      fatal_trace("corrupt .elab.mir leaf descriptor");
 
    if (unlikely(anc->body_handle == JIT_HANDLE_INVALID)) {
       tree_t hier = tree_decl(anc->where, 0);
@@ -1764,7 +1768,8 @@ static void rt_leaf_resolve_signal(rt_model_t *m, const mir_leaf_table_t *lt,
    if (res_idx == LEAF_RES_NONE)
       return;
 
-   assert(res_idx < lt->nres_fns);
+   if (unlikely(res_idx >= lt->nres_fns))
+      fatal_trace("corrupt .elab.mir leaf descriptor");
 
    if (unlikely(res_idx >= m->leaf_res_cap)) {
       const unsigned new_cap = MAX(8u, (unsigned)res_idx + 1u);
@@ -1870,10 +1875,12 @@ static void rt_leaf_ensure_pools(rt_model_t *m, const mir_leaf_table_t *lt)
 
 static int64_t *rt_leaf_tcheck_ptr(const rt_model_t *m, uint32_t off)
 {
-   assert(m->leaf_tcheck_chunks.count > 0);
+   if (unlikely(m->leaf_tcheck_chunks.count == 0))
+      fatal_trace("corrupt .elab.mir leaf descriptor");
    if (likely(m->leaf_tcheck_chunks.count == 1)) {
       const leaf_tcheck_chunk_t *c = &m->leaf_tcheck_chunks.items[0];
-      assert(off < c->count);
+      if (unlikely(off >= c->count))
+         fatal_trace("corrupt .elab.mir leaf descriptor");
       return c->data + off;
    }
 
@@ -1900,6 +1907,9 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
 
    args[nargs++].pointer = parent_ctx;
 
+   if (unlikely(1u + 2u * (uint32_t)desc->nports > LEAF_MAX_ARGS))
+      fatal_trace("corrupt .elab.mir leaf descriptor");
+
    for (uint16_t i = 0; i < desc->nports; i++) {
       const leaf_port_t *p = &lt->ports[desc->port_base + i];
       switch (p->kind) {
@@ -1916,6 +1926,8 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
 
       case LEAF_PORT_LOCAL:
          {
+            if (unlikely(p->wrap_decl_idx >= tree_decls(s->where)))
+               fatal_trace("corrupt .elab.mir leaf descriptor");
             jit_scalar_t val = { .integer = p->init_val };
             sig_shared_t *ss = x_init_signal(p->bit_offset, p->elem_size, val,
                                              true, p->sig_flags,
@@ -1929,6 +1941,8 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
 
       case LEAF_PORT_LINK:
          {
+            if (unlikely(p->wrap_decl_idx >= tree_decls(s->where)))
+               fatal_trace("corrupt .elab.mir leaf descriptor");
             jit_scalar_t val = { .integer = p->init_val };
             sig_shared_t *ss = x_init_signal(p->bit_offset, p->elem_size, val,
                                              true, p->sig_flags,
@@ -2008,7 +2022,8 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
    }
 
    if (desc->flags & LEAF_F_GEN_SHARED) {
-      assert(tree_genmaps(s->where) == 1);
+      if (unlikely(tree_genmaps(s->where) != 1 || nargs + 2u > LEAF_MAX_ARGS))
+         fatal_trace("corrupt .elab.mir leaf descriptor");
       const uint64_t index =
          (uint32_t)tree_ival(tree_value(tree_genmap(s->where, 0)));
       args[nargs++].integer = index;
@@ -2018,6 +2033,8 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
    else if (desc->flags & LEAF_F_PARAM_SHARED) {
       const int ngm = tree_genmaps(s->where);
       for (int gp = 0, pidx = 0; gp < ngm; gp += 2, pidx++) {
+         if (unlikely(nargs + 2u > LEAF_MAX_ARGS))
+            fatal_trace("corrupt .elab.mir leaf descriptor");
          uint64_t abits =
             (uint64_t)tree_ival(tree_value(tree_genmap(s->where, gp)));
          uint64_t bbits =
@@ -2031,10 +2048,14 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
       }
    }
 
-   if (desc->flags & LEAF_F_SDF_TCHECK)
+   if (desc->flags & LEAF_F_SDF_TCHECK) {
+      if (unlikely(nargs >= LEAF_MAX_ARGS))
+         fatal_trace("corrupt .elab.mir leaf descriptor");
       args[nargs++].pointer = rt_leaf_tcheck_ptr(m, desc->tcheck_off);
+   }
 
-   assert(nargs <= LEAF_MAX_ARGS);
+   if (unlikely(nargs > LEAF_MAX_ARGS))
+      fatal_trace("corrupt .elab.mir leaf descriptor");
 
    jit_handle_t bh = jit_lazy_compile(m->jit, desc->body_name);
    if (bh == JIT_HANDLE_INVALID)
@@ -13077,6 +13098,11 @@ void x_stmt_probe(object_t *where, const jit_scalar_t *args)
 
    const loc_t *loc = &(where->loc);
    if (loc_invalid_p(loc))
+      return;
+
+   if (loc_is_protected(loc)
+       && !protect_rights_allows(protect_get_rights(loc_rights_id(loc)),
+                                 PROT_VIS_DEBUG, NULL))
       return;
 
    const char *file = loc_file_str(loc);

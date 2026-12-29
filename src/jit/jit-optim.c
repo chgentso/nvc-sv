@@ -517,7 +517,7 @@ static void jit_lvn_mul(jit_ir_t *ir, lvn_state_t *state)
       lvn_kill_flags(state);
 
    int64_t lhs, rhs;
-   if (lvn_can_fold(ir, state, &lhs, &rhs)) {
+   if (ir->cc == JIT_CC_NONE && lvn_can_fold(ir, state, &lhs, &rhs)) {
 #define FOLD_MUL(type) do {                                             \
          type result;                                                   \
          if (!__builtin_mul_overflow(lhs, rhs, &result)) {              \
@@ -532,13 +532,13 @@ static void jit_lvn_mul(jit_ir_t *ir, lvn_state_t *state)
 
    lvn_commute_const(ir, state);
 
-   if (lvn_is_const(ir->arg2, state, &rhs)) {
+   if (ir->cc == JIT_CC_NONE && lvn_is_const(ir->arg2, state, &rhs)) {
       if (rhs == 0) {
          lvn_convert_mov(ir, state, LVN_CONST(0));
          return;
       }
       else if (rhs == 1) {
-         lvn_convert_mov(ir, state, LVN_REG(ir->arg1.reg));
+         lvn_convert_mov(ir, state, ir->arg1);
          return;
       }
       else if (rhs > 0 && is_power_of_2(rhs) && ir->size == JIT_SZ_UNSPEC) {
@@ -573,7 +573,7 @@ static void jit_lvn_div(jit_ir_t *ir, lvn_state_t *state)
 #undef FOLD_DIV
    }
    else if (lvn_is_const(ir->arg2, state, &rhs) && rhs == 1) {
-      lvn_convert_mov(ir, state, LVN_REG(ir->arg1.reg));
+      lvn_convert_mov(ir, state, ir->arg1);
       return;
    }
 
@@ -602,7 +602,7 @@ static void jit_lvn_add(jit_ir_t *ir, lvn_state_t *state)
    lvn_commute_const(ir, state);
 
    if (ir->cc == JIT_CC_NONE && lvn_is_const(ir->arg2, state, &rhs) && rhs == 0) {
-      lvn_convert_mov(ir, state, LVN_REG(ir->arg1.reg));
+      lvn_convert_mov(ir, state, ir->arg1);
       return;
    }
 
@@ -629,7 +629,7 @@ static void jit_lvn_sub(jit_ir_t *ir, lvn_state_t *state)
    }
 
    if (ir->cc == JIT_CC_NONE && lvn_is_const(ir->arg2, state, &rhs) && rhs == 0) {
-      lvn_convert_mov(ir, state, LVN_REG(ir->arg1.reg));
+      lvn_convert_mov(ir, state, ir->arg1);
       return;
    }
    else if (lvn_is_const(ir->arg1, state, &lhs) && lhs == 0
@@ -986,7 +986,7 @@ static void jit_lvn_exp(jit_ir_t *ir, lvn_state_t *state)
    }
    else if (lvn_is_const(ir->arg1, state, &base) && base == 2) {
       ir->op = J_SHL;
-      ir->arg1.int64 = 1;
+      ir->arg1 = LVN_CONST(1);
       jit_lvn_generic(ir, state, VN_INVALID);
    }
    else
