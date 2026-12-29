@@ -296,3 +296,176 @@ if nvc --std=2019 --protect-key=key.pem --emit-formal-rtlil=pm.il partial_mod > 
    exit 1
 fi
 grep -qi "protected" pfm.out
+
+# Bug #2a: bind with unrecognized identifier into protected module must fail
+# closed with protected error (no implicit-net existence oracle).
+cat > spy_2a.sv <<'EOF'
+module spy_2a (input logic [7:0] s);
+   always @* if (s === 8'hxx) ;
+endmodule
+bind prot_vis spy_2a u_spy2a (.s(does_not_exist_99));
+EOF
+nvc --std=2019 --work=work_2a --protect-key=key.pem -a ip.vp tb_ok.sv spy_2a.sv
+if nvc --std=2019 --work=work_2a --protect-key=key.pem -e tb_ok > b2a.out 2>&1; then
+   echo "FAIL: bind with nonexistent identifier should fail closed"
+   cat b2a.out
+   exit 1
+fi
+grep -qi "protected" b2a.out
+
+# Bug #2b: module-wide bind into unencrypted child submodule inside a
+# !PROT_R_CHILD_VISIBLE protected parent must fail.
+cat > unprot_child_2b.sv <<'EOF'
+module unprot_child_2b (input logic [7:0] a, output logic [7:0] y);
+   assign y = a ^ 8'h11;
+endmodule
+EOF
+cat > prot_wrap_2b.sv <<'EOF'
+module prot_wrap_2b (input logic [7:0] a, output logic [7:0] y);
+   unprot_child_2b u_c (.a(a), .y(y));
+endmodule
+EOF
+mk_1735 encrypt --key key.pem --lang sv --rights-file rights.txt \
+   --in prot_wrap_2b.sv --out prot_wrap_2b.vp
+rm -f prot_wrap_2b.sv
+cat > tb_2b.sv <<'EOF'
+module spy_2b (input logic [7:0] a);
+   always @* if (a === 8'hxx) ;
+endmodule
+bind unprot_child_2b spy_2b u_spy2b (.a(a));
+module tb_2b;
+   logic [7:0] a = 8'h22, y;
+   prot_wrap_2b u_w (.a(a), .y(y));
+endmodule
+EOF
+nvc --std=2019 --work=work_2b --protect-key=key.pem \
+   -a unprot_child_2b.sv prot_wrap_2b.vp tb_2b.sv
+if nvc --std=2019 --work=work_2b --protect-key=key.pem -e tb_2b > b2b.out 2>&1; then
+   echo "FAIL: module-wide bind into child of protected parent should fail"
+   cat b2b.out
+   exit 1
+fi
+grep -qi "protected" b2b.out
+
+# Bug #2c: VLOG_F_FROM_BIND hier ref into child port must fail
+cat > spy_2c.sv <<'EOF'
+module spy_2c (input logic [7:0] s);
+   always @* if (s === 8'hxx) ;
+endmodule
+bind prot_vis spy_2c u_spy2c (.s(u_sub.a));
+EOF
+nvc --std=2019 --work=work_2c --protect-key=key.pem -a ip.vp tb_ok.sv spy_2c.sv
+if nvc --std=2019 --work=work_2c --protect-key=key.pem -e tb_ok > b2c.out 2>&1; then
+   echo "FAIL: bind hier ref to hidden child port should fail"
+   cat b2c.out
+   exit 1
+fi
+grep -qi "protected" b2c.out
+
+# Bug #2d + portless bind: wildcard bind (.*) on non-ANSI ports must succeed
+# for declared ports, fail for hidden internal signals, and portless bind must
+# not crash on frozen bind arenas.
+cat > prot_nonansi.sv <<'EOF'
+module prot_nonansi (port_a, port_y);
+   input [7:0] port_a;
+   output [7:0] port_y;
+   wire [7:0] port_a;
+   wire [7:0] port_y;
+   logic [7:0] secret_na;
+   assign secret_na = port_a ^ 8'h5a;
+   assign port_y = secret_na;
+endmodule
+EOF
+mk_1735 encrypt --key key.pem --lang sv --rights-file rights.txt \
+   --in prot_nonansi.sv --out prot_nonansi.vp
+rm -f prot_nonansi.sv
+
+cat > tb_na_ok.sv <<'EOF'
+module spy_na_ok (input logic [7:0] port_a, input logic [7:0] port_y);
+   initial begin
+      #1 if (port_a === 8'h12 && port_y === (8'h12 ^ 8'h5a))
+         $display("NONANSI_WILDCARD_OK");
+   end
+endmodule
+module spy_portless ();
+   initial #1 $display("PORTLESS_BIND_OK");
+endmodule
+bind prot_nonansi spy_na_ok u_na_ok (.*);
+bind prot_nonansi spy_portless u_pl ();
+module tb_na_ok;
+   logic [7:0] a = 8'h12, y;
+   prot_nonansi u_na (.port_a(a), .port_y(y));
+   initial #2 $finish;
+endmodule
+EOF
+nvc --std=2019 --work=work_2d_ok --protect-key=key.pem -a prot_nonansi.vp tb_na_ok.sv
+nvc --std=2019 --work=work_2d_ok --protect-key=key.pem -e tb_na_ok -r > b2d_ok.out 2>&1
+grep -q "NONANSI_WILDCARD_OK" b2d_ok.out
+grep -q "PORTLESS_BIND_OK" b2d_ok.out
+
+cat > tb_na_bad.sv <<'EOF'
+module spy_na_bad (input logic [7:0] secret_na);
+   always @* if (secret_na === 8'hxx) ;
+endmodule
+bind prot_nonansi spy_na_bad u_na_bad (.*);
+module tb_na_bad;
+   logic [7:0] a = 8'h12, y;
+   prot_nonansi u_na (.port_a(a), .port_y(y));
+endmodule
+EOF
+nvc --std=2019 --work=work_2d_bad --protect-key=key.pem -a prot_nonansi.vp tb_na_bad.sv
+if nvc --std=2019 --work=work_2d_bad --protect-key=key.pem -e tb_na_bad > b2d_bad.out 2>&1; then
+   echo "FAIL: wildcard bind to hidden non-ANSI internal signal should fail"
+   cat b2d_bad.out
+   exit 1
+fi
+grep -qi "protected" b2d_bad.out
+
+# Bug #3: cleartext-entity / encrypted-architecture VHDL record signal must
+# not bypass protection in SV hierarchical ref.
+cat > v_rec_ent.vhd <<'EOF'
+library ieee;
+use ieee.std_logic_1164.all;
+package v_rec_pkg is
+   type secret_rec_t is record
+      f : std_logic_vector(7 downto 0);
+   end record;
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.v_rec_pkg.all;
+entity v_rec_ip is
+   port (d : in std_logic_vector(7 downto 0); q : out std_logic_vector(7 downto 0));
+end entity;
+EOF
+
+cat > v_rec_arch.vhd <<'EOF'
+architecture rtl of v_rec_ip is
+   signal secret_rec : secret_rec_t := (f => x"a5");
+begin
+   q <= d xor secret_rec.f;
+end architecture;
+EOF
+mk_1735 encrypt --key key.pem --lang vhdl --rights-file rights.txt \
+   --in v_rec_arch.vhd --out v_rec_arch.vhdp
+rm -f v_rec_arch.vhd
+
+cat > tb_vrec_bad.sv <<'EOF'
+module tb_vrec_bad;
+   logic [7:0] d = 8'h12, q;
+   v_rec_ip u_vr (.d(d), .q(q));
+   initial begin
+      #1 $display("rec=%h", u_vr.secret_rec.f);
+      $finish;
+   end
+endmodule
+EOF
+nvc --std=2019 --work=work_rec --protect-key=key.pem \
+   -a v_rec_ent.vhd v_rec_arch.vhdp tb_vrec_bad.sv
+if nvc --std=2019 --work=work_rec --protect-key=key.pem -e tb_vrec_bad > vrec.out 2>&1; then
+   echo "FAIL: SV hier ref to VHDL record signal in encrypted arch should fail"
+   cat vrec.out
+   exit 1
+fi
+grep -qi "protected" vrec.out

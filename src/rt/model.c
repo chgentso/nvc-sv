@@ -2186,15 +2186,21 @@ static void scope_init_protect(rt_scope_t *s, tree_t block, rt_scope_t *parent)
 
 bool scope_allows(const rt_scope_t *s, int vis, const char *member)
 {
-   for (const rt_scope_t *it = s; it != NULL; it = it->parent) {
-      if (it->flags & SCOPE_F_PROTECTED) {
-         if (it == s || !(it->flags & SCOPE_F_CHILD_VISIBLE))
-            return protect_rights_allows(
-               protect_get_rights(it->protect_rights_id),
-               (protect_vis_t)vis, it == s ? member : NULL);
-         return true;
-      }
+   if (s == NULL)
+      return true;
+
+   for (const rt_scope_t *anc = s->parent; anc != NULL; anc = anc->parent) {
+      if ((anc->flags & SCOPE_F_PROTECTED)
+          && !(anc->flags & SCOPE_F_CHILD_VISIBLE)
+          && !protect_rights_allows(protect_get_rights(anc->protect_rights_id),
+                                    (protect_vis_t)vis, NULL))
+         return false;
    }
+
+   if (s->flags & SCOPE_F_PROTECTED)
+      return protect_rights_allows(protect_get_rights(s->protect_rights_id),
+                                   (protect_vis_t)vis, member);
+
    return true;
 }
 

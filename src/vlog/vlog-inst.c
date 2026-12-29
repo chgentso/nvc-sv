@@ -951,6 +951,7 @@ void vlog_load_binds(lib_t lib, object_t **tops, int ntops)
 static bool copy_bind_pred(vlog_node_t v, void *ctx)
 {
    switch (vlog_kind(v)) {
+   case V_INST_LIST:
    case V_REF:
    case V_HIER_REF:
    case V_MOD_REF:
@@ -1067,6 +1068,7 @@ static vlog_node_t fix_bind_ref_cb(vlog_node_t v, void *ctx)
       }
    }
 
+   bool matched = false;
    const int ndecls = vlog_decls(copy);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(copy, i);
@@ -1086,6 +1088,7 @@ static vlog_node_t fix_bind_ref_cb(vlog_node_t v, void *ctx)
                return v;
             }
             vlog_set_ref(v, d);
+            matched = true;
          }
          break;
       default:
@@ -1097,8 +1100,33 @@ static vlog_node_t fix_bind_ref_cb(vlog_node_t v, void *ctx)
    const int nbody = vlog_decls(bc->body);
    for (int i = 0; i < nbody; i++) {
       vlog_node_t d = vlog_decl(bc->body, i);
-      if (vlog_kind(d) == V_NET_DECL && vlog_ident(d) == id)
+      if (vlog_kind(d) == V_NET_DECL && vlog_ident(d) == id) {
+         if (!bind_ref_allowed(bc, d)) {
+            error_at(vlog_loc(v),
+                     "cannot bind to protected object %pQ inside %pQ",
+                     id, vlog_ident(copy));
+            bc->denied = true;
+            return v;
+         }
          vlog_set_ref(v, d);
+         matched = true;
+      }
+   }
+
+   if (!matched && bc->cross_prot) {
+      vlog_node_t cur = vlog_has_ref(v) ? vlog_ref(v) : NULL;
+      const bool is_impl = cur == NULL
+         || (vlog_kind(cur) == V_NET_DECL && vlog_has_type(cur)
+             && vlog_kind(vlog_type(cur)) == V_DATA_TYPE
+             && (vlog_flags(vlog_type(cur)) & VLOG_F_IMPLICIT_NET))
+         || loc_is_protected(vlog_loc(cur));
+      if (is_impl && !bind_ref_allowed(bc, v)) {
+         error_at(vlog_loc(v),
+                  "cannot bind to protected object %pQ inside %pQ",
+                  id, vlog_ident(copy));
+         bc->denied = true;
+         return v;
+      }
    }
 
    return v;
@@ -1276,8 +1304,13 @@ static void add_bound_instances(vlog_node_t v, vlog_node_t mod,
       }
 
       // A name used in a port connection of the bound instance and not
-      // declared in the target is an implicit net there (6.10)
-      const int nbdecls = vlog_decls(b);
+      // declared in the target is an implicit net there (6.10).  When
+      // crossing into a protected module without VPI visibility, do not
+      // synthesize implicit nets so unrecognized names fail closed instead
+      // of acting as an existence oracle.
+      const int nbdecls = (!cross_prot
+                           || protect_rights_allows(rights, PROT_VIS_VPI, NULL))
+         ? vlog_decls(b) : 0;
       for (int j = 0; j < nbdecls; j++) {
          vlog_node_t d = vlog_decl(b, j);
          if (vlog_kind(d) != V_NET_DECL || !vlog_has_type(d))

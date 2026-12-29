@@ -6670,13 +6670,20 @@ static bool vpi_obj_debug_allowed(object_t *obj)
 
 static rt_scope_t *vpi_rt_scope_protect_scope(rt_scope_t *s)
 {
-   for (rt_scope_t *it = s; it != NULL; it = it->parent) {
-      if (it->flags & SCOPE_F_PROTECTED) {
-         if (it == s || !(it->flags & SCOPE_F_CHILD_VISIBLE))
-            return it;
-         return NULL;
-      }
+   if (s == NULL)
+      return NULL;
+
+   for (rt_scope_t *anc = s->parent; anc != NULL; anc = anc->parent) {
+      if ((anc->flags & SCOPE_F_PROTECTED)
+          && !(anc->flags & SCOPE_F_CHILD_VISIBLE)
+          && !protect_rights_allows(protect_get_rights(anc->protect_rights_id),
+                                    PROT_VIS_VPI, NULL))
+         return anc;
    }
+
+   if (s->flags & SCOPE_F_PROTECTED)
+      return s;
+
    return NULL;
 }
 
@@ -6685,10 +6692,12 @@ static bool vpi_rt_scope_name_allowed(rt_scope_t *s, ident_t id)
    rt_scope_t *ps = vpi_rt_scope_protect_scope(s);
    if (ps == NULL)
       return true;
+   if (ps != s)
+      return false;
    const protect_rights_t *r = protect_get_rights(ps->protect_rights_id);
    if (protect_rights_allows(r, PROT_VIS_VPI, NULL))
       return true;
-   if (ps != s || id == NULL)
+   if (id == NULL)
       return false;
    if (s->where != NULL && tree_kind(s->where) == T_BLOCK) {
       const int nports = tree_ports(s->where);
@@ -6725,11 +6734,8 @@ static bool vpi_rt_scope_name_allowed(rt_scope_t *s, ident_t id)
 static bool vpi_rt_scope_signal_allowed(rt_scope_t *s, tree_t decl)
 {
    rt_scope_t *ps = vpi_rt_scope_protect_scope(s);
-   if (ps != NULL && ps != s) {
-      const protect_rights_t *r = protect_get_rights(ps->protect_rights_id);
-      if (!protect_rights_allows(r, PROT_VIS_VPI, NULL))
-         return false;
-   }
+   if (ps != NULL && ps != s)
+      return false;
 
    if (decl != NULL && tree_kind(decl) == T_PORT_DECL)
       return true;
@@ -6984,6 +6990,11 @@ static void conn_report(const rt_conn_t *c, void *arg)
       q->have_driver = true;
       if (!vpi_rt_scope_name_allowed(c->other_scope, c->other_name))
          return;
+      if (c->scope != NULL) {
+         rt_scope_t *ps = vpi_rt_scope_protect_scope(c->scope);
+         if (ps != NULL && ps != c->scope)
+            return;
+      }
       out.kind = vpiNvcConnPort;
       model_item_path(c->other_scope, c->other_name, other);
       out.other = tb_get(other);
@@ -7262,7 +7273,9 @@ PLI_INT32 vpi_nvc_connections(const char *path, PLI_INT32 first,
    if (!model_lookup_signal(c->model, path, &found))
       return -1;
 
-   if (!vpi_rt_scope_signal_allowed(found.signal->parent, found.signal->where))
+   if (!vpi_rt_scope_name_allowed(found.scope, found.name)
+       || !vpi_rt_scope_signal_allowed(found.signal->parent,
+                                       found.signal->where))
       return -1;
 
    const uint32_t width = signal_width(found.signal);
