@@ -2077,6 +2077,10 @@ static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
             fatal_at(vlog_loc(b), "sorry, bind-attached SVA checker '%s' "
                      "with internal RTL is not synthesizable for formal yet",
                      istr(vlog_ident2(chk)));
+         if (vlog_unit_protect_loc(b) != NULL
+             || vlog_unit_protect_loc(chk) != NULL)
+            fatal_at(vlog_loc(b), "cannot export protected bind-attached "
+                     "SVA checker '%s'", istr(vlog_ident2(chk)));
 
          sva_builder_t csamp = {};
          vlog_visit(chk, collect_sampled_cb, &csamp);

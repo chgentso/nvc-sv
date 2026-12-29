@@ -640,6 +640,7 @@ typedef enum {
    VLOG_F_TIMEEXPR = VLOG_F_SOFT,    // On a time literal in an expression
    VLOG_F_TYPEPARAM = VLOG_F_CONST,  // On a type declaration which is a parameter
    VLOG_F_BIND_WILDCARD = VLOG_F_GLOBAL, // On a wildcard port connection from a bind directive
+   VLOG_F_FROM_BIND = VLOG_F_GLOBAL,     // On a V_HIER_REF / V_INST_LIST / V_NET_DECL from a bind directive
    VLOG_F_EVENT_STAR = VLOG_F_WILDCARD,  // On an @* / @(*) event control
    VLOG_F_RESTRICT_ENUM = VLOG_F_SIGNED,
    VLOG_F_RESTRICT_STRUCT = VLOG_F_PACKED,

@@ -3803,34 +3803,77 @@ static bool conn_block_protect_rid(tree_t b, vlog_node_t body,
       *rid_out = loc_rights_id(tree_loc(b));
       return true;
    }
-   if (body != NULL && loc_is_protected(vlog_loc(body))) {
-      *rid_out = loc_rights_id(vlog_loc(body));
-      return true;
+   if (body != NULL) {
+      const loc_t *bl = vlog_unit_protect_loc(body);
+      if (bl != NULL) {
+         *rid_out = loc_rights_id(bl);
+         return true;
+      }
    }
-   if (b != NULL && tree_kind(b) == T_BLOCK && tree_decls(b) > 0) {
-      tree_t d0 = tree_decl(b, 0);
-      if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
-         tree_t ref = tree_ref(d0);
-         const loc_t *rl = tree_kind(ref) == T_VERILOG
-            ? vlog_loc(tree_vlog(ref)) : tree_loc(ref);
-         if (loc_is_protected(rl)) {
-            *rid_out = loc_rights_id(rl);
+   if (b != NULL && tree_kind(b) == T_BLOCK) {
+      const int ng = tree_generics(b);
+      for (int i = 0; i < ng; i++) {
+         const loc_t *gl = tree_loc(tree_generic(b, i));
+         if (loc_is_protected(gl)) {
+            *rid_out = loc_rights_id(gl);
+            return true;
+         }
+      }
+      const int np = tree_ports(b);
+      for (int i = 0; i < np; i++) {
+         const loc_t *pl = tree_loc(tree_port(b, i));
+         if (loc_is_protected(pl)) {
+            *rid_out = loc_rights_id(pl);
             return true;
          }
       }
       const int ndecls = tree_decls(b);
-      for (int i = 0; i < ndecls; i++) {
-         tree_t d = tree_decl(b, i);
-         if (tree_kind(d) == T_VERILOG) {
-            const loc_t *vl = vlog_loc(tree_vlog(d));
-            if (loc_is_protected(vl)) {
-               *rid_out = loc_rights_id(vl);
+      if (ndecls > 0) {
+         tree_t d0 = tree_decl(b, 0);
+         if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
+            tree_t ref = tree_ref(d0);
+            if (tree_kind(ref) == T_VERILOG) {
+               const loc_t *vl = vlog_unit_protect_loc(tree_vlog(ref));
+               if (vl != NULL) {
+                  *rid_out = loc_rights_id(vl);
+                  return true;
+               }
+            }
+            const loc_t *rl = tree_loc(ref);
+            if (loc_is_protected(rl)) {
+               *rid_out = loc_rights_id(rl);
                return true;
             }
          }
-         else if (tree_kind(d) == T_SIGNAL_DECL
-                  && loc_is_protected(tree_loc(d))) {
-            *rid_out = loc_rights_id(tree_loc(d));
+         for (int i = 0; i < ndecls; i++) {
+            tree_t d = tree_decl(b, i);
+            if (tree_kind(d) == T_VERILOG) {
+               const loc_t *vl = vlog_unit_protect_loc(tree_vlog(d));
+               if (vl != NULL) {
+                  *rid_out = loc_rights_id(vl);
+                  return true;
+               }
+               if (loc_is_protected(tree_loc(d))) {
+                  *rid_out = loc_rights_id(tree_loc(d));
+                  return true;
+               }
+            }
+            else if ((tree_kind(d) == T_SIGNAL_DECL
+                      || tree_kind(d) == T_VAR_DECL
+                      || tree_kind(d) == T_CONST_DECL)
+                     && loc_is_protected(tree_loc(d))) {
+               *rid_out = loc_rights_id(tree_loc(d));
+               return true;
+            }
+         }
+      }
+      const int ns = tree_stmts(b);
+      for (int i = 0; i < ns; i++) {
+         tree_t s = tree_stmt(b, i);
+         if (tree_kind(s) == T_BLOCK)
+            continue;
+         if (loc_is_protected(tree_loc(s))) {
+            *rid_out = loc_rights_id(tree_loc(s));
             return true;
          }
       }

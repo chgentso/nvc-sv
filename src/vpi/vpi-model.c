@@ -6333,16 +6333,19 @@ static const loc_t       *diag_where;
 static vpi_nvc_diag_fn_t  diag_fn;
 static void              *diag_context;
 
+static bool vpi_loc_debug_allowed(const loc_t *loc);
+
 static void vpi_diag_hook(vhdl_severity_t severity, const char *text,
                           const loc_t *loc, void *context)
 {
    const bool valid = loc != NULL && !loc_invalid_p(loc);
+   const bool allow_loc = valid && vpi_loc_debug_allowed(loc);
 
    // The frames asked for in the callback have this as the innermost line
    const loc_t *saved = diag_where;
-   diag_where = valid ? loc : NULL;
-   (*diag_fn)(severity, text, valid ? loc_file_str(loc) : NULL,
-              valid ? loc->first_line : 0, diag_context);
+   diag_where = allow_loc ? loc : NULL;
+   (*diag_fn)(severity, text, allow_loc ? loc_file_str(loc) : NULL,
+              allow_loc ? loc->first_line : 0, diag_context);
    diag_where = saved;
 }
 
@@ -6665,14 +6668,27 @@ static bool vpi_obj_debug_allowed(object_t *obj)
    return true;
 }
 
+static rt_scope_t *vpi_rt_scope_protect_scope(rt_scope_t *s)
+{
+   for (rt_scope_t *it = s; it != NULL; it = it->parent) {
+      if (it->flags & SCOPE_F_PROTECTED) {
+         if (it == s || !(it->flags & SCOPE_F_CHILD_VISIBLE))
+            return it;
+         return NULL;
+      }
+   }
+   return NULL;
+}
+
 static bool vpi_rt_scope_name_allowed(rt_scope_t *s, ident_t id)
 {
-   if (s == NULL || !(s->flags & SCOPE_F_PROTECTED))
+   rt_scope_t *ps = vpi_rt_scope_protect_scope(s);
+   if (ps == NULL)
       return true;
-   const protect_rights_t *r = protect_get_rights(s->protect_rights_id);
+   const protect_rights_t *r = protect_get_rights(ps->protect_rights_id);
    if (protect_rights_allows(r, PROT_VIS_VPI, NULL))
       return true;
-   if (id == NULL)
+   if (ps != s || id == NULL)
       return false;
    if (s->where != NULL && tree_kind(s->where) == T_BLOCK) {
       const int nports = tree_ports(s->where);
@@ -6708,6 +6724,13 @@ static bool vpi_rt_scope_name_allowed(rt_scope_t *s, ident_t id)
 
 static bool vpi_rt_scope_signal_allowed(rt_scope_t *s, tree_t decl)
 {
+   rt_scope_t *ps = vpi_rt_scope_protect_scope(s);
+   if (ps != NULL && ps != s) {
+      const protect_rights_t *r = protect_get_rights(ps->protect_rights_id);
+      if (!protect_rights_allows(r, PROT_VIS_VPI, NULL))
+         return false;
+   }
+
    if (decl != NULL && tree_kind(decl) == T_PORT_DECL)
       return true;
    if (decl != NULL && tree_kind(decl) == T_VERILOG
@@ -6715,7 +6738,7 @@ static bool vpi_rt_scope_signal_allowed(rt_scope_t *s, tree_t decl)
       return true;
 
    ident_t id = (decl != NULL && tree_has_ident(decl)) ? tree_ident(decl) : NULL;
-   if (s != NULL && (s->flags & SCOPE_F_PROTECTED))
+   if (ps != NULL)
       return vpi_rt_scope_name_allowed(s, id);
 
    if (decl != NULL) {
@@ -6756,6 +6779,10 @@ PLI_INT32 vpi_nvc_get_frames(vpi_nvc_frame_fn_t fn, void *user_data)
       have_probe = true;
    }
 
+   rt_proc_t *active_proc = get_active_proc();
+   const bool proc_hide = active_proc != NULL
+      && !scope_allows(active_proc->scope, PROT_VIS_DEBUG, NULL);
+
    for (size_t i = 0; i < stack->count; i++) {
       const jit_frame_t *f = &(stack->frames[i]);
 
@@ -6763,7 +6790,7 @@ PLI_INT32 vpi_nvc_get_frames(vpi_nvc_frame_fn_t fn, void *user_data)
       // innermost frame
       const loc_t *loc = (i == 0 && have_probe) ? &probe : &(f->loc);
       const bool valid = !loc_invalid_p(loc);
-      const bool hide = !vpi_loc_debug_allowed(loc)
+      const bool hide = proc_hide || !vpi_loc_debug_allowed(loc)
          || !vpi_obj_debug_allowed(f->object);
 
       vpi_nvc_frame_t out = {
@@ -6826,6 +6853,13 @@ static void vpi_frame_var_cb(const frame_info_t *info, void *ctx)
          out.text = "null";
       }
       else if (vpi_object_check((void *)info->addr, &oid, &cls)) {
+         if (!vpi_loc_debug_allowed(vlog_loc(cls))) {
+            out.kind = vpiNvcVarNone;
+            out.text = "<protected>";
+            (*fv->fn)(&out, fv->user);
+            fv->count++;
+            return;
+         }
          const class_desc_t *d = vpi_class_desc(cls);
          text = tb_new();
          tb_printf(text, "%s#%"PRIu64, d->name, oid);
@@ -6867,6 +6901,10 @@ PLI_INT32 vpi_nvc_frame_variables(PLI_INT32 frame, vpi_nvc_var_fn_t fn,
 
    jit_func_t *f = jit_thread_local()->anchor->func;
    if (f == NULL)
+      return 0;
+
+   rt_proc_t *proc = get_active_proc();
+   if (proc != NULL && !scope_allows(proc->scope, PROT_VIS_DEBUG, NULL))
       return 0;
 
    loc_t ploc = LOC_INVALID;
@@ -7241,7 +7279,9 @@ PLI_INT32 vpi_nvc_connections(const char *path, PLI_INT32 first,
    model_item_drivers(&found, first, count, conn_report, &q);
 
    if (found.signal->shared.flags & SIG_F_ISLAND) {
-      if (!q.have_force) {
+      if (!q.have_force
+          && (found.signal->parent == NULL
+              || scope_allows(found.signal->parent, PROT_VIS_VPI, NULL))) {
          LOCAL_TEXT_BUF scope = tb_new();
          if (found.signal->parent != NULL)
             model_scope_path(found.signal->parent, scope);
@@ -7574,6 +7614,8 @@ const char *vpi_nvc_dynamic_type(vpiHandle object)
       return NULL;
    else if (cls == NULL)
       return vlog_subkind(var->dtype) == DT_MAILBOX ? "mailbox" : "semaphore";
+   else if (!vpi_loc_debug_allowed(vlog_loc(cls)))
+      return "<protected>";
 
    return vpi_class_desc(cls)->name;
 }

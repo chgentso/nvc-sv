@@ -69,7 +69,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_NET_DECL
    (I_IDENT | I_SUBKIND | I_TYPE | I_RANGES | I_VALUE | I_DELAY | I_PARAMS
-    | I_PRAGMAS),
+    | I_PRAGMAS | I_FLAGS),
 
    // V_ASSIGN
    (I_TARGET | I_VALUE | I_IDENT | I_DELAY | I_PARAMS | I_FLAGS),
@@ -210,7 +210,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_PARAMS | I_STMTS),
 
    // V_INST_LIST
-   (I_PARAMS | I_STMTS | I_IDENT),
+   (I_PARAMS | I_STMTS | I_IDENT | I_FLAGS),
 
    // V_PARAM_ASSIGN
    (I_IDENT | I_VALUE),
@@ -274,7 +274,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_VALUE | I_REF),
 
    // V_HIER_REF
-   (I_IDENT | I_VALUE | I_REF),
+   (I_IDENT | I_VALUE | I_REF | I_FLAGS),
 
    // V_TF_PORT_DECL
    (I_IDENT | I_SUBKIND | I_RANGES | I_TYPE | I_VALUE | I_REF | I_FLAGS),

@@ -44,3 +44,60 @@ for f in deep_paren.vp deep_not.vp trailing.vp; do
    fi
    grep -qi "invalid IEEE 1735 control expression" out.txt
 done
+
+# Finding #8: malformed control without '=' / unclosed quote must fail closed;
+# inline trailing comments on control lines must be stripped.
+cat > bad_ctrl.vp <<'EOF'
+`pragma protect begin_protected
+`pragma protect data_method = "aes128-cbc"
+`pragma protect data_block
+AAAA
+`pragma protect rights_block
+`pragma protect control decryption
+`pragma protect end_rights_block
+`pragma protect end_protected
+EOF
+if nvc --std=2019 -a bad_ctrl.vp > out.txt 2>&1; then
+   echo "FAIL: bad_ctrl.vp should fail"
+   cat out.txt
+   exit 1
+fi
+grep -qi "invalid IEEE 1735 control" out.txt
+
+cat > unclosed_quote.vp <<'EOF'
+`pragma protect begin_protected
+`pragma protect data_method = "aes128-cbc"
+`pragma protect data_block
+AAAA
+`pragma protect rights_block
+`pragma protect control decryption = (activity == "simulation)
+`pragma protect end_rights_block
+`pragma protect end_protected
+EOF
+if nvc --std=2019 -a unclosed_quote.vp > out.txt 2>&1; then
+   echo "FAIL: unclosed_quote.vp should fail"
+   cat out.txt
+   exit 1
+fi
+grep -qi "invalid IEEE 1735 control expression" out.txt
+
+cat > inline_cmt.vp <<'EOF'
+`pragma protect begin_protected
+`pragma protect data_method = "aes128-cbc"
+`pragma protect data_block
+AAAA
+`pragma protect rights_block
+`pragma protect control decryption = false // trailing comment
+`pragma protect end_rights_block
+`pragma protect end_protected
+EOF
+if nvc --std=2019 -a inline_cmt.vp > out.txt 2>&1; then
+   echo "FAIL: inline_cmt.vp should fail"
+   cat out.txt
+   exit 1
+fi
+if grep -qi "invalid IEEE 1735 control" out.txt; then
+   echo "FAIL: inline comment was not stripped on control line"
+   cat out.txt
+   exit 1
+fi

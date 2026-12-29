@@ -1381,10 +1381,13 @@ static rval_t rexpr_parse_atom(rexpr_t *e)
       const char *start = e->p;
       while (e->p < e->end && *e->p != q)
          e->p++;
+      if (e->p >= e->end) {
+         e->err = true;
+         return v;
+      }
       v.is_str = true;
       v.sval = str_dup_range(start, (size_t)(e->p - start));
-      if (e->p < e->end)
-         e->p++;
+      e->p++;
       return v;
    }
 
@@ -1856,9 +1859,24 @@ protect_status_t protect_eval_rights(const char *text, size_t len,
             if (sub != NULL && p < end && *p == '=') {
                p++;
                const char *rhs = p;
-               // Take rest of line as expression (IEEE 1735 control lines
-               // have one expression per control directive)
-               size_t rhs_len = (size_t)(end - rhs);
+               const char *rend = end;
+               char quote = '\0';
+               for (const char *q = rhs; q < end; q++) {
+                  if (quote != '\0') {
+                     if (*q == quote)
+                        quote = '\0';
+                  }
+                  else if (*q == '"' || *q == '\'')
+                     quote = *q;
+                  else if (q + 1 < end
+                           && ((q[0] == '-' && q[1] == '-')
+                               || (q[0] == '/' && q[1] == '/'))) {
+                     rend = q;
+                     break;
+                  }
+               }
+               // Take rest of line (up to any inline comment) as expression
+               size_t rhs_len = (size_t)(rend - rhs);
                p = end;
                if (!apply_control_directive(sub, rhs, rhs_len, in_toolblock,
                                             &toolblock_matches, rights,
@@ -1870,6 +1888,12 @@ protect_status_t protect_eval_rights(const char *text, size_t len,
                   free(kw);
                   return PROTECT_ERR_SYNTAX;
                }
+            }
+            else {
+               set_error(err_out, "invalid IEEE 1735 control directive syntax");
+               free(sub);
+               free(kw);
+               return PROTECT_ERR_SYNTAX;
             }
             free(sub);
          }

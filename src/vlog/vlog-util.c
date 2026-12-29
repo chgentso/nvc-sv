@@ -33,6 +33,74 @@
 #include <string.h>
 #include <inttypes.h>
 
+static bool vlog_is_from_bind(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_NET_DECL:
+   case V_INST_LIST:
+   case V_HIER_REF:
+      return !!(vlog_flags(v) & VLOG_F_FROM_BIND);
+   default:
+      return false;
+   }
+}
+
+const loc_t *vlog_unit_protect_loc(vlog_node_t v)
+{
+   if (v == NULL)
+      return NULL;
+   const loc_t *loc = vlog_loc(v);
+   if (loc_is_protected(loc))
+      return loc;
+
+   switch (vlog_kind(v)) {
+   case V_MODULE:
+   case V_INST_BODY:
+   case V_PROGRAM:
+      for (int i = 0; i < vlog_ports(v); i++) {
+         vlog_node_t p = vlog_port(v, i);
+         if (vlog_is_from_bind(p))
+            continue;
+         loc = vlog_loc(p);
+         if (loc_is_protected(loc))
+            return loc;
+      }
+      // Fall through
+   case V_PACKAGE:
+   case V_CLASS_DECL:
+   case V_GEN_BLOCK:
+      for (int i = 0; i < vlog_decls(v); i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (vlog_is_from_bind(d))
+            continue;
+         loc = vlog_loc(d);
+         if (loc_is_protected(loc))
+            return loc;
+      }
+      if (vlog_kind(v) != V_CLASS_DECL && vlog_kind(v) != V_PACKAGE) {
+         for (int i = 0; i < vlog_stmts(v); i++) {
+            vlog_node_t s = vlog_stmt(v, i);
+            if (vlog_is_from_bind(s))
+               continue;
+            if (vlog_kind(s) == V_GEN_BLOCK) {
+               loc = vlog_unit_protect_loc(s);
+               if (loc != NULL)
+                  return loc;
+            }
+            else {
+               loc = vlog_loc(s);
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+      }
+      break;
+   default:
+      break;
+   }
+   return NULL;
+}
+
 bool vlog_is_net(vlog_node_t v)
 {
    switch (vlog_kind(v)) {

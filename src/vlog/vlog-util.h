@@ -186,4 +186,6 @@ bool vlog_eval_const_num(vlog_node_t expr, number_t *out);
 bool vlog_eval_const_truth(vlog_node_t expr, bool *is_true);
 int vlog_sva_find_clock(vlog_node_t ev, vlog_node_t *clks, int nclks);
 
+const loc_t *vlog_unit_protect_loc(vlog_node_t v);
+
 #endif  // _VLOG_UTIL_H

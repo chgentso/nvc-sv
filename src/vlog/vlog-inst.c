@@ -22,6 +22,7 @@
 #include "hash.h"
 #include "lib.h"
 #include "ident.h"
+#include "protect.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
@@ -964,7 +965,45 @@ typedef struct {
    vlog_node_t copy;
    vlog_node_t body;
    bool        vhdl_shim;
+   bool        cross_prot;
+   bool        denied;
+   const protect_rights_t *rights;
 } bind_ctx_t;
+
+static bool bind_decl_is_port(const bind_ctx_t *bc, vlog_node_t ref)
+{
+   if (ref == NULL)
+      return false;
+   if (vlog_kind(ref) == V_PORT_DECL)
+      return true;
+   if (!vlog_has_ident(ref))
+      return false;
+   ident_t id = vlog_ident(ref);
+   const int nports = vlog_ports(bc->copy);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(bc->copy, i);
+      if (vlog_kind(p) == V_REF && vlog_has_ref(p))
+         p = vlog_ref(p);
+      if (vlog_has_ident(p)
+          && (vlog_ident(p) == id
+              || (bc->vhdl_shim && ident_casecmp(vlog_ident(p), id))))
+         return true;
+   }
+   return false;
+}
+
+static bool bind_ref_allowed(const bind_ctx_t *bc, vlog_node_t ref)
+{
+   if (!bc->cross_prot || ref == NULL)
+      return true;
+   if (bind_decl_is_port(bc, ref))
+      return true;
+   if (bc->rights == NULL)
+      return false;
+   return protect_rights_allows(bc->rights, PROT_VIS_VPI,
+                                vlog_has_ident(ref) ? istr(vlog_ident(ref))
+                                                    : NULL);
+}
 
 static bool bind_is_vhdl_shim(vlog_node_t mod)
 {
@@ -996,8 +1035,13 @@ static bool bind_matches_mod(vlog_node_t b, vlog_node_t mod)
 
 static vlog_node_t fix_bind_ref_cb(vlog_node_t v, void *ctx)
 {
-   const bind_ctx_t *bc = ctx;
+   bind_ctx_t *bc = ctx;
    vlog_node_t copy = bc->copy;
+
+   if (vlog_kind(v) == V_HIER_REF) {
+      vlog_set_flags(v, vlog_flags(v) | VLOG_F_FROM_BIND);
+      return v;
+   }
 
    if (vlog_kind(v) == V_PORT_CONN && (vlog_flags(v) & VLOG_F_WILDCARD)) {
       // Implicit connections are to the module the instance is bound to;
@@ -1033,8 +1077,16 @@ static vlog_node_t fix_bind_ref_cb(vlog_node_t v, void *ctx)
       case V_PARAM_DECL:
       case V_LOCALPARAM:
          if (vlog_ident(d) == id
-             || (bc->vhdl_shim && ident_casecmp(vlog_ident(d), id)))
+             || (bc->vhdl_shim && ident_casecmp(vlog_ident(d), id))) {
+            if (!bind_ref_allowed(bc, d)) {
+               error_at(vlog_loc(v),
+                        "cannot bind to protected object %pQ inside %pQ",
+                        id, vlog_ident(copy));
+               bc->denied = true;
+               return v;
+            }
             vlog_set_ref(v, d);
+         }
          break;
       default:
          break;
@@ -1204,11 +1256,24 @@ static void add_bound_instances(vlog_node_t v, vlog_node_t mod,
                                 vlog_node_t copy)
 {
    const bool vhdl_shim = bind_is_vhdl_shim(mod);
+   const loc_t *tloc = vlog_unit_protect_loc(mod);
 
    for (unsigned i = 0; i < bind_units.count; i++) {
       vlog_node_t b = bind_units.items[i];
       if (!bind_matches_mod(b, mod) || !bind_matches_instance(b))
          continue;
+
+      const loc_t *bloc = vlog_loc(b);
+      const bool cross_prot = tloc != NULL
+         && (!loc_is_protected(bloc) || bloc->file_ref != tloc->file_ref);
+      const protect_rights_t *rights = cross_prot
+         ? protect_get_rights(loc_rights_id(tloc)) : NULL;
+      if (cross_prot && vlog_params(b) > 0
+          && !(rights->flags & PROT_R_CHILD_VISIBLE)) {
+         error_at(bloc, "cannot bind into protected scope %pQ",
+                  vlog_ident(mod));
+         continue;
+      }
 
       // A name used in a port connection of the bound instance and not
       // declared in the target is an implicit net there (6.10)
@@ -1244,16 +1309,28 @@ static void add_bound_instances(vlog_node_t v, vlog_node_t mod,
             vlog_set_loc(ndt, vlog_loc(dt));
             vlog_set_type(nd, ndt);
 
+            vlog_set_flags(nd, vlog_flags(nd) | VLOG_F_FROM_BIND);
             vlog_add_decl(v, nd);
          }
       }
 
-      bind_ctx_t bc = { copy, v, vhdl_shim };
+      bind_ctx_t bc = {
+         .copy       = copy,
+         .body       = v,
+         .vhdl_shim  = vhdl_shim,
+         .cross_prot = cross_prot,
+         .denied     = false,
+         .rights     = rights,
+      };
       const int nstmts = vlog_stmts(b);
       for (int j = 0; j < nstmts; j++) {
+         bc.denied = false;
          vlog_node_t c = vlog_copy(vlog_stmt(b, j), copy_bind_pred, NULL);
+         if (vlog_kind(c) == V_INST_LIST)
+            vlog_set_flags(c, vlog_flags(c) | VLOG_F_FROM_BIND);
          vlog_rewrite(c, NULL, fix_bind_ref_cb, &bc);
-         vlog_add_stmt(v, c);
+         if (!bc.denied)
+            vlog_add_stmt(v, c);
       }
    }
 }

@@ -165,3 +165,134 @@ if nvc --std=2008 --protect-key=key.pem -r v_tb > v_out.txt 2>&1; then
    exit 1
 fi
 grep -qi "protected" v_out.txt
+
+# Finding #5: VHDL external name to nonexistent signal in protected IP must fail
+# with protected error (no existence oracle).
+cat > v_tb_oracle.vhd <<'EOF'
+library ieee;
+use ieee.std_logic_1164.all;
+entity v_tb_oracle is end entity;
+architecture sim of v_tb_oracle is
+   signal a : std_logic := '0';
+   signal y : std_logic;
+begin
+   u_ip : entity work.v_prot_ip port map (a => a, y => y);
+   process
+      alias s is << signal .v_tb_oracle.u_ip.does_not_exist : std_logic >>;
+   begin
+      wait for 1 ns;
+      report std_logic'image(s);
+      wait;
+   end process;
+end architecture;
+EOF
+nvc --std=2008 --protect-key=key.pem -a v_tb_oracle.vhd -e v_tb_oracle
+if nvc --std=2008 --protect-key=key.pem -r v_tb_oracle > v_or.txt 2>&1; then
+   echo "FAIL: VHDL external name existence oracle should fail"
+   cat v_or.txt
+   exit 1
+fi
+grep -qi "protected" v_or.txt
+
+# Finding #2: cross-envelope SV bind to internal protected signal must fail
+cat > chk_bad.sv <<'EOF'
+module chk_bad (input logic [7:0] s);
+   always @* if (s === 8'hxx) ;
+endmodule
+bind prot_vis chk_bad u_chk (.s(secret_sig));
+EOF
+if nvc --std=2019 --protect-key=key.pem -a chk_bad.sv -e tb_ok > bind_bad.out 2>&1; then
+   echo "FAIL: bind to hidden protected signal should fail"
+   cat bind_bad.out
+   exit 1
+fi
+grep -qi "protected" bind_bad.out
+
+# Finding #4: defparam targeting protected module parameter must fail
+cat > tb_defp.sv <<'EOF'
+module tb_defp;
+   logic [7:0] a = 8'h12, y;
+   prot_vis u_ip (.port_a(a), .port_y(y));
+   defparam u_ip.u_sub.P = 1;
+endmodule
+EOF
+if nvc --std=2019 --protect-key=key.pem -a tb_defp.sv -e tb_defp > defp.out 2>&1; then
+   echo "FAIL: multi-hop defparam into protected scope should fail"
+   cat defp.out
+   exit 1
+fi
+grep -qi "protected" defp.out
+
+# Finding #3: multi-hop SV hier ref through protected VHDL hierarchy must fail
+cat > v_sub.vhd <<'EOF'
+library ieee;
+use ieee.std_logic_1164.all;
+entity v_unprot_sub is
+   port (a : in std_logic; y : out std_logic);
+end entity;
+architecture rtl of v_unprot_sub is
+   signal sub_s : std_logic := '0';
+begin
+   y <= a xor sub_s;
+end architecture;
+EOF
+cat > v_hier.vhd <<'EOF'
+library ieee;
+use ieee.std_logic_1164.all;
+entity v_prot_hier is
+   port (a : in std_logic; y : out std_logic);
+end entity;
+architecture rtl of v_prot_hier is
+begin
+   u_sub : entity work.v_unprot_sub port map (a => a, y => y);
+end architecture;
+EOF
+mk_1735 encrypt --key key.pem --lang vhdl --rights-file rights.txt \
+   --in v_hier.vhd --out v_hier.vhdp
+rm -f v_hier.vhd
+cat > tb_vhier_bad.sv <<'EOF'
+module tb_vhier_bad;
+   logic a = 1'b0, y;
+   v_prot_hier u_vh (.a(a), .y(y));
+   initial begin
+      #1 $display("s=%b", u_vh.u_sub.sub_s);
+      $finish;
+   end
+endmodule
+EOF
+nvc --std=2019 --protect-key=key.pem -a v_sub.vhd v_hier.vhdp tb_vhier_bad.sv
+if nvc --std=2019 --protect-key=key.pem -e tb_vhier_bad > vhier.out 2>&1; then
+   echo "FAIL: multi-hop SV hier ref through protected VHDL block should fail"
+   cat vhier.out
+   exit 1
+fi
+grep -qi "protected" vhier.out
+
+# Finding #5: partial-file encrypted module must be refused by --dump and
+# --emit-formal-rtlil
+cat > partial_secret.sv <<'EOF'
+   logic [7:0] p_secret;
+   assign p_secret = a ^ 8'h55;
+   assign y = p_secret;
+EOF
+mk_1735 encrypt --key key.pem --lang sv --rights-file rights.txt \
+   --in partial_secret.sv --out partial_secret.vp
+rm -f partial_secret.sv
+{
+   echo 'module partial_mod (input logic [7:0] a, output logic [7:0] y);'
+   cat partial_secret.vp
+   echo 'endmodule'
+} > partial_mod.sv
+nvc --std=2019 --protect-key=key.pem -a partial_mod.sv
+if nvc --std=2019 --protect-key=key.pem --dump partial_mod > pdump.out 2>&1; then
+   echo "FAIL: --dump should refuse partially encrypted module"
+   cat pdump.out
+   exit 1
+fi
+grep -qi "protected" pdump.out
+if nvc --std=2019 --protect-key=key.pem --emit-formal-rtlil=pm.il partial_mod > pfm.out 2>&1; then
+   echo "FAIL: --emit-formal-rtlil should refuse partially encrypted module"
+   cat pfm.out
+   exit 1
+fi
+grep -qi "protected" pfm.out

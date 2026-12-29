@@ -36,6 +36,7 @@
 #include "tree.h"
 #include "type.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 #include "vpi/vpi_user.h"
 #include "vpi/sv_vpi_user.h"
 #include "vhpi/vhpi-macros.h"
@@ -561,6 +562,7 @@ typedef struct {
    c_refcounted     refcounted;
    vhpiObjectListT *list;
    c_vhpiObject    *single;
+   c_vhpiObject    *parent;
    uint32_t         pos;
    vhpiFilterT      filter;
 } c_iterator;
@@ -3045,45 +3047,146 @@ static const char *vhpi_verilog_name_kind(tree_t block, const char *name)
    return NULL;
 }
 
-static const loc_t *vhpi_region_protect_loc(c_vhpiObject *obj)
+static const loc_t *vhpi_region_self_protect_loc(c_vhpiObject *obj)
 {
    if (obj == NULL)
       return NULL;
    const loc_t *loc = obj_loc(obj);
    if (loc != NULL && loc_is_protected(loc))
       return loc;
-   if (obj->tree != NULL && tree_kind(obj->tree) == T_BLOCK
-       && tree_decls(obj->tree) > 0) {
-      tree_t d0 = tree_decl(obj->tree, 0);
-      if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
-         tree_t ref = tree_ref(d0);
-         const loc_t *rl = tree_kind(ref) == T_VERILOG
-            ? vlog_loc(tree_vlog(ref)) : tree_loc(ref);
-         if (loc_is_protected(rl))
-            return rl;
+   if (obj->tree != NULL && tree_kind(obj->tree) == T_BLOCK) {
+      tree_t blk = obj->tree;
+      const int ng = tree_generics(blk);
+      for (int i = 0; i < ng; i++) {
+         const loc_t *gl = tree_loc(tree_generic(blk, i));
+         if (loc_is_protected(gl))
+            return gl;
       }
-      const int ndecls = tree_decls(obj->tree);
-      for (int i = 0; i < ndecls; i++) {
-         tree_t d = tree_decl(obj->tree, i);
-         if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL) {
-            const loc_t *dl = tree_kind(d) == T_VERILOG
-               ? vlog_loc(tree_vlog(d)) : tree_loc(d);
-            if (loc_is_protected(dl))
-               return dl;
+      const int np = tree_ports(blk);
+      for (int i = 0; i < np; i++) {
+         const loc_t *pl = tree_loc(tree_port(blk, i));
+         if (loc_is_protected(pl))
+            return pl;
+      }
+      const int ndecls = tree_decls(blk);
+      if (ndecls > 0) {
+         tree_t d0 = tree_decl(blk, 0);
+         if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
+            tree_t ref = tree_ref(d0);
+            if (tree_kind(ref) == T_VERILOG) {
+               const loc_t *vl = vlog_unit_protect_loc(tree_vlog(ref));
+               if (vl != NULL)
+                  return vl;
+            }
+            const loc_t *rl = tree_loc(ref);
+            if (loc_is_protected(rl))
+               return rl;
+         }
+         for (int i = 0; i < ndecls; i++) {
+            tree_t d = tree_decl(blk, i);
+            if (tree_kind(d) == T_VERILOG) {
+               const loc_t *vl = vlog_unit_protect_loc(tree_vlog(d));
+               if (vl != NULL)
+                  return vl;
+               if (loc_is_protected(tree_loc(d)))
+                  return tree_loc(d);
+            }
+            else if ((tree_kind(d) == T_SIGNAL_DECL
+                      || tree_kind(d) == T_VAR_DECL
+                      || tree_kind(d) == T_CONST_DECL)
+                     && loc_is_protected(tree_loc(d)))
+               return tree_loc(d);
          }
       }
+      const int ns = tree_stmts(blk);
+      for (int i = 0; i < ns; i++) {
+         tree_t s = tree_stmt(blk, i);
+         if (tree_kind(s) == T_BLOCK)
+            continue;
+         if (loc_is_protected(tree_loc(s)))
+            return tree_loc(s);
+      }
+   }
+   return NULL;
+}
+
+static const loc_t *vhpi_region_protect_loc(c_vhpiObject *obj)
+{
+   c_vhpiObject *cur = obj;
+   for (int depth = 0; cur != NULL && depth < 128; depth++) {
+      const loc_t *loc = vhpi_region_self_protect_loc(cur);
+      if (loc != NULL) {
+         if (cur == obj)
+            return loc;
+         const protect_rights_t *r = protect_get_rights(loc_rights_id(loc));
+         if (!(r->flags & PROT_R_CHILD_VISIBLE))
+            return loc;
+         return NULL;
+      }
+      c_abstractRegion *r = is_abstractRegion(cur);
+      cur = (r != NULL && r->UpperRegion != NULL)
+         ? &(r->UpperRegion->object) : NULL;
    }
    return NULL;
 }
 
 static bool vhpi_obj_allowed(c_vhpiObject *obj, c_vhpiObject *scope_obj)
 {
-   if (obj == NULL || obj->kind == vhpiPortDeclK)
+   if (obj == NULL)
       return true;
+
+   // Unwrap indexed/selected names to their base declaration so ports and
+   // viewports remain accessible (e.g. port_rec.field_a, port_arr(0).field_a).
+   c_vhpiObject *base = obj;
+   for (int depth = 0; base != NULL && depth < 64; depth++) {
+      c_indexedName *in = is_indexedName(base);
+      if (in != NULL && in->prefixedName.Prefix != NULL) {
+         base = in->prefixedName.Prefix;
+         continue;
+      }
+      c_selectedName *sn = is_selectedName(base);
+      if (sn != NULL && sn->prefixedName.Prefix != NULL) {
+         base = sn->prefixedName.Prefix;
+         continue;
+      }
+      break;
+   }
+   if (base == NULL)
+      base = obj;
+
+   c_abstractRegion *reg = is_abstractRegion(base);
+   if (reg != NULL) {
+      c_vhpiObject *parent = scope_obj != NULL ? scope_obj
+         : (reg->UpperRegion != NULL ? &(reg->UpperRegion->object) : NULL);
+      if (parent == NULL)
+         return true;
+      const loc_t *ploc = vhpi_region_protect_loc(parent);
+      if (ploc == NULL)
+         return true;
+      const protect_rights_t *r = protect_get_rights(loc_rights_id(ploc));
+      return !!(r->flags & PROT_R_CHILD_VISIBLE);
+   }
+
+   if (base->kind == vhpiPortDeclK) {
+      c_abstractRegion *sr = scope_obj != NULL ? is_abstractRegion(scope_obj)
+         : NULL;
+      c_vhpiObject *anc = (sr != NULL && sr->UpperRegion != NULL)
+         ? &(sr->UpperRegion->object) : NULL;
+      if (anc != NULL) {
+         const loc_t *aloc = vhpi_region_protect_loc(anc);
+         if (aloc != NULL) {
+            const protect_rights_t *r =
+               protect_get_rights(loc_rights_id(aloc));
+            if (!(r->flags & PROT_R_CHILD_VISIBLE))
+               return false;
+         }
+      }
+      return true;
+   }
 
    const loc_t *sloc = scope_obj != NULL
       ? vhpi_region_protect_loc(scope_obj) : NULL;
-   const loc_t *oloc = obj_loc(obj);
+   const loc_t *oloc = obj_loc(base);
    const loc_t *ploc = (sloc != NULL && loc_is_protected(sloc)) ? sloc
       : ((oloc != NULL && loc_is_protected(oloc)) ? oloc : NULL);
    if (ploc == NULL)
@@ -3093,7 +3196,7 @@ static bool vhpi_obj_allowed(c_vhpiObject *obj, c_vhpiObject *scope_obj)
    if (protect_rights_allows(r, PROT_VIS_VPI, NULL))
       return true;
 
-   c_abstractDecl *d = is_abstractDecl(obj);
+   c_abstractDecl *d = is_abstractDecl(base);
    if (d != NULL && d->Name != NULL)
       return protect_rights_allows(r, PROT_VIS_VPI, (const char *)d->Name);
 
@@ -3289,6 +3392,14 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
                return NULL;
             }
 
+            const loc_t *wloc = vhpi_region_protect_loc(where);
+            if (wloc != NULL) {
+               const protect_rights_t *pr =
+                  protect_get_rights(loc_rights_id(wloc));
+               if (!protect_rights_allows(pr, PROT_VIS_VPI, elem))
+                  return NULL;
+            }
+
             const char *kind = vhpi_vlog_unsupported(where, elem)
                ?: vhpi_verilog_name_kind(where->tree, elem);
             if (kind != NULL) {
@@ -3341,7 +3452,11 @@ vhpiHandleT vhpi_handle_by_index(vhpiOneToManyT itRel,
       return NULL;
    }
 
-   return user_handle_for(it.single ?: it.list->items[index]);
+   c_vhpiObject *res = it.single ?: it.list->items[index];
+   if (!vhpi_obj_allowed(res, obj))
+      return NULL;
+
+   return user_handle_for(res);
 }
 
 DLLEXPORT
@@ -3363,6 +3478,7 @@ vhpiHandleT vhpi_iterator(vhpiOneToManyT type, vhpiHandleT handle)
                  vhpi_one_to_many_str(type), handle_pp(handle));
       return NULL;
    }
+   it->parent = obj;
 
    return user_handle_for(&(it->refcounted.object));
 }
@@ -3385,8 +3501,7 @@ vhpiHandleT vhpi_scan(vhpiHandleT iterator)
    if (it->single != NULL && it->pos++ > 0)
       goto end_of_iterator;
    else if (it->single != NULL) {
-      if (is_abstractRegion(it->single) == NULL
-          && !vhpi_obj_allowed(it->single, NULL))
+      if (!vhpi_obj_allowed(it->single, it->parent))
          goto end_of_iterator;
       return user_handle_for(it->single);
    }
@@ -3394,7 +3509,7 @@ vhpiHandleT vhpi_scan(vhpiHandleT iterator)
    while (it->pos < it->list->count) {
       c_vhpiObject *obj = it->list->items[it->pos++];
       if (it->filter == NULL || (*it->filter)(obj) != NULL) {
-         if (is_abstractRegion(obj) == NULL && !vhpi_obj_allowed(obj, NULL))
+         if (!vhpi_obj_allowed(obj, it->parent))
             continue;
          return user_handle_for(obj);
       }

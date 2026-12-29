@@ -4855,6 +4855,22 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
          vlog_node_t d = elab_wildcard_lookup_scopes(parent, ctx, port_name,
                                                      allow_param, check_order,
                                                      true, is_bind, wloc);
+         if (d != NULL && is_bind) {
+            const loc_t *ploc = vlog_unit_protect_loc(parent);
+            if (ploc != NULL
+                && (!loc_is_protected(wloc)
+                    || wloc->file_ref != ploc->file_ref)
+                && vlog_kind(d) != V_PORT_DECL) {
+               const protect_rights_t *r =
+                  protect_get_rights(loc_rights_id(ploc));
+               if (!protect_rights_allows(r, PROT_VIS_VPI, istr(port_name))) {
+                  error_at(wloc,
+                           "cannot bind to protected object %pQ inside %pQ",
+                           port_name, vlog_ident(parent));
+                  d = NULL;
+               }
+            }
+         }
          if (d != NULL) {
             value = vlog_new(V_REF);
             vlog_set_ident(value, port_name);
@@ -5296,6 +5312,7 @@ static vlog_node_t elab_apply_defparams(vlog_node_t list, vlog_node_t mod,
    // A defparam in an enclosing scope overrides the value given in the
    // instantiation of the module it names
 
+   const loc_t *tloc = vlog_unit_protect_loc(mod);
    vlog_node_t copy = NULL;
    const elab_defparam_t **set LOCAL =
       xcalloc_array(ctx->ndefparams, sizeof(elab_defparam_t *));
@@ -5304,7 +5321,23 @@ static vlog_node_t elab_apply_defparams(vlog_node_t list, vlog_node_t mod,
       const elab_defparam_t *dp = &(ctx->defparams[i]);
       if (dp->npath == 0 || dp->path[0] != label)
          continue;
-      else if (dp->npath > 1) {
+
+      const loc_t *dploc = dp->where != NULL ? vlog_loc(dp->where) : NULL;
+      const bool cross_prot = tloc != NULL
+         && (dploc == NULL || !loc_is_protected(dploc)
+             || dploc->file_ref != tloc->file_ref);
+      const protect_rights_t *pr = cross_prot
+         ? protect_get_rights(loc_rights_id(tloc)) : NULL;
+
+      if (dp->npath > 1) {
+         if (cross_prot && !(pr->flags & PROT_R_CHILD_VISIBLE)) {
+            if (dp->where != NULL)
+               error_at(dploc, "cannot descend into protected scope %pI",
+                        label);
+            *dp->passed = true;
+            *dp->applied = true;
+            continue;
+         }
          *dp->passed = true;
          down[(*ndown)++] = (elab_defparam_t){
             .path    = dp->path + 1,
@@ -5321,6 +5354,14 @@ static vlog_node_t elab_apply_defparams(vlog_node_t list, vlog_node_t mod,
       }
 
       *dp->passed = true;
+
+      if (cross_prot && !protect_rights_allows(pr, PROT_VIS_VPI,
+                                               istr(dp->param))) {
+         if (dp->where != NULL)
+            error_at(dploc, "cannot access protected object %pQ", dp->param);
+         *dp->applied = true;
+         continue;
+      }
 
       bool found = false;
       const int nd = vlog_decls(mod);
@@ -10813,6 +10854,7 @@ static void elab_verilog_gen_block(vlog_node_t tmpl, vlog_node_t genvar,
    tree_set_loc(b, vlog_loc(v));
 
    tree_add_stmt(ctx->out, b);
+   hash_put(ctx->block_parents, b, ctx->out);
 
    ident_t ndotted = ident_prefix(ctx->dotted, id, '.');
 
@@ -11586,6 +11628,7 @@ static void elab_mixed_instance(tree_t inst, tree_t comp, vlog_node_t mod,
    tree_set_loc(b, tree_loc(inst));
 
    tree_add_stmt(ctx->out, b);
+   hash_put(ctx->block_parents, b, ctx->out);
    new_ctx.out = b;
 
    elab_push_scope(comp, &new_ctx);
@@ -12290,6 +12333,7 @@ static void elab_architecture(tree_t inst, tree_t arch, const elab_ctx_t *ctx)
    tree_set_loc(b, tree_loc(inst));
 
    tree_add_stmt(ctx->out, b);
+   hash_put(ctx->block_parents, b, ctx->out);
    new_ctx.out = b;
 
    new_ctx.library = lib_require(ident_until(tree_ident(arch), '.'));
@@ -12369,6 +12413,7 @@ static void elab_configuration(tree_t inst, tree_t unit, const elab_ctx_t *ctx)
    tree_set_loc(b, tree_loc(inst));
 
    tree_add_stmt(ctx->out, b);
+   hash_put(ctx->block_parents, b, ctx->out);
    new_ctx.out = b;
 
    new_ctx.library = lib_require(ident_until(tree_ident(unit), '.'));
@@ -12610,6 +12655,7 @@ static void elab_component(tree_t inst, tree_t comp, const elab_ctx_t *ctx)
    tree_set_loc(b, tree_loc(inst));
 
    tree_add_stmt(ctx->out, b);
+   hash_put(ctx->block_parents, b, ctx->out);
    new_ctx.out = b;
 
    elab_push_scope(comp, &new_ctx);
@@ -12875,6 +12921,7 @@ static void elab_for_generate(tree_t t, const elab_ctx_t *ctx)
       tree_set_loc(b, tree_loc(t));
 
       tree_add_stmt(ctx->out, b);
+      hash_put(ctx->block_parents, b, ctx->out);
 
       tree_t map = tree_new(T_PARAM);
       tree_set_subkind(map, P_POS);
@@ -12963,6 +13010,7 @@ static void elab_if_generate(tree_t t, const elab_ctx_t *ctx)
          tree_set_ident(b, tree_ident(cond));
 
          tree_add_stmt(ctx->out, b);
+         hash_put(ctx->block_parents, b, ctx->out);
 
          ident_t name = tree_ident(cond);
          ident_t ndotted = ident_prefix(ctx->dotted, name, '.');
@@ -13005,6 +13053,7 @@ static void elab_case_generate(tree_t t, const elab_ctx_t *ctx)
    tree_set_ident(b, id);
 
    tree_add_stmt(ctx->out, b);
+   hash_put(ctx->block_parents, b, ctx->out);
 
    ident_t ndotted = ident_prefix(ctx->dotted, id, '.');
 
@@ -13498,6 +13547,7 @@ static void elab_vhdl_block(tree_t t, const elab_ctx_t *ctx)
    tree_set_loc(b, tree_loc(t));
 
    tree_add_stmt(ctx->out, b);
+   hash_put(ctx->block_parents, b, ctx->out);
 
    ident_t ndotted = ident_prefix(ctx->dotted, id, '.');
 
@@ -14700,13 +14750,106 @@ static const loc_t *elab_tree_protect_loc(tree_t t)
    if (t == NULL)
       return NULL;
    if (tree_kind(t) == T_VERILOG) {
-      const loc_t *vl = vlog_loc(tree_vlog(t));
-      if (loc_is_protected(vl))
+      const loc_t *vl = vlog_unit_protect_loc(tree_vlog(t));
+      if (vl != NULL)
          return vl;
    }
    const loc_t *loc = tree_loc(t);
    if (loc_is_protected(loc))
       return loc;
+   switch (tree_kind(t)) {
+   case T_ARCH:
+   case T_ENTITY:
+   case T_PACKAGE:
+   case T_PACK_BODY:
+      {
+         if (tree_kind(t) == T_ENTITY || tree_kind(t) == T_PACKAGE) {
+            const int ng = tree_generics(t);
+            for (int i = 0; i < ng; i++) {
+               loc = tree_loc(tree_generic(t, i));
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+         if (tree_kind(t) == T_ENTITY) {
+            const int np = tree_ports(t);
+            for (int i = 0; i < np; i++) {
+               loc = tree_loc(tree_port(t, i));
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+         const int nd = tree_decls(t);
+         for (int i = 0; i < nd; i++) {
+            loc = elab_tree_protect_loc(tree_decl(t, i));
+            if (loc != NULL)
+               return loc;
+         }
+         if (tree_kind(t) == T_ARCH) {
+            const int ns = tree_stmts(t);
+            for (int i = 0; i < ns; i++) {
+               tree_t s = tree_stmt(t, i);
+               if (tree_kind(s) == T_BLOCK)
+                  continue;
+               loc = tree_loc(s);
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+      }
+      break;
+   default:
+      break;
+   }
+   return NULL;
+}
+
+static const loc_t *elab_block_self_protect_loc(tree_t it)
+{
+   const loc_t *loc = elab_tree_protect_loc(it);
+   if (loc != NULL)
+      return loc;
+   if (tree_kind(it) != T_BLOCK)
+      return NULL;
+   const int ng = tree_generics(it);
+   for (int i = 0; i < ng; i++) {
+      loc = tree_loc(tree_generic(it, i));
+      if (loc_is_protected(loc))
+         return loc;
+   }
+   const int np = tree_ports(it);
+   for (int i = 0; i < np; i++) {
+      loc = tree_loc(tree_port(it, i));
+      if (loc_is_protected(loc))
+         return loc;
+   }
+   if (tree_decls(it) > 0) {
+      tree_t d0 = tree_decl(it, 0);
+      if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
+         loc = elab_tree_protect_loc(tree_ref(d0));
+         if (loc != NULL)
+            return loc;
+      }
+      const int ndecls = tree_decls(it);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(it, i);
+         if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL
+             || tree_kind(d) == T_VAR_DECL || tree_kind(d) == T_CONST_DECL) {
+            loc = elab_tree_protect_loc(d);
+            if (loc != NULL)
+               return loc;
+         }
+      }
+   }
+   const int ns = tree_stmts(it);
+   for (int i = 0; i < ns; i++) {
+      tree_t s = tree_stmt(it, i);
+      if (tree_kind(s) == T_BLOCK)
+         continue;
+      loc = tree_loc(s);
+      if (loc_is_protected(loc))
+         return loc;
+   }
    return NULL;
 }
 
@@ -14714,7 +14857,7 @@ static const loc_t *elab_block_protect_loc(tree_t b, hash_t *parents)
 {
    for (tree_t it = b; it != NULL;
         it = parents != NULL ? hash_get(parents, it) : NULL) {
-      const loc_t *loc = elab_tree_protect_loc(it);
+      const loc_t *loc = elab_block_self_protect_loc(it);
       if (loc != NULL) {
          if (it == b)
             return loc;
@@ -14723,49 +14866,28 @@ static const loc_t *elab_block_protect_loc(tree_t b, hash_t *parents)
             return loc;
          return NULL;
       }
-      if (tree_kind(it) == T_BLOCK && tree_decls(it) > 0) {
-         tree_t d0 = tree_decl(it, 0);
-         if (tree_kind(d0) == T_HIER && tree_has_ref(d0)) {
-            loc = elab_tree_protect_loc(tree_ref(d0));
-            if (loc != NULL) {
-               if (it == b)
-                  return loc;
-               const protect_rights_t *r =
-                  protect_get_rights(loc_rights_id(loc));
-               if (!(r->flags & PROT_R_CHILD_VISIBLE))
-                  return loc;
-               return NULL;
-            }
-         }
-         const int ndecls = tree_decls(it);
-         for (int i = 0; i < ndecls; i++) {
-            tree_t d = tree_decl(it, i);
-            if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL) {
-               loc = elab_tree_protect_loc(d);
-               if (loc != NULL) {
-                  if (it == b)
-                     return loc;
-                  const protect_rights_t *r =
-                     protect_get_rights(loc_rights_id(loc));
-                  if (!(r->flags & PROT_R_CHILD_VISIBLE))
-                     return loc;
-                  return NULL;
-               }
-            }
-         }
-      }
    }
    return NULL;
 }
 
-static bool elab_crosses_into_protected(tree_t caller, tree_t target,
-                                        hash_t *parents,
+static const loc_t *elab_caller_protect_loc(vlog_node_t v, tree_t caller)
+{
+   if (v != NULL && vlog_kind(v) == V_HIER_REF
+       && (vlog_flags(v) & VLOG_F_FROM_BIND)) {
+      const loc_t *vl = vlog_loc(v);
+      return loc_is_protected(vl) ? vl : NULL;
+   }
+   return elab_block_protect_loc(caller, NULL);
+}
+
+static bool elab_crosses_into_protected(vlog_node_t v, tree_t caller,
+                                        tree_t target, hash_t *parents,
                                         const loc_t **tloc_out)
 {
    const loc_t *tloc = elab_block_protect_loc(target, parents);
    if (tloc == NULL)
       return false;
-   const loc_t *cloc = elab_block_protect_loc(caller, parents);
+   const loc_t *cloc = elab_caller_protect_loc(v, caller);
    if (cloc != NULL && cloc->file_ref == tloc->file_ref)
       return false;
    if (tloc_out != NULL)
@@ -14813,7 +14935,7 @@ static bool elab_check_walk_protected(vlog_node_t v, tree_t caller,
 {
    if (target == NULL || parents == NULL)
       return true;
-   const loc_t *cloc = elab_block_protect_loc(caller, parents);
+   const loc_t *cloc = elab_caller_protect_loc(v, caller);
    for (tree_t it = hash_get(parents, target); it != NULL && it != caller;
         it = hash_get(parents, it)) {
       const loc_t *tloc = elab_block_protect_loc(it, NULL);
@@ -14836,7 +14958,7 @@ static bool elab_check_hier_member_access(vlog_node_t v, tree_t caller,
                                           hash_t *parents)
 {
    const loc_t *tloc = NULL;
-   if (!elab_crosses_into_protected(caller, target, parents, &tloc))
+   if (!elab_crosses_into_protected(v, caller, target, parents, &tloc))
       return true;
    if (elab_block_is_port(target, id))
       return true;
@@ -15693,6 +15815,10 @@ static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg)
             if (pb == hctx->where)
                vlog_set_value(v, NULL);
             else {
+               if (!elab_check_hier_member_access(target, hctx->where, pb,
+                                                  vlog_ident(target),
+                                                  hctx->parents))
+                  return;
                vlog_node_t mref = vlog_new(V_MOD_REF);
                vlog_set_ident(mref, elab_block_scope_name(pb, hctx->parents));
                vlog_set_loc(mref, vlog_loc(target));
@@ -15746,6 +15872,8 @@ static vlog_node_t elab_hier_ref_vhdl_record(vlog_node_t v,
          pb = elab_walk_mod_refs(mods[i], hctx->where, hctx->parents);
          continue;
       }
+      if (!elab_check_hier_member_access(v, hctx->where, pb, id, hctx->parents))
+         return v;
       else if (!elab_is_vhdl_record_signal(pb, id))
          return NULL;
 
@@ -15937,7 +16065,7 @@ static vlog_node_t elab_hier_ref_variable(vlog_node_t v,
           || vlog_iface_port_target(pb, NULL, mname) != NULL
           || elab_hier_ref_modport(pb, mname) != NULL) {
          const loc_t *tloc = NULL;
-         if (elab_crosses_into_protected(hctx->where, pb, hctx->parents, &tloc)
+         if (elab_crosses_into_protected(v, hctx->where, pb, hctx->parents, &tloc)
              && !(protect_get_rights(loc_rights_id(tloc))->flags
                   & PROT_R_CHILD_VISIBLE)) {
             error_at(vlog_loc(v),
@@ -16379,6 +16507,10 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
               || vlog_kind(vlog_ref(parent)) == V_IFACE_PORT)) {
          tree_t pb = elab_walk_mod_refs(parent, hctx->where, hctx->parents);
          if (pb != NULL && tree_decls(pb) > 0) {
+            if (!elab_check_hier_member_access(v, hctx->where, pb,
+                                               vlog_ident(prefix),
+                                               hctx->parents))
+               return v;
             tree_t h = tree_decl(pb, 0);
             vlog_node_t cls = NULL;
             if (tree_kind(h) == T_HIER && tree_has_ref(h)
@@ -16533,7 +16665,7 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
        || vlog_iface_port_target(b, NULL, id) != NULL
        || elab_has_child_block(b, id)) {
       const loc_t *tloc = NULL;
-      if (elab_crosses_into_protected(hctx->where, b, hctx->parents, &tloc)
+      if (elab_crosses_into_protected(v, hctx->where, b, hctx->parents, &tloc)
           && !(protect_get_rights(loc_rights_id(tloc))->flags
                & PROT_R_CHILD_VISIBLE)) {
          error_at(vlog_loc(v),

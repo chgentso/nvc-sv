@@ -34,6 +34,15 @@ cat > check_dbg.c <<'EOF'
 
 static int leaks = 0;
 
+static void on_diag(int severity, const char *text, const char *file,
+                    int line, void *ud) {
+   (void)severity; (void)text; (void)line; (void)ud;
+   if (file != NULL) {
+      printf("LEAK_DIAG_FILE %s\n", file);
+      leaks++;
+   }
+}
+
 static void on_var(const vpi_nvc_var_t *v, void *ud) {
    (void)ud;
    printf("LEAK_VAR name=%s\n", v->name ? v->name : "?");
@@ -91,6 +100,7 @@ static PLI_INT32 on_start(p_cb_data cb) {
       printf("LEAK_PSIG_RC=%d\n", prc);
       leaks++;
    }
+   vpi_nvc_set_diag_cb(on_diag, NULL);
    vpi_nvc_set_stmt_cb(on_stmt, NULL);
    vpi_nvc_stmt_step(1);
    return 0;

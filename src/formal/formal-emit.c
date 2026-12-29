@@ -283,6 +283,65 @@ static void emit_vhdl_arch(rtlil_mod_t *m, tree_t arch)
    synth_ctx_free(ctx);
 }
 
+static const loc_t *formal_tree_protect_loc(tree_t t)
+{
+   if (t == NULL)
+      return NULL;
+   if (tree_kind(t) == T_VERILOG) {
+      const loc_t *vl = vlog_unit_protect_loc(tree_vlog(t));
+      if (vl != NULL)
+         return vl;
+   }
+   const loc_t *loc = tree_loc(t);
+   if (loc_is_protected(loc))
+      return loc;
+   switch (tree_kind(t)) {
+   case T_ARCH:
+   case T_ENTITY:
+   case T_PACKAGE:
+   case T_PACK_BODY:
+      {
+         if (tree_kind(t) == T_ENTITY || tree_kind(t) == T_PACKAGE) {
+            const int ng = tree_generics(t);
+            for (int i = 0; i < ng; i++) {
+               loc = tree_loc(tree_generic(t, i));
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+         if (tree_kind(t) == T_ENTITY) {
+            const int np = tree_ports(t);
+            for (int i = 0; i < np; i++) {
+               loc = tree_loc(tree_port(t, i));
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+         const int nd = tree_decls(t);
+         for (int i = 0; i < nd; i++) {
+            loc = formal_tree_protect_loc(tree_decl(t, i));
+            if (loc != NULL)
+               return loc;
+         }
+         if (tree_kind(t) == T_ARCH) {
+            const int ns = tree_stmts(t);
+            for (int i = 0; i < ns; i++) {
+               tree_t s = tree_stmt(t, i);
+               if (tree_kind(s) == T_BLOCK)
+                  continue;
+               loc = tree_loc(s);
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+      }
+      break;
+   default:
+      break;
+   }
+   return NULL;
+}
+
 int formal_emit_rtlil(const char *out_path, const char *top_name)
 {
    if (top_name == NULL || top_name[0] == '\0')
@@ -298,7 +357,7 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
 
    vlog_node_t vmod = vlog_from_object(obj);
    if (vmod != NULL) {
-      if (loc_is_protected(vlog_loc(vmod)))
+      if (vlog_unit_protect_loc(vmod) != NULL)
          fatal("cannot export protected design unit %s", top_name);
       if (vlog_kind(vmod) != V_MODULE)
          fatal("formal synthesis: '%s' is not a SystemVerilog module",
@@ -332,7 +391,7 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
       tree_t unit = tree_from_object(obj);
       if (unit == NULL)
          fatal("formal synthesis: unsupported design unit '%s'", top_name);
-      if (loc_is_protected(tree_loc(unit)))
+      if (formal_tree_protect_loc(unit) != NULL)
          fatal("cannot export protected design unit %s", top_name);
 
       tree_t arch;
@@ -343,7 +402,7 @@ int formal_emit_rtlil(const char *out_path, const char *top_name)
       else
          fatal("formal synthesis: design unit '%s' is a %s, not an entity "
                "or module", top_name, tree_kind_str(tree_kind(unit)));
-      if (loc_is_protected(tree_loc(arch)))
+      if (formal_tree_protect_loc(arch) != NULL)
          fatal("cannot export protected design unit %s", top_name);
 
       if (formal_psl_present(arch)) {
@@ -432,7 +491,7 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
    *is_vhdl = false;
 
    if (vmod != NULL) {
-      if (loc_is_protected(vlog_loc(vmod)))
+      if (vlog_unit_protect_loc(vmod) != NULL)
          fatal("cannot export protected design unit %s", top_name);
       if (vlog_kind(vmod) != V_MODULE)
          fatal("formal synthesis: '%s' is not a SystemVerilog module",
@@ -465,7 +524,7 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
    tree_t unit = tree_from_object(obj);
    if (unit == NULL)
       fatal("formal synthesis: unsupported design unit '%s'", top_name);
-   if (loc_is_protected(tree_loc(unit)))
+   if (formal_tree_protect_loc(unit) != NULL)
       fatal("cannot export protected design unit %s", top_name);
    tree_t arch;
    if (tree_kind(unit) == T_ARCH)
@@ -475,7 +534,7 @@ static int build_formal_monitor(rtlil_design_t *d, const char *top_name,
    else
       fatal("formal synthesis: design unit '%s' is a %s, not an entity "
             "or module", top_name, tree_kind_str(tree_kind(unit)));
-   if (loc_is_protected(tree_loc(arch)))
+   if (formal_tree_protect_loc(arch) != NULL)
       fatal("cannot export protected design unit %s", top_name);
    if (!formal_psl_present(arch))
       fatal("formal synthesis: no PSL directives found in architecture '%s'",

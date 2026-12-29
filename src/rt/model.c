@@ -2107,8 +2107,8 @@ static bool tree_protect_rights(tree_t t, uint32_t *rid_out)
    if (t == NULL)
       return false;
    if (tree_kind(t) == T_VERILOG) {
-      const loc_t *vl = vlog_loc(tree_vlog(t));
-      if (loc_is_protected(vl)) {
+      const loc_t *vl = vlog_unit_protect_loc(tree_vlog(t));
+      if (vl != NULL) {
          *rid_out = loc_rights_id(vl);
          return true;
       }
@@ -2129,22 +2129,51 @@ static void scope_init_protect(rt_scope_t *s, tree_t block, rt_scope_t *parent)
       return;
    }
 
-   if (block != NULL && tree_kind(block) == T_BLOCK && tree_decls(block) > 0) {
-      tree_t d0 = tree_decl(block, 0);
-      if (tree_kind(d0) == T_HIER && tree_has_ref(d0)
-          && tree_protect_rights(tree_ref(d0), &rid)) {
-         scope_apply_rights(s, rid);
-         return;
+   if (block != NULL && tree_kind(block) == T_BLOCK) {
+      const int ng = tree_generics(block);
+      for (int i = 0; i < ng; i++) {
+         const loc_t *gl = tree_loc(tree_generic(block, i));
+         if (loc_is_protected(gl)) {
+            scope_apply_rights(s, loc_rights_id(gl));
+            return;
+         }
       }
-      // Also check partial-file encrypted declarations inside the block
+      const int np = tree_ports(block);
+      for (int i = 0; i < np; i++) {
+         const loc_t *pl = tree_loc(tree_port(block, i));
+         if (loc_is_protected(pl)) {
+            scope_apply_rights(s, loc_rights_id(pl));
+            return;
+         }
+      }
       const int ndecls = tree_decls(block);
-      for (int i = 0; i < ndecls; i++) {
-         tree_t d = tree_decl(block, i);
-         if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL) {
-            if (tree_protect_rights(d, &rid)) {
-               scope_apply_rights(s, rid);
-               return;
+      if (ndecls > 0) {
+         tree_t d0 = tree_decl(block, 0);
+         if (tree_kind(d0) == T_HIER && tree_has_ref(d0)
+             && tree_protect_rights(tree_ref(d0), &rid)) {
+            scope_apply_rights(s, rid);
+            return;
+         }
+         // Also check partial-file encrypted declarations inside the block
+         for (int i = 0; i < ndecls; i++) {
+            tree_t d = tree_decl(block, i);
+            if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL
+                || tree_kind(d) == T_VAR_DECL || tree_kind(d) == T_CONST_DECL) {
+               if (tree_protect_rights(d, &rid)) {
+                  scope_apply_rights(s, rid);
+                  return;
+               }
             }
+         }
+      }
+      const int ns = tree_stmts(block);
+      for (int i = 0; i < ns; i++) {
+         tree_t st = tree_stmt(block, i);
+         if (tree_kind(st) == T_BLOCK)
+            continue;
+         if (tree_protect_rights(st, &rid)) {
+            scope_apply_rights(s, rid);
+            return;
          }
       }
    }
@@ -2157,10 +2186,16 @@ static void scope_init_protect(rt_scope_t *s, tree_t block, rt_scope_t *parent)
 
 bool scope_allows(const rt_scope_t *s, int vis, const char *member)
 {
-   if (s == NULL || !(s->flags & SCOPE_F_PROTECTED))
-      return true;
-   return protect_rights_allows(protect_get_rights(s->protect_rights_id),
-                                (protect_vis_t)vis, member);
+   for (const rt_scope_t *it = s; it != NULL; it = it->parent) {
+      if (it->flags & SCOPE_F_PROTECTED) {
+         if (it == s || !(it->flags & SCOPE_F_CHILD_VISIBLE))
+            return protect_rights_allows(
+               protect_get_rights(it->protect_rights_id),
+               (protect_vis_t)vis, it == s ? member : NULL);
+         return true;
+      }
+   }
+   return true;
 }
 
 rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
@@ -13113,9 +13148,11 @@ void x_stmt_probe(object_t *where, const jit_scalar_t *args)
                                  PROT_VIS_DEBUG, NULL))
       return;
 
-   const char *file = loc_file_str(loc);
-
    rt_proc_t *proc = get_active_proc();
+   if (proc != NULL && !scope_allows(proc->scope, PROT_VIS_DEBUG, NULL))
+      return;
+
+   const char *file = loc_file_str(loc);
 
    // A step stops only in a process, and in the one that it started in if
    // that was asked for: statements outside a process are those of the

@@ -64,6 +64,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-sparse.h"
+#include "vlog/vlog-util.h"
 #include "vpi/vpi-model.h"
 
 #include <getopt.h>
@@ -3633,6 +3634,106 @@ static int syntax_cmd(int argc, char **argv, cmd_state_t *state)
    return argc > 1 ? process_command(argc, argv, state) : EXIT_SUCCESS;
 }
 
+static const loc_t *nvc_tree_protect_loc(tree_t t)
+{
+   if (t == NULL)
+      return NULL;
+   if (tree_kind(t) == T_VERILOG) {
+      const loc_t *vl = vlog_unit_protect_loc(tree_vlog(t));
+      if (vl != NULL)
+         return vl;
+   }
+   const loc_t *loc = tree_loc(t);
+   if (loc_is_protected(loc))
+      return loc;
+   switch (tree_kind(t)) {
+   case T_ARCH:
+   case T_ENTITY:
+   case T_PACKAGE:
+   case T_PACK_BODY:
+      {
+         if (tree_kind(t) == T_ENTITY || tree_kind(t) == T_PACKAGE) {
+            const int ng = tree_generics(t);
+            for (int i = 0; i < ng; i++) {
+               loc = tree_loc(tree_generic(t, i));
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+         if (tree_kind(t) == T_ENTITY) {
+            const int np = tree_ports(t);
+            for (int i = 0; i < np; i++) {
+               loc = tree_loc(tree_port(t, i));
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+         const int nd = tree_decls(t);
+         for (int i = 0; i < nd; i++) {
+            loc = nvc_tree_protect_loc(tree_decl(t, i));
+            if (loc != NULL)
+               return loc;
+         }
+         if (tree_kind(t) == T_ARCH) {
+            const int ns = tree_stmts(t);
+            for (int i = 0; i < ns; i++) {
+               tree_t s = tree_stmt(t, i);
+               if (tree_kind(s) == T_BLOCK)
+                  continue;
+               loc = tree_loc(s);
+               if (loc_is_protected(loc))
+                  return loc;
+            }
+         }
+      }
+      break;
+   case T_BLOCK:
+      {
+         const int ng = tree_generics(t);
+         for (int i = 0; i < ng; i++) {
+            loc = tree_loc(tree_generic(t, i));
+            if (loc_is_protected(loc))
+               return loc;
+         }
+         const int np = tree_ports(t);
+         for (int i = 0; i < np; i++) {
+            loc = tree_loc(tree_port(t, i));
+            if (loc_is_protected(loc))
+               return loc;
+         }
+         const int nd = tree_decls(t);
+         for (int i = 0; i < nd; i++) {
+            tree_t d = tree_decl(t, i);
+            if (tree_kind(d) == T_HIER && tree_has_ref(d)) {
+               loc = nvc_tree_protect_loc(tree_ref(d));
+               if (loc != NULL)
+                  return loc;
+            }
+            else if (tree_kind(d) == T_VERILOG || tree_kind(d) == T_SIGNAL_DECL
+                     || tree_kind(d) == T_VAR_DECL
+                     || tree_kind(d) == T_CONST_DECL) {
+               loc = nvc_tree_protect_loc(d);
+               if (loc != NULL)
+                  return loc;
+            }
+         }
+         const int ns = tree_stmts(t);
+         for (int i = 0; i < ns; i++) {
+            tree_t s = tree_stmt(t, i);
+            if (tree_kind(s) == T_BLOCK)
+               continue;
+            loc = tree_loc(s);
+            if (loc_is_protected(loc))
+               return loc;
+         }
+      }
+      break;
+   default:
+      break;
+   }
+   return NULL;
+}
+
 static void dump_one_unit(ident_t name, bool add_elab, bool add_body)
 {
    if (add_elab)
@@ -3646,14 +3747,14 @@ static void dump_one_unit(ident_t name, bool add_elab, bool add_body)
 
    tree_t t = tree_from_object(obj);
    if (t != NULL) {
-      if (loc_is_protected(tree_loc(t)))
+      if (nvc_tree_protect_loc(t) != NULL)
          fatal("cannot dump protected design unit %s", istr(name));
       dump(t);
    }
 
    vlog_node_t v = vlog_from_object(obj);
    if (v != NULL) {
-      if (loc_is_protected(vlog_loc(v)))
+      if (vlog_unit_protect_loc(v) != NULL)
          fatal("cannot dump protected design unit %s", istr(name));
       vlog_dump(v, 0);
    }
@@ -3764,28 +3865,12 @@ static int netlist_cmd(int argc, char **argv, cmd_state_t *state)
    {
       uint32_t prid = 0;
       bool is_prot = false;
-      if (loc_is_protected(tree_loc(top))) {
-         prid = loc_rights_id(tree_loc(top));
+      const loc_t *ploc = nvc_tree_protect_loc(top);
+      if (ploc == NULL && tree_stmts(top) == 1)
+         ploc = nvc_tree_protect_loc(tree_stmt(top, 0));
+      if (ploc != NULL) {
+         prid = loc_rights_id(ploc);
          is_prot = true;
-      }
-      else if (tree_stmts(top) == 1) {
-         tree_t b = tree_stmt(top, 0);
-         if (loc_is_protected(tree_loc(b))) {
-            prid = loc_rights_id(tree_loc(b));
-            is_prot = true;
-         }
-         else if (tree_kind(b) == T_BLOCK && tree_decls(b) > 0) {
-            tree_t h = tree_decl(b, 0);
-            if (tree_kind(h) == T_HIER && tree_has_ref(h)) {
-               tree_t ref = tree_ref(h);
-               const loc_t *rl = tree_kind(ref) == T_VERILOG
-                  ? vlog_loc(tree_vlog(ref)) : tree_loc(ref);
-               if (loc_is_protected(rl)) {
-                  prid = loc_rights_id(rl);
-                  is_prot = true;
-               }
-            }
-         }
       }
       if (is_prot) {
          const protect_rights_t *r = protect_get_rights(prid);
