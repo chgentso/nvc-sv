@@ -30,6 +30,10 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <sys/mman.h>
+#define CORE_LOADER_USE_SLAB 1
+#endif
 #endif
 
 #ifdef ENABLE_LLVM
@@ -37,8 +41,31 @@
 #include <llvm-c/Error.h>
 #include <llvm-c/LLJIT.h>
 #include <llvm-c/Orc.h>
+#include <llvm-c/OrcEE.h>
 #include <llvm-c/Support.h>
 #include <llvm-c/Target.h>
+
+#ifdef CORE_LOADER_USE_SLAB
+#define CORE_SLAB_HUGE_ALIGN  ((size_t)2u * 1024u * 1024u)
+#define CORE_SLAB_CODE_MIN    ((size_t)4u * 1024u * 1024u)
+#define CORE_SLAB_CODE_ALIGN  ((size_t)64u)
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+typedef struct core_slab {
+   struct core_slab *next;
+   uint8_t          *base;
+   size_t            cap;
+   size_t            used;
+} core_slab_t;
+
+typedef struct {
+   core_slab_t *slabs;
+   int          obj_first_code;
+} core_slab_pool_t;
+#endif
 
 struct core_loader {
    LLVMOrcLLJITRef                 lljit;
@@ -46,6 +73,9 @@ struct core_loader {
    LLVMOrcSymbolStringPoolEntryRef entry_sym;
    unsigned long long              seq;
    char                            global_prefix;
+#ifdef CORE_LOADER_USE_SLAB
+   core_slab_pool_t                slabs;
+#endif
 #ifdef _WIN32
    CRITICAL_SECTION                lock;
 #else
@@ -148,6 +178,204 @@ static void core_loader_report_error(void *ctx, LLVMErrorRef err)
    core_loader_log_error("ORC error", err);
 }
 
+#ifdef CORE_LOADER_USE_SLAB
+static size_t core_slab_align_up(size_t val, size_t align)
+{
+   if (align <= 1u)
+      return val;
+   return (val + align - 1u) & ~(align - 1u);
+}
+
+static uint8_t *core_slab_map(size_t sz, int prot, int huge_align)
+{
+   if (huge_align) {
+      const size_t total = sz + CORE_SLAB_HUGE_ALIGN;
+      const int map_prot = (prot & PROT_EXEC) ? (PROT_READ | PROT_WRITE) : prot;
+      void *raw = mmap(NULL, total, map_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (raw == MAP_FAILED)
+         return NULL;
+
+      const uintptr_t raw_addr = (uintptr_t)raw;
+      const uintptr_t aligned_addr =
+         (raw_addr + CORE_SLAB_HUGE_ALIGN - 1u) & ~(CORE_SLAB_HUGE_ALIGN - 1u);
+      const size_t lead = (size_t)(aligned_addr - raw_addr);
+      const size_t trail = total - lead - sz;
+      if (lead > 0)
+         munmap(raw, lead);
+      if (trail > 0)
+         munmap((void *)(aligned_addr + sz), trail);
+
+#ifdef MADV_HUGEPAGE
+      (void)madvise((void *)aligned_addr, sz, MADV_HUGEPAGE);
+#endif
+      if (prot != map_prot && mprotect((void *)aligned_addr, sz, prot) != 0) {
+         munmap((void *)aligned_addr, sz);
+         return NULL;
+      }
+      return (uint8_t *)aligned_addr;
+   }
+
+   void *raw = mmap(NULL, sz, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   return (raw == MAP_FAILED) ? NULL : (uint8_t *)raw;
+}
+
+static uint8_t *core_slab_alloc(core_slab_t **head, size_t size, size_t align,
+                                size_t min_slab_sz, size_t map_align,
+                                int prot, int huge_align)
+{
+   if (align < 1u)
+      align = 1u;
+   if (size == 0u)
+      size = 1u;
+
+   core_slab_t *s = *head;
+   if (s != NULL) {
+      const size_t off = core_slab_align_up(s->used, align);
+      if (off <= s->cap && size <= s->cap - off) {
+         s->used = off + size;
+         return s->base + off;
+      }
+   }
+
+   const size_t need = core_slab_align_up(size, map_align);
+   const size_t cap = (need > min_slab_sz) ? need : min_slab_sz;
+   uint8_t *mem = core_slab_map(cap, prot, huge_align);
+   if (mem == NULL)
+      return NULL;
+
+   core_slab_t *ns = calloc(1, sizeof(*ns));
+   if (ns == NULL) {
+      munmap(mem, cap);
+      return NULL;
+   }
+   ns->next = *head;
+   ns->base = mem;
+   ns->cap  = cap;
+   ns->used = size;
+   *head = ns;
+   return mem;
+}
+
+static void core_slab_free_list(core_slab_t *head)
+{
+   while (head != NULL) {
+      core_slab_t *next = head->next;
+      if (head->base != NULL && head->cap > 0)
+         munmap(head->base, head->cap);
+      free(head);
+      head = next;
+   }
+}
+
+static void *core_slab_create_ctx(void *ctx_ctx)
+{
+   return ctx_ctx;
+}
+
+static void core_slab_notify_terminating(void *ctx_ctx)
+{
+   (void)ctx_ctx;
+}
+
+static void core_slab_destroy(void *ctx)
+{
+   (void)ctx;
+}
+
+static uint8_t *core_slab_alloc_code(void *ctx, uintptr_t size,
+                                     unsigned alignment, unsigned section_id,
+                                     const char *section_name)
+{
+   (void)section_id; (void)section_name;
+   core_loader_t *ld = (core_loader_t *)ctx;
+   size_t align = (alignment > 16u) ? (size_t)alignment : (size_t)16u;
+   if (ld->slabs.obj_first_code) {
+      if (align < CORE_SLAB_CODE_ALIGN)
+         align = CORE_SLAB_CODE_ALIGN;
+      ld->slabs.obj_first_code = 0;
+   }
+   return core_slab_alloc(&ld->slabs.slabs, (size_t)size, align,
+                          CORE_SLAB_CODE_MIN, CORE_SLAB_HUGE_ALIGN,
+                          PROT_READ | PROT_WRITE | PROT_EXEC, 1);
+}
+
+static uint8_t *core_slab_alloc_data(void *ctx, uintptr_t size,
+                                     unsigned alignment, unsigned section_id,
+                                     const char *section_name,
+                                     LLVMBool is_read_only)
+{
+   (void)section_id; (void)section_name; (void)is_read_only;
+   core_loader_t *ld = (core_loader_t *)ctx;
+   // Allocate data/rodata from the same RWX slab as code so RIP-relative
+   // R_X86_64_PC32 / ADRP relocations inside an object stay tightly within
+   // the same slab (never straddling distant mmap regions or guard holes).
+   const size_t align = (alignment > 16u) ? (size_t)alignment : (size_t)16u;
+   return core_slab_alloc(&ld->slabs.slabs, (size_t)size, align,
+                          CORE_SLAB_CODE_MIN, CORE_SLAB_HUGE_ALIGN,
+                          PROT_READ | PROT_WRITE | PROT_EXEC, 1);
+}
+
+static void core_slab_reserve_for_obj(core_slab_pool_t *pool, size_t obj_sz)
+{
+   // Ensure the object's code, rodata, data, and stubs fit in one slab so
+   // intra-object small-code-model relocations cannot cross slab boundaries.
+   const size_t est = (obj_sz > (size_t)(SIZE_MAX / 4u - 65536u))
+      ? obj_sz : (obj_sz * 4u + 65536u);
+   core_slab_t *s = pool->slabs;
+   if (s != NULL) {
+      const size_t off = core_slab_align_up(s->used, CORE_SLAB_CODE_ALIGN);
+      if (off <= s->cap && est <= s->cap - off)
+         return;
+   }
+   const size_t need = core_slab_align_up(est, CORE_SLAB_HUGE_ALIGN);
+   const size_t cap = (need > CORE_SLAB_CODE_MIN) ? need : CORE_SLAB_CODE_MIN;
+   uint8_t *mem = core_slab_map(cap, PROT_READ | PROT_WRITE | PROT_EXEC, 1);
+   if (mem == NULL)
+      return;
+   core_slab_t *ns = calloc(1, sizeof(*ns));
+   if (ns == NULL) {
+      munmap(mem, cap);
+      return;
+   }
+   ns->next = pool->slabs;
+   ns->base = mem;
+   ns->cap  = cap;
+   // Offset initial placement past offset 0 so hot svcore kernels do not
+   // alias jit-code's 2MB-aligned offset-0 pages in BTB / L1i sets.
+   ns->used = (cap >= CORE_SLAB_CODE_MIN) ? (size_t)0x8000u : 0u;
+   pool->slabs = ns;
+}
+
+static LLVMBool core_slab_finalize(void *ctx, char **err_msg)
+{
+   (void)err_msg;
+   core_loader_t *ld = (core_loader_t *)ctx;
+#if defined(__aarch64__)
+   for (core_slab_t *s = ld->slabs.slabs; s != NULL; s = s->next) {
+      if (s->used > 0)
+         __builtin___clear_cache((char *)s->base, (char *)(s->base + s->used));
+   }
+#else
+   (void)ld;
+#endif
+   return 0;
+}
+
+static LLVMOrcObjectLayerRef core_loader_create_obj_layer(
+   void *ctx, LLVMOrcExecutionSessionRef es, const char *triple)
+{
+   (void)triple;
+   return LLVMOrcCreateRTDyldObjectLinkingLayerWithMCJITMemoryManagerLikeCallbacks(
+      es, ctx,
+      core_slab_create_ctx,
+      core_slab_notify_terminating,
+      core_slab_alloc_code,
+      core_slab_alloc_data,
+      core_slab_finalize,
+      core_slab_destroy);
+}
+#endif
+
 core_loader_t *core_loader_new(void)
 {
    core_loader_init_target();
@@ -158,6 +386,10 @@ core_loader_t *core_loader_new(void)
 
    // LLVMOrcCreateLLJIT always consumes builder ownership, even on failure.
    LLVMOrcLLJITBuilderRef builder = LLVMOrcCreateLLJITBuilder();
+#ifdef CORE_LOADER_USE_SLAB
+   LLVMOrcLLJITBuilderSetObjectLinkingLayerCreator(
+      builder, core_loader_create_obj_layer, ld);
+#endif
    LLVMErrorRef err = LLVMOrcCreateLLJIT(&ld->lljit, builder);
    if (err != NULL) {
       core_loader_log_error("LLVMOrcCreateLLJIT", err);
@@ -254,6 +486,10 @@ void *core_loader_load_obj(core_loader_t *ld, const char *name,
       return NULL;
 
    core_loader_lock(ld);
+#ifdef CORE_LOADER_USE_SLAB
+   ld->slabs.obj_first_code = 1;
+   core_slab_reserve_for_obj(&ld->slabs, obj_sz);
+#endif
 
    char jd_name[64];
    snprintf(jd_name, sizeof(jd_name), "svcore_%llu", ++ld->seq);
@@ -317,6 +553,9 @@ void core_loader_free(core_loader_t *ld)
       if (err != NULL)
          core_loader_log_error("LLVMOrcDisposeLLJIT", err);
    }
+#ifdef CORE_LOADER_USE_SLAB
+   core_slab_free_list(ld->slabs.slabs);
+#endif
    core_loader_lock_destroy(ld);
    free(ld);
 }
