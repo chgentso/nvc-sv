@@ -1525,10 +1525,9 @@ static void wr_emit_unit_payload(const write_tabs_t *t, pb_wr_t *w,
 
    if (uflags & MIR_PERSIST_HAS_VREGS) {
       pb_wr_uint(w, mu->num_vregs);
-      for (unsigned i = 0; i < mu->num_nodes; i++) {
-         pb_wr_u16(w, mu->vregs[i].first);
-         pb_wr_u16(w, mu->vregs[i].width);
-      }
+      if (mu->num_nodes > 0)
+         pb_wr_bytes(w, mu->vregs,
+                     (size_t)mu->num_nodes * sizeof(mir_vreg_t));
    }
 
 #ifdef DEBUG

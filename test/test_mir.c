@@ -2210,6 +2210,136 @@ START_TEST(test_typetab_grow_recursive)
 }
 END_TEST
 
+START_TEST(test_ra_many_vregs)
+{
+   // Regression: mir_vreg_t.first was uint16_t and silently wrapped at 65536
+   // when a single MIR unit had >= 65535 simultaneously live virtual registers.
+   const unsigned N = 65600;
+
+   make_new_arena();
+   tree_t top = tree_new(T_ELAB);
+   tree_set_ident(top, ident_new("WORK.MANY_VREGS_TOP.ELAB"));
+   freeze_global_arena();
+   arena_set_checksum(object_arena(tree_to_object(top)), 0x11223344);
+
+   mir_context_t *src = mir_context_new();
+   ident_t fn_name = ident_new("WORK.MANY_VREGS_FN");
+   mir_unit_t *mu = mir_unit_new(src, fn_name, NULL, MIR_UNIT_FUNCTION, NULL);
+   mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_set_result(mu, t_i64);
+   mir_value_t p0 = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("x"));
+
+   mir_value_t *vals = xmalloc_array(N, sizeof(mir_value_t));
+   for (unsigned i = 0; i < N; i++)
+      vals[i] = mir_build_add(mu, t_i64, p0, mir_const(mu, t_i64, i + 1));
+
+   // Consume all N values in reverse so all N live ranges overlap at once
+   mir_value_t acc = vals[0];
+   for (unsigned i = N - 1; i > 0; i--)
+      acc = mir_build_add(mu, t_i64, acc, vals[i]);
+   mir_build_return(mu, acc);
+
+   mir_optimise(mu, MIR_PASS_O1);
+
+   const unsigned num_vregs = mir_count_vregs(mu);
+   ck_assert_uint_ge(num_vregs, N);
+   ck_assert_uint_lt(num_vregs, MIR_VREG_MAX);
+
+   bool *seen = xcalloc_array(num_vregs, sizeof(bool));
+   bool saw_high = false;
+   for (unsigned i = 0; i < N; i++) {
+      mir_vreg_t vr = mir_get_vreg(mu, vals[i]);
+      ck_assert_uint_ne(vr.first, MIR_VREG_MAX);
+      ck_assert_uint_lt(vr.first, num_vregs);
+      ck_assert_uint_eq(vr.width, 1);
+      ck_assert_msg(!seen[vr.first],
+                    "duplicate vreg %u for live value %u", vr.first, i);
+      seen[vr.first] = true;
+      if (vr.first >= 65536u)
+         saw_high = true;
+   }
+   ck_assert(saw_high);
+
+   // Verify .elab.mir persistence preserves vreg indices > 65535
+   mir_put_unit(src, mu);
+
+   mir_persist_fp_t fp;
+   uint8_t fp_digest[32];
+   mir_persist_fp_collect(&fp, fp_digest, top, NULL, true);
+
+   char tmp_path[128];
+   checked_sprintf(tmp_path, sizeof(tmp_path), "mir_many_vregs_%d.elab.mir",
+                   (int)getpid());
+   ck_assert(mir_persist_write_file(tmp_path, top, src, &fp, fp_digest));
+
+   mir_context_t *dst = mir_context_new();
+   ck_assert(mir_persist_load_file(tmp_path, dst, top, &fp, fp_digest,
+                                   true, true));
+   mir_unit_t *mu2 = mir_get_unit(dst, fn_name);
+   ck_assert_ptr_nonnull(mu2);
+   ck_assert_uint_eq(mir_count_vregs(mu2), num_vregs);
+
+   memset(seen, 0, num_vregs * sizeof(bool));
+   for (unsigned i = 0; i < N; i++) {
+      mir_vreg_t vr = mir_get_vreg(mu2, vals[i]);
+      ck_assert_uint_ne(vr.first, MIR_VREG_MAX);
+      ck_assert_uint_lt(vr.first, num_vregs);
+      ck_assert_uint_eq(vr.width, 1);
+      ck_assert(!seen[vr.first]);
+      seen[vr.first] = true;
+   }
+
+   remove(tmp_path);
+   free(seen);
+   free(vals);
+   mir_context_free(dst);
+   mir_context_free(src);
+}
+END_TEST
+
+START_TEST(test_gvn_instance_signal_pressure)
+{
+   // Distant store-to-load forwarding of persistent instance variables must
+   // not keep every signal's init_signal value live across the whole init body.
+   const unsigned N = 512;
+
+   mir_context_t *mc = mir_context_new();
+   mir_unit_t *mu = mir_unit_new(mc, ident_new("WORK.INST_SIG_PRESSURE"), NULL,
+                                 MIR_UNIT_INSTANCE, NULL);
+   mir_type_t t_byte = mir_int_type(mu, 0, 255);
+   mir_type_t t_sig = mir_signal_type(mu, t_byte);
+   mir_type_t t_off = mir_offset_type(mu);
+
+   mir_value_t *vars = xmalloc_array(N, sizeof(mir_value_t));
+   for (unsigned i = 0; i < N; i++) {
+      char name[32];
+      checked_sprintf(name, sizeof(name), "w%u", i);
+      vars[i] = mir_add_var(mu, t_sig, MIR_NULL_STAMP, ident_new(name),
+                            MIR_VAR_SIGNAL);
+      mir_value_t sig = mir_build_init_signal(
+         mu, t_byte, mir_const(mu, t_off, 1), mir_const(mu, t_off, 1),
+         mir_const(mu, t_byte, 0), mir_const(mu, t_off, 0),
+         mir_build_debug_locus(mu, NULL), MIR_NULL_VALUE);
+      mir_build_store(mu, vars[i], sig);
+   }
+
+   for (unsigned i = 0; i < N; i++) {
+      mir_value_t ld = mir_build_load(mu, vars[i]);
+      mir_build_consume(mu, ld);
+   }
+   mir_build_return(mu, MIR_NULL_VALUE);
+
+   mir_optimise(mu, MIR_PASS_O1);
+
+   // Without distant forwarding, vregs are immediately reused (only a handful)
+   ck_assert_uint_lt(mir_count_vregs(mu), 32u);
+
+   free(vars);
+   mir_unit_free(mu);
+   mir_context_free(mc);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -2249,6 +2379,8 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_persist_missing_recovery);
    tcase_add_test(tc, test_persist_leaf_table);
    tcase_add_test(tc, test_typetab_grow_recursive);
+   tcase_add_test(tc, test_ra_many_vregs);
+   tcase_add_test(tc, test_gvn_instance_signal_pressure);
    tcase_add_exit_test(tc, test_persist_missing_fatal, 1);
    suite_add_tcase(s, tc);
 

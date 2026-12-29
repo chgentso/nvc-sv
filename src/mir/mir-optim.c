@@ -71,6 +71,7 @@ typedef struct {
    valnum_t    *nodevn;
    valnum_t    *paramvn;
    valnum_t    *varvn;
+   uint32_t    *varpos;
    valnum_t     nextvn;
    valnum_t     maxvn;
    mir_value_t *canon;
@@ -744,14 +745,17 @@ static void gvn_unpack(mir_unit_t *mu, mir_value_t node, mir_block_t block,
    gvn_generic(mu, node, block, opt);
 }
 
+#define GVN_INST_VAR_MAX_DIST 64u
+
 static void gvn_store(mir_unit_t *mu, mir_value_t node, mir_block_t block,
-                      mir_optim_t *opt)
+                      unsigned pos, mir_optim_t *opt)
 {
    mir_value_t dest = mir_get_arg(mu, node, 0);
 
    if (dest.tag == MIR_TAG_VAR) {
       mir_value_t src = mir_get_arg(mu, node, 1);
       opt->gvn->varvn[dest.id] = gvn_get_value(src, opt->gvn);
+      opt->gvn->varpos[dest.id] = pos;
    }
    else {
       // May alias any variable
@@ -761,14 +765,21 @@ static void gvn_store(mir_unit_t *mu, mir_value_t node, mir_block_t block,
 }
 
 static void gvn_load(mir_unit_t *mu, mir_value_t node, mir_block_t block,
-                     mir_optim_t *opt)
+                     unsigned pos, mir_optim_t *opt)
 {
    mir_value_t ptr = mir_get_arg(mu, node, 0);
    if (mir_get_mem(mu, ptr) == MIR_MEM_CONST)
       gvn_generic(mu, node, block, opt);
    else if (ptr.tag == MIR_TAG_VAR) {
       const valnum_t vn = gvn_get_value(ptr, opt->gvn);
-      if (vn != VN_INVALID)
+      // Avoid forwarding distant loads of persistent instance variables (e.g.,
+      // thousands of signals initialized at the top and bound at the bottom),
+      // which extends every live range across the entire init function.
+      const bool skip_distant_inst =
+         mu->kind == MIR_UNIT_INSTANCE
+         && !(mir_get_var_flags(mu, ptr) & MIR_VAR_TEMP)
+         && (pos - opt->gvn->varpos[ptr.id] > GVN_INST_VAR_MAX_DIST);
+      if (vn != VN_INVALID && !skip_distant_inst)
          opt->gvn->nodevn[node.id] = vn;
       else
          opt->gvn->nodevn[node.id] = gvn_new_value(node, opt->gvn);
@@ -938,10 +949,10 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
          gvn_unpack(mu, node, block, opt);
          break;
       case MIR_OP_STORE:
-         gvn_store(mu, node, block, opt);
+         gvn_store(mu, node, block, i, opt);
          break;
       case MIR_OP_LOAD:
-         gvn_load(mu, node, block, opt);
+         gvn_load(mu, node, block, i, opt);
          break;
       case MIR_OP_FCALL:
          gvn_fcall(mu, node, block, opt);
@@ -980,6 +991,7 @@ static void mir_do_gvn(mir_unit_t *mu, mir_optim_t *opt)
    opt->gvn->nodevn  = vnmap;
    opt->gvn->paramvn = vnmap + mu->num_nodes;
    opt->gvn->varvn   = vnmap + mu->num_nodes + mu->params.count;
+   opt->gvn->varpos  = xcalloc_array(mu->vars.count, sizeof(uint32_t));
    opt->gvn->maxvn   = total_vns;
    opt->gvn->canon   = xcalloc_array(opt->gvn->maxvn, sizeof(mir_value_t));
 
@@ -1027,6 +1039,7 @@ static void mir_do_gvn(mir_unit_t *mu, mir_optim_t *opt)
       mir_dump_optim(mu, opt);
 
    mask_free(&opt->gvn->visited);
+   free(opt->gvn->varpos);
    free(vnmap);
    free(opt->gvn->canon);
    free(opt->gvn);
@@ -1384,6 +1397,12 @@ static void mir_ra_linear_scan(mir_unit_t *mu, live_range_t *lrg,
       }
 
       if (!reused) {
+         if (unlikely(mu->num_vregs >= MIR_VREG_MAX))
+            fatal("unit %s exceeds maximum virtual registers (%u)",
+                  istr(mu->name), MIR_VREG_MAX);
+         if (unlikely(width > MIR_VREG_WIDTH_MAX))
+            fatal("unit %s exceeds maximum virtual register width (%u)",
+                  istr(mu->name), MIR_VREG_WIDTH_MAX);
          mir_vreg_t vreg = { mu->num_vregs++, width };
          mu->vregs[this->value.id] = vreg;
       }
@@ -1791,9 +1810,9 @@ static int value_cb(mir_unit_t *mu, mir_value_t value, void *ctx)
          col += nvc_printf("%u..%u", lrg->first, lrg->last);
 
       if (mu->vregs != NULL && mu->vregs[value.id].first != MIR_VREG_MAX) {
-         col += printf(" => V%d", mu->vregs[value.id].first);
+         col += printf(" => V%u", mu->vregs[value.id].first);
          if (mu->vregs[value.id].width != 1)
-            col += printf("(%d)", mu->vregs[value.id].width);
+            col += printf("(%u)", mu->vregs[value.id].width);
       }
 
       col += nvc_printf("]$$");

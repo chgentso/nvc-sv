@@ -4676,3 +4676,4 @@ vhdl_svcore_mixed_mat shell
 svfork_perf_pin verilog
 svclass_rec_default shell
 svclass_fwd_unit shell
+vlog_many_wires shell

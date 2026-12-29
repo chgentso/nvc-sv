@@ -1462,7 +1462,7 @@ bool mir_unit_cache_hash_loci(mir_unit_t *mu, uint8_t digest[32],
          mhb_u32(&hb, nd->nargs);
 
          if (have_vregs) {
-            mhb_u16(&hb, mu->vregs[nid].first);
+            mhb_u32(&hb, mu->vregs[nid].first);
             mhb_u16(&hb, mu->vregs[nid].width);
          }
 
