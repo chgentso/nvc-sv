@@ -921,7 +921,7 @@ static void add_forward_class(vlog_node_t c)
 {
    forward_class_t fc = {
       .cls = c,
-      .du  = vlog_symtab_design_unit(symtab),
+      .du  = vlog_symtab_design_unit(symtab) ?: current_namespace,
    };
    APUSH(forward_classes, fc);
 }
@@ -3430,7 +3430,25 @@ static vlog_node_t p_data_type(void)
             vlog_node_t scope = p_scope_prefix();
             ident_t id = p_identifier();
             vlog_node_t d = scope ? vlog_scope_member(scope, id) : NULL;
+            bool incomplete_fwd_type = false;
             if (d == NULL && scope != NULL
+                && vlog_kind(scope) == V_CLASS_DECL
+                && (vlog_flags(scope) & VLOG_F_FORWARD)) {
+               for (int i = 0; i < forward_types.count; i++) {
+                  if (forward_types.items[i].id == vlog_ident(scope)) {
+                     incomplete_fwd_type = true;
+                     break;
+                  }
+               }
+            }
+            if (incomplete_fwd_type && typedef_depth == 0) {
+               // IEEE 1800-2017 6.18: class scope resolution on an incomplete
+               // forward typedef is restricted to a typedef declaration
+               error_at(&state.last_loc, "cannot resolve scoped class member "
+                        "%pQ via incomplete forward typedef %pQ outside of a "
+                        "typedef declaration", id, vlog_ident(scope));
+            }
+            else if (d == NULL && scope != NULL
                 && vlog_kind(scope) == V_CLASS_DECL
                 && ((vlog_flags(scope) & VLOG_F_FORWARD)
                     || class_is_open(scope))) {
@@ -4914,10 +4932,12 @@ static void resolve_pending_lookups(vlog_node_t scope)
    for (int i = 0; i < n; i++) {
       if (pending_lookups[i].scope == scope) {
          vlog_node_t r = pending_lookups[i].ref;
-         if (vlog_kind(r) == V_MEMBER_REF || vlog_kind(r) == V_METHOD_CALL)
-            vlog_symtab_lookup(symtab, r);
-         else
-            vlog_symtab_lookup_in(symtab, r, scope);
+         if (!vlog_frozen(r)) {
+            if (vlog_kind(r) == V_MEMBER_REF || vlog_kind(r) == V_METHOD_CALL)
+               vlog_symtab_lookup(symtab, r);
+            else
+               vlog_symtab_lookup_in(symtab, r, scope);
+         }
       }
       else
          pending_lookups[wr++] = pending_lookups[i];
@@ -4933,13 +4953,15 @@ static void resolve_pending_lookups(vlog_node_t scope)
          if (d == NULL) {
             error_at(&pt->loc, "%pQ is not a member of class %pQ",
                      pt->id, vlog_ident(scope));
-            vlog_set_type(pt->ph, logic_type());
+            if (!vlog_frozen(pt->ph))
+               vlog_set_type(pt->ph, logic_type());
          }
          else if (!is_data_type(d)) {
             error_at(&pt->loc, "%pQ is not a data type", pt->id);
-            vlog_set_type(pt->ph, logic_type());
+            if (!vlog_frozen(pt->ph))
+               vlog_set_type(pt->ph, logic_type());
          }
-         else
+         else if (!vlog_frozen(pt->ph))
             vlog_set_type(pt->ph, d);
       }
       else
@@ -19244,7 +19266,8 @@ static vlog_node_t p_type_declaration(void)
    vlog_node_t v;
    bool is_recursive = false;
    if (existing != NULL && vlog_kind(existing) == V_TYPE_DECL
-       && (vlog_flags(existing) & VLOG_F_FORWARD)) {
+       && (vlog_flags(existing) & VLOG_F_FORWARD)
+       && !vlog_frozen(existing)) {
       v = existing;
       vlog_clear_flags(v, VLOG_F_FORWARD);
       if (type_refers_to(dt, v, 0)) {
@@ -19254,6 +19277,12 @@ static vlog_node_t p_type_declaration(void)
       }
    }
    else {
+      if (existing != NULL && vlog_kind(existing) == V_TYPE_DECL
+          && (vlog_flags(existing) & VLOG_F_FORWARD)
+          && vlog_frozen(existing))
+         error_at(&state.last_loc, "sorry, forward type declaration %pQ "
+                  "resolved in a later compilation-unit description is not "
+                  "supported", id);
       v = vlog_new(V_TYPE_DECL);
       vlog_set_ident(v, id);
    }
@@ -24013,6 +24042,11 @@ static vlog_node_t resolve_forward_class(ident_t name)
        || !(vlog_flags(d) & VLOG_F_FORWARD))
       return NULL;
 
+   if (vlog_frozen(d)) {
+      remove_forward_class(d);
+      return NULL;
+   }
+
    vlog_clear_flags(d, VLOG_F_FORWARD);
 
    remove_forward_class(d);
@@ -24220,7 +24254,8 @@ static vlog_node_t p_generic_class(ident_t name, vlog_flags_t flags)
 
    vlog_node_t fwd = vlog_symtab_query_local(symtab, name);
    if (fwd != NULL && (vlog_kind(fwd) != V_CLASS_DECL
-                       || !(vlog_flags(fwd) & VLOG_F_FORWARD)))
+                       || !(vlog_flags(fwd) & VLOG_F_FORWARD)
+                       || vlog_frozen(fwd)))
       fwd = NULL;
 
    vlog_node_t v = vlog_new(V_CLASS_DECL);
@@ -26456,8 +26491,22 @@ static void drain_unresolved_forward_classes(vlog_node_t du, bool all_units)
       if (!is_fwd_type)
          error_at(vlog_loc(c), "class %pQ has a forward declaration but is "
                   "not declared", vlog_ident(c));
-      vlog_clear_flags(c, VLOG_F_FORWARD);
+      if (!vlog_frozen(c))
+         vlog_clear_flags(c, VLOG_F_FORWARD);
       resolve_pending_lookups(c);
+
+      int swr = 0;
+      for (int j = 0; j < forward_specs.count; j++) {
+         forward_spec_t f = forward_specs.items[j];
+         if (f.forward == c) {
+            tb_free(f.key);
+            free_token_texts(f.actuals.tokens, f.actuals.ntokens);
+            free(f.actuals.tokens);
+         }
+         else
+            forward_specs.items[swr++] = f;
+      }
+      ATRIM(forward_specs, swr);
    }
    ATRIM(forward_classes, wr);
 
@@ -26466,7 +26515,8 @@ static void drain_unresolved_forward_classes(vlog_node_t du, bool all_units)
          pending_type_t *pt = &pending_types[i];
          error_at(&pt->loc, "%pQ is not a member of class %pQ",
                   pt->id, vlog_ident(pt->scope));
-         vlog_set_type(pt->ph, logic_type());
+         if (!vlog_frozen(pt->ph))
+            vlog_set_type(pt->ph, logic_type());
       }
       npending_types = 0;
    }
@@ -26486,7 +26536,7 @@ static void flush_deferred_bodies(bool end_of_unit)
       return;
 
    if (end_of_unit)
-      drain_unresolved_forward_classes(du, false);
+      drain_unresolved_forward_classes(du ?: current_namespace, false);
    else if (forward_classes.count > 0)
       return;
 
@@ -26642,6 +26692,9 @@ static void resolve_forward_specs(vlog_node_t class)
    for (int i = 0; i < forward_specs.count; i++) {
       forward_spec_t f = forward_specs.items[i];
       if (f.forward != class)
+         continue;
+      if (vlog_frozen(f.placeholder)
+          || (f.container != NULL && vlog_frozen(f.container)))
          continue;
 
       parse_state_t *saved = save_parse_state();

@@ -1060,6 +1060,13 @@ static void fold_check_dimension(vlog_node_t v)
       fold_range_error(v, fold_bound_loc(left, v), "sorry, range [%"PRIi64
                        ":%"PRIi64"] has more elements than the maximum "
                        "supported %d", l, r, INT32_MAX);
+   else if (l < INT32_MIN || l > INT32_MAX || r < INT32_MIN || r > INT32_MAX) {
+      const bool bad_l = (l < INT32_MIN || l > INT32_MAX);
+      fold_range_error(v, fold_bound_loc(bad_l ? left : right, v),
+                       "range bound %"PRIi64" is outside 32-bit signed "
+                       "integer range [%d:%d]", bad_l ? l : r,
+                       INT32_MIN, INT32_MAX);
+   }
 }
 
 static void fold_check_sizes(vlog_node_t decl)

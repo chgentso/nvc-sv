@@ -1538,6 +1538,13 @@ void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
             return;
          }
          break;
+      case V_TYPE_DECL:
+         if ((vlog_flags(sym->node) & VLOG_F_FORWARD)
+             && vlog_kind(v) == V_TYPE_DECL && vlog_frozen(sym->node)) {
+            sym->node = v;
+            return;
+         }
+         break;
       default:
          break;
       }
