@@ -322,3 +322,191 @@ begin
   end process;
 end architecture;
 EOF
+
+# N5 BUG-1: mode-view error paths in sem_check_param_decl, sem_check_port_decl,
+# sem_check_view_decl, sem_check_compatible_view, and sem_check_port_map
+expect_analyze_fail n5_mv_param "does not denote a mode view" <<'EOF'
+entity n5_mv_param is end entity;
+architecture a of n5_mv_param is
+  type rec is record a : integer; end record;
+  procedure p(signal q : view work of rec) is begin end procedure;
+begin
+end architecture;
+EOF
+
+expect_analyze_fail n5_mv_port "does not denote a mode view" <<'EOF'
+entity n5_mv_port is
+  port ( q : view work of integer );
+end entity;
+EOF
+
+expect_analyze_fail n5_mv_vdecl "does not denote a mode view" <<'EOF'
+package n5_mv_vdecl_p is
+  type inner is record x : integer; end record;
+  type outer is record sub : inner; end record;
+  view v of outer is
+    sub : view work;
+  end view;
+end package;
+EOF
+
+expect_analyze_fail n5_mv_compat "Error:" <<'EOF'
+package n5_mv_compat_p is
+  type rec is record a : integer; end record;
+  view v of rec is a : out; end view;
+end package;
+use work.n5_mv_compat_p.all;
+entity n5_mv_compat is
+  port ( s : view v );
+end entity;
+architecture a of n5_mv_compat is
+  procedure p1(signal q : view (v) of integer) is begin end procedure;
+  procedure p2(signal q : view work of rec) is begin end procedure;
+begin
+  process begin
+    p1(s);
+    p2(s);
+    wait;
+  end process;
+end architecture;
+EOF
+
+expect_analyze_fail n5_mv_unconn "missing actual for port" <<'EOF'
+entity n5_mv_unconn is end entity;
+architecture a of n5_mv_unconn is
+  component sub is
+    port ( q : view work );
+  end component;
+begin
+  u : sub;
+end architecture;
+EOF
+
+# N5 BUG-2: find_element_mode_indication with invalid record field in view decl
+expect_analyze_fail n5_mv_badfld "cannot assign to element A" <<'EOF'
+entity n5_mv_badfld is end entity;
+architecture a of n5_mv_badfld is
+  type rec is record a : integer; end record;
+  view v of rec is
+    bad : in;
+    a   : in;
+  end view;
+  procedure p(signal q : view v) is
+  begin
+    q.a <= 1;
+  end procedure;
+begin
+end architecture;
+EOF
+
+# N5 GAP-3: strict format grammar & bounds in to_string(real, format)
+expect_run_fail n5_fmt_prec "invalid format" <<'EOF'
+entity n5_fmt_prec is end entity;
+architecture a of n5_fmt_prec is
+begin
+  process begin
+    report to_string(1.5, "%.2000000f");
+    wait;
+  end process;
+end architecture;
+EOF
+
+expect_run_fail n5_fmt_width "invalid format" <<'EOF'
+entity n5_fmt_width is end entity;
+architecture a of n5_fmt_width is
+begin
+  process begin
+    report to_string(1.5, "%2000000f");
+    wait;
+  end process;
+end architecture;
+EOF
+
+expect_run_fail n5_fmt_bare "invalid format" <<'EOF'
+entity n5_fmt_bare is end entity;
+architecture a of n5_fmt_bare is
+begin
+  process begin
+    report to_string(1.5, "%");
+    wait;
+  end process;
+end architecture;
+EOF
+
+expect_run_fail n5_fmt_nospec "invalid format" <<'EOF'
+entity n5_fmt_nospec is end entity;
+architecture a of n5_fmt_nospec is
+begin
+  process begin
+    report to_string(1.5, "%10");
+    wait;
+  end process;
+end architecture;
+EOF
+
+expect_run_fail n5_fmt_twodot "illegal character" <<'EOF'
+entity n5_fmt_twodot is end entity;
+architecture a of n5_fmt_twodot is
+begin
+  process begin
+    report to_string(1.5, "%10.20.30f");
+    wait;
+  end process;
+end architecture;
+EOF
+
+expect_run_fail n5_fmt_multi "invalid format" <<'EOF'
+entity n5_fmt_multi is end entity;
+architecture a of n5_fmt_multi is
+begin
+  process begin
+    report to_string(1.5, "%f%f");
+    wait;
+  end process;
+end architecture;
+EOF
+
+expect_run_fail n5_fmt_nul "invalid format" <<'EOF'
+entity n5_fmt_nul is end entity;
+architecture a of n5_fmt_nul is
+begin
+  process begin
+    report to_string(1.5, "%f" & nul);
+    wait;
+  end process;
+end architecture;
+EOF
+
+# N5 GAP-1: record'value const-bounds array length mismatch & scalar range check
+expect_run_fail n5_recval_arr "does not match" <<'EOF'
+entity n5_recval_arr is end entity;
+architecture a of n5_recval_arr is
+  type rec is record
+    a : bit_vector(3 downto 0);
+  end record;
+begin
+  process
+    variable r : rec;
+  begin
+    r := rec'value("(101010)");
+    wait;
+  end process;
+end architecture;
+EOF
+
+expect_run_fail n5_recval_scalar "outside of NATURAL range" <<'EOF'
+entity n5_recval_scalar is end entity;
+architecture a of n5_recval_scalar is
+  type rec is record
+    a : natural;
+    b : integer;
+  end record;
+begin
+  process
+    variable r : rec;
+  begin
+    r := rec'value("(-1, 0)");
+    wait;
+  end process;
+end architecture;
+EOF

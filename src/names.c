@@ -4282,7 +4282,7 @@ static tree_t finish_overload_resolution(overload_t *o)
                       tree_type(o->candidates.items[i]));
          else {
             tree_t container = tree_container(o->candidates.items[i]);
-            tree_t primary = primary_unit_of(container);
+            tree_t primary = primary_unit_of(container) ?: container;
 
             diag_hint(d, NULL, "candidate %pT from %pI%s",
                       tree_type(o->candidates.items[i]),

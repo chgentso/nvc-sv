@@ -65,31 +65,54 @@ static void to_string_real_format(jit_scalar_t *args, tlab_t *tlab,
    const void *fmt_ptr = args[first_arg + 1].pointer;
    size_t fmt_length = ffi_array_length(args[first_arg + 3].integer);
 
+   if (fmt_length > 0
+       && (fmt_ptr == NULL || memchr(fmt_ptr, '\0', fmt_length) != NULL))
+      jit_msg(NULL, DIAG_FATAL, "invalid format string in TO_STRING");
+
    char *fmt_cstr LOCAL = null_terminate(fmt_ptr, fmt_length);
 
    if (fmt_cstr[0] != '%')
       jit_msg(NULL, DIAG_FATAL, "conversion specification must "
               "start with '%%'");
 
-   int64_t width_or_prec = 0;
-   for (const char *p = fmt_cstr + 1; *p; p++) {
-      switch (*p) {
-      case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
-      case 'a': case 'A':
-         width_or_prec = 0;
-         continue;
-      case '0'...'9':
-         width_or_prec = width_or_prec * 10 + (*p - '0');
-         if (width_or_prec > 1000000)
+   const char *p = fmt_cstr + 1;
+
+   // Optional C99 fprintf flags (IEEE 1076-2008 5.2.6)
+   while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0')
+      p++;
+
+   // Optional field width
+   int64_t width = 0;
+   while (*p >= '0' && *p <= '9') {
+      width = width * 10 + (*p++ - '0');
+      if (width > 1000000)
+         jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
+   }
+
+   // Optional precision
+   if (*p == '.') {
+      p++;
+      int64_t prec = 0;
+      while (*p >= '0' && *p <= '9') {
+         prec = prec * 10 + (*p++ - '0');
+         if (prec > 1000000)
             jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
-         continue;
-      case '.': case '-':
-         width_or_prec = 0;
-         continue;
-      default:
+      }
+   }
+
+   // Required single floating-point conversion specifier at end of string
+   switch (*p) {
+   case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
+   case 'a': case 'A':
+      if (p[1] != '\0')
+         jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
+      break;
+   default:
+      if (*p == '\0')
+         jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
+      else
          jit_msg(NULL, DIAG_FATAL, "illegal character '%c' in format \"%s\"",
                  *p, fmt_cstr + 1);
-      }
    }
 
    char buf[64];

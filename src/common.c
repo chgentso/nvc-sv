@@ -549,7 +549,7 @@ tree_t find_element_mode_indication(tree_t view, tree_t field, bool *converse)
          : NULL;
 
    case T_ATTR_REF:
-      if (tree_subkind(view) != ATTR_CONVERSE)
+      if (tree_subkind(view) != ATTR_CONVERSE || !tree_has_name(view))
          return NULL;
       *converse = !*converse;
       return find_element_mode_indication(tree_name(view), field, converse);
@@ -563,7 +563,7 @@ tree_t find_element_mode_indication(tree_t view, tree_t field, bool *converse)
          const int nelems = type_fields(view_type);
          for (int i = 0; i < nelems; i++) {
             tree_t e = type_field(view_type, i);
-            if (tree_ref(e) == field)
+            if (tree_has_ref(e) && tree_ref(e) == field)
                return e;
          }
 

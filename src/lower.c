@@ -11244,6 +11244,20 @@ static void lower_numeric_value_helper(lower_unit_t *lu, type_t type,
    emit_return(emit_cast(vtype, vbounds, result_reg));
 }
 
+static bool lower_scalar_const_bounds(type_t type)
+{
+   for (type_t t = type; ; t = type_base(t)) {
+      tree_t r = range_of(t, 0);
+      int64_t ilow, ihigh;
+      double rlow, rhigh;
+      if (!folded_bounds(r, &ilow, &ihigh)
+          && !folded_bounds_real(r, &rlow, &rhigh))
+         return false;
+      if (type_kind(t) != T_SUBTYPE)
+         return true;
+   }
+}
+
 static void lower_record_value_helper(lower_unit_t *lu, type_t type,
                                       tree_t decl, vcode_reg_t preg)
 {
@@ -11307,8 +11321,11 @@ static void lower_record_value_helper(lower_unit_t *lu, type_t type,
       }
       else if (type_is_record(ftype))
          lower_copy_record(lu, ftype, fptr_reg, value_reg, locus);
-      else
+      else {
+         if (type_is_scalar(orig_ftype) && lower_scalar_const_bounds(orig_ftype))
+            lower_check_scalar_bounds(lu, value_reg, orig_ftype, decl, field);
          emit_store_indirect(value_reg, fptr_reg);
+      }
    }
 
    vcode_reg_t close_args[] = { text_util_reg, preg, off_reg };

@@ -1441,7 +1441,14 @@ static bool sem_check_param_decl(tree_t t, nametab_t *tab)
                 "interface declaration", class_str(class));
 
    if (mode == PORT_RECORD_VIEW || mode == PORT_ARRAY_VIEW) {
+      if (!tree_has_value(t))
+         return false;
+
       tree_t name = tree_value(t);
+      if (!tree_has_type(name))
+         sem_error(name, "name in mode view indication of parameter %pI does "
+                   "not denote a mode view", tree_ident(t));
+
       type_t view_type = tree_type(name);
 
       if (type_is_none(view_type))
@@ -1572,7 +1579,14 @@ static bool sem_check_port_decl(tree_t t, nametab_t *tab)
                 "subelement of protected type", tree_ident(t), type);
 
    if (mode == PORT_RECORD_VIEW || mode == PORT_ARRAY_VIEW) {
+      if (!tree_has_value(t))
+         return false;
+
       tree_t name = tree_value(t);
+      if (!tree_has_type(name))
+         sem_error(name, "name in mode view indication of port %pI does not "
+                   "denote a mode view", tree_ident(t));
+
       type_t view_type = tree_type(name);
 
       if (type_is_none(view_type))
@@ -3100,7 +3114,8 @@ static bool sem_check_signal_target(tree_t target, nametab_t *tab, bool guarded)
             }
             else if (mode == PORT_ARRAY_VIEW || mode == PORT_RECORD_VIEW) {
                tree_t view = sem_check_view_target(target);
-               if (view != NULL) {
+               if (view != NULL && tree_has_type(view)
+                   && type_kind(tree_type(view)) == T_VIEW) {
                   tree_t inport = NULL;
                   type_t view_type = tree_type(view);
                   const int nelems = type_fields(view_type);
@@ -3435,13 +3450,22 @@ static bool sem_check_compatible_view(tree_t formal, tree_t actual)
    type_t type = tree_type(formal);
 
    type_t elem_type = type;
-   if (tree_subkind(formal) == PORT_ARRAY_VIEW)
+   if (tree_subkind(formal) == PORT_ARRAY_VIEW) {
+      if (!type_is_array(type))
+         return false;
       elem_type = type_elem(type);
+   }
+
+   if (!tree_has_value(formal))
+      return false;
 
    tree_t formal_view = tree_value(formal);
 
    tree_t actual_view = sem_check_view_target(actual);
    if (actual_view != NULL) {
+      if (!type_is_record(elem_type))
+         return false;
+
       // Associating an interface with another interface: check the
       // mode of each element is compatible
       const int nfields = type_fields(elem_type);
@@ -5723,10 +5747,16 @@ static bool sem_check_port_map(tree_t t, tree_t unit, nametab_t *tab)
                      "mode IN without a default expression",
                      tree_ident(formals[i].decl));
          }
-         else if (mode == PORT_ARRAY_VIEW || mode == PORT_RECORD_VIEW)
-            error_at(tree_loc(t), "missing actual for port %pI with "
-                     "mode view indication %pT", tree_ident(formals[i].decl),
-                     tree_type(tree_value(formals[i].decl)));
+         else if (mode == PORT_ARRAY_VIEW || mode == PORT_RECORD_VIEW) {
+            if (tree_has_value(formals[i].decl)
+                && tree_has_type(tree_value(formals[i].decl)))
+               error_at(tree_loc(t), "missing actual for port %pI with "
+                        "mode view indication %pT", tree_ident(formals[i].decl),
+                        tree_type(tree_value(formals[i].decl)));
+            else
+               error_at(tree_loc(t), "missing actual for port %pI with "
+                        "mode view indication", tree_ident(formals[i].decl));
+         }
 
          // The port has no type after a syntax error in its declaration
          type_t ftype = get_type_or_null(formals[i].decl);
@@ -8036,8 +8066,15 @@ static bool sem_check_view_decl(tree_t t, nametab_t *tab)
       case PORT_RECORD_VIEW:
       case PORT_ARRAY_VIEW:
          {
+            if (!tree_has_value(e))
+               return false;
+
             tree_t name = tree_value(e);
             type_t type = tree_type(e);
+            if (!tree_has_type(name))
+               sem_error(name, "name in element mode view indication of field "
+                         "%pI does not denote a mode view", tree_ident(f));
+
             type_t view_type = tree_type(name);
 
             if (type_is_none(view_type))
