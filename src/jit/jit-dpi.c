@@ -1962,14 +1962,13 @@ static bool dpi_arg_equal(const dpi_arg_t *a, const dpi_arg_t *b)
 void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
                 const char *unit, int64_t unitlen)
 {
-   char *key LOCAL = xstrndup(sig, siglen);
-   char *uname LOCAL = xstrndup(unit, unitlen);
+   char *key = xstrndup(sig, siglen);
 
    // Kind of subroutine, C name, return type, arguments and scope name
    const bool is_task = key[0] == 'T';
    const char *space = strchr(key + 2, ' ');
    assert(space != NULL);
-   char *cname LOCAL = xstrndup(key + 2, space - (key + 2));
+   char *cname = xstrndup(key + 2, space - (key + 2));
 
    if (dpi_exports == NULL)
       dpi_exports = shash_new(16);
@@ -1988,12 +1987,19 @@ void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
          scope_name = p + 2;
          break;
       }
-      if (nargs == DPI_MAX_ARGS)
-         jit_msg(NULL, DIAG_FATAL, "too many arguments in exported DPI "
-                 "subroutine '%s'", cname);
+      if (nargs == DPI_MAX_ARGS) {
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_printf(d, "too many arguments in exported DPI subroutine '%s'",
+                     cname);
+         free(cname);
+         free(key);
+         diag_emit(d);
+         jit_abort_with_status(EXIT_FAILURE);
+      }
       p = dpi_parse_arg(p + 1, &(args[nargs++]), false);
    }
 
+   bool need_bind = false;
    if (e == NULL) {
       e = xcalloc(sizeof(dpi_export_t));
       e->cname = xstrdup(cname);
@@ -2008,19 +2014,37 @@ void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
 
       ffi_type *rtype = is_task ? &ffi_type_sint32 : dpi_ffi_type(&e->ret);
       if (ffi_prep_cif(&e->cif, FFI_DEFAULT_ABI, nargs, rtype, e->types)
-          != FFI_OK)
-         jit_msg(NULL, DIAG_FATAL, "ffi_prep_cif failed for exported DPI "
-                 "subroutine '%s'", cname);
+          != FFI_OK) {
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_printf(d, "ffi_prep_cif failed for exported DPI subroutine '%s'",
+                     cname);
+         free(e->cname);
+         free(e);
+         free(cname);
+         free(key);
+         diag_emit(d);
+         jit_abort_with_status(EXIT_FAILURE);
+      }
 
       e->closure = ffi_closure_alloc(sizeof(ffi_closure), &e->code);
       if (e->closure == NULL
           || ffi_prep_closure_loc(e->closure, &e->cif, dpi_export_trampoline,
-                                  e, e->code) != FFI_OK)
-         jit_msg(NULL, DIAG_FATAL, "cannot create a closure for exported "
-                 "DPI subroutine '%s'", cname);
+                                  e, e->code) != FFI_OK) {
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_printf(d, "cannot create a closure for exported DPI "
+                     "subroutine '%s'", cname);
+         if (e->closure != NULL)
+            ffi_closure_free(e->closure);
+         free(e->cname);
+         free(e);
+         free(cname);
+         free(key);
+         diag_emit(d);
+         jit_abort_with_status(EXIT_FAILURE);
+      }
 
-      shash_put(dpi_exports, cname, e);
-      dpi_stub_bind(cname, e->code);
+      shash_put(dpi_exports, e->cname, e);
+      need_bind = true;
    }
    else {
       bool match = (e->nargs == nargs && e->is_task == is_task
@@ -2028,9 +2052,15 @@ void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
       for (int i = 0; match && i < nargs; i++)
          match = dpi_arg_equal(&e->args[i], &args[i]);
 
-      if (!match)
-         jit_msg(NULL, DIAG_FATAL, "exported DPI subroutines named '%s' have "
-                 "different prototypes", cname);
+      if (!match) {
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_printf(d, "exported DPI subroutines named '%s' have different "
+                     "prototypes", cname);
+         free(cname);
+         free(key);
+         diag_emit(d);
+         jit_abort_with_status(EXIT_FAILURE);
+      }
 
       if (e->jit == NULL)
          e->jit = j;   // After dpi_forget_design
@@ -2038,9 +2068,17 @@ void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
 
    dpi_target_t *t = xcalloc(sizeof(dpi_target_t));
    t->scope = dpi_scope_get(context, scope_name);
-   t->handle = jit_lazy_compile(j, ident_new(uname));
+   char *uname = xstrndup(unit, unitlen);
+   ident_t uid = ident_new(uname);
+   free(uname);
+   free(cname);
+   free(key);
+   t->handle = jit_lazy_compile(j, uid);
    t->next = e->targets;
    e->targets = t;
+
+   if (need_bind)
+      dpi_stub_bind(e->cname, e->code);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
