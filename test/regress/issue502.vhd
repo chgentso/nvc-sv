@@ -4,7 +4,7 @@ end entity;
 
 architecture test of sub is
     type rec is record
-        f : integer range 1 to n;
+        f : integer range 0 to n;
     end record;
 
     function func1 (x : integer) return rec;
