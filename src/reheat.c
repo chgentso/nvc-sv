@@ -422,26 +422,23 @@ static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
 
    if (svcore_is_region_root(b) || svcore_is_cutout_shell(b)) {
       core_region_t *vr = svcore_find_region_by_root(b);
+      if (vr == NULL)
+         vr = svcore_find_region_by_shell(b);
       const bool vr_fused = (vr != NULL && (vr->flags & CORE_REG_MIXED_FUSED));
-      if (vr_fused && !hset_contains(parent->instances, body)) {
-         reheat_lower_vlog_instance(parent, body, parent_cloned, b,
-                                    tree_ident(hier));
-         hset_insert(parent->instances, body);
-      }
-      vlog_lower_block(parent->mir, parent_cloned, b);
-      hset_insert(parent->lowered_blocks, b);
-      if (vr_fused || svcore_is_cutout_shell(b)
-          || svcore_region_has_cutouts(b)) {
-         const int nstmts = tree_stmts(b);
-         for (int i = 0; i < nstmts; i++) {
-            tree_t s = tree_stmt(b, i);
-            if (tree_kind(s) == T_BLOCK
-                && (vr_fused || svcore_is_cutout_shell(s)
-                    || svcore_is_cutout_root(s)))
-               reheat_lower_verilog(s, parent, tree_ident2(hier));
+      if (!vr_fused) {
+         vlog_lower_block(parent->mir, parent_cloned, b);
+         hset_insert(parent->lowered_blocks, b);
+         if (svcore_is_cutout_shell(b) || svcore_region_has_cutouts(b)) {
+            const int nstmts = tree_stmts(b);
+            for (int i = 0; i < nstmts; i++) {
+               tree_t s = tree_stmt(b, i);
+               if (tree_kind(s) == T_BLOCK
+                   && (svcore_is_cutout_shell(s) || svcore_is_cutout_root(s)))
+                  reheat_lower_verilog(s, parent, tree_ident2(hier));
+            }
          }
+         return;
       }
-      return;
    }
 
    if (!hset_contains(parent->instances, body)) {
@@ -504,22 +501,28 @@ static void reheat_collect_verilog(tree_t b, ident_t parent_cloned,
    vlog_node_t body = tree_vlog(tree_ref(hier));
 
    if (svcore_is_region_root(b) || svcore_is_cutout_shell(b)) {
-      reheat_blk_t blk = {
-         .b             = b,
-         .parent_cloned = parent_cloned,
-         .inst_idx      = -1,
-      };
-      APUSH(col->blocks, blk);
-      if (svcore_is_cutout_shell(b) || svcore_region_has_cutouts(b)) {
-         const int nstmts = tree_stmts(b);
-         for (int i = 0; i < nstmts; i++) {
-            tree_t s = tree_stmt(b, i);
-            if (tree_kind(s) == T_BLOCK
-                && (svcore_is_cutout_shell(s) || svcore_is_cutout_root(s)))
-               reheat_collect_verilog(s, tree_ident2(hier), col);
+      core_region_t *vr = svcore_find_region_by_root(b);
+      if (vr == NULL)
+         vr = svcore_find_region_by_shell(b);
+      const bool vr_fused = (vr != NULL && (vr->flags & CORE_REG_MIXED_FUSED));
+      if (!vr_fused) {
+         reheat_blk_t blk = {
+            .b             = b,
+            .parent_cloned = parent_cloned,
+            .inst_idx      = -1,
+         };
+         APUSH(col->blocks, blk);
+         if (svcore_is_cutout_shell(b) || svcore_region_has_cutouts(b)) {
+            const int nstmts = tree_stmts(b);
+            for (int i = 0; i < nstmts; i++) {
+               tree_t s = tree_stmt(b, i);
+               if (tree_kind(s) == T_BLOCK
+                   && (svcore_is_cutout_shell(s) || svcore_is_cutout_root(s)))
+                  reheat_collect_verilog(s, tree_ident2(hier), col);
+            }
          }
+         return;
       }
-      return;
    }
 
    int inst_idx = -1;

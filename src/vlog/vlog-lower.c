@@ -65302,6 +65302,8 @@ static mir_value_t vlog_lower_core_region_root_ex(vlog_gen_t *g,
          mat_done[i] = true;
 
          const core_mat_t *cm = &(r->mat_nets.items[i]);
+         if (cm->decl == NULL)
+            continue;   // VHDL materialised net bound by lower_emit_svcore_vhdl_binds
          mir_value_t sig = MIR_NULL_VALUE;
 
          if (cm->block == root_block) {
@@ -65604,7 +65606,9 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    ident_t qual = tree_ident(hier);
 
-   if (!sv_elab_only && svcore_is_cutout_shell(b)) {
+   core_region_t *shell_r = sv_elab_only ? NULL : svcore_find_region_by_shell(b);
+   if (!sv_elab_only && svcore_is_cutout_shell(b)
+       && (shell_r == NULL || (shell_r->flags & CORE_REG_MIXED_FUSED) == 0)) {
       core_region_t *obs_r = NULL;
       const core_obs_block_t *obs = svcore_find_obs_block(b, &obs_r);
       if (obs == NULL) {

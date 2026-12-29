@@ -13004,7 +13004,7 @@ static void split_writable_nets(flat_ctx_t *fc)
       int mat_score = -1;
       for (unsigned m = 0; m < r->mat_nets.count; m++) {
          const core_mat_t *cm = &(r->mat_nets.items[m]);
-         if (!cm->is_mem && !cm->is_scalarised
+         if (cm->decl != NULL && !cm->is_mem && !cm->is_scalarised
              && core_net_find(r, cm->raw_nid) == (int32_t)i) {
             const blk_node_t *cbn = (fc->idx != NULL && cm->block != NULL)
                ? hash_get(fc->idx->block_map, cm->block) : NULL;
