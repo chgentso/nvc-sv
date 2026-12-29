@@ -1581,7 +1581,7 @@ void rt_island_mark_vhdl_sig_stale(rt_model_t *m, uint8_t *flag,
          continue;
       s->flags &= ~RT_ISIG_LAST_OUT_VALID;
       if (isl->act_on)
-         island_act_info(isl)->all = true;
+         isl->state[s->sig_idx] = 1;
       island_mark_dirty(isl);
    }
 }

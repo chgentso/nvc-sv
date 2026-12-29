@@ -5971,7 +5971,8 @@ static bool vc_emit_proc_guard(vc_ctx_t *ctx, int32_t trig_v, bool on_x)
    if (trig_v < 0)
       return true;
    const core_vert_t *tv = &(ctx->r->verts.items[trig_v]);
-   if (tv->op == CORE_OP_CONST && tv->is_two_state) {
+   const bool trig_2s = (tv->is_two_state != 0);
+   if (tv->op == CORE_OP_CONST && trig_2s) {
       bool all_z = true;
       for (uint32_t w = 0; w < tv->const_nwords; w++)
          if (ctx->r->const_a.items[tv->const_off + w] != 0)
@@ -5983,7 +5984,7 @@ static bool vc_emit_proc_guard(vc_ctx_t *ctx, int32_t trig_v, bool on_x)
    ctx->r->verts.items[gv].subkind = CORE_GUARD_ASSERT;
    ctx->r->verts.items[gv].a = trig_v;
    ctx->r->verts.items[gv].b = -1;
-   if (on_x || !tv->is_two_state)
+   if (on_x || !trig_2s)
       ctx->r->verts.items[gv].flags |= CORE_VERT_GUARD_ON_X;
    APUSH(ctx->pending_guards, gv);
    return true;
@@ -6803,14 +6804,14 @@ static bool vc_lower_stmt(vc_ctx_t *ctx, tree_t s, bool use_ssa)
                }
             }
             if (ctx->loop_stack[lf_idx].exit_v >= 0) {
-               const core_vert_t *ev = &(ctx->r->verts.items[ctx->loop_stack[lf_idx].exit_v]);
+               const int32_t exit_v = ctx->loop_stack[lf_idx].exit_v;
+               const bool exit_2s = (ctx->r->verts.items[exit_v].is_two_state != 0);
                int32_t not_ex = vc_unary(ctx->r, CORE_OP_LNOT, 1, false,
-                                         ev->is_two_state != 0,
-                                         ctx->loop_stack[lf_idx].exit_v);
+                                         exit_2s, exit_v);
                active = (active < 0)
                   ? not_ex : vc_binary(ctx->r, CORE_OP_AND, 1, false,
                                        (ctx->r->verts.items[active].is_two_state != 0)
-                                       && (ev->is_two_state != 0),
+                                       && (ctx->r->verts.items[not_ex].is_two_state != 0),
                                        active, not_ex);
             }
          }
@@ -12568,9 +12569,9 @@ static bool vc_verify_cutout_partial_nids(vc_ctx_t *ctx)
                    nid, net->driver_v, net->flags);
          return false;
       }
-      if ((net->flags & CORE_NET_OUTPUT) != 0) {
+      if ((net->flags & (CORE_NET_OUTPUT | CORE_NET_INPUT)) != 0) {
          if (vc_dump_enabled(1))
-            printf("VHDL-CORE: cutout_partial_drv reject nid=%d (out flags=0x%x)\n",
+            printf("VHDL-CORE: cutout_partial_drv reject nid=%d (io flags=0x%x)\n",
                    nid, net->flags);
          return false;
       }
@@ -12604,6 +12605,8 @@ static bool vc_verify_cutout_partial_nids(vc_ctx_t *ctx)
                   base_vb = r->vhdl_mat_binds.items[mi];
                   found_mat = true;
                }
+               if (r->n_materialised > 0)
+                  r->n_materialised--;
                continue;
             }
             r->mat_nets.items[dst] = r->mat_nets.items[mi];
@@ -12650,7 +12653,7 @@ static bool vc_verify_cutout_partial_nids(vc_ctx_t *ctx)
                .block   = owner_blk,
             };
             core_vhdl_bind_t vb = base_vb;
-            vb.bit_off = nw - (sw.lo + sw.width);
+            vb.bit_off = base_vb.bit_off + (nw - (sw.lo + sw.width));
             APUSH(r->mat_nets, cm);
             APUSH(r->vhdl_mat_binds, vb);
          }
@@ -12718,6 +12721,24 @@ static void vc_proc_wr_visit_cb(tree_t t, void *arg)
          r->output_ports.count = dst;
          r->vhdl_out_binds.count = dst;
          net->flags &= ~CORE_NET_OUTPUT;
+      }
+      if ((net->flags & CORE_NET_MATERIALISED) != 0) {
+         unsigned mdst = 0;
+         for (unsigned mi = 0; mi < r->mat_nets.count; mi++) {
+            if (core_net_find(r, r->mat_nets.items[mi].raw_nid) == nid) {
+               if (r->n_materialised > 0)
+                  r->n_materialised--;
+               continue;
+            }
+            r->mat_nets.items[mdst] = r->mat_nets.items[mi];
+            if (mi < r->vhdl_mat_binds.count)
+               r->vhdl_mat_binds.items[mdst] = r->vhdl_mat_binds.items[mi];
+            mdst++;
+         }
+         r->mat_nets.count = mdst;
+         if (r->vhdl_mat_binds.count > mdst)
+            r->vhdl_mat_binds.count = mdst;
+         net->flags &= ~CORE_NET_MATERIALISED;
       }
       net->flags |= CORE_NET_INPUT;
       core_vhdl_bind_t bind = {
@@ -14073,6 +14094,21 @@ void vhdl_core_reset_cache(void)
    }
 }
 
+static bool vc_subtree_has_vlog_child(tree_t block)
+{
+   if (block == NULL || tree_kind(block) != T_BLOCK)
+      return false;
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(block, i);
+      if (tree_kind(s) != T_BLOCK)
+         continue;
+      if (vc_block_is_vlog_cutout(s) || vc_subtree_has_vlog_child(s))
+         return true;
+   }
+   return false;
+}
+
 bool vhdl_core_has_eligible_subtree(tree_t top)
 {
    assert(tree_kind(top) == T_ELAB);
@@ -14084,6 +14120,19 @@ bool vhdl_core_has_eligible_subtree(tree_t top)
    }
 
    const int eng = opt_get_int(OPT_VHDL_ENGINE);
+   const int ntops = tree_stmts(top);
+   if (eng == VHDL_ENGINE_AUTO) {
+      bool any_vlog = false;
+      for (int i = 0; i < ntops; i++) {
+         tree_t s = tree_stmt(top, i);
+         if (tree_kind(s) == T_BLOCK && vc_subtree_has_vlog_child(s)) {
+            any_vlog = true;
+            break;
+         }
+      }
+      if (!any_vlog)
+         return false;
+   }
    const unsigned min_procs = (eng == VHDL_ENGINE_CORE)
       ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
 
@@ -14101,10 +14150,10 @@ bool vhdl_core_has_eligible_subtree(tree_t top)
 
    bool found = false;
    tree_t anc[64];
-   const int ntops = tree_stmts(top);
    for (int i = 0; i < ntops; i++) {
       tree_t s = tree_stmt(top, i);
       if (tree_kind(s) == T_BLOCK
+          && (eng != VHDL_ENGINE_AUTO || vc_subtree_has_vlog_child(s))
           && vc_block_has_eligible(s, min_procs, anc, 0)) {
          found = true;
          break;
@@ -14129,6 +14178,26 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
    assert(tree_kind(top) == T_ELAB);
 
    const int eng = opt_get_int(OPT_VHDL_ENGINE);
+   const int ntops = tree_stmts(top);
+   if (eng == VHDL_ENGINE_AUTO) {
+      bool any_vlog = false;
+      for (int i = 0; i < ntops; i++) {
+         tree_t s = tree_stmt(top, i);
+         if (tree_kind(s) == T_BLOCK && vc_subtree_has_vlog_child(s)) {
+            any_vlog = true;
+            break;
+         }
+      }
+      if (!any_vlog) {
+         if (g_last_wc_valid) {
+            vc_walk_cache_free(&g_last_wc);
+            g_last_wc_valid = false;
+            g_last_wc_top = NULL;
+            g_last_wc_eng = -1;
+         }
+         return;
+      }
+   }
    const unsigned min_procs = (eng == VHDL_ENGINE_CORE)
       ? 1u : VHDL_CORE_AUTO_MIN_PROCS;
 
@@ -14160,10 +14229,10 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
    g_vc_walk_cache = &wc;
 
    tree_t anc[64];
-   const int ntops = tree_stmts(top);
    for (int i = 0; i < ntops; i++) {
       tree_t s = tree_stmt(top, i);
-      if (tree_kind(s) == T_BLOCK)
+      if (tree_kind(s) == T_BLOCK
+          && (eng != VHDL_ENGINE_AUTO || vc_subtree_has_vlog_child(s)))
          vc_walk_blocks(s, min_procs, design_io, top, anc, 0, absorbed_blocks);
    }
    g_vc_walk_cache = prev_wc;

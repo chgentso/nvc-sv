@@ -6318,27 +6318,22 @@ void rt_model_sync_vhdl_demote_port(rt_model_t *m, uint8_t *flag,
             if (memcmp(ibytes, pbytes, nbytes) != 0) {
                const bool is_isl_comb = (isig->shared.flags & SIG_F_ISLAND) != 0
                   && rt_island_vhdl_sig_is_comb(m, flag, isig);
-               bool has_comb_drv = false;
-               for (rt_source_t *isrc = &(in->sources); isrc != NULL;
-                    isrc = isrc->chain_input) {
-                  if (isrc->tag == SOURCE_DRIVER && isrc->u.driver.proc != NULL
-                      && isrc->u.driver.proc->vhdl_core_mute == flag)
-                     has_comb_drv = true;
+               rt_proc_t *comb_drv = NULL;
+               if (in->n_sources == 1 && in->sources.tag == SOURCE_DRIVER
+                   && in->sources.u.driver.proc != NULL
+                   && in->sources.u.driver.proc->vhdl_core_mute == flag
+                   && !proc_is_vhdl_clocked(in->sources.u.driver.proc)) {
+                  comb_drv = in->sources.u.driver.proc;
                }
-               if (is_isl_comb || has_comb_drv) {
-                  memcpy(ibytes, pbytes, nbytes);
-                  memcpy(ilast, pbytes, nbytes);
+               if (is_isl_comb || comb_drv != NULL) {
+                  if (in->n_sources == 1) {
+                     memcpy(ibytes, pbytes, nbytes);
+                     memcpy(ilast, pbytes, nbytes);
+                  }
                   if (is_isl_comb)
                      rt_island_mark_vhdl_sig_stale(m, flag, isig);
-                  if (has_comb_drv) {
-                     for (rt_source_t *isrc = &(in->sources); isrc != NULL;
-                          isrc = isrc->chain_input) {
-                        if (isrc->tag == SOURCE_DRIVER
-                            && isrc->u.driver.proc != NULL
-                            && isrc->u.driver.proc->vhdl_core_mute == flag)
-                           wake_vhdl_muted_proc(m, isrc->u.driver.proc);
-                     }
-                  }
+                  if (comb_drv != NULL)
+                     wake_vhdl_muted_proc(m, comb_drv);
                }
             }
             if (in->n_sources == 1 && in->sources.tag == SOURCE_PORT
