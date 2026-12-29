@@ -1229,6 +1229,27 @@ static void *code_emit_trampoline(code_blob_t *blob, void *dest)
    should_not_reach_here();
 #endif
 
+#ifdef ARCH_ARM64
+   const uint8_t *p = blob->veneers;
+   while (p + sizeof(veneer) <= blob->wptr) {
+      void *prev = memmem(p, blob->wptr - p, veneer, sizeof(veneer));
+      if (prev == NULL)
+         break;
+      if (((uintptr_t)prev & 7) == 0)
+         return prev;
+      p = (const uint8_t *)prev + 1;
+   }
+
+   code_blob_align(blob, 8);
+   if (blob->overflow)
+      return NULL;
+
+   DEBUG_ONLY(code_blob_printf(blob, "Trampoline for %p", dest));
+
+   void *addr = blob->wptr;
+   code_blob_emit(blob, (const uint8_t *)veneer, sizeof(veneer));
+   return addr;
+#else
    void *prev = memmem(blob->veneers, blob->wptr - blob->veneers,
                        veneer, sizeof(veneer));
    if (prev != NULL)
@@ -1240,6 +1261,7 @@ static void *code_emit_trampoline(code_blob_t *blob, void *dest)
       code_blob_emit(blob, (const uint8_t *)veneer, sizeof(veneer));
       return addr;
    }
+#endif
 }
 
 #if !defined __MINGW32__ && !defined __APPLE__
@@ -1247,6 +1269,27 @@ static void *code_emit_got(code_blob_t *blob, void *dest)
 {
    const uint8_t data[] = { __IMM64((uintptr_t)dest) };
 
+#ifdef ARCH_ARM64
+   const uint8_t *p = blob->veneers;
+   while (p + ARRAY_LEN(data) <= blob->wptr) {
+      void *prev = memmem(p, blob->wptr - p, data, ARRAY_LEN(data));
+      if (prev == NULL)
+         break;
+      if (((uintptr_t)prev & 7) == 0)
+         return prev;
+      p = (const uint8_t *)prev + 1;
+   }
+
+   code_blob_align(blob, 8);
+   if (blob->overflow)
+      return NULL;
+
+   DEBUG_ONLY(code_blob_printf(blob, "GOT entry for %p", dest));
+
+   void *addr = blob->wptr;
+   code_blob_emit(blob, data, ARRAY_LEN(data));
+   return addr;
+#else
    void *prev = memmem(blob->veneers, blob->wptr - blob->veneers,
                        data, ARRAY_LEN(data));
    if (prev != NULL)
@@ -1258,6 +1301,7 @@ static void *code_emit_got(code_blob_t *blob, void *dest)
       code_blob_emit(blob, data, ARRAY_LEN(data));
       return addr;
    }
+#endif
 }
 #endif
 
@@ -1313,6 +1357,10 @@ static void code_load_pe(code_blob_t *blob, const void *data, size_t size)
                && sections[i].Misc.VirtualSize > 0)
          fatal_trace("non-empty BSS not supported");
    }
+
+#ifdef ARCH_ARM64
+   code_blob_align(blob, 8);
+#endif
 
    if (blob->overflow)
       return;   // Relocations might point outside of code span
@@ -1523,6 +1571,10 @@ static void code_load_macho(code_blob_t *blob, const void *data, size_t size)
       rptr += load->cmdsize;
    }
    assert(rptr == data + sizeof(struct mach_header_64) + fhdr->sizeofcmds);
+
+#ifdef ARCH_ARM64
+   code_blob_align(blob, 8);
+#endif
 
    if (blob->overflow)
       return;   // Relocations might point outside of code span
@@ -1742,6 +1794,10 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
       }
    }
 
+#ifdef ARCH_ARM64
+   code_blob_align(blob, 8);
+#endif
+
    if (blob->overflow)
       return;   // Relocations might point outside of code span
 
@@ -1879,11 +1935,17 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
             }
             break;
          case R_AARCH64_CALL26:
+         case R_AARCH64_JUMP26:
             {
-               void *veneer = code_emit_trampoline(blob, ptr);
-               if (blob->overflow)
-                  return;
-               const ptrdiff_t pcrel = (veneer + r->r_addend - patch) >> 2;
+               void *target = (uint8_t *)ptr + r->r_addend;
+               ptrdiff_t pcrel = ((uint8_t *)target - (uint8_t *)patch) >> 2;
+               if (pcrel < -(1 << 25) || pcrel >= (1 << 25)) {
+                  void *veneer = code_emit_trampoline(blob, target);
+                  if (blob->overflow)
+                     return;
+                  pcrel = ((uint8_t *)veneer - (uint8_t *)patch) >> 2;
+                  assert(pcrel >= -(1 << 25) && pcrel < (1 << 25));
+               }
                *(uint32_t *)patch &= ~0x3ffffff;
                *(uint32_t *)patch |= pcrel & 0x3ffffff;
             }
@@ -1908,8 +1970,46 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
                ((((uintptr_t)ptr + r->r_addend) >> 48) & 0xffff) << 5;
             break;
 #ifdef ARCH_ARM64
+         case R_AARCH64_ABS64:
+            debug_reloc(blob, patch, "R_AARCH64_ABS64 %s",
+                        strtab + sym->st_name);
+            *(uint64_t *)patch = (uint64_t)ptr + r->r_addend;
+            break;
+         case R_AARCH64_PREL32:
+            {
+               const int64_t pcrel = (int64_t)((uintptr_t)ptr - (uintptr_t)patch)
+                  + r->r_addend;
+               debug_reloc(blob, patch, "R_AARCH64_PREL32 %s PC%+"PRId64,
+                           strtab + sym->st_name, pcrel);
+               if (pcrel < INT32_MIN || pcrel > INT32_MAX)
+                  fatal_trace("ELF R_AARCH64_PREL32 relocation out of range "
+                              "for %s (%"PRId64")",
+                              strtab + sym->st_name, pcrel);
+               *(int32_t *)patch = (int32_t)pcrel;
+            }
+            break;
          case R_AARCH64_ADR_PREL_PG_HI21:
             arm64_patch_page_base_rel21(patch, (uint8_t *)ptr + r->r_addend);
+            break;
+         case R_AARCH64_ADR_GOT_PAGE:
+            {
+               void *got = code_emit_got(blob, (uint8_t *)ptr + r->r_addend);
+               if (blob->overflow)
+                  return;
+               debug_reloc(blob, patch, "R_AARCH64_ADR_GOT_PAGE %s",
+                           strtab + sym->st_name);
+               arm64_patch_page_base_rel21(patch, got);
+            }
+            break;
+         case R_AARCH64_LD64_GOT_LO12_NC:
+            {
+               void *got = code_emit_got(blob, (uint8_t *)ptr + r->r_addend);
+               if (blob->overflow)
+                  return;
+               debug_reloc(blob, patch, "R_AARCH64_LD64_GOT_LO12_NC %s",
+                           strtab + sym->st_name);
+               arm64_patch_page_offset21(blob, patch, got);
+            }
             break;
          case R_AARCH64_ADD_ABS_LO12_NC:
          case R_AARCH64_LDST8_ABS_LO12_NC:
