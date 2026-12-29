@@ -13699,8 +13699,11 @@ static bool vlog_type_bits(vlog_gen_t *g, vlog_node_t type, uint64_t *bits)
          uint64_t total = 0;
          const int ndecls = vlog_decls(type);
          for (int i = 0; i < ndecls; i++) {
-            uint64_t member;
-            if (!vlog_decl_bits(g, vlog_decl(type, i), &member))
+            vlog_node_t d = vlog_decl(type, i);
+            uint64_t member = 0;
+            if (!(is_union && (vlog_flags(type) & VLOG_F_TAGGED)
+                  && (vlog_flags(d) & VLOG_F_VOID))
+                && !vlog_decl_bits(g, d, &member))
                return false;
             total = is_union ? MAX(total, member)
                              : vlog_sat_add_u64(total, member);
@@ -15061,14 +15064,16 @@ static mir_value_t vlog_lower_tagged_expr(vlog_gen_t *g, vlog_node_t v,
 
    const bool two_state = mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2;
 
-   mir_value_t fv = vlog_lower_rvalue(g, vlog_right(item));
-   mir_value_t cast = vlog_lower_cast(g, fti->type, fv);
-   mir_value_t uns = vlog_cast_unsigned(g, cast);
-   uns = mir_build_cast(g->mu, two_state
-                        ? mir_vec2_type(g->mu, fti->size, false)
-                        : mir_vec4_type(g->mu, fti->size, false), uns);
-   result = mir_build_insert(g->mu, uns, result,
-                             mir_const(g->mu, t_offset, width - fti->size));
+   if (!(vlog_flags(member) & VLOG_F_VOID)) {
+      mir_value_t fv = vlog_lower_rvalue(g, vlog_right(item));
+      mir_value_t cast = vlog_lower_cast(g, fti->type, fv);
+      mir_value_t uns = vlog_cast_unsigned(g, cast);
+      uns = mir_build_cast(g->mu, two_state
+                           ? mir_vec2_type(g->mu, fti->size, false)
+                           : mir_vec4_type(g->mu, fti->size, false), uns);
+      result = mir_build_insert(g->mu, uns, result,
+                                mir_const(g->mu, t_offset, width - fti->size));
+   }
 
    mir_type_t t_tag = two_state ? mir_vec2_type(g->mu, tagbits, false)
       : mir_vec4_type(g->mu, tagbits, false);

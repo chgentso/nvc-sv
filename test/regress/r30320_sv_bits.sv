@@ -42,6 +42,8 @@ module r30320_sv_bits;
 
   real r;
   shortreal sr;
+  tp_void_t tv;
+  tp_allvoid_t tav;
   int errs = 0;
   int p_def_w, p_ovr_w;
   logic [31:0] cat_bits;
@@ -77,6 +79,12 @@ module r30320_sv_bits;
     if ($bits(tp_t) != 8) begin errs++; $error("tp_t=%0d", $bits(tp_t)); end
     if ($bits(tp_void_t) != 7) begin errs++; $error("tp_void_t=%0d", $bits(tp_void_t)); end
     if ($bits(tp_allvoid_t) != 1) begin errs++; $error("tp_allvoid_t=%0d", $bits(tp_allvoid_t)); end
+    tv = tagged v;
+    tav = tagged b;
+    if ($bits(tv) != 7) begin errs++; $error("tv=%0d", $bits(tv)); end
+    if ($bits(tav) != 1) begin errs++; $error("tav=%0d", $bits(tav)); end
+    if (tv[6] !== 1'b0) begin errs++; $error("tv tag=%b", tv[6]); end
+    if (tav !== 1'b1) begin errs++; $error("tav val=%b", tav); end
     if (p_def_w != 8) begin errs++; $error("p_def_w=%0d", p_def_w); end
     if (p_ovr_w != 16) begin errs++; $error("p_ovr_w=%0d", p_ovr_w); end
     if (E_B !== 4'd8) begin errs++; $error("E_B=%0d", E_B); end

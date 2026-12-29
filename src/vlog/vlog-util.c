@@ -802,12 +802,17 @@ uint64_t vlog_size64(vlog_node_t v)
    case V_UNION_DECL:
       if (vlog_flags(v) & VLOG_F_PACKED) {
          uint64_t width = 0;
+         const bool tagged = !!(vlog_flags(v) & VLOG_F_TAGGED);
 
          const int ndecls = vlog_decls(v);
-         for (int i = 0; i < ndecls; i++)
-            width = MAX(width, vlog_size64(vlog_type(vlog_decl(v, i))));
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            if (tagged && (vlog_flags(d) & VLOG_F_VOID))
+               continue;
+            width = MAX(width, vlog_size64(vlog_type(d)));
+         }
 
-         if (vlog_flags(v) & VLOG_F_TAGGED)
+         if (tagged)
             width = sat_add_u64(width, vlog_tag_bits(v));
 
          return width;
