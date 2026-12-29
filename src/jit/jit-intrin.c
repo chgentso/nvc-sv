@@ -273,19 +273,28 @@ static const uint8_t small_or_table[4][4] = {
 };
 
 __attribute__((aligned(16)))
-static const uint8_t small_nor_table[4][4] = {
-   { _U, _U, _U, _0 },
-   { _U, _X, _X, _0 },
-   { _U, _X, _1, _0 },
-   { _0, _0, _0, _0 },
-};
-
-__attribute__((aligned(16)))
 static const uint8_t small_and_table[4][4] = {
    { _U, _U, _0, _U },
    { _U, _X, _0, _X },
    { _0, _0, _0, _0 },
    { _U, _X, _0, _1 },
+};
+
+__attribute__((aligned(16)))
+static const uint8_t small_xor_table[4][4] = {
+   { _U, _U, _U, _U },
+   { _U, _X, _X, _X },
+   { _U, _X, _0, _1 },
+   { _U, _X, _1, _0 },
+};
+
+#if defined HAVE_AVX2 || defined HAVE_SSE41
+__attribute__((aligned(16)))
+static const uint8_t small_nor_table[4][4] = {
+   { _U, _U, _U, _0 },
+   { _U, _X, _X, _0 },
+   { _U, _X, _1, _0 },
+   { _0, _0, _0, _0 },
 };
 
 __attribute__((aligned(16)))
@@ -297,20 +306,13 @@ static const uint8_t small_nand_table[4][4] = {
 };
 
 __attribute__((aligned(16)))
-static const uint8_t small_xor_table[4][4] = {
-   { _U, _U, _U, _U },
-   { _U, _X, _X, _X },
-   { _U, _X, _0, _1 },
-   { _U, _X, _1, _0 },
-};
-
-__attribute__((aligned(16)))
 static const uint8_t small_xnor_table[4][4] = {
    { _U, _U, _U, _U },
    { _U, _X, _X, _X },
    { _U, _X, _1, _0 },
    { _U, _X, _0, _1 },
 };
+#endif
 
 __attribute__((aligned(16)))
 static const uint8_t lane_iota[16] = {
@@ -9268,7 +9270,7 @@ void jit_intrin_bind_direct(shash_t *s)
    void *fn_addsub = &__nvc_ieee_addsub;
    void *fn_to_vec = &__nvc_ieee_to_vec;
 
-#if !ASAN_ENABLED
+#if !ASAN_ENABLED && (defined HAVE_SSE41 || defined HAVE_AVX2)
    const bool want_vector = !!opt_get_int(OPT_VECTOR_INTRINSICS);
 #ifdef HAVE_SSE41
    if (want_vector && __builtin_cpu_supports("sse4.1")) {

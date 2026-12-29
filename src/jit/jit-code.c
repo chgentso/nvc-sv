@@ -1827,6 +1827,7 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
                debug_reloc(blob, patch, "R_X86_64_PC32 %s PC%+"PRId64,
                            strtab + sym->st_name, pcrel);
                if (pcrel < INT32_MIN || pcrel > INT32_MAX) {
+#if defined ARCH_X86_64 && !defined __APPLE__
                   if (sym->st_shndx == 0 && r->r_addend == -4
                       && (mod->sh_flags & SHF_EXECINSTR)
                       && code_is_x86_branch(load_addr[shdr->sh_info], patch)) {
@@ -1836,6 +1837,7 @@ static void code_load_elf(code_blob_t *blob, const void *data, size_t size)
                      pcrel = (int64_t)((uintptr_t)veneer - (uintptr_t)patch)
                         + r->r_addend;
                   }
+#endif
                   if (pcrel < INT32_MIN || pcrel > INT32_MAX)
                      fatal_trace("ELF R_X86_64_PC32 relocation out of range "
                                  "for %s (%"PRId64")",
