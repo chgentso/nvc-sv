@@ -40,6 +40,12 @@ upstream releases up to 1.23.1.
 - Tcl shell:
   - Validate that `find` receives exactly one trailing pattern argument after option parsing instead of reading past `objv[objc]` or silently ignoring extra arguments (`r20320_tcl`).
   - Check `Tcl_GetStdChannel(TCL_STDOUT)` for `NULL` in `echo` and `copyright`, returning `can not find channel named "stdout"` instead of crashing after `close stdout` (`r20320_tcl`).
+- VHDL / stdlib / front-end:
+  - Validate `digits` bounds and `snprintf` error returns in `_std_to_string_real_digits` and `to_string_real_format` to prevent truncation, uninitialized reads, and constant-folding crashes on huge precision (`r20320_vhdl_neg`).
+  - Fix VHDL-2019 composite `'value`, `'image`, and `to_string`: use `lower_func_result_type` for `ATTR_VALUE`, store unconstrained array fields directly in `lower_record_value_helper`, guard empty/whitespace bounds in `trim_ws` and `lower_array_value_helper`, enforce scalar subtype bounds in record sub-aggregates, format empty records/arrays as `"()"`, and format multi-dimensional arrays recursively (`r20320_vhdl_pos`, `r20320_vhdl_neg`).
+  - Clamp `IEEE.MATH_REAL` JIT intrinsics (`exp`, `sinh`, `pow`) to `±DBL_MAX` instead of returning non-finite `inf` (`r20320_vhdl_pos`).
+  - Add bounds, overflow, `integer'low`, and non-positive/invalid unit guards to `NVC.TEXT_UTIL` (`string_to_int`, `string_to_real`, `trim_ws`), `STD.TEXTIO` (`read` based literals, `write(time)` / `unit_string`), and `STD.REFLECTION` (`integer`/`physical` subtype `length`) (`r20320_vhdl_pos`, `r20320_vhdl_neg`).
+  - Guard parser/semantic/type error-recovery paths against NULL types in mode view indications, cyclic `T_SUBTYPE` chains in `_type_eq` and `type_base_recur`, NULL/non-view trees in `find_element_mode_indication`, and missing primary units in `primary_unit_of` / `sem_check_instance` (`r20320_vhdl_neg`).
 - `svcore` loader & compiler hardening:
   - Add standalone `LLVMOrcLLJIT` (`JITLink`) object loader (`src/svcore/core-loader.{h,c}`) with once-init symbol resolution, removing `svcore`'s dependency on `src/jit/jit-code.c`, `jit_llvm_native_setup()`, and duplicate global `LLVMParseCommandLineOptions()` calls while keeping Windows COFF `LLVMCodeModelLarge` compatibility and the on-disk cache format unchanged.
   - Hash deterministic `loc_t`, kind, and tag fields for `MIR_OP_DEBUG_LOCUS` in `gvn_hash_node()` to eliminate ASLR-driven JIT cache misses, and share one deopt restore block per combinational VHDL island process to avoid code/stack bloat.

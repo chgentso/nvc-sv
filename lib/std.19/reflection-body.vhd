@@ -45,6 +45,18 @@ package body reflection is
 
     shared variable cache : internal_cache_pt;
 
+    function range_length (lo, hi : integer) return index is
+    begin
+        if hi < lo then
+            return 0;
+        elsif lo <= 0 then
+            if hi >= integer'high + lo then
+                return index'high;
+            end if;
+        end if;
+        return index((hi - lo) + 1);
+    end function;
+
     function casecmp (x, y : in string) return boolean is
         variable xp, yp : integer;
     begin
@@ -241,7 +253,7 @@ package body reflection is
 
         impure function length return index is
         begin
-            return maximum(index(f_high.value - f_low.value + 1), 0);
+            return range_length(f_low.value, f_high.value);
         end function;
 
         impure function ascending return boolean is
@@ -441,7 +453,7 @@ package body reflection is
 
         impure function length return index is
         begin
-            return maximum(index(f_high.value - f_low.value + 1), 0);
+            return range_length(f_low.value, f_high.value);
         end function;
 
         impure function ascending return boolean is

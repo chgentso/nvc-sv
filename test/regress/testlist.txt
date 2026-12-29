@@ -4654,3 +4654,5 @@ r20320_sv_fork_capture verilog
 r20320_sv_pp shell
 r20320_sv_bind_sep shell
 r20320_sv_config_liblist shell
+r20320_vhdl_pos normal,2019
+r20320_vhdl_neg shell

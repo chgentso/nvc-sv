@@ -378,8 +378,11 @@ package body textio is
 
         if hash > 0 then
             -- Based literal
+            if ovf or result = integer'low then
+                return;
+            end if;
             base := -result;
-            if ovf or base < 2 or base > 16 then
+            if base < 2 or base > 16 then
                 return;
             end if;
             result := 0;
@@ -482,8 +485,11 @@ package body textio is
     begin
         good := false;
         read_decimal(l, pos, ibase, ndig, ovf);
+        if ovf or ibase = integer'low then
+            return;
+        end if;
         ibase := -ibase;
-        if ovf or ibase < 2 or ibase > 16 then
+        if ibase < 2 or ibase > 16 then
             return;
         end if;
         base := real(ibase);
@@ -531,7 +537,7 @@ package body textio is
                 and get_char(l.all, digit) <= '9'
             then
                 read_decimal(l, digit, exp, ndig, ovf);
-                if ovf then
+                if ovf or exp = integer'low then
                     return;
                 end if;
                 if get_char(l.all, pos + 1) = '-' then
@@ -541,6 +547,7 @@ package body textio is
                     end loop;
                 else
                     for k in 1 to -exp loop
+                        exit when result = 0.0;
                         if result > real'high / base then
                             return;
                         end if;
@@ -1097,7 +1104,8 @@ package body textio is
         elsif unit = hr then
             return " hr";
         else
-            report "invalid unit " & time'image(unit);
+            report "invalid unit " & time'image(unit) severity failure;
+            return "";
         end if;
     end function;
 
@@ -1113,6 +1121,9 @@ package body textio is
         variable pos       : natural := str'left;
         variable digit     : integer;
     begin
+        assert unit > 0 fs
+            report "invalid unit " & time'image(unit)
+            severity failure;
         if value < 0 ns then
             str(pos) := '-';
             pos := pos + 1;

@@ -88,15 +88,17 @@ package body text_util is
         constant len : integer := s'length;
         alias ss     : string(1 to len) is s;
     begin
+        first := 1;
+        last  := 0;
         for i in 1 to len loop
-            first := i - 1;
             if ss(i) /= ' ' then
+                first := i - 1;
                 exit;
             end if;
         end loop;
         for i in len downto 1 loop
-            last := i - 1;
             if ss(i) /= ' ' then
+                last := i - 1;
                 exit;
             end if;
         end loop;
@@ -250,7 +252,11 @@ package body text_util is
 
         while pos <= length and (isdigit(ss(pos)) or ss(pos) = '_') loop
             if ss(pos) /= '_' then
-                result := (result * 10) - t_int64(digit_value(ss(pos)));
+                digit := digit_value(ss(pos));
+                assert result >= (t_int64'low + t_int64(digit)) / 10
+                    report "integer value """ & s & """ out of range"
+                    severity failure;
+                result := (result * 10) - t_int64(digit);
                 num_digits := num_digits + 1;
             end if;
             pos := pos + 1;
@@ -267,10 +273,10 @@ package body text_util is
         then
             -- Based literal
             closing := ss(pos);
-            base := -result;
-            assert base >= 2 and base <= 16
+            assert result <= -2 and result >= -16
                 report "invalid base in integer value """ & s & """"
                 severity failure;
+            base := -result;
             result := 0;
             num_digits := 0;
             pos := pos + 1;
@@ -279,6 +285,9 @@ package body text_util is
                     digit := digit_value(ss(pos));
                     assert t_int64(digit) < base
                         report "invalid digit in integer value """ & s & """"
+                        severity failure;
+                    assert result >= (t_int64'low + t_int64(digit)) / base
+                        report "integer value """ & s & """ out of range"
                         severity failure;
                     result := (result * base) - t_int64(digit);
                     num_digits := num_digits + 1;
@@ -291,7 +300,9 @@ package body text_util is
         end if;
 
         if pos < length and (ss(pos) = 'E' or ss(pos) = 'e')
-            and (isdigit(ss(pos + 1)) or ss(pos + 1) = '+')
+            and (isdigit(ss(pos + 1))
+                 or (ss(pos + 1) = '+' and pos + 2 <= length
+                     and isdigit(ss(pos + 2))))
         then
             pos := pos + 1;
             if ss(pos) = '+' then
@@ -299,16 +310,32 @@ package body text_util is
             end if;
             while pos <= length and (isdigit(ss(pos)) or ss(pos) = '_') loop
                 if ss(pos) /= '_' then
-                    exp := exp * 10 + digit_value(ss(pos));
+                    digit := digit_value(ss(pos));
+                    if exp <= (natural'high - digit) / 10 then
+                        exp := exp * 10 + digit;
+                    else
+                        assert result = 0
+                            report "integer value """ & s & """ out of range"
+                            severity failure;
+                        exp := natural'high;
+                    end if;
                 end if;
                 pos := pos + 1;
             end loop;
-            for i in 1 to exp loop
-                result := result * base;
-            end loop;
+            if result /= 0 then
+                for i in 1 to exp loop
+                    assert result >= t_int64'low / base
+                        report "integer value """ & s & """ out of range"
+                        severity failure;
+                    result := result * base;
+                end loop;
+            end if;
         end if;
 
         if not is_negative then
+            assert result /= t_int64'low
+                report "integer value """ & s & """ out of range"
+                severity failure;
             result := -result;
         end if;
 
@@ -370,10 +397,10 @@ package body text_util is
             pos := pos + 1;
         end loop;
 
-        if ss(pos) = '-' then
+        if pos <= length and ss(pos) = '-' then
             sign := true;
             pos := pos + 1;
-        elsif ss(pos) = '+' then
+        elsif pos <= length and ss(pos) = '+' then
             pos := pos + 1;
         end if;
 
@@ -437,16 +464,21 @@ package body text_util is
         pos := p_exp;
         if pos <= length and (ss(pos) = 'E' or ss(pos) = 'e') then
             pos := pos + 1;
-            if ss(pos) = '-' then
+            if pos <= length and ss(pos) = '-' then
                 exp_sign := true;
                 pos := pos + 1;
-            elsif ss(pos) = '+' then
+            elsif pos <= length and ss(pos) = '+' then
                 pos := pos + 1;
             end if;
+            assert pos <= length and isdigit(ss(pos))
+                report "invalid exponent in real value """ & s & """"
+                severity failure;
             while pos <= length loop
                 char := ss(pos);
                 exit when not isdigit(char);
-                exp := exp * 10 + (character'pos(char) - ascii_zero);
+                if exp < 10000 then
+                    exp := exp * 10 + (character'pos(char) - ascii_zero);
+                end if;
                 pos := pos + 1;
             end loop;
         end if;
