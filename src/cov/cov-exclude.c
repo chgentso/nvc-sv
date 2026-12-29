@@ -342,7 +342,7 @@ static void cover_parse_exclude_file(const char *path, cover_data_t *data)
    if (ef == NULL)
       fatal_errno("failed to open exclude file: %s", path);
 
-   char *delim = " ";
+   char *delim = " \t\r";
    ssize_t read;
    file_ref_t file_ref = loc_file_ref(path, NULL);
    int line_num = 1;
@@ -363,7 +363,7 @@ static void cover_parse_exclude_file(const char *path, cover_data_t *data)
 
       // Strip comments and newline
       char *p = line;
-      for (; *p != '\0' && *p != '#' && *p != '\n'; p++);
+      for (; *p != '\0' && *p != '#' && *p != '\n' && *p != '\r'; p++);
       *p = '\0';
 
       loc_t loc = get_loc(line_num, 0, line_num, p - line - 1, file_ref);
@@ -678,7 +678,7 @@ void cover_load_spec_file(cover_data_t *db, const char *path)
 
       // Strip comments and newline
       char *p = line;
-      for (; *p != '\0' && *p != '#' && *p != '\n'; p++);
+      for (; *p != '\0' && *p != '#' && *p != '\n' && *p != '\r'; p++);
       *p = '\0';
 
       loc_t loc = get_loc(line_num, 0, line_num, p - line - 1, file_ref);

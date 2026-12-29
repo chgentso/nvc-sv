@@ -653,19 +653,18 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
 
    rt_signal_t *sv_sig = NULL;
    int32_t sv_off = 0;
-   if (rt_svcore_lookup_block_sig(get_model(), container, var_name,
-                                  &sv_sig, &sv_off)) {
-      if (sv_off != 0)
-         jit_msg(tree_loc(name), DIAG_FATAL, "sorry, VHDL external name "
-                 "referencing offset Verilog signal %s (offset %d) is not "
-                 "supported", istr(var_name), sv_off);
-   }
-   else {
+   if (!rt_svcore_lookup_block_sig(get_model(), container, var_name,
+                                   &sv_sig, &sv_off)) {
       jit_handle_t handle = jit_compile(j, tree_ident2(h));
       void *ptr = jit_get_frame_var(j, handle, ctx, var_name);
       sig_shared_t *sv_ss = *(sig_shared_t **)ptr;
       sv_sig = container_of(sv_ss, rt_signal_t, shared);
+      sv_off = *(const int32_t *)((const char *)ptr + sizeof(void *));
    }
+   if (sv_off != 0)
+      jit_msg(tree_loc(name), DIAG_FATAL, "sorry, VHDL external name "
+              "referencing offset Verilog signal %s (offset %d) is not "
+              "supported", istr(var_name), sv_off);
 
    if (unlikely(sv_sig->shared.flags & SIG_F_CORE_BRIDGE))
       rt_svcore_bridge_teardown(get_model(), sv_sig);

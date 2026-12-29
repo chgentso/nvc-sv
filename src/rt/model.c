@@ -202,9 +202,11 @@ typedef A(rt_sva_batch_item_t) sva_batch_list_t;
 typedef struct _rt_mixed_bridge {
    rt_signal_t             *sv_sig;
    rt_signal_t             *vhdl_sig;
+   uint8_t                 *last_sv_vhdl;
    mixed_bridge_kind_t      kind;
    bool                     sv_is_net;
    bool                     sv_is_signed;
+   bool                     in_sv_sync;
    uint8_t                  vhdl_size;
    struct _rt_mixed_bridge *next;
 } rt_mixed_bridge_t;
@@ -1360,6 +1362,7 @@ void model_free(rt_model_t *m)
    for (rt_mixed_bridge_t *b = m->mixed_bridges, *tmp; b; b = tmp) {
       tmp = b->next;
       cleanup_signal(m, b->vhdl_sig);   // The proxy is in no scope
+      free(b->last_sv_vhdl);
       free(b);
    }
    m->mixed_bridges = NULL;
@@ -9034,11 +9037,22 @@ static void mixed_bridge_sv_event(uint64_t now, rt_signal_t *signal,
    if (b->kind == MIXED_BRIDGE_INT) {
       uint8_t buf[8] = { 0 };
       sv_to_vhdl_int(b, buf);
-      sched_deposit(m, b->vhdl_sig, buf, 0, 1, 0, false);
+      if (b->in_sv_sync
+          || memcmp(buf, b->vhdl_sig->shared.data, b->vhdl_size) != 0) {
+         memcpy(b->last_sv_vhdl, buf, b->vhdl_size);
+         b->in_sv_sync = true;
+         sched_deposit(m, b->vhdl_sig, buf, 0, 1, 0, false);
+      }
       return;
    }
    else if (b->kind == MIXED_BRIDGE_REAL) {
-      sched_deposit(m, b->vhdl_sig, b->sv_sig->shared.data, 0, 1, 0, false);
+      if (b->in_sv_sync
+          || memcmp(b->sv_sig->shared.data, b->vhdl_sig->shared.data,
+                    b->vhdl_size) != 0) {
+         memcpy(b->last_sv_vhdl, b->sv_sig->shared.data, b->vhdl_size);
+         b->in_sv_sync = true;
+         sched_deposit(m, b->vhdl_sig, b->sv_sig->shared.data, 0, 1, 0, false);
+      }
       return;
    }
 
@@ -9053,7 +9067,64 @@ static void mixed_bridge_sv_event(uint64_t now, rt_signal_t *signal,
       buf[i] = sv_to_vhdl_byte(svb, b->sv_is_net, vhdl_is_bit);
    }
 
-   sched_deposit(m, b->vhdl_sig, buf, 0, width, 0, false);
+   if (b->in_sv_sync || memcmp(buf, b->vhdl_sig->shared.data, width) != 0) {
+      memcpy(b->last_sv_vhdl, buf, width);
+      b->in_sv_sync = true;
+      sched_deposit(m, b->vhdl_sig, buf, 0, width, 0, false);
+   }
+}
+
+static void mixed_bridge_vhdl_event(uint64_t now, rt_signal_t *signal,
+                                    rt_watch_t *watch, void *user)
+{
+   rt_mixed_bridge_t *b = user;
+   rt_model_t *m = get_model();
+   const size_t total_bytes = b->vhdl_sig->shared.size;
+
+   if (b->in_sv_sync) {
+      const bool is_echo =
+         memcmp(b->vhdl_sig->shared.data, b->last_sv_vhdl, total_bytes) == 0;
+      b->in_sv_sync = false;
+      if (is_echo)
+         return;
+   }
+
+   if ((b->vhdl_sig->nexus.flags & NET_F_FORCED)
+       || (b->sv_sig->nexus.flags & NET_F_FORCED))
+      return;
+
+   if (b->sv_is_net) {
+      rt_nexus_t *n = &b->sv_sig->nexus;
+      for (uint32_t i = 0; i < b->sv_sig->n_nexus && n != NULL;
+           i++, n = n->chain) {
+         if (n->n_sources > 1)
+            jit_msg(tree_loc(b->vhdl_sig->where), DIAG_FATAL,
+                    "sorry, VHDL signal assignment through external name "
+                    "to multi-driver Verilog net %s is not supported",
+                    istr(tree_ident(b->sv_sig->where)));
+      }
+   }
+
+   if (b->kind == MIXED_BRIDGE_INT) {
+      const uint32_t width = signal_width(b->sv_sig);
+      uint8_t *buf LOCAL = xmalloc(width);
+      vhdl_int_to_sv(b, b->vhdl_sig->shared.data, buf);
+      sched_deposit(m, b->sv_sig, buf, 0, width, 0, false);
+      return;
+   }
+   else if (b->kind == MIXED_BRIDGE_REAL) {
+      sched_deposit(m, b->sv_sig, b->vhdl_sig->shared.data, 0, 1, 0, false);
+      return;
+   }
+
+   const uint32_t width = signal_width(b->sv_sig);
+   const bool vhdl_is_bit = (b->kind == MIXED_BRIDGE_BIT);
+   const uint8_t *src = b->vhdl_sig->shared.data;
+   uint8_t *buf LOCAL = xmalloc(width);
+   for (uint32_t i = 0; i < width; i++)
+      buf[i] = vhdl_to_sv_byte(src[i], b->sv_is_net, vhdl_is_bit);
+
+   sched_deposit(m, b->sv_sig, buf, 0, width, 0, false);
 }
 
 static void mixed_bridge_force(rt_model_t *m, rt_signal_t *s,
@@ -9181,6 +9252,7 @@ sig_shared_t *model_mixed_signal_proxy(rt_model_t *m, rt_signal_t *sv_sig,
    rt_mixed_bridge_t *b = xcalloc(sizeof(rt_mixed_bridge_t));
    b->sv_sig       = sv_sig;
    b->vhdl_sig     = s;
+   b->last_sv_vhdl = xmalloc(total_bytes);
    b->kind         = kind;
    b->sv_is_net    = sv_is_net;
    b->sv_is_signed = sv_is_signed;
@@ -9215,8 +9287,13 @@ sig_shared_t *model_mixed_signal_proxy(rt_model_t *m, rt_signal_t *sv_sig,
       }
    }
 
+   memcpy(b->last_sv_vhdl, eff, total_bytes);
+
    rt_watch_t *w = watch_new(m, mixed_bridge_sv_event, b, WATCH_EVENT, 1);
    model_set_event_cb(m, sv_sig, 0, sv_width, w);
+
+   rt_watch_t *vw = watch_new(m, mixed_bridge_vhdl_event, b, WATCH_EVENT, 1);
+   model_set_event_cb(m, s, 0, vhdl_width, vw);
 
    return &(s->shared);
 }
@@ -9789,6 +9866,8 @@ static void sched_deposit_packed(rt_model_t *m, rt_signal_t *s,
    if (after == 0) {
       if (nonblock)
          s->shared.flags |= SIG_F_NB_DEFERQ;
+      else
+         m->quiet.next_is_delta = true;
       deferq_do(nonblock ? &m->nonblockq : &m->driverq,
                 async_packed_deposit, ps);
    }

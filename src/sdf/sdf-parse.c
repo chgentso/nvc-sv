@@ -296,7 +296,9 @@ static ident_t p_qstring(void)
 
    // qstring identifier is stored including the surrounding
    // apostrophes.
-   consume(tSTRING);
+   if (!consume(tSTRING))
+      return error_marker();
+
    ident_t str = ident_sprintf("\"%s\"", tb_get(state.last_lval.text));
    tb_free(state.last_lval.text);
 

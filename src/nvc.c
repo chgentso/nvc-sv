@@ -535,6 +535,8 @@ static void parse_vhdl_engine_option(const char *arg)
             "(expected auto, core, islands, or off)", arg);
 }
 
+static bool two_state_given = false;
+
 static void parse_two_state_option(const char *arg)
 {
    if (arg == NULL || strcasecmp(arg, "islands") == 0)
@@ -546,6 +548,7 @@ static void parse_two_state_option(const char *arg)
    else
       fatal("invalid $bold$--2state$$ option '%s' "
             "(expected off, islands, or all)", arg);
+   two_state_given = true;
 }
 
 // The time-0 run of level-sensitive always blocks is on by default whenever
@@ -2573,7 +2576,8 @@ static int parse_int(const char *str)
 {
    char *eptr = NULL;
    int n = strtol(str, &eptr, 0);
-   if ((eptr == NULL) || (*eptr != '\0'))
+   if (str == NULL || *str == '\0' || eptr == NULL || eptr == str
+       || *eptr != '\0')
       fatal("invalid integer: %s", str);
    return n;
 }
@@ -3071,10 +3075,13 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    // --sv-engine=auto: the engines chosen when the design was elaborated
    if (meta->sv_auto && meta->sv_auto_kept)
       svsim_auto_restore(top);
-   if (meta->two_state && opt_get_int(OPT_TWO_STATE) == TWO_STATE_OFF)
+   const char *env_2s = getenv("NVC_2STATE");
+   const bool two_state_explicit =
+      two_state_given || (env_2s != NULL && *env_2s != '\0');
+   if (meta->two_state && !two_state_explicit)
       opt_set_int(OPT_TWO_STATE, meta->two_state);
    // The time-0 run as elaborated, unless turned off for this run
-   if (meta->two_state)
+   if (meta->two_state && opt_get_int(OPT_TWO_STATE) != TWO_STATE_OFF)
       opt_set_int(OPT_TWO_STATE_TIME0,
                   meta->two_state_time0 && opt_get_int(OPT_TWO_STATE_TIME0));
    check_two_state_time0();
@@ -4267,6 +4274,10 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
    if (exclude_file && cover) {
       progress("loading exclude file %s", exclude_file);
       cover_load_exclude_file(exclude_file, cover);
+      if (error_count() > 0) {
+         cover_data_free(cover);
+         return EXIT_FAILURE;
+      }
    }
 
    FILE *file = stdout;
@@ -4364,6 +4375,10 @@ static int cover_report_cmd(int argc, char **argv, cmd_state_t *state)
    if (exclude_file && cover) {
       progress("loading exclude file %s", exclude_file);
       cover_load_exclude_file(exclude_file, cover);
+      if (error_count() > 0) {
+         cover_data_free(cover);
+         return EXIT_FAILURE;
+      }
    }
 
    progress("generating code coverage report");
