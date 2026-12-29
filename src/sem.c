@@ -3877,10 +3877,15 @@ static bool sem_check_call_args(tree_t t, tree_t decl, nametab_t *tab)
                       "default value", istr(tree_ident(port)));
          else {
             const port_mode_t mode = tree_subkind(port);
-            if (mode == PORT_ARRAY_VIEW || mode == PORT_RECORD_VIEW)
-               sem_error(t, "missing actual for formal parameter %pI with "
-                         "mode view indication %pT", tree_ident(port),
-                         tree_type(tree_value(port)));
+            if (mode == PORT_ARRAY_VIEW || mode == PORT_RECORD_VIEW) {
+               if (tree_has_value(port) && tree_has_type(tree_value(port)))
+                  sem_error(t, "missing actual for formal parameter %pI with "
+                            "mode view indication %pT", tree_ident(port),
+                            tree_type(tree_value(port)));
+               else
+                  sem_error(t, "missing actual for formal parameter %pI with "
+                            "mode view indication", tree_ident(port));
+            }
          }
       }
    }

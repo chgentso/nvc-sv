@@ -382,6 +382,18 @@ begin
 end architecture;
 EOF
 
+expect_analyze_fail n5_mv_call_unconn "missing actual for formal parameter" <<'EOF'
+entity n5_mv_call_unconn is end entity;
+architecture a of n5_mv_call_unconn is
+  procedure p(signal q : view work) is begin end procedure;
+begin
+  process begin
+    p;
+    wait;
+  end process;
+end architecture;
+EOF
+
 # N5 BUG-2: find_element_mode_indication with invalid record field in view decl
 expect_analyze_fail n5_mv_badfld "cannot assign to element A" <<'EOF'
 entity n5_mv_badfld is end entity;
