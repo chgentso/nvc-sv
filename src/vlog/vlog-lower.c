@@ -1352,8 +1352,10 @@ static void vlog_stream_register_ast(vlog_gen_t *g, mir_type_t type,
 {
    if (g->stream_ast == NULL) {
       g->stream_ast = hash_new(16);
-      if (g->mir != NULL)
-         mir_context_on_free(g->mir, vlog_stream_ast_free, g->stream_ast);
+      mir_context_t *mc = g->mir != NULL ? g->mir
+         : (g->mu != NULL ? mir_get_context(g->mu) : NULL);
+      if (mc != NULL)
+         mir_context_on_free(mc, vlog_stream_ast_free, g->stream_ast);
    }
    hash_put(g->stream_ast, (void *)(uintptr_t)type.bits, ast);
 }

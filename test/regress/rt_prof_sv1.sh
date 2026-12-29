@@ -34,11 +34,17 @@ module prof_sv_top;
    always #5 clk = ~clk;
 
    initial begin
+      logic [31:0] chk;
+      chk = 32'h1;
       rst_n = 0;
       repeat (2) @(posedge clk);
       rst_n = 1;
-      repeat (25000) @(posedge clk);
-      if (acc === 32'h0)
+      repeat (100000) begin
+         @(posedge clk);
+         for (int j = 0; j < 16; j++)
+            chk = (chk << 1) ^ (chk >> 3) ^ acc ^ j[31:0];
+      end
+      if (acc === 32'h0 || chk === 32'h0)
          $fatal(1, "unexpected zero");
       $finish;
    end

@@ -3140,7 +3140,7 @@ static bool vc_fn_is_std_logic_arith_pkg(tree_t fn)
 static int32_t vc_const_all_x(core_region_t *r, uint32_t width, bool is_signed)
 {
    const uint32_t nw = core_nwords(width);
-   uint64_t buf[8];
+   uint64_t buf[8] = { 0 };
    uint64_t *w = nw <= 8u ? buf : xmalloc_array(nw, sizeof(uint64_t));
    for (uint32_t i = 0; i < nw; i++)
       w[i] = UINT64_MAX;
