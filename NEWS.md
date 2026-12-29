@@ -81,6 +81,8 @@ upstream releases up to 1.23.1.
   - Keep `__svcore_register`, `__svcore_register_shell`, and VHDL `$core_reg` helper calls live through both `vcode_opt()` and MIR dead-code elimination when a mixed-fused or VHDL region root has no local bindings (`vhdl_svcore_mixed_regdce`).
   - Skip VHDL-owned materialised nets (`cm->decl == NULL`) in `vlog_lower_core_region_root_ex` and `split_writable_nets`, and keep Mode-B lowering active for `CORE_REG_MIXED_FUSED` cutout shells and parallel Verilog lowering (`vhdl_svcore_mixed_mat`).
   - Fix VHDL island and `svcore` runtime traps: Mode-B div-by-zero checks (preventing `SIGFPE`), negative-exponent and out-of-bounds element-index traps, and widened 64-bit signed integer arithmetic/subtype bounds checks (`vhdl_rt4_traps`).
+- Build & Windows:
+  - Set an 8 MiB stack size (`-Wl,--stack,8388608`) on MinGW/Windows builds in `configure.ac` to match Linux's default stack size and prevent stack overflows on deeply nested SystemVerilog/VHDL expressions (`test_crash22`).
 
 ## nvc-sv 0.32.0 - 2026-12-28
 - JIT cache:

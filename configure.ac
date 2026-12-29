@@ -161,6 +161,8 @@ case $host_os in
     AC_CHECK_PROG([CANDLE], [candle], [yes])   # For WiX installer
     AX_CHECK_COMPILE_FLAG([-fms-extensions],
                           [AX_APPEND_FLAG([-fms-extensions], [EXTRA_CFLAGS])])
+    AX_CHECK_LINK_FLAG([-Wl,--stack,8388608],
+                       [AX_APPEND_FLAG([-Wl,--stack,8388608], [EXTRA_LDFLAGS])])
     NVC_CHECK_MSYS
     ;;
   *)
