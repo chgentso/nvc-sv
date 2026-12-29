@@ -328,7 +328,8 @@ vhpiFormatT vhpi_format_for_type(type_t type, const char **map_str)
             return vhpiRealVecVal;
 
          case T_INTEGER:
-            return vhpiIntVecVal;
+            return type_byte_width(elem) > 4
+               ? vhpiLongIntVecVal : vhpiIntVecVal;
 
          case T_PHYSICAL:
             // Time is stored as a physical type internally,

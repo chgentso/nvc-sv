@@ -17,6 +17,7 @@
 
 #include "vhpi_test.h"
 
+#include <limits.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -89,6 +90,33 @@ static void set_bad_len(const vhpiCbDataT *cb)
    vhpi_release_handle(p);
 }
 
+static void set_bad_arr(const vhpiCbDataT *cb)
+{
+   vhpiHandleT it = VHPI_CHECK(vhpi_iterator(vhpiParamDecls, cb->obj));
+   vhpiHandleT p = VHPI_CHECK(vhpi_scan(it));
+   vhpi_release_handle(it);
+
+   vhpiEnumT lvec[8] = { 2, 3, 2, 3, 2, 3, 2, 3 };
+   vhpiValueT val = {
+      .format       = vhpiLogicVecVal,
+      .bufSize      = sizeof(lvec),
+      .value.enumvs = lvec,
+   };
+   fail_unless(vhpi_put_value(p, &val, vhpiDepositPropagate) == 1);
+   vhpiErrorInfoT info;
+   fail_unless(vhpi_check_error(&info) == vhpiError);
+
+   vhpiValueT null_val = {
+      .format          = vhpiLongIntVecVal,
+      .bufSize         = 8 * sizeof(vhpiLongIntT),
+      .value.longintgs = NULL,
+   };
+   fail_unless(vhpi_put_value(p, &null_val, vhpiDepositPropagate) == 1);
+   fail_unless(vhpi_check_error(&info) == vhpiError);
+
+   vhpi_release_handle(p);
+}
+
 static void get_bit(const vhpiCbDataT *cb)
 {
    char buf[4] = "1";
@@ -128,6 +156,23 @@ static void check_after_delay(const vhpiCbDataT *cb)
          ? -((INT64_C(1) << 42) + i)
          :  ((INT64_C(1) << 42) + i);
       fail_unless(got[i] == exp);
+   }
+
+   // vhpiObjTypeVal on 64-bit integer array must return full 64-bit values
+   vhpiLongIntT got_obj[8] = { 0 };
+   vhpiValueT v2_obj = {
+      .format          = vhpiObjTypeVal,
+      .bufSize         = sizeof(got_obj),
+      .value.longintgs = got_obj,
+   };
+   fail_unless(VHPI_CHECK(vhpi_get_value(sig_arr2, &v2_obj)) == 0);
+   fail_unless(v2_obj.format == vhpiLongIntVecVal);
+   fail_unless(v2_obj.numElems == 8);
+   for (int i = 0; i < 8; i++) {
+      const int64_t exp = (i % 2)
+         ? -((INT64_C(1) << 42) + i)
+         :  ((INT64_C(1) << 42) + i);
+      fail_unless(got_obj[i] == exp);
    }
 
    vhpi_release_handle(sig_arr);
@@ -211,6 +256,42 @@ static void start_of_sim(const vhpiCbDataT *cb)
    fail_unless(VHPI_CHECK(vhpi_put_value(sig_arr2, &plv,
                                          vhpiDepositPropagate)) == 0);
 
+   // Incompatible narrow vector format on 64-bit integer array signal
+   vhpiEnumT bad_lvec[8] = { 2, 3, 2, 3, 2, 3, 2, 3 };
+   vhpiValueT bad_lv = {
+      .format       = vhpiLogicVecVal,
+      .bufSize      = sizeof(bad_lvec),
+      .value.enumvs = bad_lvec,
+   };
+   fail_unless(vhpi_put_value(sig_arr2, &bad_lv, vhpiDepositPropagate) == 1);
+   fail_unless(vhpi_check_error(&info) == vhpiError);
+
+   // NULL vector pointer with non-zero bufSize must error cleanly
+   vhpiValueT null_iv = {
+      .format      = vhpiIntVecVal,
+      .bufSize     = 8 * sizeof(vhpiIntT),
+      .value.intgs = NULL,
+   };
+   fail_unless(vhpi_put_value(sig_arr2, &null_iv, vhpiDepositPropagate) == 1);
+   fail_unless(vhpi_check_error(&info) == vhpiError);
+
+   vhpiValueT null_lv = {
+      .format          = vhpiLongIntVecVal,
+      .bufSize         = 8 * sizeof(vhpiLongIntT),
+      .value.longintgs = NULL,
+   };
+   fail_unless(vhpi_put_value(sig_arr2, &null_lv, vhpiDepositPropagate) == 1);
+   fail_unless(vhpi_check_error(&info) == vhpiError);
+
+   // Oversized bufSize (> INT_MAX elements) must error cleanly without truncation/OOM
+   vhpiValueT huge_iv = {
+      .format      = vhpiIntVecVal,
+      .bufSize     = ((size_t)INT_MAX + 1) * sizeof(vhpiIntT),
+      .value.intgs = vals,
+   };
+   fail_unless(vhpi_put_value(sig_arr2, &huge_iv, vhpiDepositPropagate) == 1);
+   fail_unless(vhpi_check_error(&info) == vhpiError);
+
    static vhpiTimeT delay = { .low = 1000000 };
    vhpiCbDataT dcb = {
       .reason = vhpiCbAfterDelay,
@@ -244,11 +325,16 @@ void r20320_vhpi_startup(void)
       .kind = vhpiFuncF, .libraryName = "lib",
       .modelName = "r20320_get_bit", .execf = get_bit,
    };
+   vhpiForeignDataT f6 = {
+      .kind = vhpiProcF, .libraryName = "lib",
+      .modelName = "r20320_set_bad_arr", .execf = set_bad_arr,
+   };
    VHPI_CHECK(vhpi_register_foreignf(&f1));
    VHPI_CHECK(vhpi_register_foreignf(&f2));
    VHPI_CHECK(vhpi_register_foreignf(&f3));
    VHPI_CHECK(vhpi_register_foreignf(&f4));
    VHPI_CHECK(vhpi_register_foreignf(&f5));
+   VHPI_CHECK(vhpi_register_foreignf(&f6));
 
    vhpiCbDataT cb = {
       .reason = vhpiCbStartOfSimulation,

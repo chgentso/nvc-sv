@@ -45,6 +45,48 @@ static void check_int_vec(vhpiHandleT root, const char *name,
    vhpi_release_handle(h);
 }
 
+static void check_longint_vec(vhpiHandleT root, const char *name,
+                              const vhpiLongIntT *expect, int len)
+{
+   vhpiHandleT h = VHPI_CHECK(vhpi_handle_by_name(name, root));
+
+   vhpiLongIntT lbuf[4];
+   vhpiValueT value = {
+      .format = vhpiObjTypeVal,
+      .bufSize = sizeof(lbuf),
+      .value.longintgs = lbuf,
+   };
+   VHPI_CHECK(vhpi_get_value(h, &value));
+   fail_unless(value.format == vhpiLongIntVecVal);
+   fail_unless(value.numElems == len);
+
+   vhpiIntT ibuf[4];
+   vhpiValueT ivalue = {
+      .format = vhpiIntVecVal,
+      .bufSize = sizeof(ibuf),
+      .value.intgs = ibuf,
+   };
+   VHPI_CHECK(vhpi_get_value(h, &ivalue));
+   fail_unless(ivalue.numElems == len);
+
+   for (int i = 0; i < len; i++) {
+      vhpiHandleT elem =
+         VHPI_CHECK(vhpi_handle_by_index(vhpiIndexedNames, h, i));
+
+      vhpiValueT elem_value = { .format = vhpiIntVal };
+      VHPI_CHECK(vhpi_get_value(elem, &elem_value));
+
+      vhpi_printf("%s(%d) = %d, %d", name, i, ibuf[i], elem_value.value.intg);
+      fail_unless(lbuf[i] == expect[i]);
+      fail_unless(ibuf[i] == expect[i]);
+      fail_unless(elem_value.value.intg == expect[i]);
+
+      vhpi_release_handle(elem);
+   }
+
+   vhpi_release_handle(h);
+}
+
 static void start_of_sim(const vhpiCbDataT *cb_data)
 {
    vhpiHandleT root = VHPI_CHECK(vhpi_handle(vhpiRootInst, NULL));
@@ -64,8 +106,8 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
    const vhpiIntT expect_v3[] = { 1, 200, 3 };
    check_int_vec(root, "v3", expect_v3, 3);
 
-   const vhpiIntT expect_v4[] = { 1, -2, 300000 };
-   check_int_vec(root, "v4", expect_v4, 3);
+   const vhpiLongIntT expect_v4[] = { 1, -2, 300000 };
+   check_longint_vec(root, "v4", expect_v4, 3);
 
    vhpi_release_handle(root);
 }

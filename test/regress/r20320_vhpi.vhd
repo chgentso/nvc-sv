@@ -26,6 +26,9 @@ architecture test of r20320_vhpi is
   procedure set_bad_len(x : inout std_ulogic) is begin end procedure;
   attribute foreign of set_bad_len : procedure is "VHPI lib r20320_set_bad_len";
 
+  procedure set_bad_arr(x : inout bigarr) is begin end procedure;
+  attribute foreign of set_bad_arr : procedure is "VHPI lib r20320_set_bad_arr";
+
   function get_bit return bit is begin end function;
   attribute foreign of get_bit : function is "VHPI lib r20320_get_bit";
 begin
@@ -35,6 +38,7 @@ begin
     variable b  : std_ulogic := 'U';
     variable b2 : std_ulogic := '0';
     variable c  : bit := '0';
+    variable va : bigarr := (others => 7);
   begin
     set_int(v);
     assert v = 123 report "expected v=123, got " & integer'image(v) severity failure;
@@ -47,6 +51,10 @@ begin
 
     set_bad_len(b2);
     assert b2 = '0' report "expected b2 unchanged" severity failure;
+
+    set_bad_arr(va);
+    assert va(0) = 7 and va(7) = 7
+      report "expected va unchanged" severity failure;
 
     c := get_bit;
     assert c = '1' report "expected c='1', got " & bit'image(c) severity failure;
