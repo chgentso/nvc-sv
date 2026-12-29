@@ -65215,6 +65215,9 @@ static mir_value_t vlog_lower_core_region_root_ex(vlog_gen_t *g,
    mir_value_t reg = mir_build_fcall(mu, ident_new("__svcore_register"),
                                      t_ptr, MIR_NULL_STAMP,
                                      reg_args, ARRAY_LEN(reg_args));
+   // Keep registration alive through MIR DCE when emit_return is false
+   // (mixed-fused root blocks with no SV-side bindings).
+   mir_build_consume(mu, reg);
 
    // Bind primary input ports (NULL entries are cut-out outputs bound by the child)
    for (unsigned i = 0; i < r->inputs.count; i++) {

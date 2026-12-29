@@ -170,8 +170,11 @@ static void import_fcall(mir_unit_t *mu, mir_import_t *imp, int op)
       mir_type_t type = import_type(mu, imp, vcode_reg_type(result));
       imp->map[result] = mir_build_fcall(mu, func, type, MIR_NULL_STAMP,
                                          args, nargs);
-      if (strncmp(istr(func), "__sv_island_", 12) == 0
-          || strncmp(istr(func), "__svcore_", 9) == 0)
+      const char *fname = istr(func);
+      const size_t flen = ident_len(func);
+      if (strncmp(fname, "__sv_island_", 12) == 0
+          || strncmp(fname, "__svcore_", 9) == 0
+          || (flen >= 9 && strcmp(fname + flen - 9, "$core_reg") == 0))
          mir_build_consume(mu, imp->map[result]);
    }
 }

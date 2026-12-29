@@ -4671,3 +4671,4 @@ r30320_protect_dbg shell
 r30320_protect_rights shell
 r30320_protect_vhpi shell
 r30320_jit_mul_ovf normal,2008
+vhdl_svcore_mixed_regdce shell
