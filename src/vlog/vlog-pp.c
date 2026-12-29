@@ -178,7 +178,7 @@ static void free_macros(void)
    const void *key;
    void *value;
    for (hash_iter_t it = HASH_BEGIN; hash_iter(macros, &it, &key, &value); )
-      free_macro(value);
+      retire_macro(value);
 
    hash_free(macros);
    macros = NULL;
@@ -662,6 +662,7 @@ static token_t lex_c_comment(scan_buf_t buf)
    char last;
    if (!scan_next(&buf, &last)) {
       error_at(&yylloc, "unterminated block comment");
+      mode = PP_INITIAL;
       return tEOF;
    }
 
@@ -930,7 +931,7 @@ static void p_text_macro_definition(void)
    optional(tWHITESPACE);
 
    bool in_block_comment = false;
-   while (in_block_comment || not_at_token(tNEWLINE, tEOF)) {
+   while (not_at_token(tEOF) && (in_block_comment || not_at_token(tNEWLINE))) {
       token_t tok = peek();
       switch (tok) {
       case tTEXT:

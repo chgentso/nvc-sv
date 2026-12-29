@@ -215,6 +215,27 @@ static vlog_node_t reheat_find_cell_slow(ident_t cell, void *arg)
 {
    lib_t lib = arg;
 
+   const char *str = istr(cell), *dot = strchr(str, '.');
+   if (dot != NULL) {
+      char *lname LOCAL = xstrndup(str, dot - str);
+      ident_t lib_id = ident_new(lname);
+      lib_t target_lib = ident_casecmp(lib_id, well_known(W_WORK))
+         ? lib_work() : lib_find(lib_id);
+      if (target_lib == NULL)
+         return NULL;
+
+      LOCAL_TEXT_BUF tb = tb_new();
+      tb_cat(tb, dot + 1);
+      tb_upcase(tb);
+
+      ident_t qual = ident_prefix(lib_name(target_lib),
+                                  ident_new(tb_get(tb)), '.');
+      object_t *obj = lib_get_generic(target_lib, qual, NULL);
+      vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
+      return (mod != NULL && (vlog_kind(mod) == V_MODULE
+                              || vlog_kind(mod) == V_PRIMITIVE)) ? mod : NULL;
+   }
+
    LOCAL_TEXT_BUF tb = tb_new();
    tb_istr(tb, cell);
    tb_upcase(tb);

@@ -22065,7 +22065,7 @@ static void register_user_net(vlog_node_t decl, vlog_node_t nettype)
    APUSH(user_nets, net);
 
    if (vlog_has_value(decl) && vlog_has_ident2(nettype)
-       && current_module == module_root) {
+       && current_module != NULL && current_module == module_root) {
       // The assignment in the declaration is a driver of the net
       vlog_node_t target = vlog_new(V_REF);
       vlog_set_ident(target, vlog_ident(decl));
@@ -31621,7 +31621,7 @@ static void coerce_implicit_net(vlog_node_t v, vlog_node_t formal)
    // user-defined nettype has that nettype (23.3.3.7)
 
    if (formal == NULL || vlog_kind(v) != V_REF || !vlog_has_ref(v)
-       || current_module != module_root
+       || current_module == NULL || current_module != module_root
        || vlog_kind(current_module) != V_MODULE)
       return;
 
@@ -36034,13 +36034,19 @@ static ident_t p_config_cell_name(void)
    return id;
 }
 
-static void p_config_liblist(void)
+static void p_config_liblist(vlog_node_t rule)
 {
    // liblist { library_identifier }
 
    consume(tLIBLIST);
-   while (peek() == tID || peek() == tDOT)
-      consume(peek());
+   while (peek() == tID) {
+      ident_t lib = p_identifier();
+      vlog_node_t item = vlog_new(V_CONFIG_RULE);
+      vlog_set_subkind(item, V_CONFIG_LIB);
+      vlog_set_ident(item, lib);
+      vlog_set_loc(item, &state.last_loc);
+      vlog_add_param(rule, item);
+   }
 }
 
 static void p_config_use_clause(vlog_node_t rule)
@@ -36183,8 +36189,10 @@ static vlog_node_t p_config_declaration(void)
          continue;
       }
 
-      if (peek() == tLIBLIST)
-         p_config_liblist();
+      if (peek() == tLIBLIST) {
+         p_config_liblist(rule);
+         vlog_add_stmt(v, rule);
+      }
       else if (peek() == tUSE) {
          p_config_use_clause(rule);
          if (vlog_subkind(rule) != V_CONFIG_DEFAULT)

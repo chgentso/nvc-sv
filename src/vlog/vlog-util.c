@@ -3576,13 +3576,6 @@ bool vlog_two_state_time0(void)
       && opt_get_int(OPT_TWO_STATE) != TWO_STATE_OFF;
 }
 
-static ident_t vlog_config_cell(ident_t name)
-{
-   // A cell name without the library, which the elaboration ignores
-   const char *str = istr(name), *dot = strchr(str, '.');
-   return dot != NULL ? ident_new(dot + 1) : name;
-}
-
 static bool vlog_config_path_match(const char *path, const char *pattern)
 {
    // True if the instance clause path PATH matches PATTERN, where "[*]"
@@ -3605,7 +3598,37 @@ static bool vlog_config_path_match(const char *path, const char *pattern)
    return *path == '\0';
 }
 
-static vlog_node_t vlog_config_bound_mod(vlog_node_t config, vlog_node_t mod,
+static bool vlog_config_rule_has_liblist(vlog_node_t r)
+{
+   if (r == NULL)
+      return false;
+   const int n = vlog_params(r);
+   return n > 0 && vlog_kind(vlog_param(r, 0)) == V_CONFIG_RULE
+      && vlog_subkind(vlog_param(r, 0)) == V_CONFIG_LIB;
+}
+
+static vlog_node_t vlog_config_resolve_rule(vlog_node_t r, ident_t cell,
+                                            vlog_find_cell_fn_t find,
+                                            void *ctx)
+{
+   if (vlog_has_ident2(r))
+      return (*find)(vlog_ident2(r), ctx);
+
+   if (vlog_config_rule_has_liblist(r)) {
+      const int n = vlog_params(r);
+      for (int i = 0; i < n; i++) {
+         ident_t lib = vlog_ident(vlog_param(r, i));
+         vlog_node_t m = (*find)(ident_prefix(lib, cell, '.'), ctx);
+         if (m != NULL)
+            return m;
+      }
+   }
+
+   return NULL;
+}
+
+static vlog_node_t vlog_config_bound_mod(vlog_node_t config, ident_t cell,
+                                         vlog_node_t mod, bool has_cell_rule,
                                          const char *pattern,
                                          vlog_find_cell_fn_t find, void *ctx)
 {
@@ -3615,8 +3638,10 @@ static vlog_node_t vlog_config_bound_mod(vlog_node_t config, vlog_node_t mod,
 
    const bool exact = strstr(pattern, "[*]") == NULL;
    ident_t path = exact ? ident_new(pattern) : NULL;
+   const size_t plen = strlen(pattern);
 
-   vlog_node_t irule = NULL;
+   vlog_node_t irule = NULL, anc_lib = NULL;
+   size_t anc_len = 0;
    const int nrules = vlog_stmts(config);
    for (int i = 0; i < nrules; i++) {
       vlog_node_t r = vlog_stmt(config, i);
@@ -3624,23 +3649,39 @@ static vlog_node_t vlog_config_bound_mod(vlog_node_t config, vlog_node_t mod,
          continue;
       else if (exact && vlog_ident(r) == path)
          irule = r;   // The last one wins as in elab_config_bind
-      else if (!exact && vlog_has_ident2(r)
+      else if (exact && vlog_config_rule_has_liblist(r)) {
+         const char *rstr = istr(vlog_ident(r));
+         const size_t rlen = strlen(rstr);
+         if (rlen < plen && rlen >= anc_len
+             && strncmp(pattern, rstr, rlen) == 0 && pattern[rlen] == '.') {
+            anc_lib = r;
+            anc_len = rlen;
+         }
+      }
+      else if (!exact && (vlog_has_ident2(r)
+                          || vlog_config_rule_has_liblist(r))
                && vlog_config_path_match(istr(vlog_ident(r)), pattern)
-               && (*find)(vlog_config_cell(vlog_ident2(r)), ctx) != mod)
+               && vlog_config_resolve_rule(r, cell, find, ctx) != mod)
          return NULL;
    }
 
-   if (irule == NULL || !vlog_has_ident2(irule))
-      return mod;
+   if (irule != NULL && (vlog_has_ident2(irule)
+                         || vlog_config_rule_has_liblist(irule)))
+      return vlog_config_resolve_rule(irule, cell, find, ctx);
 
-   return (*find)(vlog_config_cell(vlog_ident2(irule)), ctx);
+   if (!has_cell_rule && anc_lib != NULL)
+      return vlog_config_resolve_rule(anc_lib, cell, find, ctx);
+
+   return mod;
 }
 
 typedef struct {
    vlog_node_t          config;
    vlog_node_t          list;     // List whose module is wanted
    vlog_node_t          inst;     // Instance of it, or NULL for all
+   ident_t              cell;     // Unqualified cell name
    vlog_node_t          mod;      // Module of its cell
+   bool                 has_cell_rule;
    bool                 same;     // Lists with the same instances match
    unsigned             nfound;
    vlog_node_t          result;
@@ -3689,8 +3730,9 @@ static void vlog_config_walk_list(config_walk_t *w, vlog_node_t s)
       tb_trim(w->tb, len);
       tb_istr(w->tb, name);
 
-      vlog_node_t m = vlog_config_bound_mod(w->config, w->mod,
-                                            tb_get(w->tb), w->find, w->ctx);
+      vlog_node_t m = vlog_config_bound_mod(w->config, w->cell, w->mod,
+                                            w->has_cell_rule, tb_get(w->tb),
+                                            w->find, w->ctx);
       if (m == NULL || (w->result != NULL && m != w->result))
          w->ambiguous = true;
       else
@@ -3761,17 +3803,47 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
    // instance clause which may bind one of them to another module gives
    // NULL
 
-   ident_t cell = vlog_ident(list), target = cell;
+   ident_t cell = vlog_ident(list);
 
+   vlog_node_t drule = NULL, crule = NULL;
    const int nrules = vlog_stmts(config);
    for (int i = 0; i < nrules; i++) {
       vlog_node_t r = vlog_stmt(config, i);
-      if (vlog_subkind(r) == V_CONFIG_CELL && vlog_has_ident2(r)
-          && vlog_config_cell(vlog_ident(r)) == cell)
-         target = vlog_config_cell(vlog_ident2(r));
+      if (vlog_subkind(r) == V_CONFIG_DEFAULT)
+         drule = r;
    }
 
-   vlog_node_t mod = (*find)(target, ctx);
+   vlog_node_t mod = NULL;
+   if (vlog_config_rule_has_liblist(drule))
+      mod = vlog_config_resolve_rule(drule, cell, find, ctx);
+   if (mod == NULL)
+      mod = (*find)(cell, ctx);
+
+   ident_t cur_lib = mod != NULL ? ident_until(vlog_ident(mod), '.') : NULL;
+   for (int i = 0; i < nrules; i++) {
+      vlog_node_t r = vlog_stmt(config, i);
+      if (vlog_subkind(r) != V_CONFIG_CELL)
+         continue;
+      if (!vlog_has_ident2(r) && !vlog_config_rule_has_liblist(r))
+         continue;
+      const char *rstr = istr(vlog_ident(r)), *dot = strchr(rstr, '.');
+      ident_t rcell = dot != NULL ? ident_new(dot + 1) : vlog_ident(r);
+      if (rcell != cell)
+         continue;
+      if (dot != NULL) {
+         if (cur_lib == NULL)
+            continue;
+         char *lname LOCAL = xstrndup(rstr, dot - rstr);
+         if (!ident_casecmp(ident_new(lname), cur_lib))
+            continue;
+      }
+      crule = r;
+   }
+
+   const bool has_cell_rule = crule != NULL;
+   if (has_cell_rule)
+      mod = vlog_config_resolve_rule(crule, cell, find, ctx);
+
    if (mod == NULL)
       return NULL;
 
@@ -3792,13 +3864,15 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
       }
 
       config_walk_t w = {
-         .config = config,
-         .list   = list,
-         .inst   = inst,
-         .mod    = mod,
-         .tb     = tb,
-         .find   = find,
-         .ctx    = ctx,
+         .config        = config,
+         .list          = list,
+         .inst          = inst,
+         .cell          = cell,
+         .mod           = mod,
+         .has_cell_rule = has_cell_rule,
+         .tb            = tb,
+         .find          = find,
+         .ctx           = ctx,
       };
       vlog_config_walk(&w, body);
 
@@ -3815,7 +3889,8 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
    const int ninsts = vlog_stmts(list);
    for (int i = 0; i < nrules; i++) {
       vlog_node_t r = vlog_stmt(config, i);
-      if (vlog_subkind(r) != V_CONFIG_INSTANCE || !vlog_has_ident2(r))
+      if (vlog_subkind(r) != V_CONFIG_INSTANCE
+          || (!vlog_has_ident2(r) && !vlog_config_rule_has_liblist(r)))
          continue;
 
       const char *rpath = istr(vlog_ident(r)), *dot = strrchr(rpath, '.');
@@ -3826,7 +3901,7 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
          if (inst != NULL && sj != inst)
             continue;
          else if (vlog_ident(sj) == last
-                  && (*find)(vlog_config_cell(vlog_ident2(r)), ctx) != mod)
+                  && vlog_config_resolve_rule(r, cell, find, ctx) != mod)
             return NULL;
       }
    }

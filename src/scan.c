@@ -390,12 +390,29 @@ void push_file(const char *file, const loc_t *srcloc)
    }
    else {
       file_info_t info;
-      if (!get_handle_info(fd, &info))
+      if (!get_handle_info(fd, &info)) {
+         close(fd);
          fatal_errno("%s: cannot get file info", file);
+      }
+
+      if (info.type != FILE_REGULAR) {
+         diag_t *d = diag_new(DIAG_ERROR, srcloc);
+         diag_scan_visible(d);
+         diag_printf(d, "opening %s: %s", file,
+                     info.type == FILE_DIR ? "is a directory"
+                                           : "not a regular file");
+         diag_emit(d);
+
+         close(fd);
+         push_buffer("", 0, FILE_INVALID);
+         return;
+      }
 
       void *map = NULL;
       if (info.size > 0)
          map = map_file(fd, info.size);
+
+      close(fd);
 
       file_ref_t file_ref = loc_file_ref(file, map);
 

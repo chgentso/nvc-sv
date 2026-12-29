@@ -4651,3 +4651,6 @@ r20320_sv_stdrand verilog
 r20320_sv_wait_order verilog
 r20320_sv_fork_disable verilog
 r20320_sv_fork_capture verilog
+r20320_sv_pp shell
+r20320_sv_bind_sep shell
+r20320_sv_config_liblist shell

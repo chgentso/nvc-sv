@@ -326,6 +326,7 @@ typedef enum {
    V_CONFIG_INSTANCE,
    V_CONFIG_CELL,
    V_CONFIG_DEFAULT,
+   V_CONFIG_LIB,
 } vlog_config_rule_t;
 
 typedef enum {
