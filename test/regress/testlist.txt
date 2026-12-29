@@ -4635,3 +4635,4 @@ vhdl_svcore_drop2a1 shell
 vhdl_svcore_lrm_numstd1 shell
 vhdl_svcore_lrm_delta1 shell
 svcore_rt1_fixes verilog
+crv_rt6_fixes verilog
