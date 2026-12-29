@@ -4927,7 +4927,12 @@ static vcode_reg_t lower_record_sub_aggregate(lower_unit_t *lu, tree_t value,
    }
    else if (is_const && type_is_record(ftype))
       return lower_record_aggregate(lu, value, true, true, VCODE_INVALID_REG);
-   else if (type_is_scalar(ftype) || type_is_access(ftype))
+   else if (type_is_scalar(ftype)) {
+      vcode_reg_t reg = lower_rvalue(lu, value);
+      lower_check_scalar_bounds(lu, reg, ftype, value, field);
+      return reg;
+   }
+   else if (type_is_access(ftype))
       return lower_rvalue(lu, value);
    else if (type_is_array(ftype)) {
       vcode_reg_t value_reg = lower_rvalue(lu, value);
@@ -6719,7 +6724,7 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
          type_t base = type_base_recur(name_type);
          ident_t func = ident_prefix(type_ident(base), ident_new("value"), '$');
          vcode_reg_t args[] = { value_reg };
-         vcode_reg_t reg = emit_fcall(func, lower_type(base),
+         vcode_reg_t reg = emit_fcall(func, lower_func_result_type(base),
                                       lower_bounds(base), args,
                                       ARRAY_LEN(args));
 
@@ -11271,7 +11276,9 @@ static void lower_record_value_helper(lower_unit_t *lu, type_t type,
       vcode_reg_t nd_reg = emit_fcall(next_delim_fn, strtype,
                                       VCODE_INVALID_STAMP, nd_args, 3);
 
-      type_t ftype = type_base_recur(tree_type(type_field(type, i)));
+      tree_t field = type_field(type, i);
+      type_t orig_ftype = tree_type(field);
+      type_t ftype = type_base_recur(orig_ftype);
 
       ident_t func = ident_prefix(type_ident(ftype), ident_new("value"), '$');
       vcode_reg_t args[] = { nd_reg };
@@ -11287,9 +11294,16 @@ static void lower_record_value_helper(lower_unit_t *lu, type_t type,
 
       vcode_reg_t fptr_reg = emit_record_ref(ptr_reg, i);
       if (type_is_array(ftype)) {
-         vcode_reg_t data_reg = lower_array_data(value_reg);
-         vcode_reg_t count_reg = lower_array_total_len(lu, ftype, value_reg);
-         emit_copy(fptr_reg, data_reg, count_reg);
+         if (have_uarray_ptr(fptr_reg))
+            emit_store_indirect(value_reg, fptr_reg);
+         else {
+            if (type_const_bounds(orig_ftype))
+               lower_check_array_sizes(lu, orig_ftype, ftype,
+                                       VCODE_INVALID_REG, value_reg, locus);
+            vcode_reg_t data_reg = lower_array_data(value_reg);
+            vcode_reg_t count_reg = lower_array_total_len(lu, ftype, value_reg);
+            emit_copy(fptr_reg, data_reg, count_reg);
+         }
       }
       else if (type_is_record(ftype))
          lower_copy_record(lu, ftype, fptr_reg, value_reg, locus);
@@ -11342,6 +11356,8 @@ static void lower_array_value_helper(lower_unit_t *lu, type_t type,
       vcode_stamp_t vstamp = VCODE_INVALID_STAMP;
       vcode_var_t first_var = emit_var(vnat, vstamp, ident_new("first"), 0);
       vcode_var_t last_var = emit_var(vnat, vstamp, ident_new("last"), 0);
+      emit_store(emit_const(vnat, 0), first_var);
+      emit_store(emit_const(vnat, 0), last_var);
 
       vcode_reg_t first_ptr = emit_index(first_var, VCODE_INVALID_REG);
       vcode_reg_t last_ptr = emit_index(last_var, VCODE_INVALID_REG);
@@ -11355,7 +11371,9 @@ static void lower_array_value_helper(lower_unit_t *lu, type_t type,
       vcode_reg_t last_reg =
          emit_cast(voffset, VCODE_INVALID_STAMP, emit_load(last_var));
 
-      vcode_reg_t count_reg = emit_add(emit_sub(last_reg, first_reg), one_reg);
+      vcode_reg_t empty_reg = emit_cmp(VCODE_CMP_LT, last_reg, first_reg);
+      vcode_reg_t raw_count_reg = emit_add(emit_sub(last_reg, first_reg), one_reg);
+      vcode_reg_t count_reg = emit_select(empty_reg, zero_reg, raw_count_reg);
       vcode_reg_t mem_reg = emit_alloc(velem, vbounds, count_reg);
 
       vcode_var_t pos_var = lower_temp_var(lu, "pos", voffset);

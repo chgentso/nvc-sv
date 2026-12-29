@@ -534,22 +534,31 @@ const char *sv_standard_text(sv_standard_t s)
 
 tree_t find_element_mode_indication(tree_t view, tree_t field, bool *converse)
 {
+   if (view == NULL)
+      return NULL;
+
    switch (tree_kind(view)) {
    case T_REF:
-      return find_element_mode_indication(tree_ref(view), field, converse);
+      return tree_has_ref(view)
+         ? find_element_mode_indication(tree_ref(view), field, converse)
+         : NULL;
 
    case T_ALIAS:
-      return find_element_mode_indication(tree_value(view), field, converse);
+      return tree_has_value(view)
+         ? find_element_mode_indication(tree_value(view), field, converse)
+         : NULL;
 
    case T_ATTR_REF:
-      assert(tree_subkind(view) == ATTR_CONVERSE);
+      if (tree_subkind(view) != ATTR_CONVERSE)
+         return NULL;
       *converse = !*converse;
       return find_element_mode_indication(tree_name(view), field, converse);
 
    case T_VIEW_DECL:
       {
          type_t view_type = tree_type(view);
-         assert(type_kind(view_type) == T_VIEW);
+         if (type_kind(view_type) != T_VIEW)
+            return NULL;
 
          const int nelems = type_fields(view_type);
          for (int i = 0; i < nelems; i++) {
@@ -562,8 +571,7 @@ tree_t find_element_mode_indication(tree_t view, tree_t field, bool *converse)
       }
 
    default:
-      fatal_trace("unhandled tree kind %s in find_element_mode_indication",
-                  tree_kind_str(tree_kind(view)));
+      return NULL;
    }
 }
 
@@ -1890,7 +1898,7 @@ tree_t primary_unit_of(tree_t unit)
    case T_ARCH:
    case T_CONFIGURATION:
    case T_PACK_BODY:
-      return tree_primary(unit);
+      return tree_has_primary(unit) ? tree_primary(unit) : NULL;
    default:
       fatal_trace("invalid kind %s in primary_unit_of",
                   tree_kind_str(tree_kind(unit)));

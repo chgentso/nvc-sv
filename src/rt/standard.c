@@ -27,6 +27,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 
 static void bit_vec_to_string(jit_scalar_t *args, tlab_t *tlab, int log_base,
@@ -70,14 +71,20 @@ static void to_string_real_format(jit_scalar_t *args, tlab_t *tlab,
       jit_msg(NULL, DIAG_FATAL, "conversion specification must "
               "start with '%%'");
 
+   int64_t width_or_prec = 0;
    for (const char *p = fmt_cstr + 1; *p; p++) {
       switch (*p) {
       case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
       case 'a': case 'A':
+         width_or_prec = 0;
          continue;
       case '0'...'9':
+         width_or_prec = width_or_prec * 10 + (*p - '0');
+         if (width_or_prec > 1000000)
+            jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
          continue;
       case '.': case '-':
+         width_or_prec = 0;
          continue;
       default:
          jit_msg(NULL, DIAG_FATAL, "illegal character '%c' in format \"%s\"",
@@ -89,11 +96,13 @@ static void to_string_real_format(jit_scalar_t *args, tlab_t *tlab,
    int len = snprintf(buf, sizeof(buf), fmt_cstr, value);
    if (len < 0)
       jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
-   else if (len < sizeof(buf))
+   else if ((size_t)len < sizeof(buf))
       ffi_return_string(buf, args, tlab);
    else {
-      char *ext LOCAL = xmalloc(len + 1);
-      snprintf(ext, len + 1, fmt_cstr, value);
+      char *ext LOCAL = xmalloc((size_t)len + 1);
+      int len2 = snprintf(ext, (size_t)len + 1, fmt_cstr, value);
+      if (len2 < 0)
+         jit_msg(NULL, DIAG_FATAL, "invalid format \"%s\"", fmt_cstr);
 
       ffi_return_string(ext, args, tlab);
    }
@@ -142,23 +151,38 @@ DLLEXPORT
 void _std_to_string_real_digits(jit_scalar_t *args, tlab_t *tlab)
 {
    double value = args[0].real;
-   int32_t digits = args[1].integer;
+   int64_t digits = args[1].integer;
+
+   // Cap digits well below INT_MAX to avoid multi-gigabyte allocations and
+   // glibc snprintf EOVERFLOW / multi-second scans on huge precisions.
+   const int64_t max_digits = 1000000;
+   if (digits < 0 || digits > max_digits)
+      jit_msg(NULL, DIAG_FATAL, "invalid DIGITS argument %"PRIi64" in TO_STRING",
+              digits);
 
    char buf[32];
    int len;
    if (digits == 0)
       len = snprintf(buf, sizeof(buf), "%.17g", value);
    else
-      len = snprintf(buf, sizeof(buf), "%.*f", digits, value);
+      len = snprintf(buf, sizeof(buf), "%.*f", (int)digits, value);
 
-   if (len < sizeof(buf))
+   if (len < 0)
+      jit_msg(NULL, DIAG_FATAL, "TO_STRING result too long for %"PRIi64" digits",
+              digits);
+   else if ((size_t)len < sizeof(buf))
       ffi_return_string(buf, args, tlab);
    else {
-      char *ext LOCAL = xmalloc(len + 1);
+      char *ext LOCAL = xmalloc((size_t)len + 1);
+      int len2;
       if (digits == 0)
-         snprintf(ext, len + 1, "%.17g", value);
+         len2 = snprintf(ext, (size_t)len + 1, "%.17g", value);
       else
-         snprintf(ext, len + 1, "%.*f", digits, value);
+         len2 = snprintf(ext, (size_t)len + 1, "%.*f", (int)digits, value);
+
+      if (len2 < 0)
+         jit_msg(NULL, DIAG_FATAL,
+                 "TO_STRING result too long for %"PRIi64" digits", digits);
 
       ffi_return_string(ext, args, tlab);
    }

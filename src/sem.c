@@ -2944,6 +2944,8 @@ static tree_t sem_check_view_target(tree_t target)
    switch (tree_kind(target)) {
    case T_REF:
       {
+         if (!tree_has_ref(target))
+            return NULL;
          tree_t decl = tree_ref(target);
          switch (tree_kind(decl)) {
          case T_PORT_DECL:
@@ -2951,7 +2953,7 @@ static tree_t sem_check_view_target(tree_t target)
             {
                const port_mode_t mode = tree_subkind(decl);
                if (mode == PORT_ARRAY_VIEW || mode == PORT_RECORD_VIEW)
-                  return tree_value(decl);
+                  return tree_has_value(decl) ? tree_value(decl) : NULL;
             }
          default:
             return NULL;
@@ -3453,6 +3455,9 @@ static bool sem_check_compatible_view(tree_t formal, tree_t actual)
          bool actual_converse = false;
          tree_t actual_elem = find_element_mode_indication(actual_view, f,
                                                            &actual_converse);
+
+         if (formal_elem == NULL || actual_elem == NULL)
+            continue;
 
          const port_mode_t formal_mode =
             converse_mode(formal_elem, formal_converse);
@@ -6149,6 +6154,8 @@ static bool sem_check_instance(tree_t t, nametab_t *tab)
       return false;
 
    tree_t unit = primary_unit_of(tree_ref(t));
+   if (unit == NULL)
+      return false;
 
    if (tree_has_spec(t)) {
       tree_t spec = tree_spec(t);
@@ -7316,6 +7323,8 @@ static bool sem_check_binding(tree_t t, nametab_t *tab)
    }
 
    tree_t unit = primary_unit_of(tree_ref(t));
+   if (unit == NULL)
+      return false;
    if (tree_kind(unit) == T_ENTITY) {
       if (tree_genmaps(t) > 0 && !sem_check_generic_map(t, unit, tab))
          return false;
@@ -7415,7 +7424,8 @@ static bool sem_check_spec(tree_t t, nametab_t *tab)
 
    tree_t unit = tree_ref(bind);
    tree_t entity = primary_unit_of(unit);
-   assert(tree_kind(entity) == T_ENTITY);
+   if (entity == NULL || tree_kind(entity) != T_ENTITY)
+      return false;
 
    bool ok = true;
 

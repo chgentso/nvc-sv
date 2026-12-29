@@ -1120,7 +1120,7 @@ static void predef_to_string(vhdl_gen_t *g, tree_t decl)
 
    if (type_is_array(arg_type)) {
       type_t elem = type_elem(arg_type);
-      if (!(type_is_enum(elem)
+      if (!(dimension_of(arg_type) == 1 && type_is_enum(elem)
             && (all_character_literals(elem)
                 || type_eq(elem, type_elem(std_type(NULL, STD_STRING)))))) {
          array_image_helper(g, arg_type, r0, true);
@@ -1136,7 +1136,7 @@ static void predef_to_string(vhdl_gen_t *g, tree_t decl)
 
    if (type_is_array(arg_type)) {
       type_t elem = type_elem(arg_type);
-      if (type_is_enum(elem)
+      if (dimension_of(arg_type) == 1 && type_is_enum(elem)
           && (all_character_literals(elem)
               || type_eq(elem, type_elem(std_type(NULL, STD_STRING))))) {
          // Remove the surrounding quotes
@@ -1404,15 +1404,15 @@ static void record_image_helper(vhdl_gen_t *g, type_t type, mir_value_t arg,
                                 bool for_to_string)
 {
    const int nfields = type_fields(type);
-   mir_value_t regs[nfields];
-   mir_value_t lengths[nfields];
+   mir_value_t regs[nfields ?: 1];
+   mir_value_t lengths[nfields ?: 1];
 
    mir_type_t t_string = mir_string_type(g->mu);
    mir_type_t t_char = mir_char_type(g->mu);
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_type_t t_bool = mir_bool_type(g->mu);
 
-   mir_value_t sum = mir_const(g->mu, t_offset, nfields + 1);
+   mir_value_t sum = mir_const(g->mu, t_offset, nfields > 0 ? nfields + 1 : 2);
 
    for (int i = 0; i < nfields; i++) {
       type_t ftype = tree_type(type_field(type, i));
@@ -1500,35 +1500,170 @@ static void record_image_helper(vhdl_gen_t *g, type_t type, mir_value_t arg,
    mir_build_return(g->mu, mir_build_wrap(g->mu, mem, dims, 1));
 }
 
+static mir_value_t array_image_dim(vhdl_gen_t *g, type_t type, mir_value_t arg,
+                                   int dim, int ndims, mir_value_t base_ptr,
+                                   const mir_value_t *strides, ident_t func,
+                                   const type_info_t *ti,
+                                   const type_info_t *eti,
+                                   mir_type_t t_rec)
+{
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_char = mir_char_type(mu);
+   mir_type_t t_string = mir_string_type(mu);
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_type_t t_bool = mir_bool_type(mu);
+
+   mir_value_t length = mir_build_uarray_len(mu, arg, dim);
+
+   mir_value_t elems_mem =
+      mir_build_alloc(mu, t_rec, MIR_NULL_STAMP, length);
+   mir_value_t zero = mir_const(mu, t_offset, 0);
+   mir_value_t one = mir_const(mu, t_offset, 1);
+   mir_value_t two = mir_const(mu, t_offset, 2);
+
+   mir_value_t i_var = mir_add_var(mu, t_offset, MIR_NULL_STAMP,
+                                   ident_uniq("i"), MIR_VAR_TEMP);
+   mir_build_store(mu, i_var, zero);
+
+   mir_block_t loop1_bb = mir_add_block(mu);
+   mir_block_t alloc_bb = mir_add_block(mu);
+
+   mir_value_t null = mir_build_cmp(mu, MIR_CMP_EQ, length, zero);
+   mir_value_t init_sum = mir_build_select(mu, t_offset, null, two,
+                                           mir_build_add(mu, t_offset,
+                                                         length, one));
+
+   mir_value_t sum_var = mir_add_var(mu, t_offset, MIR_NULL_STAMP,
+                                     ident_uniq("sum"), MIR_VAR_TEMP);
+   mir_build_store(mu, sum_var, init_sum);
+
+   type_t elem = type_base_recur(eti->tree);
+   const int elem_first_dim = ti->udims - eti->udims;
+
+   mir_build_cond(mu, null, alloc_bb, loop1_bb);
+
+   mir_set_cursor(mu, loop1_bb, MIR_APPEND);
+
+   {
+      mir_value_t i_val = mir_build_load(mu, i_var);
+      mir_value_t off = mir_build_mul(mu, t_offset, i_val, strides[dim]);
+      mir_value_t elem_ptr = mir_build_array_ref(mu, base_ptr, off);
+
+      mir_value_t str;
+      if (dim + 1 < ndims)
+         str = array_image_dim(g, type, arg, dim + 1, ndims, elem_ptr,
+                               strides, func, ti, eti, t_rec);
+      else {
+         mir_value_t elem_arg = elem_ptr;
+         if (type_is_scalar(elem))
+            elem_arg = mir_build_load(mu, elem_arg);
+         else if (mir_get_class(mu, eti->type) == MIR_TYPE_CARRAY)
+            elem_arg = vhdl_lower_wrap(g, eti, elem_arg);
+         else if (mir_get_class(mu, eti->type) == MIR_TYPE_UARRAY) {
+            mir_dim_t *dims LOCAL = xmalloc_array(eti->udims, sizeof(mir_dim_t));
+            for (int i = 0; i < eti->udims; i++) {
+               const int nth = elem_first_dim + i;
+               dims[i].left  = mir_build_uarray_left(mu, arg, nth);
+               dims[i].right = mir_build_uarray_right(mu, arg, nth);
+               dims[i].dir   = mir_build_uarray_dir(mu, arg, nth);
+            }
+
+            elem_arg = mir_build_wrap(mu, elem_arg, dims, eti->udims);
+         }
+
+         mir_value_t args[] = { elem_arg };
+         str = mir_build_fcall(mu, func, t_string, MIR_NULL_STAMP,
+                               args, ARRAY_LEN(args));
+      }
+
+      mir_value_t cur_i = mir_build_load(mu, i_var);
+      mir_value_t sum_val = mir_build_load(mu, sum_var);
+      mir_value_t edata_ptr = mir_build_unwrap(mu, str);
+      mir_value_t elen = mir_build_uarray_len(mu, str, 0);
+      mir_value_t sum_next = mir_build_add(mu, t_offset, sum_val, elen);
+      mir_build_store(mu, sum_var, sum_next);
+
+      mir_value_t rptr = mir_build_array_ref(mu, elems_mem, cur_i);
+      mir_build_store(mu, mir_build_record_ref(mu, rptr, 0), edata_ptr);
+      mir_build_store(mu, mir_build_record_ref(mu, rptr, 1), elen);
+
+      mir_value_t i_next = mir_build_add(mu, t_offset, cur_i, one);
+      mir_build_store(mu, i_var, i_next);
+
+      mir_value_t done = mir_build_cmp(mu, MIR_CMP_EQ, i_next, length);
+      mir_build_cond(mu, done, alloc_bb, loop1_bb);
+   }
+
+   mir_set_cursor(mu, alloc_bb, MIR_APPEND);
+
+   mir_value_t sum_val = mir_build_load(mu, sum_var);
+   mir_value_t mem = mir_build_alloc(mu, t_char, MIR_NULL_STAMP, sum_val);
+
+   mir_value_t lparen_ptr = mir_build_array_ref(mu, mem, zero);
+   mir_build_store(mu, lparen_ptr, mir_const(mu, t_char, '('));
+
+   mir_block_t loop2_bb = mir_add_block(mu);
+   mir_block_t exit_bb = mir_add_block(mu);
+
+   mir_value_t index_var = mir_add_var(mu, t_offset, MIR_NULL_STAMP,
+                                       ident_uniq("index"), MIR_VAR_TEMP);
+   mir_build_store(mu, i_var, zero);
+   mir_build_store(mu, index_var, one);
+
+   mir_build_cond(mu, null, exit_bb, loop2_bb);
+
+   mir_set_cursor(mu, loop2_bb, MIR_APPEND);
+
+   {
+      mir_value_t i_val = mir_build_load(mu, i_var);
+      mir_value_t index = mir_build_load(mu, index_var);
+
+      mir_value_t rptr = mir_build_array_ref(mu, elems_mem, i_val);
+      mir_value_t edata_ptr = mir_build_record_ref(mu, rptr, 0);
+      mir_value_t edata = mir_build_load(mu, edata_ptr);
+      mir_value_t elen_ptr = mir_build_record_ref(mu, rptr, 1);
+      mir_value_t elen = mir_build_load(mu, elen_ptr);
+
+      mir_value_t dest_ptr = mir_build_array_ref(mu, mem, index);
+      mir_build_copy(mu, dest_ptr, edata, elen);
+
+      mir_value_t comma_index = mir_build_add(mu, t_offset, index, elen);
+      mir_value_t comma_ptr = mir_build_array_ref(mu, mem, comma_index);
+      mir_build_store(mu, comma_ptr, mir_const(mu, t_char, ','));
+
+      mir_value_t index_next = mir_build_add(mu, t_offset, comma_index, one);
+      mir_build_store(mu, index_var, index_next);
+
+      mir_value_t i_next = mir_build_add(mu, t_offset, i_val, one);
+      mir_build_store(mu, i_var, i_next);
+
+      mir_value_t done = mir_build_cmp(mu, MIR_CMP_EQ, i_next, length);
+      mir_build_cond(mu, done, exit_bb, loop2_bb);
+   }
+
+   mir_set_cursor(mu, exit_bb, MIR_APPEND);
+
+   mir_value_t last = mir_build_sub(mu, t_offset, sum_val, one);
+   mir_value_t rparen_ptr = mir_build_array_ref(mu, mem, last);
+   mir_build_store(mu, rparen_ptr, mir_const(mu, t_char, ')'));
+
+   mir_dim_t dims[] = {
+      { .left  = one,
+        .right = sum_val,
+        .dir   = mir_const(mu, t_bool, RANGE_TO),
+      }
+   };
+   return mir_build_wrap(mu, mem, dims, 1);
+}
+
 static void array_image_helper(vhdl_gen_t *g, type_t type, mir_value_t arg,
                                bool for_to_string)
 {
    mir_type_t t_char = mir_char_type(g->mu);
-   mir_type_t t_string = mir_string_type(g->mu);
    mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_type_t t_bool = mir_bool_type(g->mu);
 
    mir_type_t fields[] = { mir_pointer_type(g->mu, t_char), t_offset };
    mir_type_t t_rec = mir_record_type(g->mu, ident_new("elem"), fields, 2);
-
-   mir_value_t length = mir_build_uarray_len(g->mu, arg, 0);
-
-   mir_value_t elems_mem =
-      mir_build_alloc(g->mu, t_rec, MIR_NULL_STAMP, length);
-   mir_value_t zero = mir_const(g->mu, t_offset, 0);
-   mir_value_t one = mir_const(g->mu, t_offset, 1);
-   mir_value_t data_ptr = mir_build_unwrap(g->mu, arg);
-
-   mir_value_t i_var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
-                                   ident_new("i"), MIR_VAR_TEMP);
-   mir_build_store(g->mu, i_var, zero);
-
-   mir_block_t loop1_bb = mir_add_block(g->mu);
-   mir_block_t alloc_bb = mir_add_block(g->mu);
-
-   mir_value_t sum_var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
-                                     ident_new("sum"), MIR_VAR_TEMP);
-   mir_build_store(g->mu, sum_var, mir_build_add(g->mu, t_offset, length, one));
 
    const type_info_t *ti = type_info(g, type);
    const type_info_t *eti = type_info(g, type_elem(type));
@@ -1549,117 +1684,20 @@ static void array_image_helper(vhdl_gen_t *g, type_t type, mir_value_t arg,
    else
       func = ident_prefix(type_ident(elem), ident_new("image"), '$');
 
-   const int elem_first_dim = ti->udims - eti->udims;
-   mir_value_t stride = vhdl_lower_array_stride(g, ti, arg);
-   mir_comment(g->mu, "Array stride is %pM", &stride);
+   const int ndims = ti->ndims;
+   mir_value_t *strides LOCAL = xmalloc_array(ndims, sizeof(mir_value_t));
+   strides[ndims - 1] = vhdl_lower_array_stride(g, ti, arg);
+   mir_comment(g->mu, "Array stride is %pM", &strides[ndims - 1]);
 
-   mir_value_t null = mir_build_cmp(g->mu, MIR_CMP_EQ, length, zero);
-   mir_build_cond(g->mu, null, alloc_bb, loop1_bb);
-
-   mir_set_cursor(g->mu, loop1_bb, MIR_APPEND);
-
-   {
-      mir_value_t i_val = mir_build_load(g->mu, i_var);
-      mir_value_t sum_val = mir_build_load(g->mu, sum_var);
-
-      mir_value_t off = mir_build_mul(g->mu, t_offset, i_val, stride);
-      mir_value_t elem_arg = mir_build_array_ref(g->mu, data_ptr, off);
-      if (type_is_scalar(elem))
-         elem_arg = mir_build_load(g->mu, elem_arg);
-      else if (mir_get_class(g->mu, eti->type) == MIR_TYPE_CARRAY)
-         elem_arg = vhdl_lower_wrap(g, eti, elem_arg);
-      else if (mir_get_class(g->mu, eti->type) == MIR_TYPE_UARRAY) {
-         mir_dim_t *dims LOCAL = xmalloc_array(eti->udims, sizeof(mir_dim_t));
-         for (int i = 0; i < eti->udims; i++) {
-            const int nth = elem_first_dim + i;
-            dims[i].left  = mir_build_uarray_left(g->mu, arg, nth);
-            dims[i].right = mir_build_uarray_right(g->mu, arg, nth);
-            dims[i].dir   = mir_build_uarray_dir(g->mu, arg, nth);
-         }
-
-         elem_arg = mir_build_wrap(g->mu, elem_arg, dims, eti->udims);
-      }
-
-      mir_value_t args[] = { elem_arg };
-      mir_value_t str = mir_build_fcall(g->mu, func, t_string, MIR_NULL_STAMP,
-                                        args, ARRAY_LEN(args));
-
-      mir_value_t edata_ptr = mir_build_unwrap(g->mu, str);
-      mir_value_t elen = mir_build_uarray_len(g->mu, str, 0);
-      mir_value_t sum_next = mir_build_add(g->mu, t_offset, sum_val, elen);
-      mir_build_store(g->mu, sum_var, sum_next);
-
-      mir_value_t rptr = mir_build_array_ref(g->mu, elems_mem, i_val);
-      mir_build_store(g->mu, mir_build_record_ref(g->mu, rptr, 0), edata_ptr);
-      mir_build_store(g->mu, mir_build_record_ref(g->mu, rptr, 1), elen);
-
-      mir_value_t i_next = mir_build_add(g->mu, t_offset, i_val, one);
-      mir_build_store(g->mu, i_var, i_next);
-
-      mir_value_t done = mir_build_cmp(g->mu, MIR_CMP_EQ, i_next, length);
-      mir_build_cond(g->mu, done, alloc_bb, loop1_bb);
+   for (int d = ndims - 2; d >= 0; d--) {
+      mir_value_t next_len = mir_build_uarray_len(g->mu, arg, d + 1);
+      strides[d] = mir_build_mul(g->mu, t_offset, strides[d + 1], next_len);
    }
 
-   mir_set_cursor(g->mu, alloc_bb, MIR_APPEND);
-
-   mir_value_t sum_val = mir_build_load(g->mu, sum_var);
-   mir_value_t mem = mir_build_alloc(g->mu, t_char, MIR_NULL_STAMP, sum_val);
-
-   mir_value_t lparen_ptr = mir_build_array_ref(g->mu, mem, zero);
-   mir_build_store(g->mu, lparen_ptr, mir_const(g->mu, t_char, '('));
-
-   mir_block_t loop2_bb = mir_add_block(g->mu);
-   mir_block_t exit_bb = mir_add_block(g->mu);
-
-   mir_value_t index_var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
-                                       ident_new("index"), MIR_VAR_TEMP);
-   mir_build_store(g->mu, i_var, zero);
-   mir_build_store(g->mu, index_var, one);
-
-   mir_build_cond(g->mu, null, exit_bb, loop2_bb);
-
-   mir_set_cursor(g->mu, loop2_bb, MIR_APPEND);
-
-   {
-      mir_value_t i_val = mir_build_load(g->mu, i_var);
-      mir_value_t index = mir_build_load(g->mu, index_var);
-
-      mir_value_t rptr = mir_build_array_ref(g->mu, elems_mem, i_val);
-      mir_value_t edata_ptr = mir_build_record_ref(g->mu, rptr, 0);
-      mir_value_t edata = mir_build_load(g->mu, edata_ptr);
-      mir_value_t elen_ptr = mir_build_record_ref(g->mu, rptr, 1);
-      mir_value_t elen = mir_build_load(g->mu, elen_ptr);
-
-      mir_value_t dest_ptr = mir_build_array_ref(g->mu, mem, index);
-      mir_build_copy(g->mu, dest_ptr, edata, elen);
-
-      mir_value_t comma_index = mir_build_add(g->mu, t_offset, index, elen);
-      mir_value_t comma_ptr = mir_build_array_ref(g->mu, mem, comma_index);
-      mir_build_store(g->mu, comma_ptr, mir_const(g->mu, t_char, ','));
-
-      mir_value_t index_next = mir_build_add(g->mu, t_offset, comma_index, one);
-      mir_build_store(g->mu, index_var, index_next);
-
-      mir_value_t i_next = mir_build_add(g->mu, t_offset, i_val, one);
-      mir_build_store(g->mu, i_var, i_next);
-
-      mir_value_t done = mir_build_cmp(g->mu, MIR_CMP_EQ, i_next, length);
-      mir_build_cond(g->mu, done, exit_bb, loop2_bb);
-   }
-
-   mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
-
-   mir_value_t last = mir_build_sub(g->mu, t_offset, sum_val, one);
-   mir_value_t rparen_ptr = mir_build_array_ref(g->mu, mem, last);
-   mir_build_store(g->mu, rparen_ptr, mir_const(g->mu, t_char, ')'));
-
-   mir_dim_t dims[] = {
-      { .left  = mir_const(g->mu, t_offset, 1),
-        .right = sum_val,
-        .dir   = mir_const(g->mu, t_bool, RANGE_TO),
-      }
-   };
-   mir_build_return(g->mu, mir_build_wrap(g->mu, mem, dims, 1));
+   mir_value_t data_ptr = mir_build_unwrap(g->mu, arg);
+   mir_value_t result = array_image_dim(g, type, arg, 0, ndims, data_ptr,
+                                        strides, func, ti, eti, t_rec);
+   mir_build_return(g->mu, result);
 }
 
 static void character_array_image_helper(mir_unit_t *mu, type_t type,
@@ -1785,8 +1823,9 @@ void vhdl_lower_image_helper(mir_unit_t *mu, object_t *obj)
    case T_ARRAY:
       {
          type_t elem = type_elem(type);
-         if (type_is_enum(elem) && (all_character_literals(elem)
-                                    || type_eq(elem, type_elem(std_type(NULL, STD_STRING)))))
+         if (dimension_of(type) == 1 && type_is_enum(elem)
+             && (all_character_literals(elem)
+                 || type_eq(elem, type_elem(std_type(NULL, STD_STRING)))))
             character_array_image_helper(mu, type, arg, true);
          else
             array_image_helper(&g, type, arg, false);

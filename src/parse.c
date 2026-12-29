@@ -7040,16 +7040,19 @@ static void p_record_mode_view_indication(type_t *type, tree_t *name)
 
    *name = solve_types(nametab, p_name(0), NULL);
 
-   type_t name_type = tree_type(*name);
    if (optional(tOF))
       *type = p_subtype_indication();
-   else if (type_kind(name_type) != T_VIEW) {
-      parse_error(tree_loc(*name), "name in mode view indication does not "
-                  "denote a mode view");
-      *type = type_new(T_NONE);
+   else {
+      type_t name_type = (*name != NULL && tree_has_type(*name))
+         ? tree_type(*name) : NULL;
+      if (name_type == NULL || type_kind(name_type) != T_VIEW) {
+         parse_error(*name != NULL ? tree_loc(*name) : CURRENT_LOC,
+                     "name in mode view indication does not denote a mode view");
+         *type = type_new(T_NONE);
+      }
+      else
+         *type = type_designated(name_type);
    }
-   else
-      *type = type_designated(name_type);
 }
 
 static port_mode_t p_mode_view_indication(type_t *type, tree_t *name)

@@ -160,6 +160,21 @@ static inline type_t type_result_or_null(type_t t)
       return container_of(item->object, struct _type, object);
 }
 
+static inline type_t unwrap_subtype_map(type_t t, hash_t *map)
+{
+   type_t slow = t;
+   bool step = false;
+   while (t->object.kind == T_SUBTYPE) {
+      t = type_base_map(t, map);
+      if (t == slow)
+         break;
+      if (step)
+         slow = type_base_map(slow, map);
+      step = !step;
+   }
+   return t;
+}
+
 static bool _type_eq(type_t a, type_t b, bool strict, hash_t *map)
 {
    assert(a != NULL);
@@ -184,13 +199,15 @@ static bool _type_eq(type_t a, type_t b, bool strict, hash_t *map)
 
    if (!strict) {
       // Subtypes are convertible to the base type
-      while ((kind_a = a->object.kind) == T_SUBTYPE)
-         a = type_base_map(a, map);
-      while ((kind_b = b->object.kind) == T_SUBTYPE)
-         b = type_base_map(b, map);
+      a = unwrap_subtype_map(a, map);
+      b = unwrap_subtype_map(b, map);
+      kind_a = a->object.kind;
+      kind_b = b->object.kind;
 
       if (a == b)
          return true;
+      else if (kind_a == T_SUBTYPE || kind_b == T_SUBTYPE)
+         return false;
    }
 
    const imask_t has = has_map[a->object.kind];
@@ -939,8 +956,16 @@ bool type_const_bounds(type_t t)
 type_t type_base_recur(type_t t)
 {
    assert(t != NULL);
-   while (t->object.kind == T_SUBTYPE)
+   type_t slow = t;
+   bool step = false;
+   while (t->object.kind == T_SUBTYPE) {
       t = type_base(t);
+      if (t == slow)
+         break;
+      if (step)
+         slow = type_base(slow);
+      step = !step;
+   }
    return t;
 }
 

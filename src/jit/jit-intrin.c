@@ -41,6 +41,7 @@
 
 #include <assert.h>
 #include <ctype.h>
+#include <float.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5020,10 +5021,19 @@ static void ieee_math_atan(jit_func_t *func, jit_anchor_t *anchor,
    args[0].real = atan(args[1].real);
 }
 
+static inline double clamp_real(double r)
+{
+   if (unlikely(isinf(r)))
+      return signbit(r) ? -DBL_MAX : DBL_MAX;
+   else if (unlikely(isnan(r)))
+      return 0.0;
+   return r;
+}
+
 static void ieee_math_sinh(jit_func_t *func, jit_anchor_t *anchor,
                            jit_scalar_t *args, tlab_t *tlab)
 {
-   args[0].real = sinh(args[1].real);
+   args[0].real = clamp_real(sinh(args[1].real));
 }
 
 static void ieee_math_tanh(jit_func_t *func, jit_anchor_t *anchor,
@@ -5090,19 +5100,19 @@ static void ieee_math_sqrt(jit_func_t *func, jit_anchor_t *anchor,
 static void ieee_math_pow_real(jit_func_t *func, jit_anchor_t *anchor,
                                jit_scalar_t *args, tlab_t *tlab)
 {
-   args[0].real = pow(args[1].real, args[2].real);
+   args[0].real = clamp_real(pow(args[1].real, args[2].real));
 }
 
 static void ieee_math_pow_integer(jit_func_t *func, jit_anchor_t *anchor,
                                   jit_scalar_t *args, tlab_t *tlab)
 {
-   args[0].real = pow((double)args[1].integer, args[2].real);
+   args[0].real = clamp_real(pow((double)args[1].integer, args[2].real));
 }
 
 static void ieee_math_exp(jit_func_t *func, jit_anchor_t *anchor,
                           jit_scalar_t *args, tlab_t *tlab)
 {
-   args[0].real = exp(args[1].real);
+   args[0].real = clamp_real(exp(args[1].real));
 }
 
 static void std_textio_consume(jit_func_t *func, jit_anchor_t *anchor,
