@@ -38,6 +38,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+#define TEST_DEV_NULL "NUL"
+#else
+#define TEST_DEV_NULL "/dev/null"
+#endif
+
 static cover_data_t *run_cover(tree_t top)
 {
    cover_data_t *db = cover_data_init(COVER_MASK_ALL, 0, 1);
@@ -61,7 +67,7 @@ static cover_data_t *run_cover(tree_t top)
    mir_context_free(mc);
 
    // TODO: shouldn't need to do this to sync counters
-   fbuf_t *tmp = fbuf_open("/dev/null", FBUF_OUT, FBUF_CS_NONE);
+   fbuf_t *tmp = fbuf_open(TEST_DEV_NULL, FBUF_OUT, FBUF_CS_NONE);
    cover_write(db, tmp, COV_DUMP_RUNTIME);
    fbuf_close(tmp, NULL);
 
@@ -95,7 +101,7 @@ static cover_data_t *run_cover_vlog(vlog_node_t *tops, int ntops,
    unit_registry_free(ur);
    mir_context_free(mc);
 
-   fbuf_t *tmp = fbuf_open("/dev/null", FBUF_OUT, FBUF_CS_NONE);
+   fbuf_t *tmp = fbuf_open(TEST_DEV_NULL, FBUF_OUT, FBUF_CS_NONE);
    cover_write(db, tmp, COV_DUMP_RUNTIME);
    fbuf_close(tmp, NULL);
 

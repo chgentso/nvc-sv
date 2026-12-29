@@ -470,9 +470,10 @@ START_TEST(test_printf1)
    uint64_t i64 = INT64_C(-2147483647-1) - 1;
    int var = 1;
    ident_t id = ident_new("ident");
-   char var_addr[32];
+   char var_addr[32], hex_addr[32];
    size_t sz = 123;
    snprintf(var_addr, sizeof(var_addr), "%p", &var);
+   snprintf(hex_addr, sizeof(hex_addr), "0x%"PRIxPTR, (uintptr_t)&var);
 
    do_printf("hello, world", "hello, world");
    do_printf("hello, world", "hello, %s", "world");
@@ -482,7 +483,7 @@ START_TEST(test_printf1)
    do_printf("u64 = 2147483648", "u64 = %"PRIu64, u64);
    do_printf("i64 = -2147483649", "i64 = %"PRIi64, i64);
    do_printf("42        ", "%-10d", 42);
-   do_printf(var_addr, "0x%"PRIxPTR, (uintptr_t)&var);
+   do_printf(hex_addr, "0x%"PRIxPTR, (uintptr_t)&var);
    do_printf("    ", "%*.s", 4, "");
    do_printf("  42", "%*.u", 4, 42);
    do_printf("          2147483648", "%*."PRIu64, 20, u64);
