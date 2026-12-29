@@ -37,6 +37,7 @@ for f in deep_paren.vp deep_not.vp trailing.vp; do
       cat out.txt
       exit 1
    fi
+   if grep -qi "requires a build with mbedTLS" out.txt; then exit 0; fi
    if grep -qi "stack overflow" out.txt; then
       echo "FAIL: $f overflowed stack"
       cat out.txt
