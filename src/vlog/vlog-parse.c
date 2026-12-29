@@ -14114,10 +14114,6 @@ static vlog_node_t p_wait_order_statement(void)
    SCOPED_A(vlog_node_t) events = AINIT;
    do {
       vlog_node_t ev = p_select(p_identifier());
-      vlog_node_t et = vlog_get_type(ev);
-      if (et != NULL && !(vlog_kind(et) == V_DATA_TYPE
-                          && vlog_subkind(et) == DT_EVENT))
-         error_at(vlog_loc(ev), "wait_order argument must have event type");
       APUSH(events, ev);
    } while (optional(tCOMMA));
    consume(tRPAREN);
@@ -15434,7 +15430,13 @@ static bool proc_has_timing_control(vlog_node_t stmt)
    case V_WAIT:
       return true;
    case V_BASSIGN:
-      return vlog_has_delay(stmt);
+      if (vlog_has_delay(stmt))
+         return true;
+      return vlog_has_value(stmt)
+         && vlog_kind(vlog_value(stmt)) == V_SYS_FCALL
+         && vlog_ident(vlog_value(stmt)) == ident_new("$__wait_order");
+   case V_SYS_FCALL:
+      return vlog_ident(stmt) == ident_new("$__wait_order");
    case V_SEQ_BLOCK:
    case V_GEN_BLOCK:
    case V_FORK:
@@ -15699,6 +15701,17 @@ static guard_result_t find_assert_guards(vlog_node_t v, vlog_node_t target,
 
    switch (vlog_kind(v)) {
    case V_SEQ_BLOCK:
+      if (vlog_stmts(v) > 0) {
+         vlog_node_t first = vlog_stmt(v, 0);
+         if (vlog_kind(first) == V_BASSIGN && vlog_has_value(first)
+             && vlog_kind(vlog_value(first)) == V_SYS_FCALL
+             && vlog_ident(vlog_value(first)) == ident_new("$__wait_order")) {
+            vlog_node_t tmp = NULL;
+            guard_result_t r = find_assert_guards_stmts(v, target, &tmp);
+            return r == GUARD_NOT_FOUND ? GUARD_NOT_FOUND : GUARD_UNSUPPORTED;
+         }
+      }
+      // Fall-through
    case V_GEN_BLOCK:
       return find_assert_guards_stmts(v, target, guard);
    case V_COND:

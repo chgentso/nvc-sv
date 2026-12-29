@@ -24970,8 +24970,15 @@ static void vlog_lower_return(vlog_gen_t *g, vlog_node_t v)
 
       mir_build_return(g->mu, result);
    }
-   else
+   else {
+      if (!mir_is_null(result)) {
+         int hops;
+         mir_value_t rvar = mir_search_object(g->mu, vlog_ref(v), &hops);
+         if (!mir_is_null(rvar) && hops == 0)
+            mir_build_store(g->mu, rvar, result);
+      }
       mir_build_jump(g->mu, g->exit);
+   }
 }
 
 static hset_t *sv_scopes = NULL;
@@ -31184,8 +31191,7 @@ static void vlog_fork_escape_capture_cb(vlog_node_t v, void *context)
       hash_put(set, d, d);
       break;
    case V_TF_PORT_DECL:
-      if (vlog_subkind(d) != V_PORT_REF && !vlog_is_fixed_unpacked(d)
-          && !vlog_is_const_ref(d))
+      if (vlog_subkind(d) != V_PORT_REF && !vlog_is_const_ref(d))
          hash_put(set, d, d);
       break;
    default:
@@ -32303,6 +32309,15 @@ static bool vlog_crv_same_expr(vlog_node_t a, vlog_node_t b)
       return true;
    case V_NUMBER:
       return vlog_get_const(a, &ia) && vlog_get_const(b, &ib) && ia == ib;
+   case V_STRING:
+      return number_equal(vlog_number(a), vlog_number(b));
+   case V_UNARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && vlog_crv_same_expr(vlog_value(a), vlog_value(b));
+   case V_BINARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && vlog_crv_same_expr(vlog_left(a), vlog_left(b))
+         && vlog_crv_same_expr(vlog_right(a), vlog_right(b));
    case V_MEMBER_REF:
       return vlog_has_ref(a) && vlog_has_ref(b) && vlog_ref(a) == vlog_ref(b)
          && vlog_crv_same_expr(vlog_value(a), vlog_value(b));
@@ -36190,7 +36205,8 @@ static bool vlog_crv_needs_wide(vlog_gen_t *g, vlog_node_t v)
       {
          vlog_node_t root;
          unsigned off, size;
-         return own > 64 && (vlog_crv_packed_sel(g, v, &root, &off, &size)
+         return own > 64 && (vlog_crv_std_arg(g, v) >= 0
+                             || vlog_crv_packed_sel(g, v, &root, &off, &size)
                              || vlog_crv_is_wide_var(g, v));
       }
    default:
@@ -36368,6 +36384,25 @@ static void vlog_crv_w_single(vlog_gen_t *g, mir_value_t bit, crv_wide_t *out,
    vlog_crv_w_resize(g, out, width, false);
 }
 
+static void vlog_crv_w_from_std_arg(vlog_gen_t *g, vlog_node_t v, int sarg,
+                                    crv_wide_t *out)
+{
+   // An argument of std::randomize named by an expression
+   const unsigned aw = vlog_crv_width(g, v);
+   vlog_crv_w_zero(out, aw);
+   mir_value_t full = vlog_lower_rvalue(g, v);
+   vlog_node_t root = vlog_crv_std_root(vlog_param(g->crv_std, sarg));
+   for (unsigned i = 0; i < out->n; i++) {
+      const unsigned cw = MIN(64, aw - i * 64);
+      mir_value_t ref = CRV5(
+         g, CRV_OP_REF, g->crv_ctx, vlog_crv_int(g, 0),
+         vlog_crv_chunk_key(g, root, 100000 + sarg, i),
+         vlog_crv_w_chunk(g, full, i), vlog_crv_flags(g, cw, false));
+      out->c[i] = cw == 64 ? ref : CRV3(g, CRV_OP_CAST, g->crv_ctx,
+                                        ref, vlog_crv_flags(g, 64, false));
+   }
+}
+
 static void vlog_crv_wide_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
                                bool is_signed, crv_wide_t *out)
 {
@@ -36408,6 +36443,13 @@ static void vlog_crv_wide_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
    case V_REF:
    case V_MEMBER_REF:
       {
+         const int sarg = vlog_crv_std_arg(g, v);
+         if (sarg >= 0 && vlog_crv_width(g, v) > 64) {
+            vlog_crv_w_from_std_arg(g, v, sarg, out);
+            vlog_crv_w_resize(g, out, width, is_signed);
+            break;
+         }
+
          vlog_node_t root;
          unsigned off, size;
          if (vlog_crv_packed_sel(g, v, &root, &off, &size))
@@ -36616,21 +36658,7 @@ static void vlog_crv_wide_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
 
          const int sarg = vlog_crv_std_arg(g, v);
          if (sarg >= 0 && vlog_crv_width(g, v) > 64) {
-            // An argument of std::randomize named by an expression
-            const unsigned aw = vlog_crv_width(g, v);
-            vlog_crv_w_zero(out, aw);
-            mir_value_t full = vlog_lower_rvalue(g, v);
-            vlog_node_t root = vlog_crv_std_root(vlog_param(g->crv_std, sarg));
-            for (unsigned i = 0; i < out->n; i++) {
-               const unsigned cw = MIN(64, aw - i * 64);
-               mir_value_t ref = CRV5(
-                  g, CRV_OP_REF, g->crv_ctx, vlog_crv_int(g, 0),
-                  vlog_crv_chunk_key(g, root, 100000 + sarg, i),
-                  vlog_crv_w_chunk(g, full, i), vlog_crv_flags(g, cw, false));
-               out->c[i] = cw == 64 ? ref : CRV3(g, CRV_OP_CAST, g->crv_ctx,
-                                                 ref, vlog_crv_flags(g, 64,
-                                                                     false));
-            }
+            vlog_crv_w_from_std_arg(g, v, sarg, out);
             vlog_crv_w_resize(g, out, width, is_signed);
             break;
          }
@@ -44356,14 +44384,26 @@ static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
             mir_value_t full = vlog_lower_cast(g, vtype, value);
             vlog_node_t root = vlog_crv_std_root(p);
             const unsigned nchunks = vlog_crv_nchunks(width);
+            mir_value_t *ckeys LOCAL =
+               xmalloc_array(nchunks, sizeof(mir_value_t));
+            mir_value_t *ccurs LOCAL =
+               xmalloc_array(nchunks, sizeof(mir_value_t));
             vars = xrealloc_array(vars, nvars + nchunks, sizeof(mir_value_t));
             for (unsigned c = 0; c < nchunks; c++) {
                const unsigned cw = MIN(64, width - c * 64);
+               ckeys[c] = vlog_crv_chunk_key(g, root, 100000 + i, c);
+               ccurs[c] = vlog_crv_w_chunk(g, full, c);
                vars[nvars++] = CRV6(
                   g, CRV_OP_VAR, ctx, vlog_crv_int(g, 0),
-                  vlog_crv_chunk_key(g, root, 100000 + i, c),
-                  vlog_crv_w_chunk(g, full, c), vlog_crv_flags(g, cw, false),
+                  ckeys[c], ccurs[c], vlog_crv_flags(g, cw, false),
                   vlog_crv_int(g, 1));
+            }
+            vlog_node_t dtype = vlog_get_type(p);
+            if (dtype != NULL && vlog_kind(dtype) == V_ENUM_DECL) {
+               const type_info_t *eti = vlog_type_info(g, dtype);
+               vlog_crv_constrain_wide_enum(g, ctx, vlog_crv_int(g, 0),
+                                            &vars[firstvar[i]], ckeys, ccurs,
+                                            nchunks, eti, dtype);
             }
             continue;
          }
@@ -47191,7 +47231,8 @@ static void vlog_static_wait_scan_cb(vlog_node_t n, void *ctx)
          s->ok = false;
       break;
    case V_SYS_FCALL:
-      if (vlog_ident(n) == ident_new("$process_self"))
+      if (vlog_ident(n) == ident_new("$process_self")
+          || vlog_ident(n) == ident_new("$__wait_order"))
          s->ok = false;
       break;
    case V_ASSERT:
@@ -56066,6 +56107,16 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
    }
 
    const int nports = is_ctor ? vlog_params(v) : vlog_ports(v);
+   mir_value_t *boxed_out LOCAL =
+      xmalloc_array(MAX(nports, 1), sizeof(mir_value_t));
+   mir_value_t *boxed_var LOCAL =
+      xmalloc_array(MAX(nports, 1), sizeof(mir_value_t));
+   for (int i = 0; i < nports; i++) {
+      boxed_out[i] = MIR_NULL_VALUE;
+      boxed_var[i] = MIR_NULL_VALUE;
+   }
+   bool has_boxed_out = false;
+
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = is_ctor ? vlog_param(v, i) : vlog_port(v, i);
       ident_t name = vlog_ident(port);
@@ -56108,18 +56159,60 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
       }
 
       if (g.fork_escape != NULL && hash_get(g.fork_escape, port) != NULL
-          && vlog_subkind(port) == V_PORT_INPUT
-          && !vlog_is_fixed_unpacked(port) && !vlog_is_const_ref(port)
-          && mir_equals(type, pti->type)) {
-         mir_value_t acc = mir_build_new(mu, pti->type, pti->stamp,
-                                         MIR_NULL_VALUE);
-         mir_value_t cell = mir_build_all(mu, acc);
-         mir_build_store(mu, cell, param);
+          && vlog_subkind(port) != V_PORT_REF && !vlog_is_const_ref(port)) {
          mir_type_t t_ptr = mir_pointer_type(mu, pti->type);
-         mir_value_t local = mir_add_var(mu, t_ptr, pti->stamp, name, 0);
-         mir_build_store(mu, local, cell);
-         mir_put_object(mu, port, local);
-         continue;
+         if (vlog_is_fixed_unpacked(port) && mir_equals(type, t_ptr)) {
+            const unsigned nelems = vlog_size(port);
+            mir_type_t t_offset = mir_offset_type(mu);
+            mir_value_t acc = mir_build_new(mu, pti->type, pti->stamp,
+                                            mir_const(mu, t_offset, nelems));
+            mir_value_t cell = mir_build_all(mu, acc);
+            mir_build_copy(mu, cell, param, mir_const(mu, t_offset, nelems));
+            mir_value_t local = mir_add_var(mu, t_ptr, pti->stamp, name, 0);
+            mir_build_store(mu, local, cell);
+            mir_put_object(mu, port, local);
+            if (vlog_subkind(port) != V_PORT_INPUT) {
+               mir_value_t saved = mir_add_var(
+                  mu, t_ptr, pti->stamp, ident_sprintf("%s$out", istr(name)),
+                  0);
+               mir_build_store(mu, saved, param);
+               boxed_out[i] = saved;
+               boxed_var[i] = local;
+               has_boxed_out = true;
+            }
+            continue;
+         }
+         else if (!vlog_is_fixed_unpacked(port)
+                  && vlog_subkind(port) == V_PORT_INPUT
+                  && mir_equals(type, pti->type)) {
+            mir_value_t acc = mir_build_new(mu, pti->type, pti->stamp,
+                                            MIR_NULL_VALUE);
+            mir_value_t cell = mir_build_all(mu, acc);
+            mir_build_store(mu, cell, param);
+            mir_value_t local = mir_add_var(mu, t_ptr, pti->stamp, name, 0);
+            mir_build_store(mu, local, cell);
+            mir_put_object(mu, port, local);
+            continue;
+         }
+         else if (!vlog_is_fixed_unpacked(port)
+                  && (vlog_subkind(port) == V_PORT_OUTPUT
+                      || vlog_subkind(port) == V_PORT_INOUT)
+                  && mir_equals(type, t_ptr)) {
+            mir_value_t acc = mir_build_new(mu, pti->type, pti->stamp,
+                                            MIR_NULL_VALUE);
+            mir_value_t cell = mir_build_all(mu, acc);
+            mir_build_store(mu, cell, mir_build_load(mu, param));
+            mir_value_t local = mir_add_var(mu, t_ptr, pti->stamp, name, 0);
+            mir_build_store(mu, local, cell);
+            mir_put_object(mu, port, local);
+            mir_value_t saved = mir_add_var(
+               mu, t_ptr, pti->stamp, ident_sprintf("%s$out", istr(name)), 0);
+            mir_build_store(mu, saved, param);
+            boxed_out[i] = saved;
+            boxed_var[i] = local;
+            has_boxed_out = true;
+            continue;
+         }
       }
 
       mir_value_t local = mir_add_var(mu, type, pti->stamp, name, 0);
@@ -56127,6 +56220,9 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
 
       mir_put_object(mu, port, local);
    }
+
+   if (has_boxed_out)
+      g.exit = mir_add_block(mu);
 
    mir_value_t result = MIR_NULL_VALUE;
    if (has_result) {
@@ -56161,6 +56257,29 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
 
    if (!builtin)
       vlog_lower_stmts(&g, v, &gs);
+
+   if (!mir_is_null(g.exit)) {
+      if (!mir_block_finished(mu, MIR_NULL_BLOCK))
+         mir_build_jump(mu, g.exit);
+
+      mir_set_cursor(mu, g.exit, MIR_APPEND);
+
+      for (int i = 0; i < nports; i++) {
+         if (mir_is_null(boxed_out[i]))
+            continue;
+
+         vlog_node_t port = is_ctor ? vlog_param(v, i) : vlog_port(v, i);
+         mir_value_t src = mir_build_load(mu, boxed_var[i]);
+         mir_value_t dst = mir_build_load(mu, boxed_out[i]);
+         if (vlog_is_fixed_unpacked(port)) {
+            mir_type_t t_offset = mir_offset_type(mu);
+            mir_build_copy(mu, dst, src,
+                           mir_const(mu, t_offset, vlog_size(port)));
+         }
+         else
+            mir_build_store(mu, dst, mir_build_load(mu, src));
+      }
+   }
 
    if (!mir_block_finished(mu, MIR_NULL_BLOCK)) {
       if (has_result) {
@@ -56246,9 +56365,31 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
       }
 
       if (vlog_subkind(port) == V_PORT_REF || vlog_is_fixed_unpacked(port)) {
-         // Reads and writes go straight through the pointer
          mir_type_t t_pointer = mir_pointer_type(mu, pti->type);
          mir_value_t param = mir_add_param(mu, t_pointer, pti->stamp, name);
+         if (vlog_is_fixed_unpacked(port)
+             && vlog_subkind(port) != V_PORT_REF && !vlog_is_const_ref(port)
+             && g.fork_escape != NULL && hash_get(g.fork_escape, port) != NULL) {
+            const unsigned nelems = vlog_size(port);
+            mir_type_t t_offset = mir_offset_type(mu);
+            mir_value_t acc = mir_build_new(mu, pti->type, pti->stamp,
+                                            mir_const(mu, t_offset, nelems));
+            mir_value_t cell = mir_build_all(mu, acc);
+            mir_build_copy(mu, cell, param, mir_const(mu, t_offset, nelems));
+            mir_value_t local = mir_add_var(mu, t_pointer, pti->stamp, name, 0);
+            mir_build_store(mu, local, cell);
+            mir_put_object(mu, port, local);
+            if (vlog_subkind(port) != V_PORT_INPUT) {
+               mir_value_t saved = mir_add_var(
+                  mu, t_pointer, pti->stamp,
+                  ident_sprintf("%s$out", istr(name)), 0);
+               mir_build_store(mu, saved, param);
+               mir_put_object(mu, name, saved);
+            }
+            continue;
+         }
+
+         // Reads and writes go straight through the pointer
          mir_value_t local = mir_add_var(mu, t_pointer, pti->stamp, name, 0);
          mir_build_store(mu, local, param);
          mir_put_object(mu, port, local);
@@ -56324,8 +56465,12 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
 
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = vlog_port(v, i);
+      const bool boxed_unpacked = vlog_is_fixed_unpacked(port)
+         && vlog_subkind(port) != V_PORT_REF && !vlog_is_const_ref(port)
+         && g.fork_escape != NULL && hash_get(g.fork_escape, port) != NULL;
       if (vlog_subkind(port) == V_PORT_INPUT
-          || vlog_subkind(port) == V_PORT_REF || vlog_is_fixed_unpacked(port)
+          || vlog_subkind(port) == V_PORT_REF
+          || (vlog_is_fixed_unpacked(port) && !boxed_unpacked)
           || vlog_dpi_open_port(v, port))
          continue;
 
@@ -56340,8 +56485,15 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
 
       mir_value_t src = mir_points_to(mu, ptr, MIR_TYPE_POINTER)
          ? mir_build_load(mu, ptr) : ptr;
-      mir_value_t result = mir_build_load(mu, src);
-      mir_build_store(mu, mir_build_load(mu, saved), result);
+      if (boxed_unpacked) {
+         mir_type_t t_offset = mir_offset_type(mu);
+         mir_build_copy(mu, mir_build_load(mu, saved), src,
+                        mir_const(mu, t_offset, vlog_size(port)));
+      }
+      else {
+         mir_value_t result = mir_build_load(mu, src);
+         mir_build_store(mu, mir_build_load(mu, saved), result);
+      }
    }
 
 

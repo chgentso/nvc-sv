@@ -1142,6 +1142,10 @@ static void vlog_blocking_cb(vlog_node_t v, void *ctx)
    case V_DELAY_CONTROL:
       *(bool *)ctx = true;
       break;
+   case V_SYS_FCALL:
+      if (vlog_ident(v) == ident_new("$__wait_order"))
+         *(bool *)ctx = true;
+      break;
    default:
       break;
    }
@@ -4836,6 +4840,10 @@ static void vlog_task_blocks_cb(vlog_node_t v, void *ctx)
       if (vlog_has_delay(v))
          tb->blocked = true;
       break;
+   case V_SYS_FCALL:
+      if (vlog_ident(v) == ident_new("$__wait_order"))
+         tb->blocked = true;
+      break;
    case V_USER_TCALL:
       if (tb->depth < 8 && vlog_has_ref(v)
           && vlog_kind(vlog_ref(v)) == V_TASK_DECL) {
@@ -8081,6 +8089,37 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
    const int nparams = vlog_params(v);
    if (id == ident_new("$cast"))
       return vlog_check_cast_call(v);
+   else if (id == ident_new("$__wait_order")) {
+      if (in_final)
+         error_at(vlog_loc(v), "wait_order inside a final block is illegal "
+                  "as final procedures must not block");
+      else if (in_function)
+         error_at(vlog_loc(v), "statements that pass time are not allowed in a "
+                  "function");
+      else if (in_always_ff || in_always_comb)
+         error_at(vlog_loc(v), "%s procedures cannot have blocking timing "
+                  "controls", in_always_ff ? "always_ff" : "always_comb");
+      else if (in_checker_initial)
+         error_at(vlog_loc(v), "timing control is not allowed in an initial "
+                  "procedure inside a checker");
+
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t arg = vlog_param(v, i);
+         const type_mask_t amask = vlog_check_expr(arg);
+         if (amask == TM_ERROR)
+            continue;
+         if ((vlog_kind(arg) == V_HIER_REF || vlog_kind(arg) == V_MEMBER_REF)
+             && !vlog_has_ref(arg))
+            continue;   // Hierarchical or virtual ref resolved at elaboration
+         vlog_node_t type = vlog_get_type(arg);
+         if (vlog_unpacked_dims(arg) > 0 || type == NULL
+             || vlog_kind(type) != V_DATA_TYPE
+             || vlog_subkind(type) != DT_EVENT)
+            error_at(vlog_loc(arg),
+                     "argument to wait_order must be a named event");
+      }
+      return TM_INTEGRAL;
+   }
    else if (id == ident_new("$isunbounded")) {
       if (nparams != 1)
          error_at(vlog_loc(v), "$isunbounded requires 1 argument but have %d",

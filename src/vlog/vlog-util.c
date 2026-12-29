@@ -3516,6 +3516,10 @@ static void vlog_time0_body_cb(vlog_node_t v, void *ctx)
    case V_PROP_SPEC:
       *(bool *)ctx = false;
       break;
+   case V_SYS_FCALL:
+      if (vlog_ident(v) == ident_new("$__wait_order"))
+         *(bool *)ctx = false;
+      break;
    default:
       break;
    }

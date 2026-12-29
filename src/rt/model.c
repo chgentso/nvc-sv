@@ -18888,7 +18888,7 @@ static int64_t sv_fork_disable_in_scope(rt_proc_t *proc, rt_scope_t *scope,
       if (parent != NULL) {
          for (sv_task_t *c = parent->first_child; c != NULL; ) {
             sv_task_t *next = c->next_sibling;
-            if (c->group == g && !c->done)
+            if (c->group == g)
                sv_task_kill_tree(m, c);
             c = next;
          }
@@ -19066,6 +19066,9 @@ static void sv_task_interrupt(rt_model_t *m, sv_task_t *t)
    // Wakes a process suspended in a wait statement so it can unwind
 
    rt_proc_t *proc = t->proc;
+   sv_poller_remove(proc);
+   sv_wait_order_free(t);
+
    if (proc->wakeable.pending) {
       // Already scheduled to run, perhaps to poll its wait which would
       // otherwise be skipped as nothing it reads has changed
@@ -19078,9 +19081,6 @@ static void sv_task_interrupt(rt_model_t *m, sv_task_t *t)
       const stale_event_t stale = { proc, proc->wake_at };
       APUSH(stale_events, stale);
    }
-
-   sv_poller_remove(proc);
-   sv_wait_order_free(t);
 
    if (sv_events != NULL) {
       const void *key;
@@ -19214,7 +19214,7 @@ int64_t x_sv_fork_disable_group(int64_t depth, int64_t label)
             continue;
          for (sv_task_t *c = op->first_child; c != NULL; ) {
             sv_task_t *next = c->next_sibling;
-            if (c->group == og && !c->done && !c->killed)
+            if (c->group == og && !c->killed)
                sv_task_kill_tree(m, c);
             c = next;
          }

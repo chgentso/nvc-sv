@@ -19,11 +19,35 @@ module r20320_sv_stdrand;
     int val;
   } est_t;
 
+  typedef struct packed {
+    logic [127:0] a;
+    logic [7:0]   b;
+  } wide_ps_t;
+
+  typedef struct {
+    bit [127:0] a;
+    int         b;
+  } wide_us_t;
+
+  typedef enum logic [71:0] {
+    WE_A = 72'hAA_00000000_00000001,
+    WE_B = 72'hBB_00000000_00000002
+  } wide_e_t;
+
+  typedef struct {
+    wide_e_t tag;
+    int      val;
+  } west_t;
+
   initial begin
     st_t s, s2;
     ps_t ps;
     est_t es;
+    wide_ps_t wps;
+    wide_us_t wus;
+    west_t wes;
     int aa[int];
+    int saa[string];
     int k;
     bit ok;
 
@@ -91,6 +115,64 @@ module r20320_sv_stdrand;
     ok = std::randomize(aa[0]) with { aa[0] inside { 30, 40 }; };
     if (!ok || (aa[0] !== 30 && aa[0] !== 40))
       $fatal(1, "case10 failed: ok=%0d aa[0]=%0d", ok, aa[0]);
+
+    // 11. Wide (>64-bit) packed struct member preserves sibling field
+    wps.a = 128'd0;
+    wps.b = 8'h5A;
+    ok = std::randomize(wps.a) with {
+      wps.a == 128'hDEADBEEF_CAFEBABE_12345678_9ABCDEF0;
+    };
+    if (!ok || wps.a !== 128'hDEADBEEF_CAFEBABE_12345678_9ABCDEF0
+        || wps.b !== 8'h5A)
+      $fatal(1, "case11 failed: ok=%0d a=%h b=%h", ok, wps.a, wps.b);
+
+    // 12. Wide (>64-bit) unpacked struct whole and single-member randomize
+    wus.a = 128'd0;
+    wus.b = 0;
+    ok = std::randomize(wus) with {
+      wus.a == 128'h11223344_55667788_99AABBCC_DDEEFF00;
+      wus.b == 42;
+    };
+    if (!ok || wus.a !== 128'h11223344_55667788_99AABBCC_DDEEFF00
+        || wus.b !== 42)
+      $fatal(1, "case12a failed: ok=%0d a=%h b=%0d", ok, wus.a, wus.b);
+
+    ok = std::randomize(wus.a) with {
+      wus.a[127:64] == 64'hFEDCBA98_76543210;
+      wus.a[63:0]   == 64'h01234567_89ABCDEF;
+    };
+    if (!ok || wus.a !== 128'hFEDCBA98_76543210_01234567_89ABCDEF
+        || wus.b !== 42)
+      $fatal(1, "case12b failed: ok=%0d a=%h b=%0d", ok, wus.a, wus.b);
+
+    // 13. Wide (>64-bit) enum field inside unpacked struct keeps valid domain
+    for (int i = 0; i < 8; i++) begin
+      ok = std::randomize(wes) with { wes.val == i; };
+      if (!ok || wes.val !== i || (wes.tag !== WE_A && wes.tag !== WE_B))
+        $fatal(1, "case13a failed: ok=%0d tag=%h val=%0d", ok, wes.tag, wes.val);
+    end
+    ok = std::randomize(wes.tag) with { wes.tag == WE_B; };
+    if (!ok || wes.tag !== WE_B)
+      $fatal(1, "case13b failed: ok=%0d tag=%h", ok, wes.tag);
+
+    // 14. Associative array element with string literal key
+    saa["k"] = 0;
+    ok = std::randomize(saa["k"]) with { saa["k"] == 42; };
+    if (!ok || saa["k"] !== 42)
+      $fatal(1, "case14 failed: ok=%0d saa[k]=%0d", ok, saa["k"]);
+
+    // 15. Associative array element with binary/unary expression keys
+    k = 5;
+    aa[k + 1] = 0;
+    ok = std::randomize(aa[k + 1]) with { aa[k + 1] == 77; };
+    if (!ok || aa[6] !== 77)
+      $fatal(1, "case15a failed: ok=%0d aa[6]=%0d", ok, aa[6]);
+
+    k = -3;
+    aa[-k] = 0;
+    ok = std::randomize(aa[-k]) with { aa[-k] == 88; };
+    if (!ok || aa[3] !== 88)
+      $fatal(1, "case15b failed: ok=%0d aa[3]=%0d", ok, aa[3]);
 
     $display("PASSED");
     $finish;

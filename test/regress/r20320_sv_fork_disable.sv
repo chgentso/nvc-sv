@@ -8,7 +8,29 @@
 
 module r20320_sv_fork_disable;
   int bad = 0;
+  int gc_hit = 0;
+  int auto_gc_hit = 0;
   event ev;
+
+  task automatic auto_fork_gc(int mode);
+    fork : f_auto_gc
+      begin
+        if (mode == 0) begin
+          fork
+            begin #10; auto_gc_hit = 1; end
+          join_none
+        end
+        else begin
+          #2;
+          disable f_auto_gc;
+        end
+      end
+      begin
+        #20;
+        bad++;
+      end
+    join
+  endtask
 
   task automatic task_with_join_none();
     fork
@@ -106,10 +128,39 @@ module r20320_sv_fork_disable;
     uaf_worker(1);
     -> ev;
 
+    // R23-10C: named-fork disable kills join_none grandchild of already-finished branch
+    fork
+      begin
+        fork : f_gc
+          begin
+            fork
+              begin #10; gc_hit = 1; end
+            join_none
+          end
+          begin
+            #20;
+            bad++;
+          end
+        join
+      end
+      begin
+        #2;
+        disable f_gc;
+      end
+    join
+
+    // R23-10D: concurrent automatic task named-fork disable kills grandchild
+    // of already-finished branch in another invocation
+    fork
+      begin auto_fork_gc(0); end
+      begin #1; auto_fork_gc(1); end
+    join
+
     // Let any wrongly-surviving children fire
     #30;
-    if (bad !== 0)
-      $fatal(1, "fork/disable check failed: bad=%0d", bad);
+    if (bad !== 0 || gc_hit !== 0 || auto_gc_hit !== 0)
+      $fatal(1, "fork/disable check failed: bad=%0d gc_hit=%0d auto_gc_hit=%0d",
+             bad, gc_hit, auto_gc_hit);
 
     $display("PASSED");
     $finish;

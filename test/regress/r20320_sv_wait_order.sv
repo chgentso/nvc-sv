@@ -3,7 +3,16 @@
 
 module r20320_sv_wait_order;
   event a, b, c;
-  int r1, r2, r3, r4, r5, r6, r7, disabled_ran;
+  event e1, e2;
+  bit clk = 0;
+  int r1, r2, r3, r4, r5, r6, r7, disabled_ran, race_ran;
+  int clk_wo_ok = 0, clk_wo_fail = 0;
+
+  // BUG-4 regression: always @(posedge clk) wait_order(...) must not corrupt
+  // wait_order state when posedge clk fires while blocked inside wait_order.
+  always @(posedge clk)
+    wait_order(e1, e2) clk_wo_ok++;
+    else clk_wo_fail++;
 
   initial begin
     // 1. First event already persistently triggered at entry
@@ -127,6 +136,40 @@ module r20320_sv_wait_order;
     #1;
     if (disabled_ran !== 0)
       $fatal(1, "case8 disabled wait_order still ran: %0d", disabled_ran);
+
+    // 9. BUG-4: always @(posedge clk) wait_order(e1, e2) survives posedge clk
+    // while blocked in wait_order
+    #1 clk = 1;
+    #1 -> e1;
+    #1 clk = 0;
+    #1 clk = 1;   // posedge clk while blocked in wait_order!
+    #1 -> e2;
+    #1;
+    if (clk_wo_ok !== 1 || clk_wo_fail !== 0)
+      $fatal(1, "case9 always @(posedge clk) wait_order failed: ok=%0d fail=%0d",
+             clk_wo_ok, clk_wo_fail);
+
+    // 10. BUG-5: same-delta completion + disable race must free wait_order cleanly
+    race_ran = 0;
+    fork
+      begin : wo_race_blk
+        wait_order(a, b) race_ran = 1;
+        else race_ran = 2;
+        race_ran = 3;
+      end
+      begin
+        #1;
+        -> a;
+        -> b;
+        disable wo_race_blk;
+      end
+    join
+    #1;
+    -> a;
+    -> b;
+    #1;
+    if (race_ran !== 0)
+      $fatal(1, "case10 same-delta wait_order disable race failed: %0d", race_ran);
 
     $display("PASSED");
     $finish;
