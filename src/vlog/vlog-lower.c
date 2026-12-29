@@ -17751,7 +17751,14 @@ static mir_value_t vlog_lower_wait_order(vlog_gen_t *g, vlog_node_t v)
    mir_build_consume(g->mu, bres);
 
    for (int i = 0; i < nparams; i++) {
-      mir_value_t aargs[] = { vlog_lower_event_ref(g, vlog_param(v, i)) };
+      vlog_node_t p = vlog_param(v, i);
+      vlog_node_t dims[MAX_UNPACKED_DIMS];
+      vlog_node_t pt = vlog_get_type(p);
+      if (vlog_unpacked_dims(p, dims) > 0 || pt == NULL
+          || vlog_kind(pt) != V_DATA_TYPE || vlog_subkind(pt) != DT_EVENT)
+         fatal_at(vlog_loc(p), "argument to wait_order must be a named event");
+
+      mir_value_t aargs[] = { vlog_lower_event_ref(g, p) };
       mir_value_t ares = mir_build_fcall(g->mu, ident_new("__sv_wait_order_add"),
                                          t_offset, MIR_NULL_STAMP, aargs, 1);
       mir_build_consume(g->mu, ares);

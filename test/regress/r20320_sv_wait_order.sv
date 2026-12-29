@@ -1,11 +1,17 @@
 // Regression test for R23-5: wait_order persistent first event, same-delta
 // sequential/out-of-order triggers, preceding re-triggers, and disable.
 
+module r20320_sv_wait_order_sub;
+  event ev;
+  event ev_arr[2];
+endmodule
+
 module r20320_sv_wait_order;
+  r20320_sv_wait_order_sub u();
   event a, b, c;
   event e1, e2;
   bit clk = 0;
-  int r1, r2, r3, r4, r5, r6, r7, disabled_ran, race_ran;
+  int r1, r2, r3, r4, r5, r6, r7, r11, r12, disabled_ran, race_ran;
   int clk_wo_ok = 0, clk_wo_fail = 0;
 
   // BUG-4 regression: always @(posedge clk) wait_order(...) must not corrupt
@@ -170,6 +176,33 @@ module r20320_sv_wait_order;
     #1;
     if (race_ran !== 0)
       $fatal(1, "case10 same-delta wait_order disable race failed: %0d", race_ran);
+
+    // 11. BUG-3b: hierarchical indexed event array and scalar hierarchical event
+    r11 = 0;
+    fork
+      begin
+        wait_order(u.ev_arr[0], b) r11 = 1;
+        else r11 = -1;
+      end
+    join_none
+    #1 -> u.ev_arr[0];
+    #1 -> b;
+    #1;
+    if (r11 !== 1)
+      $fatal(1, "case11 hierarchical indexed event array failed: r11=%0d", r11);
+
+    r12 = 0;
+    fork
+      begin
+        wait_order(u.ev, b) r12 = 1;
+        else r12 = -1;
+      end
+    join_none
+    #1 -> u.ev;
+    #1 -> b;
+    #1;
+    if (r12 !== 1)
+      $fatal(1, "case12 hierarchical scalar event failed: r12=%0d", r12);
 
     $display("PASSED");
     $finish;

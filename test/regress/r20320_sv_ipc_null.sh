@@ -242,3 +242,42 @@ EOF
 
 nvc -a wo_always_ok.sv > wo_always_ok.out 2>&1
 ! grep -qi "loop forever" wo_always_ok.out
+
+# BUG-3b: hierarchical non-event or unindexed event array in wait_order must
+# fail cleanly during elaboration/lowering instead of crashing at runtime
+expect_elab_or_init_err() {
+  name="$1"
+  pat="$2"
+  cat > "${name}.sv"
+  nvc -a "${name}.sv"
+  rc=0
+  nvc -e "$name" -r "$name" > "${name}.out" 2>&1 || rc=$?
+  test "$rc" -ne 0
+  test "$rc" -lt 128
+  ! grep -q "Caught signal" "${name}.out"
+  grep -qi "$pat" "${name}.out"
+}
+
+expect_elab_or_init_err wo_hier_non_event "argument to wait_order must be a named event" <<'EOF'
+module sub;
+  int x = 32'hdeadbeef;
+endmodule
+
+module wo_hier_non_event;
+  sub u();
+  event b;
+  initial wait_order(u.x, b);
+endmodule
+EOF
+
+expect_elab_or_init_err wo_hier_event_arr "argument to wait_order must be a named event" <<'EOF'
+module sub_arr;
+  event ev_arr[2];
+endmodule
+
+module wo_hier_event_arr;
+  sub_arr u();
+  event b;
+  initial wait_order(u.ev_arr, b);
+endmodule
+EOF

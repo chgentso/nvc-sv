@@ -8108,10 +8108,17 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
          const type_mask_t amask = vlog_check_expr(arg);
          if (amask == TM_ERROR)
             continue;
-         if ((vlog_kind(arg) == V_HIER_REF || vlog_kind(arg) == V_MEMBER_REF)
-             && !vlog_has_ref(arg))
+         vlog_node_t base = arg;
+         while (vlog_kind(base) == V_BIT_SELECT
+                || vlog_kind(base) == V_PART_SELECT)
+            base = vlog_value(base);
+         if ((vlog_kind(base) == V_HIER_REF || vlog_kind(base) == V_MEMBER_REF)
+             && !vlog_has_ref(base))
             continue;   // Hierarchical or virtual ref resolved at elaboration
          vlog_node_t type = vlog_get_type(arg);
+         if (type != NULL && vlog_kind(type) == V_TYPE_DECL
+             && !vlog_has_type(type))
+            continue;   // Unbound type parameter resolved at elaboration
          if (vlog_unpacked_dims(arg) > 0 || type == NULL
              || vlog_kind(type) != V_DATA_TYPE
              || vlog_subkind(type) != DT_EVENT)
