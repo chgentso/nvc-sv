@@ -1762,6 +1762,8 @@ static LLVMValueRef cgen_coerce_value(llvm_obj_t *obj, cgen_block_t *cgb,
    case LLVM_INT1:
       switch (LLVMGetTypeKind(lltype)) {
       case LLVMPointerTypeKind:
+         if (type == LLVM_INT1)
+            return LLVMBuildIsNotNull(obj->builder, raw, "");
          return LLVMBuildPtrToInt(obj->builder, raw, obj->types[type], "");
       case LLVMIntegerTypeKind:
          {
@@ -1788,6 +1790,8 @@ static LLVMValueRef cgen_coerce_value(llvm_obj_t *obj, cgen_block_t *cgb,
       break;
 
    case LLVM_DOUBLE:
+      if (LLVMGetTypeKind(lltype) == LLVMPointerTypeKind)
+         raw = LLVMBuildPtrToInt(obj->builder, raw, obj->types[LLVM_INT64], "");
       return LLVMBuildBitCast(obj->builder, raw, obj->types[type], "");
 
    default:
@@ -1800,9 +1804,9 @@ static void cgen_pointer_result(llvm_obj_t *obj, cgen_block_t *cgb,
 {
    assert(llvm_is_ptr(value));
 
-   cgb->outregs[ir->result] = LLVMBuildPtrToInt(obj->builder, value,
-                                                obj->types[LLVM_INT64],
-                                                cgen_reg_name(ir->result));
+   LLVMValueRef ptr = PTR(value);
+   DEBUG_ONLY(llvm_set_value_name(ptr, cgen_reg_name(ir->result)));
+   cgb->outregs[ir->result] = ptr;
 }
 
 static void cgen_sext_result(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir,
@@ -2063,16 +2067,31 @@ static void cgen_op_add(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    else {
       LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
       LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+      const bool p1 = llvm_is_ptr(arg1);
+      const bool p2 = llvm_is_ptr(arg2);
 
-      if (llvm_is_ptr(arg1)) {
+      if (p1 && !p2) {
          LLVMValueRef indexes[] = { arg2 };
          LLVMValueRef ptr = LLVMBuildGEP2(obj->builder, obj->types[LLVM_INT8],
                                           arg1, indexes, 1, "");
          cgen_pointer_result(obj, cgb, ir, ptr);
       }
-      else
+      else if (!p1 && p2) {
+         LLVMValueRef indexes[] = { arg1 };
+         LLVMValueRef ptr = LLVMBuildGEP2(obj->builder, obj->types[LLVM_INT8],
+                                          arg2, indexes, 1, "");
+         cgen_pointer_result(obj, cgb, ir, ptr);
+      }
+      else {
+         if (p1)
+            arg1 = LLVMBuildPtrToInt(obj->builder, arg1,
+                                     obj->types[LLVM_INT64], "");
+         if (p2)
+            arg2 = LLVMBuildPtrToInt(obj->builder, arg2,
+                                     obj->types[LLVM_INT64], "");
          cgb->outregs[ir->result] = LLVMBuildAdd(obj->builder, arg1, arg2,
                                                  cgen_reg_name(ir->result));
+      }
    }
 }
 
@@ -2101,8 +2120,8 @@ static void cgen_op_sub(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
          cgen_sext_result(obj, cgb, ir, result);
    }
    else {
-      LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-      LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+      LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+      LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
       cgb->outregs[ir->result] = LLVMBuildSub(obj->builder, arg1, arg2,
                                               cgen_reg_name(ir->result));
    }
@@ -2133,8 +2152,8 @@ static void cgen_op_mul(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
          cgen_sext_result(obj, cgb, ir, result);
    }
    else {
-      LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-      LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+      LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+      LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
       cgb->outregs[ir->result] = LLVMBuildMul(obj->builder, arg1, arg2,
                                               cgen_reg_name(ir->result));
    }
@@ -2142,8 +2161,8 @@ static void cgen_op_mul(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_div(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+   LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
 
    cgb->outregs[ir->result] = LLVMBuildSDiv(obj->builder, arg1, arg2,
                                             cgen_reg_name(ir->result));
@@ -2151,8 +2170,8 @@ static void cgen_op_div(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_rem(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+   LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
 
    cgb->outregs[ir->result] = LLVMBuildSRem(obj->builder, arg1, arg2,
                                             cgen_reg_name(ir->result));
@@ -2160,8 +2179,8 @@ static void cgen_op_rem(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_shl(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+   LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
 
    LLVMValueRef shift = LLVMBuildShl(obj->builder, arg1, arg2,
                                      cgen_reg_name(ir->result));
@@ -2178,8 +2197,8 @@ static void cgen_op_shl(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_shr(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+   LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
 
    LLVMValueRef shift = LLVMBuildLShr(obj->builder, arg1, arg2,
                                       cgen_reg_name(ir->result));
@@ -2196,8 +2215,8 @@ static void cgen_op_shr(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_asr(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+   LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
 
    LLVMValueRef shift = LLVMBuildAShr(obj->builder, arg1, arg2,
                                       cgen_reg_name(ir->result));
@@ -2275,7 +2294,7 @@ static void cgen_op_fcvtns(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_scvtf(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
 
    LLVMValueRef real = LLVMBuildSIToFP(obj->builder, arg1,
                                        obj->types[LLVM_DOUBLE], "");
@@ -2291,8 +2310,8 @@ static void cgen_op_not(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_and(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+   LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
 
    LLVMValueRef logical = LLVMBuildAnd(obj->builder, arg1, arg2, "");
    cgen_zext_result(obj, cgb, ir, logical);
@@ -2300,8 +2319,8 @@ static void cgen_op_and(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_or(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+   LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
 
    LLVMValueRef logical = LLVMBuildOr(obj->builder, arg1, arg2, "");
    cgen_zext_result(obj, cgb, ir, logical);
@@ -2309,8 +2328,8 @@ static void cgen_op_or(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_xor(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef arg2 = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
+   LLVMValueRef arg2 = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT64);
 
    LLVMValueRef logical = LLVMBuildXor(obj->builder, arg1, arg2, "");
    cgen_zext_result(obj, cgb, ir, logical);
@@ -2546,7 +2565,7 @@ static void cgen_op_mov(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_neg(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
    LLVMValueRef neg =
       LLVMBuildNeg(obj->builder, arg1, cgen_reg_name(ir->result));
 
@@ -2555,7 +2574,7 @@ static void cgen_op_neg(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_op_clamp(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef arg1 = cgen_get_value(obj, cgb, ir->arg1);
+   LLVMValueRef arg1 = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
    LLVMValueRef zero = llvm_int64(obj, 0);
    LLVMValueRef isneg = LLVMBuildICmp(obj->builder, LLVMIntSLT, arg1, zero, "");
    LLVMValueRef clamp = LLVMBuildSelect(obj->builder, isneg, zero, arg1, "");
@@ -2602,11 +2621,13 @@ static void cgen_macro_fexp(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 static void cgen_macro_copy(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    LLVMValueRef count = cgb->outregs[ir->result];
+   if (llvm_is_ptr(count))
+      count = LLVMBuildPtrToInt(obj->builder, count, obj->types[LLVM_INT64], "");
    LLVMValueRef dest  = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_PTR);
    LLVMValueRef src   = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_PTR);
 
 #ifdef LLVM_HAS_OPAQUE_POINTERS
-   if (LLVMIsConstant(count) && LLVMConstIntGetZExtValue(count) <= 64) {
+   if (LLVMIsAConstantInt(count) && LLVMConstIntGetZExtValue(count) <= 64) {
       LLVMValueRef args[] = {
          dest,
          src,
@@ -2623,6 +2644,8 @@ static void cgen_macro_copy(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 static void cgen_macro_move(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    LLVMValueRef count = cgb->outregs[ir->result];
+   if (llvm_is_ptr(count))
+      count = LLVMBuildPtrToInt(obj->builder, count, obj->types[LLVM_INT64], "");
    LLVMValueRef dest  = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_PTR);
    LLVMValueRef src   = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_PTR);
 
@@ -2632,10 +2655,12 @@ static void cgen_macro_move(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 static void cgen_macro_bzero(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    LLVMValueRef count = cgb->outregs[ir->result];
+   if (llvm_is_ptr(count))
+      count = LLVMBuildPtrToInt(obj->builder, count, obj->types[LLVM_INT64], "");
    LLVMValueRef dest  = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_PTR);
 
 #ifdef LLVM_HAS_OPAQUE_POINTERS
-   if (LLVMIsConstant(count) && LLVMConstIntGetZExtValue(count) <= 64) {
+   if (LLVMIsAConstantInt(count) && LLVMConstIntGetZExtValue(count) <= 64) {
       LLVMValueRef args[] = {
          dest,
          llvm_int8(obj, 0),
@@ -2652,13 +2677,15 @@ static void cgen_macro_bzero(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 static void cgen_macro_memset(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    LLVMValueRef count = cgb->outregs[ir->result];
+   if (llvm_is_ptr(count))
+      count = LLVMBuildPtrToInt(obj->builder, count, obj->types[LLVM_INT64], "");
    LLVMValueRef dest  = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_PTR);
    LLVMValueRef value = cgen_coerce_value(obj, cgb, ir->arg2,
                                           LLVM_INT8 + ir->size);
 
    if (ir->size == JIT_SZ_8) {
 #ifdef LLVM_HAS_OPAQUE_POINTERSS
-      if (LLVMIsConstant(count) && LLVMConstIntGetZExtValue(count) <= 64) {
+      if (LLVMIsAConstantInt(count) && LLVMConstIntGetZExtValue(count) <= 64) {
          LLVMValueRef args[] = {
             dest,
             value,
@@ -2733,10 +2760,10 @@ static void cgen_macro_galloc(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    cgen_sync_irpos(obj, cgb, ir);
 
-   LLVMValueRef size = cgen_get_value(obj, cgb, ir->arg1);
+   LLVMValueRef size = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INTPTR);
 
    LLVMValueRef args[] = {
-      LLVMBuildTrunc(obj->builder, size, obj->types[LLVM_INTPTR], ""),
+      size,
       cgb->func->anchor
    };
    LLVMValueRef ptr = llvm_call_fn(obj, LLVM_MSPACE_ALLOC, args,
@@ -2749,11 +2776,11 @@ static void cgen_macro_lalloc(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    cgen_sync_irpos(obj, cgb, ir);
 
-   LLVMValueRef size = cgen_get_value(obj, cgb, ir->arg1);
+   LLVMValueRef size = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INTPTR);
 
    LLVMValueRef args[] = {
       cgb->func->tlab,
-      LLVMBuildTrunc(obj->builder, size, obj->types[LLVM_INTPTR], ""),
+      size,
       cgb->func->anchor
    };
    LLVMValueRef ptr = llvm_call_fn(obj, LLVM_TLAB_ALLOC, args,
@@ -2766,16 +2793,24 @@ static void cgen_macro_salloc(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    LLVMBasicBlockRef old_bb = LLVMGetInsertBlock(obj->builder);
    LLVMBasicBlockRef first_bb = LLVMGetFirstBasicBlock(cgb->func->llvmfn);
-   LLVMPositionBuilderAtEnd(obj->builder, first_bb);
+   LLVMValueRef first_inst = LLVMGetFirstInstruction(first_bb);
+   if (first_inst != NULL)
+      LLVMPositionBuilderBefore(obj->builder, first_inst);
+   else
+      LLVMPositionBuilderAtEnd(obj->builder, first_bb);
 
    assert(ir->arg2.kind == JIT_VALUE_INT64);
+   assert(ir->arg2.int64 >= 0 && ir->arg2.int64 <= UINT_MAX);
 
    LLVMValueRef ptr;
    if (ir->arg2.int64 <= 8)
       ptr = LLVMBuildAlloca(obj->builder, obj->types[LLVM_INT64], "");
    else
-      ptr = LLVMBuildArrayAlloca(obj->builder, obj->types[LLVM_INT8],
-                                 llvm_intptr(obj, ir->arg2.int64), "");
+      ptr = LLVMBuildAlloca(obj->builder,
+                            LLVMArrayType(obj->types[LLVM_INT8],
+                                          (unsigned)ir->arg2.int64),
+                            "");
+   LLVMSetAlignment(ptr, 8);
 
    LLVMPositionBuilderAtEnd(obj->builder, old_bb);
 
@@ -2801,7 +2836,7 @@ static void cgen_macro_getpriv(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static void cgen_macro_putpriv(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
-   LLVMValueRef handle = cgen_get_value(obj, cgb, ir->arg1);
+   LLVMValueRef handle = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT32);
    LLVMValueRef value = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_PTR);
 
    LLVMValueRef args[] = {
@@ -2835,14 +2870,14 @@ static void cgen_macro_vec4op(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    cgen_sync_irpos(obj, cgb, ir);
 
-   LLVMValueRef op = cgen_get_value(obj, cgb, ir->arg1);
-   LLVMValueRef size = cgen_get_value(obj, cgb, ir->arg2);
+   LLVMValueRef op = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT32);
+   LLVMValueRef size = cgen_coerce_value(obj, cgb, ir->arg2, LLVM_INT32);
 
    LLVMValueRef args[] = {
-      LLVMBuildTrunc(obj->builder, op, obj->types[LLVM_INT32], ""),
+      op,
       cgb->func->anchor,
       cgb->func->args,
-      LLVMBuildTrunc(obj->builder, size, obj->types[LLVM_INT32], ""),
+      size,
       cgb->func->tlab,
    };
    llvm_call_fn(obj, LLVM_VEC4OP, args, ARRAY_LEN(args));
@@ -2858,6 +2893,8 @@ static void cgen_macro_case(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
    LLVMValueRef test = cgb->outregs[ir->result];
    assert(test != NULL);
+   if (llvm_is_ptr(test))
+      test = LLVMBuildPtrToInt(obj->builder, test, obj->types[LLVM_INT64], "");
 
    jit_ir_t *last = cgb->func->source->irbuf + cgb->source->last;
 
@@ -2869,7 +2906,7 @@ static void cgen_macro_case(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    for (int nth = 0; nth < numcases; ir++, nth++) {
       assert(ir->op == MACRO_CASE);
 
-      LLVMValueRef onval = cgen_get_value(obj, cgb, ir->arg1);
+      LLVMValueRef onval = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT64);
       LLVMBasicBlockRef dest =
          cgb->func->blocks[jit_get_edge(&(cgb->source->out), nth + 1)].bbref;
 
@@ -2898,10 +2935,8 @@ static void cgen_macro_trim(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    }
 
    LLVMValueRef watermark;
-   if (ir->arg1.kind != JIT_VALUE_INVALID) {
-      LLVMValueRef val = cgen_get_value(obj, cgb, ir->arg1);
-      watermark = LLVMBuildTrunc(obj->builder, val, obj->types[LLVM_INT32], "");
-   }
+   if (ir->arg1.kind != JIT_VALUE_INVALID)
+      watermark = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_INT32);
    else {
       LLVMValueRef watermark_ptr = LLVMBuildStructGEP2(obj->builder,
                                                        obj->types[LLVM_ANCHOR],
@@ -4163,6 +4198,66 @@ static void cgen_reexecute_guard(llvm_obj_t *obj, cgen_func_t *func,
    LLVMPositionBuilderAtEnd(obj->builder, cont_bb);
 }
 
+enum {
+   REG_UNKNOWN = 0,
+   REG_PTR     = 1,
+   REG_INT     = 2,
+   REG_MIXED   = 3,
+};
+
+static inline bool cgen_writes_result(const jit_ir_t *ir)
+{
+   if (ir->result == JIT_REG_INVALID)
+      return false;
+
+   switch (ir->op) {
+   case J_STORE:
+   case J_JUMP:
+   case J_CALL:
+   case J_SEND:
+   case J_RET:
+   case J_TRAP:
+   case J_CMP:
+   case J_CCMP:
+   case J_FCMP:
+   case J_FCCMP:
+   case J_DEBUG:
+   case J_NOP:
+   case MACRO_COPY:
+   case MACRO_MOVE:
+   case MACRO_BZERO:
+   case MACRO_MEMSET:
+   case MACRO_CASE:
+   case MACRO_EXIT:
+   case MACRO_PUTPRIV:
+   case MACRO_PACK:
+   case MACRO_UNPACK:
+   case MACRO_VEC2OP:
+   case MACRO_VEC4OP:
+   case MACRO_MEM_DIRTY:
+   case MACRO_REEXEC:
+   case MACRO_SADD:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static inline uint8_t cgen_val_kind(jit_value_t val, const uint8_t *reg_kind)
+{
+   switch (val.kind) {
+   case JIT_ADDR_CPOOL:
+   case JIT_ADDR_ABS:
+   case JIT_VALUE_LOCUS:
+      return REG_PTR;
+   case JIT_VALUE_REG:
+   case JIT_ADDR_REG:
+      return reg_kind[val.reg];
+   default:
+      return REG_INT;
+   }
+}
+
 static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
 {
    func->llvmfn = llvm_add_fn(obj, func->name, obj->types[LLVM_ENTRY_FN]);
@@ -4260,6 +4355,103 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
 
    cgen_basic_blocks(obj, func, cfg);
 
+   const int nregs = func->source->nregs;
+   const int nirs = func->source->nirs;
+   uint8_t *reg_kind LOCAL = xcalloc_array(nregs, sizeof(uint8_t));
+   uint8_t *def_count LOCAL = xcalloc_array(nregs, sizeof(uint8_t));
+   bool *single_def_bb0 LOCAL = xcalloc_array(nregs, sizeof(bool));
+
+   if (nregs > 0 && cfg->nblocks > 0) {
+      const int bb0_last = cfg->blocks[0].last;
+      for (int i = 0; i < nirs; i++) {
+         const jit_ir_t *ir = &(func->source->irbuf[i]);
+         if (!cgen_writes_result(ir))
+            continue;
+         const jit_reg_t r = ir->result;
+         if (def_count[r] < 2)
+            def_count[r]++;
+         if (i <= bb0_last)
+            single_def_bb0[r] = true;
+      }
+      for (int r = 0; r < nregs; r++) {
+         if (def_count[r] != 1 || mask_test(&cfg->blocks[0].livein, r))
+            single_def_bb0[r] = false;
+      }
+
+      bool changed;
+      do {
+         changed = false;
+         for (int i = 0; i < nirs; i++) {
+            const jit_ir_t *ir = &(func->source->irbuf[i]);
+            if (!cgen_writes_result(ir))
+               continue;
+
+            const jit_reg_t r = ir->result;
+            uint8_t add = REG_UNKNOWN;
+
+            switch (ir->op) {
+            case MACRO_SALLOC:
+            case MACRO_LALLOC:
+            case MACRO_GALLOC:
+            case MACRO_GETPRIV:
+               add = REG_PTR;
+               break;
+
+            case J_LEA:
+            case J_MOV:
+               add = cgen_val_kind(ir->arg1, reg_kind);
+               break;
+
+            case J_ADD:
+               if (ir->cc != JIT_CC_NONE)
+                  add = REG_INT;
+               else {
+                  const uint8_t k1 = cgen_val_kind(ir->arg1, reg_kind);
+                  const uint8_t k2 = cgen_val_kind(ir->arg2, reg_kind);
+                  if (k1 == REG_UNKNOWN || k2 == REG_UNKNOWN)
+                     add = REG_UNKNOWN;
+                  else if ((k1 == REG_PTR && k2 == REG_INT)
+                           || (k1 == REG_INT && k2 == REG_PTR))
+                     add = REG_PTR;
+                  else if (k1 == REG_MIXED || k2 == REG_MIXED)
+                     add = REG_MIXED;
+                  else
+                     add = REG_INT;
+               }
+               break;
+
+            case J_CSEL:
+               {
+                  const uint8_t k1 = cgen_val_kind(ir->arg1, reg_kind);
+                  const uint8_t k2 = cgen_val_kind(ir->arg2, reg_kind);
+                  const bool z1 = (ir->arg1.kind == JIT_VALUE_INT64
+                                   && ir->arg1.int64 == 0);
+                  const bool z2 = (ir->arg2.kind == JIT_VALUE_INT64
+                                   && ir->arg2.int64 == 0);
+                  if (k1 == REG_UNKNOWN || k2 == REG_UNKNOWN)
+                     add = REG_UNKNOWN;
+                  else if ((k1 == REG_PTR && (k2 == REG_PTR || z2))
+                           || (k2 == REG_PTR && z1))
+                     add = REG_PTR;
+                  else
+                     add = k1 | k2;
+               }
+               break;
+
+            default:
+               add = REG_INT;
+               break;
+            }
+
+            const uint8_t next = reg_kind[r] | add;
+            if (next != reg_kind[r]) {
+               reg_kind[r] = next;
+               changed = true;
+            }
+         }
+      } while (changed);
+   }
+
    entry_bb = LLVMGetInsertBlock(obj->builder);
 
    cgen_block_t *cgb = func->blocks;
@@ -4303,6 +4495,13 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
 
          for (int j = 0; j < func->source->nregs; j++) {
             if (mask_test(&cgb->source->livein, j)) {
+               if (cgb > func->blocks && cgb->source->in.count > 0
+                   && single_def_bb0[j]
+                   && func->blocks[0].outregs[j] != NULL) {
+                  cgb->inregs[j] = cgb->outregs[j] = func->blocks[0].outregs[j];
+                  continue;
+               }
+
                LLVMValueRef dom_in = NULL;
                for (int k = 0; k < ndom; k++) {
                   assert(dom[k]->outregs[j] != NULL);
@@ -4320,7 +4519,20 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
                   continue;
                }
 
-               llvm_type_t type = LLVM_INT64;
+               llvm_type_t type = (reg_kind[j] == REG_PTR)
+                  ? LLVM_PTR : LLVM_INT64;
+               if (type != LLVM_PTR && ndom > 0) {
+                  bool all_ptr = true;
+                  for (int k = 0; k < ndom; k++) {
+                     if (!llvm_is_ptr(dom[k]->outregs[j])) {
+                        all_ptr = false;
+                        break;
+                     }
+                  }
+                  if (all_ptr)
+                     type = LLVM_PTR;
+               }
+
                const char *name = cgen_reg_name(j);
                LLVMValueRef init = cgb->source->in.count == 0
                   ? LLVMConstNull(obj->types[type])
@@ -4385,11 +4597,37 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
          if (cgb->inregs[j] != NULL && LLVMIsAPHINode(cgb->inregs[j])
              && LLVMGetInstructionParent(cgb->inregs[j]) == cgb->bbref) {
 
+            const bool phi_is_ptr = llvm_is_ptr(cgb->inregs[j]);
+
             for (int k = 0; k < bb->in.count; k++) {
                const int edge = jit_get_edge(&bb->in, k);
                assert(func->blocks[edge].outregs[j] != NULL);
-               phi_in[k] = func->blocks[edge].outregs[j];
-               phi_bb[k] = func->blocks[edge].exitbb;
+               LLVMBasicBlockRef pred_bb = func->blocks[edge].exitbb;
+               LLVMValueRef val = func->blocks[edge].outregs[j];
+
+               bool dup = false;
+               for (int m = 0; m < k; m++) {
+                  if (phi_bb[m] == pred_bb) {
+                     val = phi_in[m];
+                     dup = true;
+                     break;
+                  }
+               }
+
+               if (!dup && llvm_is_ptr(val) != phi_is_ptr) {
+                  LLVMValueRef term = LLVMGetBasicBlockTerminator(pred_bb);
+                  assert(term != NULL);
+                  LLVMPositionBuilderBefore(obj->builder, term);
+                  if (phi_is_ptr)
+                     val = LLVMBuildIntToPtr(obj->builder, val,
+                                             obj->types[LLVM_PTR], "");
+                  else
+                     val = LLVMBuildPtrToInt(obj->builder, val,
+                                             obj->types[LLVM_INT64], "");
+               }
+
+               phi_in[k] = val;
+               phi_bb[k] = pred_bb;
             }
             LLVMAddIncoming(cgb->inregs[j], phi_in, phi_bb, bb->in.count);
          }
