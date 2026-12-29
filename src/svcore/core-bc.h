@@ -370,8 +370,9 @@ int64_t core_bc_interp(const core_bc_view_t *view, uint32_t shape_idx,
                        uint64_t *wdirty_bmap, uint32_t *wdirty_list,
                        const uint32_t *smap);
 
+#include "svcore/core-loader.h"
+
 // Direct LLVM C API backend (src/svcore/core-emit-llvm.c)
-typedef struct _code_cache code_cache_t;
 typedef struct _jit_cache jit_cache_t;
 
 typedef struct {
@@ -431,32 +432,32 @@ static inline void core_bc_t2_desc_free(core_bc_t2_desc_t *td)
 }
 
 #ifdef ENABLE_LLVM
-void *svcore_llvm_compile_unit(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_compile_unit(core_loader_t *loader, jit_cache_t *cache,
                                const core_bc_view_t *view, uint32_t shape_idx,
                                bool is_4s, bool wdirty, bool force_hot,
                                bool *was_hit_out);
 
-void *svcore_llvm_compile_unit_tier(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_compile_unit_tier(core_loader_t *loader, jit_cache_t *cache,
                                     const core_bc_view_t *view,
                                     uint32_t shape_idx, bool is_4s,
                                     bool wdirty, bool cold_o0,
                                     bool force_hot, bool *was_hit_out);
 
-void *svcore_llvm_try_load_cached(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_try_load_cached(core_loader_t *loader, jit_cache_t *cache,
                                   const core_bc_shape_t *sh,
                                   bool is_4s, bool wdirty);
 
-void *svcore_llvm_try_load_cached_tier(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_try_load_cached_tier(core_loader_t *loader, jit_cache_t *cache,
                                        const core_bc_shape_t *sh,
                                        bool is_4s, bool wdirty,
                                        bool *is_cold_out);
 
-void *svcore_llvm_try_load_cached_tier2_sb(code_cache_t *code,
+void *svcore_llvm_try_load_cached_tier2_sb(core_loader_t *loader,
                                            jit_cache_t *cache,
                                            const core_bc_t2_desc_t *desc,
                                            const char *region_name);
 
-void *svcore_llvm_compile_tier2_sb(code_cache_t *code, jit_cache_t *cache,
+void *svcore_llvm_compile_tier2_sb(core_loader_t *loader, jit_cache_t *cache,
                                    const core_bc_view_t *view,
                                    const core_bc_t2_desc_t *desc,
                                    const char *region_name,
@@ -477,7 +478,7 @@ unsigned svcore_llvm_precompile_buf(jit_cache_t *cache,
 
 const char *svcore_llvm_opt_tier_name(bool hot);
 #else
-static inline void *svcore_llvm_compile_unit(code_cache_t *code,
+static inline void *svcore_llvm_compile_unit(core_loader_t *loader,
                                              jit_cache_t *cache,
                                              const core_bc_view_t *view,
                                              uint32_t shape_idx,
@@ -485,13 +486,13 @@ static inline void *svcore_llvm_compile_unit(code_cache_t *code,
                                              bool force_hot,
                                              bool *was_hit_out)
 {
-   (void)code; (void)cache; (void)view; (void)shape_idx;
+   (void)loader; (void)cache; (void)view; (void)shape_idx;
    (void)is_4s; (void)wdirty; (void)force_hot;
    if (was_hit_out != NULL) *was_hit_out = false;
    return NULL;
 }
 
-static inline void *svcore_llvm_compile_unit_tier(code_cache_t *code,
+static inline void *svcore_llvm_compile_unit_tier(core_loader_t *loader,
                                                   jit_cache_t *cache,
                                                   const core_bc_view_t *view,
                                                   uint32_t shape_idx,
@@ -499,48 +500,48 @@ static inline void *svcore_llvm_compile_unit_tier(code_cache_t *code,
                                                   bool cold_o0, bool force_hot,
                                                   bool *was_hit_out)
 {
-   (void)code; (void)cache; (void)view; (void)shape_idx;
+   (void)loader; (void)cache; (void)view; (void)shape_idx;
    (void)is_4s; (void)wdirty; (void)cold_o0; (void)force_hot;
    if (was_hit_out != NULL) *was_hit_out = false;
    return NULL;
 }
 
-static inline void *svcore_llvm_try_load_cached(code_cache_t *code,
+static inline void *svcore_llvm_try_load_cached(core_loader_t *loader,
                                                 jit_cache_t *cache,
                                                 const core_bc_shape_t *sh,
                                                 bool is_4s, bool wdirty)
 {
-   (void)code; (void)cache; (void)sh; (void)is_4s; (void)wdirty;
+   (void)loader; (void)cache; (void)sh; (void)is_4s; (void)wdirty;
    return NULL;
 }
 
-static inline void *svcore_llvm_try_load_cached_tier(code_cache_t *code,
+static inline void *svcore_llvm_try_load_cached_tier(core_loader_t *loader,
                                                      jit_cache_t *cache,
                                                      const core_bc_shape_t *sh,
                                                      bool is_4s, bool wdirty,
                                                      bool *is_cold_out)
 {
-   (void)code; (void)cache; (void)sh; (void)is_4s; (void)wdirty;
+   (void)loader; (void)cache; (void)sh; (void)is_4s; (void)wdirty;
    if (is_cold_out != NULL) *is_cold_out = false;
    return NULL;
 }
 
 static inline void *svcore_llvm_try_load_cached_tier2_sb(
-   code_cache_t *code, jit_cache_t *cache, const core_bc_t2_desc_t *desc,
+   core_loader_t *loader, jit_cache_t *cache, const core_bc_t2_desc_t *desc,
    const char *region_name)
 {
-   (void)code; (void)cache; (void)desc; (void)region_name;
+   (void)loader; (void)cache; (void)desc; (void)region_name;
    return NULL;
 }
 
-static inline void *svcore_llvm_compile_tier2_sb(code_cache_t *code,
+static inline void *svcore_llvm_compile_tier2_sb(core_loader_t *loader,
                                                  jit_cache_t *cache,
                                                  const core_bc_view_t *view,
                                                  const core_bc_t2_desc_t *desc,
                                                  const char *region_name,
                                                  bool *was_hit_out)
 {
-   (void)code; (void)cache; (void)view; (void)desc; (void)region_name;
+   (void)loader; (void)cache; (void)view; (void)desc; (void)region_name;
    if (was_hit_out != NULL) *was_hit_out = false;
    return NULL;
 }

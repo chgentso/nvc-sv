@@ -21,7 +21,6 @@
 #include "ident.h"
 #include "jit/jit.h"
 #include "jit/jit-cache.h"
-#include "jit/jit-code.h"
 #include "jit/jit-priv.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
@@ -2654,7 +2653,7 @@ struct _rt_svcore_mgr {
 
    // Direct core_bc -> LLVM code sharing & async compile pool
    jit_t                *jit;
-   code_cache_t         *code_cache;
+   core_loader_t        *loader;
    jit_cache_t          *jit_cache;
    core_code_ent_t      *code_tbl;
    uint32_t              code_tbl_cap;
@@ -3322,13 +3321,13 @@ static void mgr_llvm_run_job(rt_svcore_mgr_t *mgr, const core_llvm_job_t *job)
          ? desc_str(&(job->bc_reg->d), job->bc_reg->d.hdr->root_name_str)
          : NULL;
       void *fn = svcore_llvm_try_load_cached_tier2_sb(
-         mgr->code_cache, mgr->jit_cache, job->t2_desc, rname);
+         mgr->loader, mgr->jit_cache, job->t2_desc, rname);
       if (fn == NULL) {
          bool hit = false;
          const core_bc_view_t *view = job->bc_reg
             ? svcore_ensure_bc(job->bc_reg) : job->view;
          fn = svcore_llvm_compile_tier2_sb(
-            mgr->code_cache, mgr->jit_cache, view, job->t2_desc, rname, &hit);
+            mgr->loader, mgr->jit_cache, view, job->t2_desc, rname, &hit);
       }
       if (fn != NULL && job->t2_fn_out != NULL && !load_acquire(&mgr->llvm_stop))
          store_release(job->t2_fn_out, fn);
@@ -3348,7 +3347,7 @@ static void mgr_llvm_run_job(rt_svcore_mgr_t *mgr, const core_llvm_job_t *job)
       const uint32_t uc_shape_idx = job->uc->shape_idx;
       const core_bc_view_t *view = bc_reg ? svcore_ensure_bc(bc_reg) : uc_view;
       void *fn = svcore_llvm_compile_unit_tier(
-         mgr->code_cache, mgr->jit_cache, view, uc_shape_idx,
+         mgr->loader, mgr->jit_cache, view, uc_shape_idx,
          job->is_4s, job->wdirty, job->cold_o0, job->upgrade_hot, &hit);
       if (fn != NULL && !load_acquire(&mgr->llvm_stop)) {
          if (job->cold_o0)
@@ -3404,7 +3403,7 @@ static void *mgr_llvm_worker(void *arg)
 
 static void mgr_llvm_enqueue_job(rt_svcore_mgr_t *mgr, core_llvm_job_t job)
 {
-   if (mgr->code_cache == NULL) {
+   if (mgr->loader == NULL) {
       if (job.t2_desc != NULL) {
          core_bc_t2_desc_free(job.t2_desc);
          free(job.t2_desc);
@@ -3490,7 +3489,7 @@ static void *mgr_probe_cache_once(rt_svcore_mgr_t *mgr, core_unit_code_t *uc,
       if (atomic_cas(&uc->cache_probed, 0, 1)) {
          bool is_cold = false;
          void *fn = svcore_llvm_try_load_cached_tier(
-            mgr->code_cache, mgr->jit_cache, sh, is_4s, wdirty, &is_cold);
+            mgr->loader, mgr->jit_cache, sh, is_4s, wdirty, &is_cold);
          if (fn != NULL) {
             if (is_cold)
                store_release(&uc->cold_fn, fn);
@@ -3663,7 +3662,7 @@ static __attribute__((noinline)) int64_t core_dispatch_slow(
    core_unit_code_t *uc = wdirty ? jf->code_wd : jf->code;
    void **slot_p = wdirty ? &jf->raw_fn_wd : &jf->raw_fn;
    void *fn = NULL;
-   if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
+   if (uc != NULL && mgr != NULL && mgr->loader != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
       fn = load_acquire(&uc->hot_fn);
       if (fn != NULL)
@@ -5640,7 +5639,7 @@ static void tier2_try_build(core_rt_region_t *reg)
 {
    reg->tier2_tried = true;
    rt_svcore_mgr_t *mgr = reg->mgr;
-   if (mgr == NULL || mgr->code_cache == NULL || mgr->verify_llvm
+   if (mgr == NULL || mgr->loader == NULL || mgr->verify_llvm
        || (reg->mt != NULL && !reg->mt->mt_bypass)
        || reg->wdirty_bmap != NULL)
       return;
@@ -12915,15 +12914,18 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
 
    if (jit != NULL && mgr->jit == NULL)
       mgr->jit = jit;
-   if (mgr->code_cache == NULL && jit != NULL) {
-      mgr->code_cache = jit_get_code_cache(jit);
-      mgr->jit_cache  = jit_get_jit_cache(jit);
+#ifdef ENABLE_LLVM
+   if (mgr->loader == NULL && jit != NULL) {
+      mgr->loader    = core_loader_new();
+      extern jit_cache_t *jit_get_jit_cache(jit_t *j);
+      mgr->jit_cache = jit_get_jit_cache(jit);
       const char *ve = getenv("NVC_SVCORE_VERIFY_LLVM");
       mgr->verify_llvm = (ve != NULL && *ve != '\0' && atoi(ve) > 0);
       const char *se = getenv("NVC_SVCORE_SYNC_LLVM");
       mgr->sync_llvm = mgr->verify_llvm
          || (se != NULL && *se != '\0' && atoi(se) > 0);
    }
+#endif
 
    for (uint32_t i = 0; i < h->n_comb_parts; i++) {
       bind_unit_fn(mgr, reg, &d->bc, d->u32_pool, d->comb_parts[i].bc_shape_idx,
@@ -15971,7 +15973,7 @@ static inline int64_t call_unit_2s_wd_mt(core_rt_region_t *reg,
    }
    rt_svcore_mgr_t *mgr = reg->mgr;
    core_unit_code_t *uc = jf->code_wd;
-   if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
+   if (uc != NULL && mgr != NULL && mgr->loader != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
       fn = load_acquire(&uc->hot_fn);
       if (fn != NULL)
@@ -16011,7 +16013,7 @@ static inline int64_t call_unit_4s_wd_mt(core_rt_region_t *reg,
    }
    rt_svcore_mgr_t *mgr = reg->mgr;
    core_unit_code_t *uc = jf->code_wd;
-   if (uc != NULL && mgr != NULL && mgr->code_cache != NULL
+   if (uc != NULL && mgr != NULL && mgr->loader != NULL
        && opt_get_int(OPT_JIT_THRESHOLD) > 0) {
       fn = load_acquire(&uc->hot_fn);
       if (fn != NULL)
@@ -17266,7 +17268,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
    // jobs for executed-but-uncompiled shapes and wait up to <seconds> for completion.
    const char *drain_env = getenv("NVC_JIT_CACHE_DRAIN");
    const int drain_secs = drain_env != NULL ? atoi(drain_env) : 0;
-   const bool do_drain = drain_secs > 0 && mgr->code_cache != NULL
+   const bool do_drain = drain_secs > 0 && mgr->loader != NULL
       && mgr->jit_cache != NULL && opt_get_int(OPT_JIT_CACHE)
       && opt_get_int(OPT_JIT_WORKERS) > 0 && opt_get_int(OPT_JIT_ASYNC);
 
@@ -17373,6 +17375,10 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
    svcore_free_bridges(mgr->model, mgr);
    svcore_mt_pool_free(mgr->mt_pool);
    mgr->mt_pool = NULL;
+   if (!abandoned) {
+      core_loader_free(mgr->loader);
+      mgr->loader = NULL;
+   }
 
    for (unsigned i = 0; i < mgr->regions.count; i++) {
       core_rt_region_t *reg = mgr->regions.items[i];

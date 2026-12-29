@@ -32,9 +32,9 @@
 #include "rt/structs.h"
 #include "rt/wave.h"
 #include "scan.h"
-#include "jit/jit-code.h"
 #include "svcore/core-bc.h"
 #include "svcore/core-ir.h"
+#include "svcore/core-loader.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 #include "vpi/vpi-model.h"
@@ -478,7 +478,7 @@ static int64_t call_bc_both(const core_region_t *r, uint32_t shape_idx,
                                      ma, mb, test_zero_mclean, NULL, NULL, smap);
 
 #ifdef ENABLE_LLVM
-   code_cache_t *cc = code_cache_new();
+   core_loader_t *cc = core_loader_new();
    void *fn = svcore_llvm_compile_unit(cc, NULL, &view, shape_idx,
                                        is_4s, false, true, NULL);
    ck_assert_ptr_nonnull(fn);
@@ -496,7 +496,7 @@ static int64_t call_bc_both(const core_region_t *r, uint32_t shape_idx,
    if (is_4s && sb && sw) ck_assert_mem_eq(sb, sb_i, sw * sizeof(uint64_t));
    if (is_bank && na && nw) ck_assert_mem_eq(na, na_i, nw * sizeof(uint64_t));
    if (is_bank && is_4s && nb && nw) ck_assert_mem_eq(nb, nb_i, nw * sizeof(uint64_t));
-   code_cache_free(cc);
+   core_loader_free(cc);
 #else
    if (sw) memcpy(sa, sa_i, sw * sizeof(uint64_t));
    if (is_4s && sb && sw) memcpy(sb, sb_i, sw * sizeof(uint64_t));
@@ -9510,7 +9510,7 @@ START_TEST(test_svcore_mem_rd_2s_oob_x)
    };
 
 #ifdef ENABLE_LLVM
-   code_cache_t *cc = code_cache_new();
+   core_loader_t *cc = core_loader_new();
    void *fn = svcore_llvm_compile_unit(cc, NULL, &view, 0, true, false, true, NULL);
    ck_assert_ptr_nonnull(fn);
 #endif
@@ -9534,7 +9534,7 @@ START_TEST(test_svcore_mem_rd_2s_oob_x)
    }
 
 #ifdef ENABLE_LLVM
-   code_cache_free(cc);
+   core_loader_free(cc);
 #endif
 }
 END_TEST
@@ -9557,7 +9557,7 @@ static void verify_bc_1u_ops_pair(const core_bc_view_t *view, uint32_t si,
    }
 
 #ifdef ENABLE_LLVM
-   code_cache_t *cc = code_cache_new();
+   core_loader_t *cc = core_loader_new();
    void *fn = svcore_llvm_compile_unit(cc, NULL, view, si, is_4s, false, true, NULL);
    ck_assert_ptr_nonnull(fn);
    uint64_t la[16] = { 0 }, lb[16] = { 0 };
@@ -9572,7 +9572,7 @@ static void verify_bc_1u_ops_pair(const core_bc_view_t *view, uint32_t si,
       if (is_4s && exp_b != NULL)
          ck_assert_uint_eq(lb[w], exp_b[w]);
    }
-   code_cache_free(cc);
+   core_loader_free(cc);
 #endif
 }
 
