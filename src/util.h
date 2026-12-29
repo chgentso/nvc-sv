@@ -270,6 +270,8 @@ void set_ctrl_c_handler(void (*fn)(void *), void *arg);
 void term_init(void);
 bool color_terminal(void);
 bool utf8_terminal(void);
+size_t utf8_valid_len(const unsigned char *p, const unsigned char *end);
+bool utf8_is_valid(const char *s);
 int terminal_width(void);
 
 const char *ordinal_str(int n);

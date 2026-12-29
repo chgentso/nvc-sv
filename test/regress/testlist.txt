@@ -4658,3 +4658,8 @@ r20320_sv_config_liblist shell
 r20320_vhdl_pos normal,2019
 r20320_vhdl_neg shell
 r20320_vhdl_neg2 shell
+r30320_sv_pat shell
+r30320_sv_lit_enum shell
+r30320_sv_bits verilog
+r30320_scan_json shell
+r30320_cli_deps shell

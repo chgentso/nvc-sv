@@ -67,6 +67,7 @@
 #include "vpi/vpi-model.h"
 
 #include <getopt.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -3331,22 +3332,22 @@ static int print_deps_cmd(int argc, char **argv, cmd_state_t *state)
    while ((c = getopt_long(next_cmd, argv, spec, long_options, &index)) != -1) {
       switch (c) {
       case 0: break;  // Set a flag
-      case '?': bad_option("make", argv);
-      case ':': missing_argument("make", argv);
+      case '?': bad_option("--print-deps", argv);
+      case ':': missing_argument("--print-deps", argv);
       default: abort();
       }
    }
 
    const int count = next_cmd - optind;
-   tree_t *targets = NULL;
+   object_t **targets = NULL;
    if (count > 0)
-      targets = xmalloc_array(count, sizeof(tree_t));
+      targets = xmalloc_array(count, sizeof(object_t *));
 
    for (int i = optind; i < next_cmd; i++) {
       ident_t name = to_unit_name(argv[i]);
       ident_t elab = ident_prefix(name, well_known(W_ELAB), '.');
-      if ((targets[i - optind] = lib_get(state->work, elab)) == NULL) {
-         if ((targets[i - optind] = lib_get(state->work, name)) == NULL)
+      if ((targets[i - optind] = lib_get_generic(state->work, elab, NULL)) == NULL) {
+         if ((targets[i - optind] = lib_get_generic(state->work, name, NULL)) == NULL)
             fatal("cannot find unit %s in library %s",
                   istr(name), istr(lib_name(state->work)));
       }
@@ -3396,13 +3397,14 @@ static int make_cmd(int argc, char **argv, cmd_state_t *state)
    }
 
    const int count = next_cmd - optind;
-   tree_t *targets = xmalloc_array(count, sizeof(tree_t));
+   object_t **targets = count > 0
+      ? xmalloc_array(count, sizeof(object_t *)) : NULL;
 
    for (int i = optind; i < next_cmd; i++) {
       ident_t name = to_unit_name(argv[i]);
       ident_t elab = ident_prefix(name, well_known(W_ELAB), '.');
-      if ((targets[i - optind] = lib_get(state->work, elab)) == NULL) {
-         if ((targets[i - optind] = lib_get(state->work, name)) == NULL)
+      if ((targets[i - optind] = lib_get_generic(state->work, elab, NULL)) == NULL) {
+         if ((targets[i - optind] = lib_get_generic(state->work, name, NULL)) == NULL)
             fatal("cannot find unit %s in library %s",
                   istr(name), istr(lib_name(state->work)));
       }
@@ -4912,22 +4914,33 @@ static message_style_t parse_message_style(const char *str)
 
 static size_t parse_size(const char *str)
 {
+   errno = 0;
    char *eptr;
-   const ssize_t size = strtoll(str, &eptr, 0);
+   const long long size = strtoll(str, &eptr, 0);
 
-   if (size <= 0)
+   if (eptr == str || size <= 0)
       fatal("invalid size '%s' (must be positive)", str);
-   else if (*eptr == '\0')
-      return size;
-   else if (strcasecmp(eptr, "k") == 0)
-      return size * 1024;
-   else if (strcasecmp(eptr, "m") == 0)
-      return size * 1024 * 1024;
-   else if (strcasecmp(eptr, "g") == 0)
-      return size * 1024 * 1024 * 1024;
+   else if (errno == ERANGE)
+      fatal("size '%s' is too large", str);
 
-   fatal("invalid size '%s' (expected a number with optional k, m, "
-         "or g suffix)", str);
+   ssize_t mult = 1;
+   if (*eptr == '\0')
+      mult = 1;
+   else if (strcasecmp(eptr, "k") == 0)
+      mult = 1024;
+   else if (strcasecmp(eptr, "m") == 0)
+      mult = 1024 * 1024;
+   else if (strcasecmp(eptr, "g") == 0)
+      mult = 1024 * 1024 * 1024;
+   else
+      fatal("invalid size '%s' (expected a number with optional k, m, "
+            "or g suffix)", str);
+
+   ssize_t scaled;
+   if (__builtin_mul_overflow((ssize_t)size, mult, &scaled) || scaled <= 0)
+      fatal("size '%s' is too large", str);
+
+   return (size_t)scaled;
 }
 
 static void parse_library_map(char *str)

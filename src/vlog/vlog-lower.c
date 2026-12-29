@@ -15081,15 +15081,23 @@ static vlog_node_t *vlog_pattern_items(vlog_node_t v, int *count)
    // The items of an assignment pattern with replications expanded
 
    const int nparams = vlog_params(v);
+   const int64_t max_items = 1 << 24;
 
-   int total = 0;
+   int64_t total = 0;
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
-      if (vlog_subkind(item) == 2)
-         total += vlog_must_be_const(vlog_left(item))
-            * vlog_params(vlog_right(item));
-      else
+      if (vlog_subkind(item) == 2) {
+         const int64_t rep = vlog_must_be_const(vlog_left(item));
+         const int64_t inner = vlog_params(vlog_right(item));
+         if (rep < 0 || (inner > 0 && rep > (max_items - total) / inner))
+            fatal_at(vlog_loc(v), "assignment pattern has too many elements");
+         total += rep * inner;
+      }
+      else {
+         if (total >= max_items)
+            fatal_at(vlog_loc(v), "assignment pattern has too many elements");
          total++;
+      }
    }
 
    vlog_node_t *items = xmalloc_array(MAX(total, 1), sizeof(vlog_node_t));
@@ -15109,7 +15117,7 @@ static vlog_node_t *vlog_pattern_items(vlog_node_t v, int *count)
          items[pos++] = item;
    }
 
-   *count = total;
+   *count = (int)total;
    return items;
 }
 
@@ -15412,6 +15420,10 @@ static mir_value_t vlog_lower_pattern_with_type(vlog_gen_t *g, vlog_node_t v,
                fatal_at(vlog_loc(key), "struct or union has no field %pQ",
                         vlog_ident(key));
          }
+
+         if (field >= ndecls)
+            fatal_at(vlog_loc(item), "struct assignment pattern has too many "
+                     "elements");
 
          vlog_node_t fd = vlog_decl(base, field);
          const type_info_t *fti = vlog_type_info(g, vlog_type(fd));
@@ -29001,16 +29013,18 @@ static mir_value_t vlog_lower_enum_method(vlog_gen_t *g, vlog_node_t v)
          mir_value_t cur = vlog_lower_rvalue(g, prefix);
          mir_value_t res = mir_add_var(g->mu, ti->type, ti->stamp,
                                        ident_uniq("enum"), MIR_VAR_TEMP);
-         mir_build_store(g->mu, res, vals[method == V_METHOD_ENUM_NEXT
-                                          ? 0 : nnames - 1]);
+         mir_build_store(g->mu, res, vlog_lower_default_value(g, ti));
 
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t tab = MIR_NULL_VALUE, step_mod = MIR_NULL_VALUE;
          mir_value_t n_c = mir_const(g->mu, t_offset, nnames);
          int64_t step = 0;
 
-         if (has_const)
-            step = method == V_METHOD_ENUM_PREV ? -const_step : const_step;
+         if (has_const) {
+            const int64_t norm =
+               (int64_t)((uint32_t)const_step % (uint32_t)nnames);
+            step = method == V_METHOD_ENUM_PREV ? -norm : norm;
+         }
          else {
             mir_type_t t_arr = mir_carray_type(g->mu, nnames, ti->type);
             tab = mir_add_var(g->mu, t_arr, ti->stamp,

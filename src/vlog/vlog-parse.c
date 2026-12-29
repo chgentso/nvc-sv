@@ -5678,51 +5678,126 @@ static void p_list_of_arguments(vlog_node_t call)
 static vlog_node_t foreach_number(int64_t value, const loc_t *loc);
 static bool is_simple_type_token(token_t tok);
 
-static bool type_has_const_size(vlog_node_t t)
+static bool type_const_bits(vlog_node_t t, uint64_t *bits)
 {
-   // False if a dimension depends on a parameter which is not yet folded
+   // Exact constant packed bit width, or false if the type is dynamic,
+   // unpacked, parameter-dependent, or wider than INT32_MAX
+
+   if (t == NULL)
+      return false;
 
    switch (vlog_kind(t)) {
+   case V_TYPE_DECL:
+      if (vlog_flags(t) & VLOG_F_TYPEPARAM)
+         return false;
+      return vlog_has_type(t) && type_const_bits(vlog_type(t), bits);
+   case V_ENUM_DECL:
+      return vlog_has_type(t) && type_const_bits(vlog_type(t), bits);
    case V_DATA_TYPE:
       {
-         if (vlog_subkind(t) == DT_IMPLICIT
-             && (vlog_params(t) == 1 || (vlog_has_ident(t) && vlog_has_type(t))))
-            return false;
+         uint64_t elem = 0;
+         const data_type_t dt = vlog_subkind(t);
+         if (dt == DT_IMPLICIT) {
+            if (vlog_params(t) == 1
+                || (vlog_has_ident(t) && vlog_has_type(t))
+                || !vlog_has_type(t))
+               return false;
+            if (!type_const_bits(vlog_type(t), &elem))
+               return false;
+         }
+         else {
+            switch (dt) {
+            case DT_REAL:
+            case DT_REALTIME:
+               if (vlog_ranges(t) > 0 || vlog_has_type(t))
+                  return false;
+               *bits = 64;
+               return true;
+            case DT_SHORTREAL:
+               if (vlog_ranges(t) > 0 || vlog_has_type(t))
+                  return false;
+               *bits = 32;
+               return true;
+            case DT_LOGIC:
+            case DT_BIT:
+               elem = 1;
+               break;
+            case DT_BYTE:     elem = 8; break;
+            case DT_SHORTINT: elem = 16; break;
+            case DT_INT:
+            case DT_INTEGER:  elem = 32; break;
+            case DT_LONGINT:
+            case DT_TIME:     elem = 64; break;
+            default:
+               return false;
+            }
 
+            if (vlog_has_type(t) && !type_const_bits(vlog_type(t), &elem))
+               return false;
+         }
+
+         uint64_t total = elem;
          const int nranges = vlog_ranges(t);
          for (int i = 0; i < nranges; i++) {
             vlog_node_t r = vlog_range(t, i);
             int64_t left, right;
-            if (vlog_subkind(r) == V_DIM_UNSIZED || !vlog_bounds(r, &left, &right))
+            if (vlog_subkind(r) != V_DIM_PACKED
+                || !vlog_bounds(r, &left, &right))
                return false;
+
+            const uint64_t hi = left >= right ? (uint64_t)left : (uint64_t)right;
+            const uint64_t lo = left >= right ? (uint64_t)right : (uint64_t)left;
+            const uint64_t span = hi - lo;
+            if (span >= (uint64_t)INT32_MAX)
+               return false;
+
+            const uint64_t dim = span + 1;
+            if (total > (uint64_t)INT32_MAX / dim)
+               return false;
+
+            total *= dim;
          }
 
-         return !vlog_has_type(t) || type_has_const_size(vlog_type(t));
+         if (total == 0 || total > (uint64_t)INT32_MAX)
+            return false;
+
+         *bits = total;
+         return true;
       }
-   case V_TYPE_DECL:
-   case V_ENUM_DECL:
-      return !vlog_has_type(t) || type_has_const_size(vlog_type(t));
    case V_STRUCT_DECL:
    case V_UNION_DECL:
       {
+         if (!(vlog_flags(t) & VLOG_F_PACKED))
+            return false;
+
+         uint64_t total = 0;
          const int ndecls = vlog_decls(t);
          for (int i = 0; i < ndecls; i++) {
             vlog_node_t m = vlog_decl(t, i);
-            const int nranges = vlog_ranges(m);
-            for (int j = 0; j < nranges; j++) {
-               int64_t left, right;
-               if (!vlog_bounds(vlog_range(m, j), &left, &right))
-                  return false;
-            }
-
-            if (vlog_has_type(m) && !type_has_const_size(vlog_type(m)))
+            if (vlog_ranges(m) > 0 || !vlog_has_type(m))
                return false;
+
+            uint64_t mbits;
+            if (!type_const_bits(vlog_type(m), &mbits))
+               return false;
+
+            if (vlog_kind(t) == V_STRUCT_DECL) {
+               if (mbits > (uint64_t)INT32_MAX - total)
+                  return false;
+               total += mbits;
+            }
+            else if (mbits > total)
+               total = mbits;
          }
 
+         if (total == 0 || total > (uint64_t)INT32_MAX)
+            return false;
+
+         *bits = total;
          return true;
       }
    default:
-      return true;
+      return false;
    }
 }
 
@@ -5794,26 +5869,42 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
       sampled_calls++;
 
    if (optional(tLPAREN)) {
-      if (subk == V_SYSTF_BITS
-          && ((scan(tBIT, tLOGIC, tREG, tBYTE, tSHORTINT, tSVINT, tLONGINT,
-                    tINTEGER, tTIME) && peek_nth(2) != tTICK)
-              || (peek() == tID && peek_nth(2) == tRPAREN
-                  && vlog_symtab_query(symtab, peek_ident_nth(1)) != NULL
-                  && vlog_kind(vlog_symtab_query(
-                                  symtab, peek_ident_nth(1))) == V_TYPE_DECL
-                  && !(vlog_flags(vlog_symtab_query(
-                                     symtab, peek_ident_nth(1)))
-                       & VLOG_F_TYPEPARAM)
-                  && type_has_const_size(vlog_symtab_query(
-                                            symtab, peek_ident_nth(1)))
-                  && vlog_size(vlog_symtab_query(
-                                  symtab, peek_ident_nth(1))) > 0))) {
-         // A built-in type
-         vlog_node_t dt = p_data_type();
-         vlog_add_param(v, foreach_number(vlog_size(dt), &state.last_loc));
-         vlog_node_t n = vlog_param(v, 0);
-         consume(tRPAREN);
-         return n;
+      if (subk == V_SYSTF_BITS) {
+         uint64_t bits;
+         if (scan(tBIT, tLOGIC, tREG, tBYTE, tSHORTINT, tSVINT, tLONGINT,
+                  tINTEGER, tTIME) && peek_nth(2) != tTICK) {
+            // A built-in type
+            vlog_node_t dt = p_data_type();
+            if (type_const_bits(dt, &bits)) {
+               consume(tRPAREN);
+               return foreach_number(bits, &state.last_loc);
+            }
+
+            vlog_node_t decl = vlog_new(V_VAR_DECL);
+            vlog_set_ident(decl, ident_uniq("bits"));
+            vlog_set_type(decl, dt);
+            vlog_set_loc(decl, &state.last_loc);
+
+            vlog_node_t ref = vlog_new(V_REF);
+            vlog_set_ident(ref, vlog_ident(decl));
+            vlog_set_ref(ref, decl);
+            vlog_set_loc(ref, &state.last_loc);
+            vlog_add_param(v, ref);
+
+            consume(tRPAREN);
+            vlog_set_loc(v, CURRENT_LOC);
+            return v;
+         }
+         if (peek() == tID && peek_nth(2) == tRPAREN) {
+            vlog_node_t td = vlog_symtab_query(symtab, peek_ident_nth(1));
+            if (td != NULL && vlog_kind(td) == V_TYPE_DECL
+                && !(vlog_flags(td) & VLOG_F_TYPEPARAM)
+                && type_const_bits(td, &bits)) {
+               consume(tID);
+               consume(tRPAREN);
+               return foreach_number(bits, &state.last_loc);
+            }
+         }
       }
 
       vlog_node_t bits_td = NULL;
@@ -5866,9 +5957,10 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
             }
 
             consume(tRPAREN);
-            if (!(vlog_flags(td) & VLOG_F_TYPEPARAM) && type_has_const_size(dt)
-                && vlog_size(dt) > 0)
-               return foreach_number(vlog_size(dt), &state.last_loc);
+            uint64_t bits;
+            if (!(vlog_flags(td) & VLOG_F_TYPEPARAM)
+                && type_const_bits(dt, &bits))
+               return foreach_number(bits, &state.last_loc);
 
             vlog_node_t decl = vlog_new(V_VAR_DECL);
             vlog_set_ident(decl, ident_uniq("bits"));
@@ -5914,21 +6006,9 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
          vlog_node_t dt = p_data_type();
          consume(tRPAREN);
 
-         if (subk == V_SYSTF_BITS && vlog_kind(dt) == V_DATA_TYPE) {
-            switch (vlog_subkind(dt)) {
-            case DT_REAL:
-            case DT_REALTIME:
-               return foreach_number(64, &state.last_loc);
-            case DT_SHORTREAL:
-               return foreach_number(32, &state.last_loc);
-            default:
-               break;
-            }
-         }
-
-         if (subk == V_SYSTF_BITS && type_has_const_size(dt)
-             && vlog_size(dt) > 0)
-            return foreach_number(vlog_size(dt), &state.last_loc);
+         uint64_t bits;
+         if (subk == V_SYSTF_BITS && type_const_bits(dt, &bits))
+            return foreach_number(bits, &state.last_loc);
 
          vlog_node_t decl = vlog_new(V_VAR_DECL);
          vlog_set_ident(decl, ident_uniq("typearg"));

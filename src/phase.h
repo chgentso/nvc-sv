@@ -79,8 +79,8 @@ void dump(tree_t top);
 // Dump VHDL node with indentation no trailing newline
 void vhdl_dump(tree_t t, int indent);
 
-// Generate a makefile for the givein unit
-void make(tree_t *targets, int count, FILE *out);
+// Generate a makefile for the given units
+void make(object_t **targets, int count, FILE *out);
 
 // Read the next unit from the input file
 tree_t parse(void);

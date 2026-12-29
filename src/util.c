@@ -1,5 +1,6 @@
 //
 //  Copyright (C) 2011-2025  Nick Gasson
+//  Copyright (C) 2026  Christos Gentsos
 //
 //  This program is free software: you can redistribute it and/or modify
 //  it under the terms of the GNU General Public License as published by
@@ -333,6 +334,48 @@ bool color_terminal(void)
 bool utf8_terminal(void)
 {
    return want_utf8;
+}
+
+size_t utf8_valid_len(const unsigned char *p, const unsigned char *end)
+{
+   if (p >= end)
+      return 0;
+
+   const unsigned char c0 = p[0];
+   if (c0 < 0x80)
+      return 1;
+   else if (c0 >= 0xc2 && c0 <= 0xdf) {
+      if (end - p >= 2 && (p[1] & 0xc0) == 0x80)
+         return 2;
+   }
+   else if (c0 >= 0xe0 && c0 <= 0xef) {
+      if (end - p >= 3 && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80
+          && !(c0 == 0xe0 && p[1] < 0xa0)
+          && !(c0 == 0xed && p[1] >= 0xa0))
+         return 3;
+   }
+   else if (c0 >= 0xf0 && c0 <= 0xf4) {
+      if (end - p >= 4 && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80
+          && (p[3] & 0xc0) == 0x80
+          && !(c0 == 0xf0 && p[1] < 0x90)
+          && !(c0 == 0xf4 && p[1] > 0x8f))
+         return 4;
+   }
+
+   return 0;
+}
+
+bool utf8_is_valid(const char *s)
+{
+   const unsigned char *p = (const unsigned char *)s;
+   const unsigned char *end = p + strlen(s);
+   while (p < end) {
+      const size_t n = utf8_valid_len(p, end);
+      if (n == 0)
+         return false;
+      p += n;
+   }
+   return true;
 }
 
 void print_centred(const char *text)

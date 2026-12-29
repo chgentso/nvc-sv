@@ -303,7 +303,9 @@ number_t number_new(const char *str, const loc_t *loc)
          p++;
          unsized = true;
       }
-      else if (tick != NULL) {
+      else if (tick == NULL)
+         unsized = true;
+      else {
          int64_t big = 0;
          for (const char *p = str; p < tick; p++) {
             if (*p >= '0' && *p <= '9') {
@@ -340,16 +342,17 @@ number_t number_new(const char *str, const loc_t *loc)
       // The width of an unsized number is at least 32 bits and large enough
       // for all the digits (IEEE 1800 5.7.1)
       int bits = 0;
+      const char *q = NULL;
       switch (*p) {
-      case 'B': case 'b': bits = 1; break;
-      case 'O': case 'o': bits = 3; break;
-      case 'H': case 'h': bits = 4; break;
-      case 'D': case 'd': bits = 0; break;
+      case 'B': case 'b': bits = 1; q = p + 1; break;
+      case 'O': case 'o': bits = 3; q = p + 1; break;
+      case 'H': case 'h': bits = 4; q = p + 1; break;
+      case 'D': case 'd': bits = 0; q = p + 1; break;
+      case '0'...'9':     bits = 0; q = p;     break;
       default: break;
       }
 
-      if (bits > 0 || *p == 'D' || *p == 'd') {
-         const char *q = p + 1;
+      if (q != NULL) {
          while (isspace_iso88591(*q) || *q == '0' || *q == '_')
             q++;   // Leading zeros do not need bits
 
@@ -358,7 +361,7 @@ number_t number_new(const char *str, const loc_t *loc)
             ndigits += *q != '_';
 
          const int64_t need = bits > 0 ? ndigits * bits
-            : (int64_t)(ndigits * 3.3219281) + 1;   // Digits of decimal
+            : (int64_t)(ndigits * 3.3219281) + 2;   // Digits of decimal
          if (need > width)
             width = MIN(need, MAX_NUMBER_WIDTH);
       }
@@ -428,6 +431,25 @@ number_t number_new(const char *str, const loc_t *loc)
                default:
                   error_at(loc, "invalid character '%c' in decimal number %s",
                            *p, str);
+               }
+            }
+
+            if (unsized) {
+               int mag_bits = 0;
+               for (int i = nused - 1; i >= 0; i--) {
+                  if (result->words[i] != 0) {
+                     mag_bits = i * 64 + (64 - __builtin_clzll(result->words[i]));
+                     break;
+                  }
+               }
+
+               const int need = MAX(32, mag_bits + (result->issigned ? 1 : 0));
+               if (need < width) {
+                  const int new_nwords = BIGNUM_WORDS(need);
+                  if (new_nwords < bignum_words(result))
+                     memset(result->words + new_nwords, 0,
+                            new_nwords * sizeof(uint64_t));
+                  result->width = need;
                }
             }
          }
@@ -572,18 +594,6 @@ number_t number_new(const char *str, const loc_t *loc)
          default:
             break;
          }
-      }
-   }
-
-   if (unsized && radix == RADIX_DEC && width > 32 && *str != '"') {
-      // The width of the estimate is only an upper bound: use that of the value
-      int hb = width - 1;
-      while (hb > 31 && !(result->words[hb / 64] >> (hb % 64) & 1))
-         hb--;
-
-      if (hb + 1 < width) {
-         char *sized LOCAL = xasprintf("%d%s", hb + 1, str);
-         return number_new(sized, loc);
       }
    }
 

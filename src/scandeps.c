@@ -48,24 +48,55 @@ typedef struct {
    unsigned    nseen, maxseen;
 } scan_ctx_t;
 
-void scan_json_string(text_buf_t *tb, const char *str)
+static void scan_json_str_ex(text_buf_t *tb, const char *str, bool latin1)
 {
+   const unsigned char *p = (const unsigned char *)str;
+   const unsigned char *end = p + strlen(str);
+
    tb_append(tb, '"');
-   for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+   while (p < end) {
       switch (*p) {
-      case '"':  tb_cat(tb, "\\\""); break;
-      case '\\': tb_cat(tb, "\\\\"); break;
-      case '\n': tb_cat(tb, "\\n"); break;
-      case '\r': tb_cat(tb, "\\r"); break;
-      case '\t': tb_cat(tb, "\\t"); break;
+      case '"':  tb_cat(tb, "\\\""); p++; break;
+      case '\\': tb_cat(tb, "\\\\"); p++; break;
+      case '\n': tb_cat(tb, "\\n"); p++; break;
+      case '\r': tb_cat(tb, "\\r"); p++; break;
+      case '\t': tb_cat(tb, "\\t"); p++; break;
       default:
-         if (*p < 0x20)
+         if (*p < 0x20 || *p == 0x7f) {
             tb_printf(tb, "\\u%04x", *p);
-         else
+            p++;
+         }
+         else if (*p >= 0x80) {
+            if (!latin1) {
+               const size_t n = utf8_valid_len(p, end);
+               if (n > 0) {
+                  for (size_t i = 0; i < n; i++)
+                     tb_append(tb, p[i]);
+                  p += n;
+                  break;
+               }
+            }
+            tb_append(tb, 0xc0 | (*p >> 6));
+            tb_append(tb, 0x80 | (*p & 0x3f));
+            p++;
+         }
+         else {
             tb_append(tb, *p);
+            p++;
+         }
       }
    }
    tb_append(tb, '"');
+}
+
+void scan_json_string(text_buf_t *tb, const char *str)
+{
+   scan_json_str_ex(tb, str, !utf8_is_valid(str));
+}
+
+static void scan_json_path(text_buf_t *tb, const char *str)
+{
+   scan_json_str_ex(tb, str, false);
 }
 
 static void scan_json_list_item(text_buf_t *tb, unsigned *count,
@@ -272,7 +303,7 @@ static void sym_json_pos(text_buf_t *tb, const loc_t *loc, const char *file,
    const char *f = loc_file_str(loc);
    if (f != NULL && strcmp(f, file) != 0) {
       tb_cat(tb, ",\"file\":");
-      scan_json_string(tb, f);
+      scan_json_path(tb, f);
    }
 }
 
@@ -637,7 +668,7 @@ static void sym_add_ref(sym_ctx_t *sc, const char *name, const char *kind,
    const char *f = loc_file_str(loc);
    if (f != NULL && strcmp(f, sc->file) != 0) {
       tb_cat(sc->refs, ",\"file\":");
-      scan_json_string(sc->refs, f);
+      scan_json_path(sc->refs, f);
    }
 
    if (target != NULL && target_name != NULL
@@ -646,7 +677,7 @@ static void sym_add_ref(sym_ctx_t *sc, const char *name, const char *kind,
       const char *tf = loc_file_str(target);
       if (tf != NULL && strcmp(tf, sc->file) != 0) {
          tb_cat(sc->refs, ",\"to_file\":");
-         scan_json_string(sc->refs, tf);
+         scan_json_path(sc->refs, tf);
       }
    }
 
@@ -2616,7 +2647,7 @@ unsigned scan_file_deps(const char *file, text_buf_t *json)
    }
 
    tb_cat(json, "{\"file\":");
-   scan_json_string(json, file);
+   scan_json_path(json, file);
    tb_printf(json, ",\"language\":\"%s\",\"units\":[%s],\"requires\":[",
              language, tb_get(units));
 

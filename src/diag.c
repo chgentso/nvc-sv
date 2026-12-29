@@ -1341,24 +1341,38 @@ static void json_string(text_buf_t *tb, const char *str, size_t len,
 {
    tb_append(tb, '"');
 
-   for (const unsigned char *p = (const unsigned char *)str;
-        p < (const unsigned char *)str + len; p++) {
+   const unsigned char *end = (const unsigned char *)str + len;
+   for (const unsigned char *p = (const unsigned char *)str; p < end; ) {
       switch (*p) {
-      case '"':  tb_cat(tb, "\\\""); break;
-      case '\\': tb_cat(tb, "\\\\"); break;
-      case '\n': tb_cat(tb, "\\n"); break;
-      case '\r': tb_cat(tb, "\\r"); break;
-      case '\t': tb_cat(tb, "\\t"); break;
+      case '"':  tb_cat(tb, "\\\""); p++; break;
+      case '\\': tb_cat(tb, "\\\\"); p++; break;
+      case '\n': tb_cat(tb, "\\n"); p++; break;
+      case '\r': tb_cat(tb, "\\r"); p++; break;
+      case '\t': tb_cat(tb, "\\t"); p++; break;
       default:
-         if (*p < 0x20 || *p == 0x7f)
+         if (*p < 0x20 || *p == 0x7f) {
             tb_printf(tb, "\\u%04x", *p);
-         else if (*p >= 0x80 && latin1) {
-            // Convert the ISO-8859-1 internal encoding to UTF-8
-            tb_append(tb, 0xc2 + (*p > 0xbf));
-            tb_append(tb, (*p & 0x3f) + 0x80);
+            p++;
          }
-         else
+         else if (*p >= 0x80) {
+            if (!latin1) {
+               const size_t n = utf8_valid_len(p, end);
+               if (n > 0) {
+                  for (size_t i = 0; i < n; i++)
+                     tb_append(tb, p[i]);
+                  p += n;
+                  break;
+               }
+            }
+            // Convert ISO-8859-1 or invalid UTF-8 byte to UTF-8
+            tb_append(tb, 0xc0 | (*p >> 6));
+            tb_append(tb, 0x80 | (*p & 0x3f));
+            p++;
+         }
+         else {
             tb_append(tb, *p);
+            p++;
+         }
       }
    }
 

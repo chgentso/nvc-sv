@@ -2027,8 +2027,76 @@ static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
       return;
    }
 
-   // Non-array struct/union target
+   // Non-array struct/union or packed vector target
    vlog_node_t ttype = vlog_get_type(target);
+   if (ttype != NULL && seen_pos && vlog_kind(ttype) == V_STRUCT_DECL) {
+      const int ndecls = vlog_decls(ttype);
+      int64_t total = 0;
+      bool known = true;
+      for (int i = 0; i < nparams && known; i++) {
+         vlog_node_t item = vlog_param(pat, i);
+         if (vlog_subkind(item) == 2) {
+            int64_t rep;
+            if (!vlog_get_const(vlog_left(item), &rep) || rep <= 0)
+               known = false;
+            else {
+               const int64_t inner = vlog_params(vlog_right(item));
+               if (inner > 0 && rep > (INT64_MAX - total) / inner)
+                  total = (int64_t)ndecls + 1;
+               else
+                  total += rep * inner;
+            }
+         }
+         else if (vlog_subkind(item) == 0 && !vlog_has_left(item))
+            total++;
+      }
+
+      if (known && total != ndecls)
+         error_at(vlog_loc(pat), "struct assignment pattern has %"PRIi64
+                  " element%s but target struct has %d member%s",
+                  total, total == 1 ? "" : "s",
+                  ndecls, ndecls == 1 ? "" : "s");
+      return;
+   }
+   else if (ttype != NULL && seen_pos && vlog_kind(ttype) == V_DATA_TYPE
+            && vlog_ranges(ttype) > 0
+            && vlog_subkind(ttype) != DT_DYNARRAY
+            && vlog_subkind(ttype) != DT_QUEUE
+            && vlog_subkind(ttype) != DT_ASSOC
+            && vlog_kind(target) != V_BIT_SELECT
+            && vlog_kind(target) != V_PART_SELECT) {
+      int64_t dl, dr;
+      if (vlog_eval_bounds(vlog_range(ttype, 0), &dl, &dr)) {
+         const int64_t lo = MIN(dl, dr), hi = MAX(dl, dr);
+         const int64_t size = hi - lo + 1;
+         int64_t total = 0;
+         bool known = true;
+         for (int i = 0; i < nparams && known; i++) {
+            vlog_node_t item = vlog_param(pat, i);
+            if (vlog_subkind(item) == 2) {
+               int64_t rep;
+               if (!vlog_get_const(vlog_left(item), &rep) || rep <= 0)
+                  known = false;
+               else {
+                  const int64_t inner = vlog_params(vlog_right(item));
+                  if (inner > 0 && rep > (INT64_MAX - total) / inner)
+                     total = size + 1;
+                  else
+                     total += rep * inner;
+               }
+            }
+            else if (vlog_subkind(item) == 0 && !vlog_has_left(item))
+               total++;
+         }
+
+         if (known && total != size)
+            error_at(vlog_loc(pat), "array assignment pattern has %"PRIi64
+                     " element%s but target array has %"PRIi64,
+                     total, total == 1 ? "" : "s", size);
+      }
+      return;
+   }
+
    if (ttype != NULL && (vlog_kind(ttype) == V_STRUCT_DECL
                          || vlog_kind(ttype) == V_UNION_DECL)
        && seen_keyed) {
@@ -3227,8 +3295,14 @@ static void vlog_check_enum_decl(vlog_node_t v)
             uval = (uint64_t)neg & ((UINT64_C(1) << base_bits) - 1);
             have_val = true;
          }
-         else
+         else {
+            if (neg < 0 && ((vlog_flags(vlog_value(value)) & VLOG_F_UNSIZED)
+                            || number_width(unum) > base_bits))
+               error_at(vlog_loc(value), "enumeration value %"PRIi64" for %pQ "
+                        "is out of range for %u-bit unsigned base type",
+                        neg, vlog_ident(n), base_bits);
             have_val = false;
+         }
          continue;
       }
 
@@ -3298,14 +3372,11 @@ static void vlog_check_enum_decl(vlog_node_t v)
       number_t num = vlog_number(value);
 
       // An unsized literal has the width of an integer
-      if (base != NULL && vlog_kind(base) == V_DATA_TYPE
-          && vlog_ranges(base) > 0) {
-         const unsigned width = number_width(num), bits = vlog_size(base);
-         if (bits > 0 && width != 32 && width != bits)
-            error_at(vlog_loc(value), "the size of the value of enumeration "
-                     "name %pQ is %u but the base type has %u bits",
-                     vlog_ident(n), width, bits);
-      }
+      if (base_bits > 0 && !(vlog_flags(value) & VLOG_F_UNSIZED)
+          && number_width(num) != base_bits)
+         error_at(vlog_loc(value), "the size of the value of enumeration "
+                  "name %pQ is %u but the base type has %u bits",
+                  vlog_ident(n), number_width(num), base_bits);
    }
 }
 
@@ -8505,6 +8576,8 @@ static type_mask_t vlog_check_pattern_expr_ex(vlog_node_t v, bool sized_dyn)
 
    bool seen_pos = false, seen_keyed = false, seen_default = false;
    const int nparams = vlog_params(v);
+   int64_t total_items = 0;
+   const int64_t max_items = 1 << 24;
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
       if (vlog_kind(item) != V_PATTERN_ITEM)
@@ -8524,48 +8597,87 @@ static type_mask_t vlog_check_pattern_expr_ex(vlog_node_t v, bool sized_dyn)
          if (vlog_has_left(item)) {
             vlog_node_t count = vlog_left(item);
             const type_mask_t cmask = vlog_check_expr(count);
+            vlog_node_t cnode = count;
+            for (int depth = 0; depth < 8 && vlog_kind(cnode) == V_REF
+                    && vlog_has_ref(cnode)
+                    && (vlog_kind(vlog_ref(cnode)) == V_LOCALPARAM
+                        || vlog_kind(vlog_ref(cnode)) == V_PARAM_DECL)
+                    && vlog_has_value(vlog_ref(cnode)); depth++)
+               cnode = vlog_value(vlog_ref(cnode));
+
             int64_t rep;
             if (cmask != TM_ERROR && !(cmask & TM_CONST))
                error_at(vlog_loc(count), "assignment pattern replication count "
                         "must be a constant expression");
-            else if (vlog_get_const(count, &rep) && rep <= 0)
+            else if (vlog_kind(cnode) == V_NUMBER
+                     && !number_is_defined(vlog_number(cnode)))
                error_at(vlog_loc(count), "assignment pattern replication count "
-                        "must be positive");
+                        "must not contain x or z");
+            else if (vlog_get_const(count, &rep)) {
+               if (rep <= 0)
+                  error_at(vlog_loc(count), "assignment pattern replication "
+                           "count must be positive");
+               else if (rep > max_items)
+                  error_at(vlog_loc(count), "assignment pattern replication "
+                           "count %"PRIi64" exceeds maximum of %"PRIi64,
+                           rep, max_items);
+               else if (vlog_has_right(item)) {
+                  const int64_t inner = vlog_params(vlog_right(item));
+                  if (inner > 0 && rep > (max_items - total_items) / inner) {
+                     error_at(vlog_loc(item), "assignment pattern has too many "
+                              "elements");
+                     total_items = max_items + 1;
+                  }
+                  else
+                     total_items += rep * inner;
+               }
+            }
          }
       }
-      else if (vlog_has_left(item)) {
-         seen_keyed = true;
-         if (!assoc) {
-            vlog_node_t key = vlog_left(item);
-            bool is_field = false;
-            if ((is_struct || deferred_tp) && vlog_kind(key) == V_REF) {
-               if (!vlog_has_ref(key))
-                  is_field = true;
-               else if (is_struct) {
-                  vlog_node_t ref = vlog_ref(key);
-                  const int ndecls = vlog_decls(bt);
-                  for (int j = 0; j < ndecls; j++) {
-                     if (vlog_decl(bt, j) == ref) {
+      else {
+         if (total_items < max_items)
+            total_items++;
+         else if (total_items == max_items) {
+            error_at(vlog_loc(item), "assignment pattern has too many elements");
+            total_items = max_items + 1;
+         }
+
+         if (subk == 0) {
+            if (vlog_has_left(item)) {
+               seen_keyed = true;
+               if (!assoc) {
+                  vlog_node_t key = vlog_left(item);
+                  bool is_field = false;
+                  if ((is_struct || deferred_tp) && vlog_kind(key) == V_REF) {
+                     if (!vlog_has_ref(key))
                         is_field = true;
-                        break;
+                     else if (is_struct) {
+                        vlog_node_t ref = vlog_ref(key);
+                        const int ndecls = vlog_decls(bt);
+                        for (int j = 0; j < ndecls; j++) {
+                           if (vlog_decl(bt, j) == ref) {
+                              is_field = true;
+                              break;
+                           }
+                        }
                      }
+                  }
+
+                  if (!is_field) {
+                     const type_mask_t kmask = vlog_check_expr(key);
+                     if (kmask != TM_ERROR && !(kmask & TM_CONST))
+                        error_at(vlog_loc(key), "array assignment pattern key must "
+                                 "be a constant expression");
+                     else if (kmask != TM_ERROR && !(kmask & TM_INTEGRAL))
+                        error_at(vlog_loc(key), "array assignment pattern key must "
+                                 "be an integral constant expression");
                   }
                }
             }
-
-            if (!is_field) {
-               const type_mask_t kmask = vlog_check_expr(key);
-               if (kmask != TM_ERROR && !(kmask & TM_CONST))
-                  error_at(vlog_loc(key), "array assignment pattern key must "
-                           "be a constant expression");
-               else if (kmask != TM_ERROR && !(kmask & TM_INTEGRAL))
-                  error_at(vlog_loc(key), "array assignment pattern key must "
-                           "be an integral constant expression");
-            }
+            else
+               seen_pos = true;
          }
       }
-      else
-         seen_pos = true;
 
       if (vlog_has_right(item)) {
          vlog_node_t rhs = vlog_right(item);
