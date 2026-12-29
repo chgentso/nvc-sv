@@ -8515,13 +8515,13 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             break;
          }
 
-         // Shifts: left context-determined, right self-determined unsigned
+         // Shifts: left context-determined, right self-determined
          if (bop == V_BINARY_SHIFT_LL || bop == V_BINARY_SHIFT_RL
              || bop == V_BINARY_SHIFT_LA || bop == V_BINARY_SHIFT_RA) {
             const uint32_t tw = MAX(lw, ctx_w);
             const bool sg = ctx_w > 0 ? ctx_signed : lsg;
             const int32_t lv = lower_expr(fc, env, ssa, vlog_left(e), tw, sg);
-            const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), rw, false);
+            const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), rw, rsg);
             core_op_t op;
             if (bop == V_BINARY_SHIFT_LL || bop == V_BINARY_SHIFT_LA)
                op = CORE_OP_SHL;
