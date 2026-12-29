@@ -362,6 +362,9 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
          goto usage;
    }
 
+   if (pos != objc - 1)
+      goto usage;
+
    const char *glob = Tcl_GetString(objv[pos]);
    Tcl_Obj *result = Tcl_NewListObj(0, NULL);
 
@@ -809,12 +812,25 @@ static int shell_cmd_help(ClientData cd, Tcl_Interp *interp,
    return TCL_OK;
 }
 
+static Tcl_Channel shell_stdout_channel(tcl_shell_t *sh)
+{
+   Tcl_Channel channel = Tcl_GetStdChannel(TCL_STDOUT);
+   if (channel == NULL)
+      tcl_error(sh, "can not find channel named \"stdout\"");
+
+   return channel;
+}
+
 static const char copyright_help[] = "Display copyright information";
 
 static int shell_cmd_copyright(ClientData cd, Tcl_Interp *interp,
                                int objc, Tcl_Obj *const objv[])
 {
-   Tcl_Channel channel = Tcl_GetStdChannel(TCL_STDOUT);
+   tcl_shell_t *sh = cd;
+
+   Tcl_Channel channel = shell_stdout_channel(sh);
+   if (channel == NULL)
+      return TCL_ERROR;
 
    extern char copy_string[];
    Tcl_WriteChars(channel, copy_string, -1);
@@ -829,7 +845,11 @@ static const char echo_help[] = "Display value of arguments";
 static int shell_cmd_echo(ClientData cd, Tcl_Interp *interp,
                           int objc, Tcl_Obj *const objv[])
 {
-   Tcl_Channel channel = Tcl_GetStdChannel(TCL_STDOUT);
+   tcl_shell_t *sh = cd;
+
+   Tcl_Channel channel = shell_stdout_channel(sh);
+   if (channel == NULL)
+      return TCL_ERROR;
 
    for (int i = 1; i < objc; i++) {
       if (i > 1) Tcl_WriteChars(channel, " ", 1);

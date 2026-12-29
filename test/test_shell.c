@@ -354,6 +354,77 @@ START_TEST(test_describe1)
 }
 END_TEST
 
+START_TEST(test_find)
+{
+   const error_t expect[] = {
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   mir_context_t *mc = get_mir();
+   unit_registry_t *ur = get_registry();
+   jit_t *j = jit_new(ur, mc);
+
+   input_from_file(TESTDIR "/shell/describe1.vhd");
+
+   tree_t arch = parse_check_and_simplify(T_ENTITY, T_ARCH);
+
+   rt_model_t *m = model_new(j, NULL);
+
+   object_t *tops[1] = { tree_to_object(arch) };
+   tree_t top = elab(tops, 1, j, ur, mc, NULL, NULL, m);
+   fail_if(top == NULL);
+
+   tcl_shell_t *sh = shell_new(top, j, m);
+   shell_reset(sh);
+
+   const char *result = NULL;
+
+   fail_unless(shell_eval(sh, "find signals /x", &result));
+   ck_assert_str_eq(result, "/x");
+
+   fail_unless(shell_eval(sh, "find signals -r /b1/*", &result));
+   ck_assert_str_eq(result, "/b1/y");
+
+   fail_unless(shell_eval(sh, "find regions /", &result));
+   ck_assert_str_eq(result, "/");
+
+   fail_unless(shell_eval(sh, "examine /x /b1/y /x", &result));
+
+   const char *bad[] = {
+      "find",
+      "find -signals",
+      "find signals",
+      "find signals -r",
+      "find signals -recursive",
+      "find regions -r",
+      "find signals -r -r",
+      "find signals /x extra",
+      "find signals -r /x extra",
+   };
+
+   for (int i = 0; i < ARRAY_LEN(bad); i++) {
+      fail_if(shell_eval(sh, bad[i], &result));
+      ck_assert_str_eq(result, "syntax error, enter help find for usage");
+   }
+
+   shell_free(sh);
+   model_free(m);
+   jit_free(j);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_shell_tests(void)
 {
    Suite *s = suite_create("shell");
@@ -366,6 +437,7 @@ Suite *get_shell_tests(void)
    tcase_add_exit_test(tc, test_exit, 5);
    tcase_add_test(tc, test_echo);
    tcase_add_test(tc, test_describe1);
+   tcase_add_test(tc, test_find);
    suite_add_tcase(s, tc);
 
    return s;
