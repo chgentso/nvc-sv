@@ -19,10 +19,12 @@
 
 #include <limits.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static vhpiHandleT sig_arr;
 static vhpiHandleT sig_arr2;
+static vhpiHandleT sig_str;
 
 static void set_int(const vhpiCbDataT *cb)
 {
@@ -175,8 +177,18 @@ static void check_after_delay(const vhpiCbDataT *cb)
       fail_unless(got_obj[i] == exp);
    }
 
+   char sgot[8] = { 0 };
+   vhpiValueT sv = {
+      .format    = vhpiStrVal,
+      .bufSize   = sizeof(sgot),
+      .value.str = (vhpiCharT *)sgot,
+   };
+   fail_unless(VHPI_CHECK(vhpi_get_value(sig_str, &sv)) == 0);
+   fail_unless(strcmp(sgot, "abcd") == 0);
+
    vhpi_release_handle(sig_arr);
    vhpi_release_handle(sig_arr2);
+   vhpi_release_handle(sig_str);
 }
 
 static void start_of_sim(const vhpiCbDataT *cb)
@@ -224,6 +236,51 @@ static void start_of_sim(const vhpiCbDataT *cb)
    fail_unless(VHPI_CHECK(vhpi_get_value(s_i32, &iv)) == 0);
    fail_unless(iv.format == vhpiIntVal);
    fail_unless(iv.value.intg == 42);
+
+   // Unsigned 32-bit integer range (0 to 4294967295) must use vhpiLongIntVal /
+   // vhpiLongIntVecVal so values > INT32_MAX are not sign-corrupted, while
+   // natural remains vhpiIntVal.
+   vhpiHandleT s_nat = VHPI_CHECK(vhpi_handle_by_name("nat", root));
+   vhpiValueT natv = { .format = vhpiObjTypeVal };
+   fail_unless(VHPI_CHECK(vhpi_get_value(s_nat, &natv)) == 0);
+   fail_unless(natv.format == vhpiIntVal);
+   fail_unless(natv.value.intg == 7);
+   vhpi_release_handle(s_nat);
+
+   vhpiHandleT s_u32 = VHPI_CHECK(vhpi_handle_by_name("u32s", root));
+   vhpiValueT u32v = { .format = vhpiObjTypeVal };
+   fail_unless(VHPI_CHECK(vhpi_get_value(s_u32, &u32v)) == 0);
+   fail_unless(u32v.format == vhpiLongIntVal);
+   fail_unless(u32v.value.longintg == INT64_C(3000000000));
+   vhpi_release_handle(s_u32);
+
+   vhpiHandleT s_u32a = VHPI_CHECK(vhpi_handle_by_name("u32a", root));
+   vhpiLongIntT u32_got[4] = { 0 };
+   vhpiValueT u32av = {
+      .format          = vhpiObjTypeVal,
+      .bufSize         = sizeof(u32_got),
+      .value.longintgs = u32_got,
+   };
+   fail_unless(VHPI_CHECK(vhpi_get_value(s_u32a, &u32av)) == 0);
+   fail_unless(u32av.format == vhpiLongIntVecVal);
+   fail_unless(u32av.numElems == 4);
+   for (int i = 0; i < 4; i++)
+      fail_unless(u32_got[i] == INT64_C(3000000000) + i);
+   vhpi_release_handle(s_u32a);
+
+   // Short NUL-terminated string with large bufSize must not over-read
+   sig_str = VHPI_CHECK(vhpi_handle_by_name("sstr", root));
+   char *tight_s = malloc(5);
+   fail_if(tight_s == NULL);
+   memcpy(tight_s, "abcd", 5);
+   vhpiValueT psv = {
+      .format    = vhpiStrVal,
+      .bufSize   = 64,
+      .value.str = (vhpiCharT *)tight_s,
+   };
+   fail_unless(VHPI_CHECK(vhpi_put_value(sig_str, &psv,
+                                         vhpiDepositPropagate)) == 0);
+   free(tight_s);
 
    vhpi_release_handle(s_big);
    vhpi_release_handle(s_neg);

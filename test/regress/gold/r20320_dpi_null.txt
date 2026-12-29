@@ -1,0 +1,1 @@
+DPI function returned NULL pointer for packed vector

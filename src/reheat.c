@@ -161,7 +161,10 @@ static void reheat_config_walk(tree_t b, ident_t parent_path,
          if (cell == NULL && vlog_has_ident2(body))
             cell = vlog_ident2(body);
       }
-      liblist = vlog_config_effective_liblist(reheat_config, path, cell,
+      ident_t bind_path = is_gen
+         ? path
+         : ident_prefix(parent_path, ident_until(tree_ident(b), '['), '.');
+      liblist = vlog_config_effective_liblist(reheat_config, bind_path, cell,
                                               liblist);
 
       // A body is analysed for its first instance and shared only by

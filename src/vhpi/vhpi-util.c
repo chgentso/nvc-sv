@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "common.h"
 #include "debug.h"
 #include "diag.h"
 #include "jit/jit-ffi.h"
@@ -29,6 +30,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +261,15 @@ model_phase_t vhpi_get_phase(int reason)
    }
 }
 
+static bool vhpi_int_needs_long(type_t base)
+{
+   int64_t low, high;
+   if (folded_bounds(range_of(base, 0), &low, &high))
+      return low < INT32_MIN || high > INT32_MAX;
+
+   return type_byte_width(base) > 4;
+}
+
 vhpiFormatT vhpi_format_for_type(type_t type, const char **map_str)
 {
    type_t base = type_base_recur(type);
@@ -286,7 +297,7 @@ vhpiFormatT vhpi_format_for_type(type_t type, const char **map_str)
       break;
 
    case T_INTEGER:
-      return type_byte_width(base) > 4 ? vhpiLongIntVal : vhpiIntVal;
+      return vhpi_int_needs_long(base) ? vhpiLongIntVal : vhpiIntVal;
 
    case T_REAL:
       return vhpiRealVal;
@@ -328,7 +339,7 @@ vhpiFormatT vhpi_format_for_type(type_t type, const char **map_str)
             return vhpiRealVecVal;
 
          case T_INTEGER:
-            return type_byte_width(elem) > 4
+            return vhpi_int_needs_long(elem)
                ? vhpiLongIntVecVal : vhpiIntVecVal;
 
          case T_PHYSICAL:

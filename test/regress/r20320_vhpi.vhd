@@ -7,10 +7,16 @@ end entity;
 architecture test of r20320_vhpi is
   type bigint is range -(2**60) to 2**60;
   type bigarr is array (0 to 7) of bigint;
+  type u32_t is range 0 to 4294967295;
+  type u32_arr is array (0 to 3) of u32_t;
 
   signal big    : bigint  := 2**40 + 7;
   signal negbig : bigint  := -(2**40 + 9);
   signal i32    : integer := 42;
+  signal nat    : natural := 7;
+  signal u32s   : u32_t   := 3000000000;
+  signal u32a   : u32_arr := (3000000000, 3000000001, 3000000002, 3000000003);
+  signal sstr   : string(1 to 4) := "zzzz";
   signal arr    : bigarr  := (others => 0);
   signal arr2   : bigarr  := (others => 0);
 

@@ -183,3 +183,8 @@ const svLogicVecVal *r20320_echo_lvec(const svLogicVecVal *v)
 {
    return v;
 }
+
+const svLogicVecVal *r20320_null_lvec(void)
+{
+   return NULL;
+}

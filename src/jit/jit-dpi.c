@@ -620,6 +620,10 @@ static void *dpi_vec_load(const dpi_arg_t *a, const void *mem)
 
 static void dpi_vec_store(void *mem, const dpi_arg_t *a, const void *buf)
 {
+   if (buf == NULL)
+      jit_msg(NULL, DIAG_FATAL, "DPI function returned NULL pointer for "
+              "packed vector");
+
    const bool four_state = a->kind == 'L';
    const int nwords = (a->width + 31) / 32;
    const uint32_t *words = buf;

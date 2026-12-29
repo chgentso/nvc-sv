@@ -490,3 +490,42 @@ nvc --work=mywork -a custom_work.sv
 nvc --work=mywork -L . -e --2state cfg_cw
 nvc --work=mywork -L . -r cfg_cw > cfg_cw.out 2>&1
 grep -q "CW l=300 p=77" cfg_cw.out
+
+# 9. Instance array under `instance ... liblist` with separate `-e --2state` + `-r`
+#    (reheat must strip `[index]` before matching the instance liblist clause)
+cat > arr_tb.sv <<'SVEOF'
+module tb_arr;
+  logic [3:0] la0, la1, ga00, ga01, ga10, ga11;
+  logic [3:0] lb0, lb1, gb00, gb01, gb10, gb11;
+  mid_same u_arr[0:1](
+    .ly({la0, la1}),
+    .gy0({ga00, ga10}),
+    .gy1({ga01, ga11})
+  );
+  mid_same u_def[0:1](
+    .ly({lb0, lb1}),
+    .gy0({gb00, gb10}),
+    .gy1({gb01, gb11})
+  );
+
+  initial begin
+    #1;
+    $display("ARR a=%b,%b,%b,%b,%b,%b b=%b,%b",
+             la0, ga00, ga01, la1, ga10, ga11, lb0, lb1);
+    $finish;
+  end
+endmodule
+
+config cfg_arr;
+  design work.tb_arr;
+  default liblist work libb;
+  instance tb_arr.u_arr liblist work liba;
+endconfig
+SVEOF
+
+nvc -a arr_tb.sv
+nvc -L . -e cfg_arr -r > cfg_arr_4s.out 2>&1
+grep -q "ARR a=1010,1010,1010,1010,1010,1010 b=0101,0101" cfg_arr_4s.out
+nvc -L . -e --2state cfg_arr
+nvc -L . -r cfg_arr > cfg_arr_2s.out 2>&1
+grep -q "ARR a=1010,1010,1010,1010,1010,1010 b=" cfg_arr_2s.out

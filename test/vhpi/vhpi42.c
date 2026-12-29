@@ -5,6 +5,7 @@
 #include "vhpi_test.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void dump(vhpiHandleT region, int depth)
@@ -205,12 +206,16 @@ static void next_step(const vhpiCbDataT *cb_data)
 
          put_real("rv", 3.75, vhpiDepositPropagate);
          vhpiHandleT hs = h("str");
+         char *short_s = malloc(4);
+         fail_if(short_s == NULL);
+         memcpy(short_s, "bye", 4);
          vhpiValueT sv = {
             .format    = vhpiStrVal,
-            .bufSize   = 4,
-            .value.str = (vhpiCharT *)"bye",
+            .bufSize   = 64,
+            .value.str = (vhpiCharT *)short_s,
          };
          VHPI_CHECK(vhpi_put_value(hs, &sv, vhpiDepositPropagate));
+         free(short_s);
          vhpi_release_handle(hs);
          put_bin("mem(2)", "10101010", vhpiDepositPropagate);
          put_bin("bits", "1H0L", vhpiDepositPropagate);

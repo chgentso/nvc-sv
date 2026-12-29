@@ -4433,7 +4433,7 @@ int vhpi_get_value(vhpiHandleT expr, vhpiValueT *value_p)
    case vhpiIntVal:
    case vhpiLongIntVal:
       {
-         vhpiLongIntT value;
+         vhpiLongIntT value = 0;
          vhpi_read_longints(td, ptr.data, ptr.offset, 1, &value);
          scalar = value;
       }
@@ -4614,7 +4614,7 @@ static void *vhpi_from_string(c_typeDecl *td, const vhpiValueT *value_p,
    }
 
    const size_t max_chars = value_p->bufSize - 1;
-   const size_t len = (max_elems < 0 || max_chars <= (size_t)max_elems)
+   const size_t len = (max_elems >= 0 && max_chars <= (size_t)max_elems)
       ? max_chars : strnlen((const char *)value_p->value.str, max_chars);
 
    switch (td->format) {
