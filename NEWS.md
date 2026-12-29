@@ -66,6 +66,7 @@ upstream releases up to 1.23.1.
   - Guard parser/semantic/type error-recovery paths against NULL types in mode view indications, cyclic `T_SUBTYPE` chains in `_type_eq` and `type_base_recur`, NULL/non-view trees in `find_element_mode_indication`, and missing primary units in `primary_unit_of` / `sem_check_instance` (`r20320_vhdl_neg2`).
 - `svcore` loader & compiler hardening:
   - Add standalone `LLVMOrcLLJIT` (`JITLink`) object loader (`src/svcore/core-loader.{h,c}`) with once-init symbol resolution, removing `svcore`'s dependency on `src/jit/jit-code.c`, `jit_llvm_native_setup()`, and duplicate global `LLVMParseCommandLineOptions()` calls while keeping Windows COFF `LLVMCodeModelLarge` compatibility and the on-disk cache format unchanged.
+  - Define `WIN32_LEAN_AND_MEAN` before `<windows.h>` and use `LLVMOrcCreateObjectLinkingLayerWithInProcessMemoryManager` (with `RTDyld` `ReserveAlloc` fallback) in `src/svcore/core-loader.c` so Windows MSYS2 CLANG64 builds compile cleanly and relocate COFF `svcore` objects via JITLink.
   - Hash deterministic `loc_t`, kind, and tag fields for `MIR_OP_DEBUG_LOCUS` in `gvn_hash_node()` to eliminate ASLR-driven JIT cache misses, and share one deopt restore block per combinational VHDL island process to avoid code/stack bloat.
 - VHDL / mixed-language `svcore` (Drop 1):
   - Add VHDL `core-ir` operations (`ABS`, `ROL`, `ROR`, `VMOD`) and transactional `CORE_OP_GUARD` / `CBC_BAIL_IF`, and bump `SVCORE_DIRECT_ABI_VERSION` to `7` with aligned `core_bc_interp()` and LLVM `is_vhdl` gating (`vhdl_svcore_ops1`).

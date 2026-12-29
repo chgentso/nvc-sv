@@ -419,6 +419,23 @@ static LLVMOrcObjectLayerRef core_loader_create_obj_layer(
       core_slab_finalize,
       core_slab_destroy);
 }
+#elif defined(_WIN32)
+static LLVMOrcObjectLayerRef core_loader_create_obj_layer(
+   void *ctx, LLVMOrcExecutionSessionRef es, const char *triple)
+{
+   (void)ctx;
+   (void)triple;
+   LLVMOrcObjectLayerRef layer = NULL;
+   LLVMErrorRef err =
+      LLVMOrcCreateObjectLinkingLayerWithInProcessMemoryManager(&layer, es);
+   if (err == NULL && layer != NULL)
+      return layer;
+   if (err != NULL)
+      core_loader_log_error(
+         "LLVMOrcCreateObjectLinkingLayerWithInProcessMemoryManager", err);
+   return LLVMOrcCreateRTDyldObjectLinkingLayerWithSectionMemoryManagerReserveAlloc(
+      es, 1);
+}
 #endif
 
 core_loader_t *core_loader_new(void)
@@ -431,7 +448,7 @@ core_loader_t *core_loader_new(void)
 
    // LLVMOrcCreateLLJIT always consumes builder ownership, even on failure.
    LLVMOrcLLJITBuilderRef builder = LLVMOrcCreateLLJITBuilder();
-#ifdef CORE_LOADER_USE_SLAB
+#if defined(CORE_LOADER_USE_SLAB) || defined(_WIN32)
    LLVMOrcLLJITBuilderSetObjectLinkingLayerCreator(
       builder, core_loader_create_obj_layer, ld);
 #endif
