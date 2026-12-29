@@ -223,6 +223,61 @@ rtlil_wire_t *synth_ctx_wire(synth_ctx_t *ctx, const char *name)
    return w;
 }
 
+static bool sv_is_reserved_keyword(const char *s)
+{
+   // Sorted IEEE 1800 reserved keywords from src/lexer.l
+   static const char *const kw[] = {
+      "accept_on", "always", "always_comb", "always_ff", "always_latch", "and",
+      "assert", "assign", "assume", "automatic", "before", "begin", "bit",
+      "break", "buf", "bufif0", "bufif1", "byte", "case", "casex", "casez",
+      "cell", "chandle", "class", "clocking", "cmos", "config", "const",
+      "constraint", "continue", "cover", "deassign", "default", "defparam",
+      "design", "disable", "dist", "do", "edge", "else", "end", "endcase",
+      "endclass", "endclocking", "endconfig", "endfunction", "endgenerate",
+      "endinterface", "endmodule", "endpackage", "endprimitive", "endprogram",
+      "endproperty", "endsequence", "endspecify", "endtable", "endtask", "enum",
+      "event", "eventually", "expect", "export", "extends", "extern", "final",
+      "first_match", "for", "force", "foreach", "forever", "fork", "function",
+      "generate", "genvar", "highz0", "highz1", "if", "iff", "ifnone",
+      "implements", "implies", "import", "incdir", "include", "initial",
+      "inout", "input", "inside", "instance", "int", "integer", "interconnect",
+      "interface", "intersect", "join", "join_any", "join_none", "large",
+      "liblist", "library", "local", "localparam", "logic", "longint",
+      "macromodule", "matches", "medium", "modport", "module", "nand",
+      "negedge", "nettype", "new", "nexttime", "nmos", "nor", "noshowcancelled",
+      "not", "notif0", "notif1", "null", "or", "output", "package", "packed",
+      "parameter", "pmos", "posedge", "primitive", "priority", "program",
+      "property", "protected", "pull0", "pull1", "pulldown", "pullup",
+      "pulsestyle_ondetect", "pulsestyle_onevent", "pure", "rand", "randc",
+      "randcase", "randsequence", "rcmos", "real", "realtime", "ref", "reg",
+      "reject_on", "release", "repeat", "restrict", "return", "rnmos", "rpmos",
+      "rtran", "rtranif0", "rtranif1", "s_always", "s_eventually", "s_nexttime",
+      "s_until", "s_until_with", "scalared", "sequence", "shortint",
+      "shortreal", "showcancelled", "signed", "small", "soft", "solve",
+      "specify", "specparam", "static", "string", "strong", "strong0",
+      "strong1", "struct", "super", "supply0", "supply1", "sync_accept_on",
+      "sync_reject_on", "table", "tagged", "task", "this", "throughout",
+      "time", "timeprecision", "timeunit", "tran", "tranif0", "tranif1", "tri",
+      "tri0", "tri1", "triand", "trior", "trireg", "type", "typedef", "union",
+      "unique", "unique0", "unsigned", "until", "until_with", "untyped", "use",
+      "uwire", "var", "vectored", "virtual", "void", "wait", "wand", "weak",
+      "weak0", "weak1", "while", "wire", "with", "within", "wor", "xnor",
+      "xor",
+   };
+   size_t lo = 0, hi = ARRAY_LEN(kw);
+   while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      int cmp = strcmp(s, kw[mid]);
+      if (cmp == 0)
+         return true;
+      if (cmp < 0)
+         hi = mid;
+      else
+         lo = mid + 1;
+   }
+   return false;
+}
+
 static bool sv_is_simple_ident(const char *s)
 {
    if (s == NULL || s[0] == '\0')
@@ -233,7 +288,7 @@ static bool sv_is_simple_ident(const char *s)
       if (!(isalnum((unsigned char)*p) || *p == '_' || *p == '$'))
          return false;
    }
-   return true;
+   return !sv_is_reserved_keyword(s);
 }
 
 static void sv_ident_fmt_tb(text_buf_t *tb, const char *name)
@@ -256,13 +311,13 @@ char *synth_sv_ident_fmt(const char *name)
 
 static bool is_reserved_formal_name(const char *name)
 {
-   static const char *const pfx[] = {
+   static const char *const digit_pfx[] = {
       "formal_fail_", "formal_cover_", "formal_live_",
-      "lv_pool_overflow_",
+      "formal_fair_", "lv_pool_overflow_",
    };
-   for (size_t i = 0; i < ARRAY_LEN(pfx); i++) {
-      size_t len = strlen(pfx[i]);
-      if (strncmp(name, pfx[i], len) == 0 && name[len] != '\0') {
+   for (size_t i = 0; i < ARRAY_LEN(digit_pfx); i++) {
+      size_t len = strlen(digit_pfx[i]);
+      if (strncmp(name, digit_pfx[i], len) == 0 && name[len] != '\0') {
          bool all_digits = true;
          for (const char *p = name + len; *p != '\0'; p++) {
             if (!isdigit((unsigned char)*p)) {
@@ -273,6 +328,13 @@ static bool is_reserved_formal_name(const char *name)
          if (all_digits)
             return true;
       }
+   }
+   static const char *const raw_pfx[] = {
+      "tnfa_", "buchi_", "m4_", "sva_",
+   };
+   for (size_t i = 0; i < ARRAY_LEN(raw_pfx); i++) {
+      if (strncmp(name, raw_pfx[i], strlen(raw_pfx[i])) == 0)
+         return true;
    }
    return false;
 }

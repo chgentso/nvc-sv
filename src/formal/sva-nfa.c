@@ -858,6 +858,7 @@ typedef struct {
    bool            collect;
    bool            conditional;
    bool            unsupported_timing;
+   bool            in_timing;
    vlog_node_t     clk_expr;
    vlog_node_t     clk_evc;
    vlog_node_t     clk_enable;
@@ -912,7 +913,7 @@ static void imm_walk_timing_body(imm_walk_t *w, vlog_node_t timing)
    vlog_node_t saved_en = w->clk_enable;
    bool saved_has = w->has_clk;
    bool saved_rising = w->rising;
-   bool saved_unsup = w->unsupported_timing;
+   bool saved_in_timing = w->in_timing;
    vlog_node_t clk = NULL, evc = NULL, clk_en = NULL;
    bool rising = true;
    vlog_node_t ctrl = vlog_has_value(timing) ? vlog_value(timing) : NULL;
@@ -920,7 +921,7 @@ static void imm_walk_timing_body(imm_walk_t *w, vlog_node_t timing)
       && vlog_kind(ctrl) == V_EVENT_CONTROL
       && (vlog_params(ctrl) == 0
           || (vlog_flags(ctrl) & VLOG_F_EVENT_STAR));
-   if (!w->has_clk
+   if (!w->has_clk && !w->in_timing
        && parse_timing_event(timing, &clk, &evc, &rising, &clk_en)) {
       w->clk_expr = clk;
       w->clk_evc = evc;
@@ -928,7 +929,7 @@ static void imm_walk_timing_body(imm_walk_t *w, vlog_node_t timing)
       w->has_clk = true;
       w->rising = rising;
    }
-   else if (!w->has_clk && is_star_evc) {
+   else if (!w->has_clk && !w->in_timing && is_star_evc) {
       // @* / @(*) combinational event control (even after simp_timing
       // expanded its sensitivity list)
    }
@@ -941,12 +942,14 @@ static void imm_walk_timing_body(imm_walk_t *w, vlog_node_t timing)
       w->clk_enable = saved_en;
       w->has_clk = saved_has;
       w->rising = saved_rising;
+      w->in_timing = saved_in_timing;
       // Standalone timing control (e.g. `#1;` in a begin..end block)
       // taints subsequent statements in the enclosing block.
-      if (!(!saved_has && is_star_evc))
+      if (!(!saved_has && !saved_in_timing && is_star_evc))
          w->unsupported_timing = true;
       return;
    }
+   w->in_timing = true;
    for (int i = 0; i < vlog_stmts(timing); i++)
       imm_walk_stmt(w, vlog_stmt(timing, i));
    w->clk_expr = saved_clk;
@@ -954,7 +957,7 @@ static void imm_walk_timing_body(imm_walk_t *w, vlog_node_t timing)
    w->clk_enable = saved_en;
    w->has_clk = saved_has;
    w->rising = saved_rising;
-   w->unsupported_timing = saved_unsup;
+   w->in_timing = saved_in_timing;
 }
 
 static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
@@ -967,21 +970,28 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
          return;
       {
          bool saved_unsup = w->unsupported_timing;
+         bool saved_in_timing = w->in_timing;
          if (vlog_stmts(v) > 0)
             imm_walk_stmt(w, vlog_stmt(v, 0));
          w->unsupported_timing = saved_unsup;
+         w->in_timing = saved_in_timing;
       }
       return;
    case V_TIMING:
       imm_walk_timing_body(w, v);
       return;
    case V_SEQ_BLOCK:
+      for (int i = 0; i < vlog_stmts(v); i++)
+         imm_walk_stmt(w, vlog_stmt(v, i));
+      return;
    case V_GEN_BLOCK:
       {
          bool saved_unsup = w->unsupported_timing;
+         bool saved_in_timing = w->in_timing;
          for (int i = 0; i < vlog_stmts(v); i++)
             imm_walk_stmt(w, vlog_stmt(v, i));
          w->unsupported_timing = saved_unsup;
+         w->in_timing = saved_in_timing;
       }
       return;
    case V_IF:
@@ -1013,7 +1023,6 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
    case V_FOR_LOOP:
    case V_FOREACH:
    case V_FORK:
-   case V_WAIT:
       {
          bool saved_cond = w->conditional;
          w->conditional = true;
@@ -1022,9 +1031,25 @@ static void imm_walk_stmt(imm_walk_t *w, vlog_node_t v)
          w->conditional = saved_cond;
       }
       return;
+   case V_WAIT:
+      {
+         bool saved_cond = w->conditional;
+         w->conditional = true;
+         w->unsupported_timing = true;
+         for (int i = 0; i < vlog_stmts(v); i++)
+            imm_walk_stmt(w, vlog_stmt(v, i));
+         w->conditional = saved_cond;
+      }
+      return;
+   case V_NBASSIGN:
+      if (vlog_has_delay(v))
+         w->unsupported_timing = true;
+      return;
    case V_BASSIGN:
    case V_ASSIGN:
       {
+         if (vlog_kind(v) == V_BASSIGN && vlog_has_delay(v))
+            w->unsupported_timing = true;
          vlog_node_t tgt = vlog_target(v);
          const char *name = NULL;
          if (is_dexpr_ref(tgt, &name) && !w->collect) {
@@ -1603,9 +1628,16 @@ static int sva_buchi_leaf_cb(void *user, vlog_node_t expr)
 
 static ident_t bind_sv_key(ident_t name)
 {
-   const char *str = istr(name), *dot = strrchr(str, '.');
+   const char *str = istr(name);
+   lib_t work = lib_work();
+   if (work != NULL) {
+      const char *wname = istr(lib_name(work));
+      size_t wlen = strlen(wname);
+      if (strncasecmp(str, wname, wlen) == 0 && str[wlen] == '.')
+         str += wlen + 1;
+   }
    LOCAL_TEXT_BUF tb = tb_new();
-   tb_cat(tb, dot != NULL ? dot + 1 : str);
+   tb_cat(tb, str);
    tb_upcase(tb);
    return ident_new(tb_get(tb));
 }
@@ -1748,6 +1780,8 @@ static bool bind_checker_has_rtl(vlog_node_t chk)
 
 typedef struct {
    vlog_node_t  mod;
+   vlog_node_t  bind;
+   const loc_t *inst_loc;
    vlog_node_t *formals;
    vlog_node_t *actuals;
    int          n;
@@ -1799,15 +1833,65 @@ static vlog_node_t find_mod_decl(vlog_node_t mod, ident_t id)
    return NULL;
 }
 
+static bool bind_ref_is_external_arena(vlog_node_t ref, vlog_node_t mod,
+                                       vlog_node_t bind_node)
+{
+   object_arena_t *ra = object_arena(vlog_to_object(ref));
+   if (ra == NULL)
+      return false;
+   if (mod != NULL && ra == object_arena(vlog_to_object(mod)))
+      return false;
+   if (bind_node != NULL && ra == object_arena(vlog_to_object(bind_node)))
+      return false;
+   object_t *root = arena_root(ra);
+   vlog_node_t vr = vlog_from_object(root);
+   if (vr == NULL)
+      return false;
+   vlog_kind_t k = vlog_kind(vr);
+   return k == V_PACKAGE || k == V_NAMESPACE;
+}
+
 static vlog_node_t bind_retarget_mod_ref_cb(vlog_node_t v, void *ctx)
 {
-   vlog_node_t mod = ctx;
+   bind_port_map_t *map = ctx;
    if (vlog_kind(v) == V_REF && vlog_has_ident(v)) {
-      vlog_node_t d = find_mod_decl(mod, vlog_ident(v));
+      if (vlog_has_ref(v)
+          && bind_ref_is_external_arena(vlog_ref(v), map->mod, map->bind))
+         return v;
+      vlog_node_t d = find_mod_decl(map->mod, vlog_ident(v));
       if (d != NULL)
          vlog_set_ref(v, d);
    }
    return v;
+}
+
+static void bind_const_ref_check_cb(vlog_node_t v, void *ctx)
+{
+   bool *ok = ctx;
+   if (!*ok || vlog_kind(v) != V_REF)
+      return;
+   if (!vlog_has_ref(v)) {
+      *ok = false;
+      return;
+   }
+   switch (vlog_kind(vlog_ref(v))) {
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_ENUM_NAME:
+      break;
+   default:
+      *ok = false;
+      break;
+   }
+}
+
+static bool bind_is_safe_const_default(vlog_node_t expr)
+{
+   if (expr == NULL || !vlog_is_const(expr))
+      return false;
+   bool ok = true;
+   vlog_visit(expr, bind_const_ref_check_cb, &ok);
+   return ok;
 }
 
 static vlog_node_t bind_clone_rewrite(vlog_node_t node, bind_port_map_t *map);
@@ -1823,11 +1907,23 @@ static vlog_node_t bind_subst_port_cb(vlog_node_t v, void *ctx)
          return bind_clone_rewrite(map->sampled_expr[i], map);
    }
    for (int i = 0; i < map->n; i++) {
-      if (map->formals[i] == ref) {
-         if (map->actuals[i] == NULL)
-            return v;
+      vlog_node_t fp = map->formals[i];
+      if (fp == ref
+          || (fp != NULL && vlog_kind(fp) == V_PORT_DECL && vlog_has_ref(fp)
+              && vlog_ref(fp) == ref)) {
+         if (map->actuals[i] == NULL) {
+            if (fp != NULL && vlog_kind(fp) == V_PORT_DECL
+                && vlog_subkind(fp) == V_PORT_INPUT
+                && vlog_has_value(fp)
+                && bind_is_safe_const_default(vlog_value(fp)))
+               return vlog_copy(vlog_value(fp), bind_copy_pred, NULL);
+            fatal_at(map->inst_loc != NULL ? map->inst_loc : vlog_loc(v),
+                     "sorry, unconnected bind-attached SVA checker port '%s' "
+                     "is not synthesizable for formal yet",
+                     istr(vlog_ident(ref)));
+         }
          vlog_node_t c = vlog_copy(map->actuals[i], bind_copy_pred, NULL);
-         vlog_rewrite(c, NULL, bind_retarget_mod_ref_cb, map->mod);
+         c = vlog_rewrite(c, NULL, bind_retarget_mod_ref_cb, map);
          return c;
       }
    }
@@ -1839,8 +1935,39 @@ static vlog_node_t bind_clone_rewrite(vlog_node_t node, bind_port_map_t *map)
    if (node == NULL)
       return NULL;
    vlog_node_t c = vlog_copy(node, bind_copy_pred, NULL);
-   vlog_rewrite(c, NULL, bind_subst_port_cb, map);
-   return c;
+   return vlog_rewrite(c, NULL, bind_subst_port_cb, map);
+}
+
+static bool bind_module_desc_has_sva(lib_t work, vlog_node_t mod,
+                                     hset_t *visited, bool check_self)
+{
+   ident_t key = bind_sv_key(vlog_ident2(mod));
+   if (hset_contains(visited, key))
+      return false;
+   hset_insert(visited, key);
+
+   if (check_self) {
+      assert_list_t clist = {};
+      sva_imm_list_t cimm = {};
+      collect_formal_asserts(mod, &clist);
+      collect_imm_dirs(mod, &cimm);
+      const bool has = clist.n > 0 || cimm.n > 0;
+      assert_list_free(&clist);
+      free(cimm.items);
+      if (has)
+         return true;
+   }
+
+   A(ident_t) insts = AINIT;
+   vlog_visit(mod, bind_collect_inst_lists_cb, &insts);
+   bool found = false;
+   for (unsigned i = 0; i < insts.count && !found; i++) {
+      vlog_node_t child = bind_load_sv_mod(work, insts.items[i]);
+      if (child != NULL)
+         found = bind_module_desc_has_sva(work, child, visited, true);
+   }
+   ACLEAR(insts);
+   return found;
 }
 
 static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
@@ -1857,6 +1984,34 @@ static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
    hset_t *all_seen = hset_new(32);
    hset_t *child_seen = hset_new(32);
    bind_reach_sv(work, mod, all_seen, child_seen, true);
+
+   // Fixed-point: include modules attached via active V_BIND directives so
+   // transitive binds on bound modules are discovered.
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      for (unsigned bi = 0; bi < binds.count; bi++) {
+         vlog_node_t b = binds.items[bi];
+         if (!bind_scope_active_sv(b, all_seen))
+            continue;
+         ident_t tkey = bind_sv_key(vlog_ident2(b));
+         if (!hset_contains(all_seen, tkey))
+            continue;
+         for (int si = 0; si < vlog_stmts(b); si++) {
+            vlog_node_t il = vlog_stmt(b, si);
+            if (vlog_kind(il) != V_INST_LIST)
+               continue;
+            vlog_node_t tgt = bind_load_sv_mod(work, vlog_ident(il));
+            if (tgt == NULL)
+               continue;
+            ident_t ckey = bind_sv_key(vlog_ident2(tgt));
+            if (!hset_contains(all_seen, ckey)) {
+               bind_reach_sv(work, tgt, all_seen, child_seen, false);
+               changed = true;
+            }
+         }
+      }
+   }
 
    bool any_sva = false;
 
@@ -1885,7 +2040,11 @@ static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
          collect_formal_asserts(chk, &clist);
          collect_imm_dirs(chk, &cimm);
          const bool chk_has_sva = clist.n > 0 || cimm.n > 0;
-         if (!chk_has_sva) {
+         hset_t *desc_seen = hset_new(16);
+         const bool desc_has_sva = bind_module_desc_has_sva(work, chk,
+                                                            desc_seen, false);
+         hset_free(desc_seen);
+         if (!chk_has_sva && !desc_has_sva) {
             assert_list_free(&clist);
             free(cimm.items);
             continue;
@@ -1902,6 +2061,10 @@ static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
             fatal_at(vlog_loc(b), "sorry, bind-attached SVA on submodule "
                      "'%s' is not synthesizable for formal yet",
                      istr(vlog_ident2(b)));
+         if (desc_has_sva)
+            fatal_at(vlog_loc(b), "sorry, bind-attached SVA checker '%s' "
+                     "with child-module assertions is not synthesizable for "
+                     "formal yet", istr(vlog_ident2(chk)));
          if (vlog_params(b) > 0)
             fatal_at(vlog_loc(b), "sorry, selective bind-attached SVA on "
                      "'%s' is not synthesizable for formal yet",
@@ -1926,6 +2089,8 @@ static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
 
             bind_port_map_t map = {
                .mod = mod,
+               .bind = b,
+               .inst_loc = vlog_loc(inst),
                .formals = xcalloc_array(MAX(ncp, 1), sizeof(vlog_node_t)),
                .actuals = xcalloc_array(MAX(ncp, 1), sizeof(vlog_node_t)),
                .n = ncp,
@@ -1940,31 +2105,26 @@ static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
                map.formals[k] = cp;
             }
 
+            bool *explicit_conn = xcalloc_array(MAX(ncp, 1), sizeof(bool));
+            bool has_wildcard = false;
+            const loc_t *wildcard_loc = NULL;
             const int npc = vlog_params(inst);
+            // Pass 1: named and positional connections (including empty `.b()`).
             for (int k = 0; k < npc; k++) {
                vlog_node_t pc = vlog_param(inst, k);
                if (vlog_kind(pc) != V_PORT_CONN)
                   continue;
                if (vlog_flags(pc) & VLOG_F_WILDCARD) {
-                  for (int p = 0; p < ncp; p++) {
-                     if (map.actuals[p] != NULL || map.formals[p] == NULL)
-                        continue;
-                     vlog_node_t md = find_mod_decl(mod,
-                                                    vlog_ident(map.formals[p]));
-                     if (md != NULL) {
-                        vlog_node_t r = vlog_new(V_REF);
-                        vlog_set_ident(r, vlog_ident(md));
-                        vlog_set_ref(r, md);
-                        vlog_set_loc(r, vlog_loc(pc));
-                        map.actuals[p] = r;
-                     }
-                  }
+                  has_wildcard = true;
+                  wildcard_loc = vlog_loc(pc);
+                  continue;
                }
-               else if (vlog_has_ident(pc)) {
+               if (vlog_has_ident(pc)) {
                   ident_t pname = vlog_ident(pc);
                   for (int p = 0; p < ncp; p++) {
                      if (map.formals[p] != NULL
                          && vlog_ident(map.formals[p]) == pname) {
+                        explicit_conn[p] = true;
                         if (vlog_has_value(pc)
                             && vlog_kind(vlog_value(pc)) != V_EMPTY)
                            map.actuals[p] = vlog_value(pc);
@@ -1973,11 +2133,29 @@ static bool collect_bound_sva(vlog_node_t mod, assert_list_t *list,
                   }
                }
                else if (k < ncp) {
+                  explicit_conn[k] = true;
                   if (vlog_has_value(pc)
                       && vlog_kind(vlog_value(pc)) != V_EMPTY)
                      map.actuals[k] = vlog_value(pc);
                }
             }
+            // Pass 2: `.*` connects only ports without an explicit connection.
+            if (has_wildcard) {
+               for (int p = 0; p < ncp; p++) {
+                  if (explicit_conn[p] || map.formals[p] == NULL)
+                     continue;
+                  vlog_node_t md = find_mod_decl(mod,
+                                                 vlog_ident(map.formals[p]));
+                  if (md != NULL) {
+                     vlog_node_t r = vlog_new(V_REF);
+                     vlog_set_ident(r, vlog_ident(md));
+                     vlog_set_ref(r, md);
+                     vlog_set_loc(r, wildcard_loc);
+                     map.actuals[p] = r;
+                  }
+               }
+            }
+            free(explicit_conn);
 
             for (int ai = 0; ai < clist.n; ai++) {
                vlog_node_t cloned = bind_clone_rewrite(clist.items[ai], &map);

@@ -170,6 +170,8 @@ See GATE-LEVEL.md.
 - A clocking event with `iff` is supported for safety/cover SVA monitors; it stops with a clean `"sorry"` when combined with SVA local variables or liveness properties.
 - Procedural concurrent assertions are supported in `always`/`always_ff` blocks with a single top-level event control, module-scope expressions and static `if`/`else-if`/`else`/`case`/`casez`/`casex` path conditions (including inferred clocks and default/explicit `disable iff`). Assertions in loops, forks, `wait` blocks, nested timing controls, `case ... inside`, automatic/local variables or with an explicit clock different from the inferred procedure clock stop with a clean `"sorry"` in formal synthesis (simulation warns that the assertion is not checked).
 - Formal wildcard equality (`==?`, used for `casez`/`casex` path guards) is synthesizable only when the right operand is a literal; other forms stop with a `"sorry"`.
+- Bind-attached SVA is synthesizable only for pure-SVA, non-parameterized, unconditional top-level `bind` directives whose checker has no internal RTL or child-module assertions and whose SVA-referenced ports are connected (or have constant input defaults); selective, submodule, transitive, parameterized, RTL-bearing, child-module, or unconnected-port bind-attached SVA stops with a clean `"sorry"`.
+- Immediate and deferred assertions inside multi-event, level-sensitive, delayed (including intra-assignment delays), `wait`, or nested timing controls stop with a clean `"sorry"` in formal synthesis.
 
 ## VHDL
 

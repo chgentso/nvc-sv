@@ -47,24 +47,28 @@ typedef struct {
 
 typedef A(bit_t) bit_list_t;
 
-static bool valid_utf8(const char *s)
+static bool valid_utf8_n(const char *s, size_t len)
 {
-   for (const unsigned char *p = (const unsigned char *)s; *p; ) {
-      int extra;
-      if (*p < 0x80)
+   for (size_t i = 0; i < len; ) {
+      const unsigned char c = (unsigned char)s[i];
+      size_t extra;
+      if (c < 0x80)
          extra = 0;
-      else if ((*p & 0xe0) == 0xc0 && *p >= 0xc2)
+      else if ((c & 0xe0) == 0xc0 && c >= 0xc2)
          extra = 1;
-      else if ((*p & 0xf0) == 0xe0)
+      else if ((c & 0xf0) == 0xe0)
          extra = 2;
-      else if ((*p & 0xf8) == 0xf0)
+      else if ((c & 0xf8) == 0xf0)
          extra = 3;
       else
          return false;
 
-      p++;
-      for (; extra > 0; extra--, p++) {
-         if ((*p & 0xc0) != 0x80)
+      if (i + extra >= len)
+         return false;
+
+      i++;
+      for (; extra > 0; extra--, i++) {
+         if (((unsigned char)s[i] & 0xc0) != 0x80)
             return false;
       }
    }
@@ -72,15 +76,15 @@ static bool valid_utf8(const char *s)
    return true;
 }
 
-static void json_string(FILE *f, const char *s)
+static void json_string_n(FILE *f, const char *s, size_t len)
 {
    // Identifiers in VHDL are ISO 8859-1 so convert them unless the string
    // is already valid UTF-8 as a file name might be
-   const bool latin1 = !valid_utf8(s);
+   const bool latin1 = !valid_utf8_n(s, len);
 
    fputc('"', f);
-   for (; *s; s++) {
-      const unsigned char c = *s;
+   for (size_t i = 0; i < len; i++) {
+      const unsigned char c = (unsigned char)s[i];
       switch (c) {
       case '"': fputs("\\\"", f); break;
       case '\\': fputs("\\\\", f); break;
@@ -99,6 +103,11 @@ static void json_string(FILE *f, const char *s)
       }
    }
    fputc('"', f);
+}
+
+static void json_string(FILE *f, const char *s)
+{
+   json_string_n(f, s, strlen(s));
 }
 
 static void comma(wctx_t *w)
@@ -949,7 +958,7 @@ static bool json_number_text(const char *s)
    return *p == '\0';
 }
 
-static char *unquote_param(const char *s, bool vhdl)
+static char *unquote_param(const char *s, bool vhdl, size_t *out_len)
 {
    // The characters of a string literal: doubled quotes in VHDL and
    // backslash escapes in Verilog
@@ -1012,6 +1021,8 @@ static char *unquote_param(const char *s, bool vhdl)
          *o++ = *p;
    }
    *o = '\0';
+   if (out_len != NULL)
+      *out_len = (size_t)(o - out);
    return out;
 }
 
@@ -1046,8 +1057,9 @@ static void write_generics(wctx_t *w, const conn_block_t *b)
          fputs(p->value, w->f);
       else if (p->exact && (isstr || (isbits && vhdl))
                && param_quoted(p->value)) {
-         char *u = unquote_param(p->value, vhdl);
-         json_string(w->f, u);
+         size_t ulen = 0;
+         char *u = unquote_param(p->value, vhdl, &ulen);
+         json_string_n(w->f, u, ulen);
          free(u);
       }
       else

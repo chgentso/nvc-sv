@@ -537,7 +537,11 @@ int formal_emit_sv(const char *out_path, const char *top_name)
          fprintf(out, "// Formal bind for %s\n", top_name);
       free(locstr);
       fprintf(out, "// Monitor module: %s\n", monname);
-      fprintf(out, "bind %s %s u_formal (\n", top_name, monname);
+      char *topfmt = synth_sv_ident_fmt(top_name);
+      char *monfmt = synth_sv_ident_fmt(monname);
+      fprintf(out, "bind %s %s u_formal (\n", topfmt, monfmt);
+      free(topfmt);
+      free(monfmt);
       int nmon = rtlil_wire_count(mon);
       int total = 0;
       for (int i = 0; i < nmon; i++) {
@@ -634,28 +638,36 @@ int formal_emit_sv(const char *out_path, const char *top_name)
       fprintf(out, "// Formal wrapper for %s\n", top_name);
    fprintf(out, "// Monitor module: %s\n", monname);
    free(locstr);
-   fprintf(out, "module %s_formal_wrap (\n", top_name);
+   char *wrapname = xasprintf("%s_formal_wrap", top_name);
+   char *wrapfmt = synth_sv_ident_fmt(wrapname);
+   char *topfmt = synth_sv_ident_fmt(top_name);
+   char *monfmt = synth_sv_ident_fmt(monname);
+   fprintf(out, "module %s (\n", wrapfmt);
    for (int i = 0; i < nports; i++) {
       sv_wrap_port_t *p = &ports[i];
+      char *pfmt = synth_sv_ident_fmt(p->name);
       fprintf(out, "  %s wire", sv_dir_str(p->dir));
       if (p->width > 1)
          fprintf(out, " [%d:0]", p->width - 1);
-      fprintf(out, " %s%s\n", p->name, i + 1 < nports ? "," : "");
+      fprintf(out, " %s%s\n", pfmt, i + 1 < nports ? "," : "");
+      free(pfmt);
    }
    fprintf(out, ");\n");
 
    // Instantiate the DUT.
-   fprintf(out, "  %s u_dut (\n", top_name);
+   fprintf(out, "  %s u_dut (\n", topfmt);
    for (int i = 0; i < ent_nports; i++) {
       tree_t p = tree_port(ent, i);
       const char *name = simple_name(istr(tree_ident(p)));
-      fprintf(out, "    .%s(%s)%s\n", name, name,
+      char *pfmt = synth_sv_ident_fmt(name);
+      fprintf(out, "    .%s(%s)%s\n", pfmt, pfmt,
               i + 1 < ent_nports ? "," : "");
+      free(pfmt);
    }
    fprintf(out, "  );\n");
 
    // Instantiate the monitor; internal signals are tapped hierarchically.
-   fprintf(out, "  %s u_mon (\n", monname);
+   fprintf(out, "  %s u_mon (\n", monfmt);
    int nconn = 0;
    int total_mon_ports = 0;
    for (int i = 0; i < nmon; i++) {
@@ -670,8 +682,8 @@ int formal_emit_sv(const char *out_path, const char *top_name)
       if (dir != RTLIL_PORT_INPUT && dir != RTLIL_PORT_OUTPUT)
          continue;
       const char *name = rtlil_wire_name(w);
-      const char *expr = name;
-      char hname[512];
+      char *pfmt = synth_sv_ident_fmt(name);
+      char *efmt = NULL;
       if (dir == RTLIL_PORT_INPUT) {
          bool is_dut_port = false;
          for (int k = 0; k < nports; k++) {
@@ -681,15 +693,22 @@ int formal_emit_sv(const char *out_path, const char *top_name)
             }
          }
          if (!is_dut_port) {
-            snprintf(hname, sizeof(hname), "u_dut.%s", name);
-            expr = hname;
+            char *sigfmt = synth_sv_ident_fmt(name);
+            efmt = xasprintf("u_dut.%s", sigfmt);
+            free(sigfmt);
          }
       }
-      fprintf(out, "    .%s(%s)%s\n", name, expr,
+      fprintf(out, "    .%s(%s)%s\n", pfmt, efmt != NULL ? efmt : pfmt,
               ++nconn < total_mon_ports ? "," : "");
+      free(pfmt);
+      free(efmt);
    }
    fprintf(out, "  );\n");
    fprintf(out, "endmodule\n");
+   free(wrapname);
+   free(wrapfmt);
+   free(topfmt);
+   free(monfmt);
 
    if (close)
       fclose(out);

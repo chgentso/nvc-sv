@@ -84,13 +84,13 @@ for cname, cell in cells.items():
             assert len(pbits) == 1, (cname, conns)
 assert found_xor, cells
 
-# 4. R3-1-09: SV string parameter control characters and escapes round-trip
+# 4. R3-1-09: SV string parameter control characters and escapes round-trip (incl. embedded NUL)
 with open("strp.sv", "w") as f:
     f.write(
         'module child #(parameter string S = "def") ();\n'
         "endmodule\n"
         "module top;\n"
-        '  child #(.S("a\\nb\\t\\r\\v\\f\\a\\"c\\\\d\\x01\\177")) u();\n'
+        '  child #(.S("a\\nb\\t\\r\\v\\f\\a\\"c\\\\d\\x01\\177\\000z\\x00w")) u();\n'
         "endmodule\n"
     )
 
@@ -100,9 +100,9 @@ p = run(["nvc", "--netlist", "top"])
 assert p.returncode == 0, p.stderr
 d = json.loads(p.stdout)
 u = d["modules"]["top"]["cells"]["u"]
-expected = 'a\nb\t\r\v\f\a"c\\d\x01\x7f'
+expected = 'a\nb\t\r\v\f\a"c\\d\x01\x7f\x00z\x00w'
 assert u["generics"][0]["value"] == expected, repr(u["generics"][0]["value"])
-assert u["parameters"]["S"] == '"a\\nb\\t\\r\\v\\f\\a\\"c\\\\d\\001\\177"', repr(u["parameters"]["S"])
+assert u["parameters"]["S"] == '"a\\nb\\t\\r\\v\\f\\a\\"c\\\\d\\001\\177\\000z\\000w"', repr(u["parameters"]["S"])
 
 print("PASSED")
 PYEOF
