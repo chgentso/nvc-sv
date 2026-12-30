@@ -5244,6 +5244,12 @@ static bool jit_llvm_is_behav_eligible(const jit_func_t *f,
        || longest_block > JIT_BEHAV_MAX_IRS)
       return false;
 
+   // Exclude NVC.VERILOG.* runtime helpers (wire resolution, net encode/decode,
+   // VHDL<->SV converters): small support functions that can cross the call
+   // threshold late in a run and stall exit with an uncached O2 compile.
+   if (strncmp(istr(f->name), "NVC.VERILOG.", 12) == 0)
+      return false;
+
    tree_t t = tree_from_object(f->object);
    if (t != NULL) {
       switch (tree_kind(t)) {
@@ -5255,6 +5261,8 @@ static bool jit_llvm_is_behav_eligible(const jit_func_t *f,
       case T_PACK_BODY:
       case T_PACK_INST:
       case T_PROT_BODY:
+      case T_PARAM:
+      case T_ASSOC:
          return false;
       default:
          return true;
@@ -5272,6 +5280,11 @@ static bool jit_llvm_is_behav_eligible(const jit_func_t *f,
       case V_NAMESPACE:
       case V_VAR_DECL:
       case V_PORT_DECL:
+      case V_PORT_MAP:
+      case V_ASSIGN:
+      case V_GATE_INST:
+      case V_NET_DECL:
+      case V_TCHECK:
          return false;
       default:
          return true;

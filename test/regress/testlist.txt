@@ -4678,3 +4678,4 @@ svclass_rec_default shell
 svclass_fwd_unit shell
 vlog_many_wires shell
 vhdl_svcore_auto_mixed1 shell
+jitcache_behav2 shell
