@@ -4,7 +4,7 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
-## Unreleased
+## nvc-sv 0.33.0 - 2026-12-30
 - JIT & LLVM codegen:
   - Guard the x86-64 `R_X86_64_PC32` branch-veneer helper call in `code_load_elf` and x86-only SIMD helpers in `jit-intrin.c` so Linux ARM64 builds compile cleanly without warnings.
   - Support `R_AARCH64_JUMP26`, `R_AARCH64_ADR_GOT_PAGE`, `R_AARCH64_LD64_GOT_LO12_NC`, `R_AARCH64_ABS64`, and `R_AARCH64_PREL32` relocations with 8-byte aligned veneers/GOT slots in `code_load_elf` on Linux ARM64.
@@ -17,7 +17,7 @@ upstream releases up to 1.23.1.
   - Fix wide and 64-bit `randc` occupancy keys and unsigned `dist` `$` upper bounds so widths below 64 bits sample the full range evenly instead of collapsing to `UINT64_MAX` (`compat0321_crv1`).
   - Propagate carry and unknown bits across words in wide `number_add` and compute the width of `INT64_MIN` without `llabs` overflow (`compat0321_number1`).
   - Include method-call receivers in `always_comb` sensitivity while skipping compiler-generated deferred assertion queues, static class/subroutine receivers, `this` references, and mutating queue/array methods per IEEE 1800-2017 §9.2.2.2.1 (`compat0321_sens1`).
-  - Defer class method bodies until the enclosing design unit ends, preserve compilation-unit forward classes across design-unit boundaries while still diagnosing unresolved forward classes, fall back safely on unresolved scoped type placeholders, rebuild only base-chain scopes for late bases (including property initializers), clear parser pending tables on reset, and lower static calls through interface/module instances (`compat0321_class1`).
+  - Defer class method bodies until the enclosing design unit ends, fall back safely on unresolved scoped type placeholders, rebuild only base-chain scopes for late bases (including property initializers), clear parser pending tables on reset, and lower static calls through interface/module instances (`compat0321_class1`).
   - Normalize reversed unpacked array and interface-array port slices to the declared element order without mutating frozen ASTs, including parameterized slices during lowering (`compat0321_iface1`).
   - Reject reversed slices on explicit-range unpacked arrays while keeping C-style `[N]` dimension normalization, reorder wider left-streaming unpack sources before truncating, skip unbound hierarchical method callees in `always_comb` sensitivity, align `vlog_is_up` equal-bound `[N:N]` indexed part-selects with IEEE 1800-2017 §20.7, preserve shift-amount signedness in `svcore`, and free per-thunk `stream_ast` maps during `vlog_lower_cleanup()`.
   - Guard null SystemVerilog `event` handles across trigger, non-blocking trigger, `.triggered`, and event wait paths per IEEE 1800-2017 §15.5.5.2, and emit runtime null-handle checks before dereferencing `semaphore` and `mailbox` method receivers (`r20320_sv_event`, `r20320_sv_ipc_null`).
@@ -66,7 +66,7 @@ upstream releases up to 1.23.1.
   - Guard parser/semantic/type error-recovery paths against NULL types in mode view indications, cyclic `T_SUBTYPE` chains in `_type_eq` and `type_base_recur`, NULL/non-view trees in `find_element_mode_indication`, and missing primary units in `primary_unit_of` / `sem_check_instance` (`r20320_vhdl_neg2`).
 - `svcore` loader & compiler hardening:
   - Add standalone `LLVMOrcLLJIT` (`JITLink`) object loader (`src/svcore/core-loader.{h,c}`) with once-init symbol resolution, removing `svcore`'s dependency on `src/jit/jit-code.c`, `jit_llvm_native_setup()`, and duplicate global `LLVMParseCommandLineOptions()` calls while keeping Windows COFF `LLVMCodeModelLarge` compatibility and the on-disk cache format unchanged.
-  - Define `WIN32_LEAN_AND_MEAN` before `<windows.h>` and use `LLVMOrcCreateObjectLinkingLayerWithInProcessMemoryManager` (with `RTDyld` `ReserveAlloc` fallback) in `src/svcore/core-loader.c` so Windows MSYS2 CLANG64 builds compile cleanly and relocate COFF `svcore` objects via JITLink.
+  - Define `WIN32_LEAN_AND_MEAN` before `<windows.h>`, use `LLVMOrcCreateObjectLinkingLayerWithInProcessMemoryManager` (with `RTDyld` `ReserveAlloc` fallback) in `src/svcore/core-loader.c`, and omit `uwtable` on Windows COFF `svcore` kernels so Windows MSYS2 CLANG64 builds compile cleanly and relocate COFF `svcore` objects via JITLink without `.pdata` `Pointer32` fixup failures.
   - Hash deterministic `loc_t`, kind, and tag fields for `MIR_OP_DEBUG_LOCUS` in `gvn_hash_node()` to eliminate ASLR-driven JIT cache misses, and share one deopt restore block per combinational VHDL island process to avoid code/stack bloat.
 - VHDL / mixed-language `svcore` (Drop 1):
   - Add VHDL `core-ir` operations (`ABS`, `ROL`, `ROR`, `VMOD`) and transactional `CORE_OP_GUARD` / `CBC_BAIL_IF`, and bump `SVCORE_DIRECT_ABI_VERSION` to `7` with aligned `core_bc_interp()` and LLVM `is_vhdl` gating (`vhdl_svcore_ops1`).
