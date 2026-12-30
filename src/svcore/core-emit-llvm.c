@@ -3189,10 +3189,12 @@ static void *emit_unit_to_obj(jit_cache_t *cache,
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "willreturn", 0);
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "nofree", 0);
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "nosync", 0);
+#ifndef _WIN32
 #ifdef LLVM_UWTABLE_HAS_ARGUMENT
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "uwtable", 2);
 #else
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "uwtable", 0);
+#endif
 #endif
 #ifdef PRESERVE_FRAME_POINTER
    LLVMAddAttributeAtIndex(
@@ -3788,10 +3790,12 @@ void *svcore_llvm_compile_tier2_sb(core_loader_t *loader, jit_cache_t *cache,
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "willreturn", 0);
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "nofree", 0);
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "nosync", 0);
+#ifndef _WIN32
 #ifdef LLVM_UWTABLE_HAS_ARGUMENT
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "uwtable", 2);
 #else
    add_enum_attr(c.ctx, c.fn, LLVMAttributeFunctionIndex, "uwtable", 0);
+#endif
 #endif
 #ifdef PRESERVE_FRAME_POINTER
    LLVMAddAttributeAtIndex(
