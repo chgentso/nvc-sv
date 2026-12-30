@@ -10235,6 +10235,7 @@ typedef struct {
    hash_t *proc_cache;
    hash_t *prescan_cache;
    hash_t *ff_bound_cache;
+   hash_t *has_vlog_cache;
    hset_t *lower_fail_blocks;
    hset_t *surgical_cutouts;
    hset_t *auto_reject_blocks;
@@ -12974,6 +12975,9 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
    bool has_fused_vlog = false;
    const unsigned n_procs = vc_count_subtree_procs(root, &has_non_vhdl,
                                                    &has_fused_vlog);
+   const bool is_auto = (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO);
+   if (is_auto && !has_fused_vlog)
+      return NULL;
    const unsigned eff_min = has_fused_vlog ? 1u : min_procs;
    if (has_non_vhdl || n_procs < eff_min || n_procs == 0)
       return NULL;
@@ -13545,18 +13549,13 @@ static core_region_t *vc_try_lower_subtree_inner(tree_t root, unsigned min_procs
       goto cleanup;
    }
 
-   // Smart --vhdl-engine=auto filtering: do not dual-lower regions that cannot
-   // promote, are too small to amortize boundary cost, or whose dirty-state
-   // cutouts leave excessive boundary fanout relative to clean FFs.
-   // (--vhdl-engine=core forces lowering for tests and opt-in use.)
-   if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
+   // --vhdl-engine=auto: only lower mixed-fused promotable regions; pure-VHDL
+   // subtrees stay on vhdl-island. (--vhdl-engine=core forces lowering.)
+   if (is_auto) {
       if (!(r->flags & CORE_REG_VHDL_PROMOTABLE))
          vc_fail(&ctx, "unpromotable in auto mode");
-      else if (!(r->flags & CORE_REG_MIXED_FUSED)) {
-         const uint32_t n_io = r->inputs.count + r->outputs.count;
-         if (r->ffs.count < 256u || r->ffs.count < 4u * n_io)
-            vc_fail(&ctx, "too few FFs in auto mode");
-      }
+      else if (!(r->flags & CORE_REG_MIXED_FUSED))
+         vc_fail(&ctx, "pure-VHDL region in auto mode");
    }
 
 cleanup:
@@ -13568,7 +13567,7 @@ cleanup:
        && *forced_count_io < VC_MAX_SURGICAL_CUTOUTS
        && ctx.fail_reason != NULL
        && strcmp(ctx.fail_reason, "unpromotable in auto mode") != 0
-       && strcmp(ctx.fail_reason, "too few FFs in auto mode") != 0
+       && strcmp(ctx.fail_reason, "pure-VHDL region in auto mode") != 0
        && strcmp(ctx.fail_reason, "cutout-only wrapper region") != 0
        && !batch_abort) {
       tree_t cand = vc_find_cutout_ancestor(ctx.fail_block, root,
@@ -13678,24 +13677,25 @@ cleanup:
    return r;
 }
 
-static unsigned vc_ast_block_max_ffs_ex(tree_t block, hset_t *skip_cutouts);
-
 static core_region_t *vc_try_lower_subtree_ex(tree_t root, unsigned min_procs,
                                               const tree_t *outer_anc,
                                               int n_outer_anc,
                                               hset_t *absorbed_blocks,
                                               vc_tree_list_t *out_absorbed)
 {
+   const bool is_auto = (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO);
+   if (is_auto) {
+      bool has_non_vhdl = false, has_fused_vlog = false;
+      (void)vc_count_subtree_procs(root, &has_non_vhdl, &has_fused_vlog);
+      if (!has_fused_vlog)
+         return NULL;
+   }
    hset_t *forced = hset_new(16);
    tree_t forced_list[VC_MAX_SURGICAL_CUTOUTS];
    unsigned n_forced = 0;
    tree_t forced_procs[VC_MAX_PROC_CUTOUTS];
    unsigned n_forced_procs = 0;
    core_region_t *res = NULL;
-   const bool is_auto = (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO);
-   bool has_non_vhdl = false, has_fused_vlog = false;
-   if (is_auto)
-      (void)vc_count_subtree_procs(root, &has_non_vhdl, &has_fused_vlog);
    const unsigned max_attempts = VC_MAX_SURGICAL_CUTOUTS + VC_MAX_PROC_CUTOUTS;
    for (unsigned attempt = 0; attempt <= max_attempts; attempt++) {
       bool retry = false;
@@ -13720,9 +13720,6 @@ static core_region_t *vc_try_lower_subtree_ex(tree_t root, unsigned min_procs,
             hset_insert(g_vc_walk_cache->lower_fail_blocks, fb);
          break;
       }
-      if (is_auto && !has_fused_vlog
-          && vc_ast_block_max_ffs_ex(root, forced) < VHDL_CORE_AUTO_MIN_FFS)
-         break;
    }
    hset_free(forced);
    return res;
@@ -13742,9 +13739,7 @@ static void vc_free_region(core_region_t *r)
    core_region_free(r);
 }
 
-#define VHDL_CORE_AUTO_MIN_FFS 256u
-static unsigned vc_ast_block_max_ffs(tree_t block);
-static bool vc_subtree_has_hard_fail(tree_t block);
+static bool vc_subtree_has_vlog_child(tree_t block);
 
 static void vc_walk_blocks(tree_t block, unsigned min_procs,
                            core_design_t **design_io, tree_t top,
@@ -13756,10 +13751,14 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
    tree_t hier = tree_decl(block, 0);
    const bool is_vlog = (hier != NULL && tree_kind(hier) == T_HIER
                          && tree_subkind(hier) == T_VERILOG);
+   const bool is_auto = (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO);
+
+   if (is_auto && !is_vlog && !vc_subtree_has_vlog_child(block))
+      return;
 
    if (!is_vlog && tree_ports(block) > 0) {
       bool skip_auto = false;
-      if (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO) {
+      if (is_auto) {
          if (g_vc_walk_cache != NULL && g_vc_walk_cache->auto_saved_regions != NULL) {
             vc_saved_reg_t *sv = hash_get(g_vc_walk_cache->auto_saved_regions, block);
             if (sv != NULL && sv->r != NULL) {
@@ -13785,11 +13784,8 @@ static void vc_walk_blocks(tree_t block, unsigned min_procs,
          else {
             bool has_non_vhdl = false, has_fused_vlog = false;
             (void)vc_count_subtree_procs(block, &has_non_vhdl, &has_fused_vlog);
-            if (!has_fused_vlog) {
-               if (vc_ast_block_max_ffs(block) < VHDL_CORE_AUTO_MIN_FFS
-                   || vc_subtree_has_hard_fail(block))
-                  skip_auto = true;
-            }
+            if (!has_fused_vlog)
+               skip_auto = true;
          }
       }
       if (!skip_auto) {
@@ -14083,33 +14079,6 @@ static unsigned vc_ast_block_max_ffs_ex(tree_t block, hset_t *skip_cutouts)
    return sum;
 }
 
-static unsigned vc_ast_block_max_ffs(tree_t block)
-{
-   return vc_ast_block_max_ffs_ex(block, NULL);
-}
-
-static bool vc_subtree_has_hard_fail(tree_t block)
-{
-   if (g_vc_walk_cache == NULL || g_vc_walk_cache->lower_fail_blocks == NULL)
-      return false;
-   if (hset_contains(g_vc_walk_cache->lower_fail_blocks, block))
-      return true;
-   const int nstmts = tree_stmts(block);
-   for (int i = 0; i < nstmts; i++) {
-      tree_t s = tree_stmt(block, i);
-      if (tree_kind(s) != T_BLOCK)
-         continue;
-      if (vc_block_is_vlog_cutout(s) || vc_block_is_readonly_cutout(s)
-          || vc_block_is_dirty_state_cutout(s, NULL))
-         continue;
-      if (vc_block_is_port_cutout_candidate(s))
-         continue;
-      if (vc_subtree_has_hard_fail(s))
-         return true;
-   }
-   return false;
-}
-
 static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
                                   tree_t *anc, int n_anc)
 {
@@ -14117,6 +14086,9 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
    const bool is_vlog = (hier != NULL && tree_kind(hier) == T_HIER
                          && tree_subkind(hier) == T_VERILOG);
    const bool is_auto = (opt_get_int(OPT_VHDL_ENGINE) == VHDL_ENGINE_AUTO);
+
+   if (is_auto && !is_vlog && !vc_subtree_has_vlog_child(block))
+      return false;
 
    if (!is_auto && !is_vlog && !vc_block_is_readonly_cutout(block)
        && tree_ports(block) > 0 && hier != NULL && tree_kind(hier) == T_HIER) {
@@ -14154,17 +14126,10 @@ static bool vc_block_has_eligible(tree_t block, unsigned min_procs,
       bool has_fused_vlog = false;
       const unsigned n_procs = vc_count_subtree_procs(block, &has_non_vhdl,
                                                       &has_fused_vlog);
-      const unsigned eff_min = has_fused_vlog ? 1u : min_procs;
-      if (!has_non_vhdl && n_procs >= eff_min && n_procs > 0) {
+      if (has_fused_vlog && !has_non_vhdl && n_procs > 0) {
          const char *flt = getenv("NVC_VHDL_CORE_FILTER");
          if (flt == NULL || flt[0] == '\0'
              || strstr(istr(tree_ident(hier)), flt) != NULL) {
-            if (!has_fused_vlog) {
-               if (vc_ast_block_max_ffs(block) < VHDL_CORE_AUTO_MIN_FFS)
-                  return false;
-               if (vc_subtree_has_hard_fail(block))
-                  return false;
-            }
             const char *reason = NULL;
             if (vc_prescan_block(block, true, &reason)) {
                vc_saved_reg_t *sv = xcalloc(sizeof(vc_saved_reg_t));
@@ -14209,6 +14174,7 @@ static void vc_walk_cache_free(vc_walk_cache_t *wc)
    if (wc->proc_cache != NULL) hash_free(wc->proc_cache);
    if (wc->prescan_cache != NULL) hash_free(wc->prescan_cache);
    if (wc->ff_bound_cache != NULL) hash_free(wc->ff_bound_cache);
+   if (wc->has_vlog_cache != NULL) hash_free(wc->has_vlog_cache);
    if (wc->lower_fail_blocks != NULL) hset_free(wc->lower_fail_blocks);
    if (wc->surgical_cutouts != NULL) hset_free(wc->surgical_cutouts);
    if (wc->auto_reject_blocks != NULL) hset_free(wc->auto_reject_blocks);
@@ -14238,15 +14204,27 @@ static bool vc_subtree_has_vlog_child(tree_t block)
 {
    if (block == NULL || tree_kind(block) != T_BLOCK)
       return false;
+   if (g_vc_walk_cache != NULL && g_vc_walk_cache->has_vlog_cache != NULL) {
+      uintptr_t cached =
+         (uintptr_t)hash_get(g_vc_walk_cache->has_vlog_cache, block);
+      if (cached != 0)
+         return cached == 2u;
+   }
+   bool found = false;
    const int nstmts = tree_stmts(block);
    for (int i = 0; i < nstmts; i++) {
       tree_t s = tree_stmt(block, i);
       if (tree_kind(s) != T_BLOCK)
          continue;
-      if (vc_block_is_vlog_cutout(s) || vc_subtree_has_vlog_child(s))
-         return true;
+      if (vc_block_is_vlog_cutout(s) || vc_subtree_has_vlog_child(s)) {
+         found = true;
+         break;
+      }
    }
-   return false;
+   if (g_vc_walk_cache != NULL && g_vc_walk_cache->has_vlog_cache != NULL)
+      hash_put(g_vc_walk_cache->has_vlog_cache, block,
+               (void *)(uintptr_t)(found ? 2u : 1u));
+   return found;
 }
 
 bool vhdl_core_has_eligible_subtree(tree_t top)
@@ -14280,6 +14258,7 @@ bool vhdl_core_has_eligible_subtree(tree_t top)
       .proc_cache         = hash_new(256),
       .prescan_cache      = hash_new(256),
       .ff_bound_cache     = hash_new(256),
+      .has_vlog_cache     = hash_new(256),
       .lower_fail_blocks  = hset_new(64),
       .surgical_cutouts   = hset_new(64),
       .auto_reject_blocks = hset_new(64),
@@ -14359,6 +14338,7 @@ void vhdl_core_build_regions_ex(tree_t top, core_design_t **design_io,
          .proc_cache         = hash_new(256),
          .prescan_cache      = hash_new(256),
          .ff_bound_cache     = hash_new(256),
+         .has_vlog_cache     = hash_new(256),
          .lower_fail_blocks  = hset_new(64),
          .surgical_cutouts   = hset_new(64),
          .auto_reject_blocks = hset_new(64),
